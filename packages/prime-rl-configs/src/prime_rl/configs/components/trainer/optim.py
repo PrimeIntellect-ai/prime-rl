@@ -151,18 +151,6 @@ class NewtonSchulzConfig(BaseConfig):
         return self
 
 
-class MuonHeadsConfig(BaseConfig):
-    """Per-head orthogonalization for attention projections that hold heads along their rows (queries, keys, values,
-    per-channel output gates, MLA ``q_b_proj`` / ``kv_b_proj``, and grouped ``o_a_proj``). Output projections with
-    heads along columns and latent projections stay whole."""
-
-    per_block: int = Field(1, ge=1)
-    """Heads per block (``1`` = per head, as in DeepSeek-V4.1). At ``1``, matrices packed in one head ([query; gate], MLA [W_UK; W_UV]) are split too."""
-
-    split_values: bool = True
-    """Split value projections by head too. If False, only queries, keys, and output gates are split (as in DeepSeek-V4.1); value projections and MLA ``kv_b_proj`` stay whole."""
-
-
 class SinkhornConfig(BaseConfig):
     """Sinkhorn-balanced Nesterov momentum (DeepSeek-V4.1, Algorithm 1) for token embeddings, LM head, and n-gram
     tables. No weight decay; one momentum buffer per parameter."""
@@ -211,9 +199,6 @@ class MuonConfig(BaseOptimizerConfig):
 
     decay_bias_and_scales: bool = True
     """If False, AdamW biases (named ``*bias``) and 1-D non-normalization parameters (scales, gates, attention sinks) get no weight decay while normalization weights remain decayed (DeepSeek-V4.1 uses False)."""
-
-    heads: MuonHeadsConfig | None = None
-    """Per-head orthogonalization for attention projections. If None, each projection is orthogonalized whole (DeepSeek-V4.1 uses ``per_block = 1, split_values = false``)."""
 
     embeddings: SinkhornConfig | None = None
     """Sinkhorn update for token embeddings, LM head, and n-gram tables. If None, they use AdamW (DeepSeek-V4.1 uses ``iters = 11, tau = 1e-3, ngram_lr_scale = 5.0``)."""

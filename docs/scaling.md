@@ -200,7 +200,7 @@ With expert parallelism, FSDP shards each rank's experts over the remaining data
 `optim.type = "muon"` updates weight matrices with orthogonalized (Newton-Schulz) momentum and remaining parameters with AdamW. `optim.type = "dimuon"` implements [Dimuon](https://github.com/anpaure/dimuon) (Tinker's optimizer): EMA momentum (`mu = 0.9`, `nesterov = false`), diagonal row/column conditioners from the previous momentum around Newton-Schulz (`damping = 1e-4`), optional `bf16_momentum`, and fixed per-matrix Frobenius update norm (`update_rms`).
 
 - Expert stacks sharded only along the expert dim orthogonalize in place; FSDP-sharded matrices gather/scatter in FLOP-balanced buckets on dedicated NCCL communicators, with batched Newton-Schulz (QuACK symmetric GEMM on SM80+ where available).
-- Packed parameters (runtime fusions, `GroupedLinear`) orthogonalize per logical matrix.
+- Packed parameters (runtime fusions, `GroupedLinear`) orthogonalize per logical matrix, and prime-rl attention modules always orthogonalize Q, K, and output gates per head while keeping V and O whole (DeepSeek-V4.1; HuggingFace models and LoRA adapters stay whole).
 
 Options (no model-named presets — set the knobs directly):
 
@@ -208,7 +208,6 @@ Options (no model-named presets — set the knobs directly):
   - Default Muon: `default`, `steps = 5`, `dtype = "bf16"` · DeepSeek-V4.1: `quintic`, `steps = 8`, `refine_steps = 2`, `dtype = "bf16"` · Polar Express: `polar_express`, `steps = 5`, `dtype = "bf16"` · Step 3.5 Flash: `polar_express`, `steps = 6`, `dtype = "fp16"` · Dimuon default: `polar_express`, `steps = 5`, `dtype = "fp16"`.
 - **`optim.update_rms`**: target update RMS (default `0.2`; DeepSeek-V4.1 uses `0.18`).
 - **`optim.decay_bias_and_scales`**: set `false` to skip weight decay on biases and 1-D non-norm params while keeping decay on norm weights (DeepSeek-V4.1 uses `false`).
-- **`[optim.heads]`**: per-head orthogonalization for attention row projections (`per_block`, `split_values`; DeepSeek-V4.1 uses `per_block = 1, split_values = false`).
 - **`[optim.embeddings]`**: Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1) for embeddings, LM head, and n-gram tables (`iters`, `tau`, `ngram_lr_scale`).
 
 ```toml
@@ -223,10 +222,6 @@ method = "quintic"
 steps = 8
 refine_steps = 2
 dtype = "bf16"
-
-[optim.heads]
-per_block = 1
-split_values = false
 
 [optim.embeddings]
 iters = 11

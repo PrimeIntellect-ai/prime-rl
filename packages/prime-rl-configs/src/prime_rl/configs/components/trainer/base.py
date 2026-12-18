@@ -84,19 +84,16 @@ class BaseTrainerConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_muon_options(self):
-        if not isinstance(self.optim, MuonConfig):
+        if not isinstance(self.optim, MuonConfig) or self.model.offload != "full":
             return self
-        if self.model.lora is not None and self.optim.heads is not None:
-            raise ValueError("optim.heads is incompatible with LoRA: the adapters are not split by head")
-        if self.model.offload == "full":
-            if self.optim.type == "dimuon":
-                raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
-            if self.optim.embeddings is not None:
-                raise ValueError(
-                    "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
-                )
-            if self.optim.newton_schulz.dtype != "bf16":
-                raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
+        if self.optim.type == "dimuon":
+            raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
+        if self.optim.embeddings is not None:
+            raise ValueError(
+                "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
+            )
+        if self.optim.newton_schulz.dtype != "bf16":
+            raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
         return self
 
     @model_validator(mode="after")

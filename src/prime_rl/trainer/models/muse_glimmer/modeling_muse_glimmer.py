@@ -2,7 +2,7 @@ import torch
 from torch import Tensor, nn
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
-from prime_rl.trainer.models.layers.attn import AttentionConfig, FlashAttention, head_partitions
+from prime_rl.trainer.models.layers.attn import AttentionConfig, FlashAttention
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, TokenSupport, VanillaOutputLinear
 from prime_rl.trainer.models.layers.mlp import FeedForward
 from prime_rl.trainer.models.layers.norms import Norm
@@ -68,12 +68,8 @@ class MuseGlimmerAttention(FlashAttention):
         self.query_scale = config.query_scale
         self.gate_proj = nn.Linear(config.hidden_size, config.num_attention_heads * config.head_dim, bias=False)
 
-    def muon_head_partitions(
-        self, heads_per_block: int, split_values: bool
-    ) -> dict[nn.Parameter, tuple[int, ...] | None]:
-        partitions = super().muon_head_partitions(heads_per_block, split_values)
-        partitions[self.gate_proj.weight] = head_partitions(self.num_heads, (self.head_dim,), heads_per_block)
-        return partitions
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        return super().muon_head_partitions() | {self.gate_proj.weight: (self.head_dim,) * self.num_heads}
 
     def forward(
         self,

@@ -42,7 +42,7 @@ from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
 )
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain
 from prime_rl.trainer.models.layers.activations import SoftcappedSwiglu
-from prime_rl.trainer.models.layers.attn import head_partitions, qkv_head_partitions
+from prime_rl.trainer.models.layers.attn import qkv_head_partitions
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
 from prime_rl.trainer.models.layers.norms import Norm, RMSNorm, RMSNormConfig
@@ -226,21 +226,17 @@ class Inkling2Attention(nn.Module):
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
 
-    def muon_head_partitions(
-        self, heads_per_block: int, split_values: bool
-    ) -> dict[nn.Parameter, tuple[int, ...] | None]:
-        # q/k/v, per-channel output gate g_proj, and per-head relative-bias r_proj split along rows by head;
-        # sink_proj (1 row/head), clip scales, relative logit table, and short convolutions stay whole.
-        partitions = qkv_head_partitions(
-            self, self.num_heads, self.num_kv_heads, self.head_dim, heads_per_block, split_values
-        )
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # q, k, per-channel output gate g_proj, and per-head relative-bias r_proj split along rows by head;
+        # v_proj, o_proj, sink_proj (1 row/head), clip scales, relative logit table, and short convs stay whole.
+        partitions = qkv_head_partitions(self, self.num_kv_heads, self.head_dim)
         whole = {p: None for p in self.parameters() if p not in partitions}
         return (
             whole
             | partitions
             | {
-                self.g_proj.weight: head_partitions(self.num_heads, (self.head_dim,), heads_per_block),
-                self.r_proj.weight: head_partitions(self.num_heads, (self.d_rel,), heads_per_block),
+                self.g_proj.weight: (self.head_dim,) * self.num_heads,
+                self.r_proj.weight: (self.d_rel,) * self.num_heads,
             }
         )
 

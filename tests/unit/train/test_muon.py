@@ -13,11 +13,10 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
 from prime_rl.configs.components.trainer import TrainerConfig
-from prime_rl.configs.components.trainer.model import LoRAConfig, TrainerModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.configs.components.trainer.optim import (
     DimuonConfig,
     MuonConfig,
-    MuonHeadsConfig,
     NewtonSchulzConfig,
     SinkhornConfig,
 )
@@ -25,6 +24,7 @@ from prime_rl.configs.components.trainer.pretrain import PretrainDimuonConfig
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers.attn import AttentionConfig, FlashAttention
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
+from prime_rl.trainer.models.layers.lora.linear import LoRALinear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.trainer.optim import muon_matrix_partitions, muon_param_groups
@@ -127,12 +127,6 @@ def test_config_validation():
     assert dimuon.damping == 1e-4 and dimuon.bf16_momentum is False
     assert PretrainDimuonConfig().type == "dimuon"
 
-    # LoRA + optim.heads rejected
-    with pytest.raises(ValidationError, match="optim.heads"):
-        TrainerConfig(
-            model=TrainerModelConfig(lora=LoRAConfig()),
-            optim=MuonConfig(heads=MuonHeadsConfig()),
-        )
     # Full offload rejects Dimuon, Sinkhorn embeddings, and fp16 Newton-Schulz
     with pytest.raises(ValidationError, match="Dimuon"):
         TrainerConfig(model=TrainerModelConfig(offload="full"), optim=DimuonConfig())
@@ -143,14 +137,13 @@ def test_config_validation():
             model=TrainerModelConfig(offload="full"),
             optim=MuonConfig(newton_schulz=NewtonSchulzConfig(method="polar_express", steps=6, dtype="fp16")),
         )
-    # Full offload accepts bf16 Muon with per-head partitions and DeepSeek-V4.1 quintic schedule
+    # Full offload accepts bf16 Muon with DeepSeek-V4.1 quintic schedule
     valid = TrainerConfig(
         model=TrainerModelConfig(offload="full"),
         optim=MuonConfig(
             update_rms=0.18,
             decay_bias_and_scales=False,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
-            heads=MuonHeadsConfig(per_block=1, split_values=False),
         ),
     )
     assert valid.optim.type == "muon"
@@ -290,46 +283,35 @@ def test_muon_matrix_and_head_partitions():
     model = Block()
     params = set(model.parameters())
 
-    # Without heads: only GroupedLinear is partitioned
-    assert muon_matrix_partitions(model, params, heads=None) == {model.grouped.weight: (8, 8, 8)}
-
-    # Per-head (split_values=True and split_values=False)
-    split_all = muon_matrix_partitions(model, params, MuonHeadsConfig(per_block=1, split_values=True))
-    assert split_all == {
-        model.grouped.weight: (8, 8, 8),
-        model.self_attn.q_proj.weight: (8, 8, 8, 8),
-        model.self_attn.k_proj.weight: (8, 8),
-        model.self_attn.v_proj.weight: (8, 8),
-    }
-    no_v = muon_matrix_partitions(model, params, MuonHeadsConfig(per_block=1, split_values=False))
-    assert no_v == {
+    # Always-on per-head Muon splits Q and K by head, keeps V and O whole, and partitions GroupedLinear
+    assert muon_matrix_partitions(model, params) == {
         model.grouped.weight: (8, 8, 8),
         model.self_attn.q_proj.weight: (8, 8, 8, 8),
         model.self_attn.k_proj.weight: (8, 8),
     }
-    # per_block=2 groups 2 heads per block
-    grouped_heads = muon_matrix_partitions(model, params, MuonHeadsConfig(per_block=2, split_values=True))
-    assert grouped_heads[model.self_attn.q_proj.weight] == (16, 16)
-    assert grouped_heads[model.self_attn.k_proj.weight] == (16,)
 
-    # Packed qkv_proj refines the 3-way fusion partition into per-head partitions
+    # Packed qkv_proj refines the 3-way fusion partition into per-head Q/K + whole V
     fused = copy.deepcopy(model)
     apply_model_fusions(fused, ["qkv"])
     fused_params = set(fused.parameters())
-    assert muon_matrix_partitions(fused, fused_params, heads=None)[fused.self_attn.qkv_proj.weight] == (32, 16, 16)
-    assert muon_matrix_partitions(fused, fused_params, MuonHeadsConfig(per_block=1, split_values=False))[
-        fused.self_attn.qkv_proj.weight
-    ] == (8, 8, 8, 8, 8, 8, 16)
+    assert muon_matrix_partitions(fused, fused_params)[fused.self_attn.qkv_proj.weight] == (8, 8, 8, 8, 8, 8, 16)
 
-    # Unsupported self_attn raises
-    class BadModel(nn.Module):
+    # Modules without muon_head_partitions (e.g. HF attention) are left whole without error
+    class HfStyleBlock(nn.Module):
         def __init__(self):
             super().__init__()
             self.self_attn = nn.Linear(8, 8, bias=False)
 
-    bad = BadModel()
-    with pytest.raises(NotImplementedError, match="optim.heads"):
-        muon_matrix_partitions(bad, set(bad.parameters()), MuonHeadsConfig())
+    hf_block = HfStyleBlock()
+    assert muon_matrix_partitions(hf_block, set(hf_block.parameters())) == {}
+
+    # LoRA-wrapped attention keeps adapters whole without tripping on wrapped projections
+    lora_block = copy.deepcopy(model)
+    for p in lora_block.parameters():
+        p.requires_grad = False
+    lora_block.self_attn.q_proj = LoRALinear(lora_block.self_attn.q_proj, rank=4)
+    lora_params = {p for p in lora_block.parameters() if p.requires_grad}
+    assert muon_matrix_partitions(lora_block, lora_params) == {}
 
     # Qwen3.5 gated attention packs (query, gate) pairs per head in q_proj (and in fused qkv_proj)
     from prime_rl.trainer.models.qwen3_5.attention import Qwen3_5Attention
@@ -345,7 +327,7 @@ def test_muon_matrix_and_head_partitions():
     )
     qwen_attn = Qwen3_5Attention(qwen_cfg, "flash_attention_2")
     qwen_params = {p for p in qwen_attn.parameters() if p.ndim >= 2}
-    qwen_parts = muon_matrix_partitions(qwen_attn, qwen_params, MuonHeadsConfig(per_block=1, split_values=False))
+    qwen_parts = muon_matrix_partitions(qwen_attn, qwen_params)
     assert qwen_parts[qwen_attn.q_proj.weight] == (8,) * 8
     assert qwen_parts[qwen_attn.k_proj.weight] == (8, 8)
     assert qwen_attn.v_proj.weight not in qwen_parts
@@ -353,12 +335,10 @@ def test_muon_matrix_and_head_partitions():
     qwen_fused = copy.deepcopy(qwen_attn)
     apply_model_fusions(qwen_fused, ["qkv"])
     qwen_fused_params = {p for p in qwen_fused.parameters() if p.ndim >= 2}
-    qwen_fused_parts = muon_matrix_partitions(
-        qwen_fused, qwen_fused_params, MuonHeadsConfig(per_block=1, split_values=False)
-    )
+    qwen_fused_parts = muon_matrix_partitions(qwen_fused, qwen_fused_params)
     assert qwen_fused_parts[qwen_fused.qkv_proj.weight] == (8,) * 8 + (8, 8) + (16,)
 
-    # GlmMoeDsaAttention accounts for its sparse indexer parameters even when trainable
+    # GlmMoeDsaAttention splits q_b_proj per head and keeps kv_b_proj (coupled K+V) and sparse indexer whole
     from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import GlmMoeDsaAttention, SparseMlaAttentionArgs
 
     dsa = GlmMoeDsaAttention(
@@ -380,9 +360,9 @@ def test_muon_matrix_and_head_partitions():
         )
     )
     dsa_params = {p for p in dsa.parameters() if p.ndim >= 2}
-    dsa_parts = muon_matrix_partitions(dsa, dsa_params, MuonHeadsConfig(per_block=1, split_values=True))
+    dsa_parts = muon_matrix_partitions(dsa, dsa_params)
     assert dsa_parts[dsa.q_b_proj.weight] == (12,) * 4
-    assert dsa_parts[dsa.kv_b_proj.weight] == (8, 6) * 4
+    assert dsa.kv_b_proj.weight not in dsa_parts
     assert all(p not in dsa_parts for p in dsa.indexer.parameters())
 
 

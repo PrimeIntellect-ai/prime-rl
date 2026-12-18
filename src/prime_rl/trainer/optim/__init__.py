@@ -8,11 +8,11 @@ from prime_rl.configs.components.trainer.model import OffloadMode
 from prime_rl.configs.components.trainer.optim import (
     DimuonConfig,
     MuonConfig,
-    MuonHeadsConfig,
     OptimizerConfig,
 )
 from prime_rl.trainer.models.fusions import get_model_packed_parameters
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
+from prime_rl.trainer.models.layers.lora.base import LoRAModule
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.norms import Norm
 from prime_rl.trainer.optim.base import OffloadOptimizer as OffloadOptimizer
@@ -81,7 +81,7 @@ def setup_optimizer(
                 if group["algorithm"] == "muon"
                 for param in group["params"]
             }
-            matrix_partitions = muon_matrix_partitions(model, muon_params, config.heads)
+            matrix_partitions = muon_matrix_partitions(model, muon_params)
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
@@ -227,7 +227,7 @@ def _create_muon_optimizer(
         matrix_params = {
             p for group in param_groups if group["algorithm"] in ("muon", "dimuon") for p in group["params"]
         }
-        partitions = muon_matrix_partitions(model, matrix_params, config.heads)
+        partitions = muon_matrix_partitions(model, matrix_params)
 
     schedule = build_newton_schulz(
         method=config.newton_schulz.method,
@@ -258,13 +258,12 @@ def _create_muon_optimizer(
 def muon_matrix_partitions(
     model: nn.Module,
     params: set[nn.Parameter],
-    heads: MuonHeadsConfig | None = None,
 ) -> dict[nn.Parameter, tuple[int, ...]]:
     """The row counts of the matrices packed into each of ``params``, by parameter.
 
-    Runtime fusions, ``GroupedLinear`` layers, and optional per-head partitions pack several logical matrices into
-    one physical parameter. Muon/Dimuon orthogonalizes each of them separately, so a packed parameter trains as the
-    matrices it replaces would. Packed biases and frozen parameters are not Muon's.
+    Runtime fusions, ``GroupedLinear`` layers, and per-head attention partitions (Q/K per head, V whole as in
+    DeepSeek-V4.1) pack several logical matrices into one physical parameter. Muon/Dimuon orthogonalizes each of
+    them separately. Packed biases and frozen parameters are not Muon's.
     """
     partitions: dict[nn.Parameter, tuple[int, ...]] = {}
     for packed_info in get_model_packed_parameters(model):
@@ -274,28 +273,31 @@ def muon_matrix_partitions(
     for module in model.modules():
         if isinstance(module, GroupedLinear) and module.weight in params:
             partitions[module.weight] = (module.out_features // module.n_groups,) * module.n_groups
-    if heads is not None:
-        partitions |= muon_head_partitions(model, params, heads)
+    partitions |= muon_head_partitions(model, params)
     return partitions
 
 
-def muon_head_partitions(
-    model: nn.Module, muon_params: set[nn.Parameter], heads: MuonHeadsConfig
-) -> dict[nn.Parameter, tuple[int, ...]]:
-    """Per-head Muon: the matrix partitions of every attention module's head projections (``optim.heads``).
+def muon_head_partitions(model: nn.Module, muon_params: set[nn.Parameter]) -> dict[nn.Parameter, tuple[int, ...]]:
+    """Per-head Muon for prime-rl attention modules (Q/K and output gates per head; V, O, and latent/indexer
+    projections whole).
 
-    Every attention module implements ``muon_head_partitions(heads_per_block, split_values)`` and accounts for
-    all of its Muon parameters, either partitioning them or mapping them to None (kept whole). An attention
-    module without the method raises rather than silently skipping per-head orthogonalization.
+    Every prime-rl attention module implements ``muon_head_partitions()`` and accounts for all of its non-LoRA Muon
+    parameters, either partitioning them or mapping them to None (kept whole). Modules without the hook (e.g.
+    HuggingFace attention layers), frozen modules, and ``LoRAModule`` adapters are left whole.
     """
+    lora_params = {p for module in model.modules() if isinstance(module, LoRAModule) for p in module.parameters()}
     partitions: dict[nn.Parameter, tuple[int, ...]] = {}
     for name, module in model.named_modules():
         if not hasattr(module, "muon_head_partitions"):
-            if name.endswith("self_attn"):
-                raise NotImplementedError(f"optim.heads does not support {type(module).__name__} ({name})")
             continue
-        module_partitions = module.muon_head_partitions(heads.per_block, heads.split_values)
-        missed = [n for n, p in module.named_parameters() if p in muon_params and p not in module_partitions]
+        if not any(p in muon_params and p not in lora_params for p in module.parameters()):
+            continue
+        module_partitions = module.muon_head_partitions()
+        missed = [
+            n
+            for n, p in module.named_parameters()
+            if p in muon_params and p not in lora_params and p not in module_partitions
+        ]
         if missed:
             raise ValueError(f"{type(module).__name__} ({name}) does not partition or keep whole: {missed}")
         for param, sizes in module_partitions.items():

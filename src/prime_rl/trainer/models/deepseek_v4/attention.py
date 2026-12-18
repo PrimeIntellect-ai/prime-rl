@@ -151,7 +151,7 @@ from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import (
     dsv4_rope,
 )
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer_prequantized
-from prime_rl.trainer.models.layers.attn import head_partitions, quadratic_attention_flops
+from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
@@ -999,16 +999,14 @@ class DeepseekV4Attention(nn.Module):
 
         self.cp_context = CPContext()
 
-    def muon_head_partitions(
-        self, heads_per_block: int, split_values: bool
-    ) -> dict[nn.Parameter, tuple[int, ...] | None]:
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
         # kv_proj is one key/value head shared by all query heads, q_a_proj and o_b_proj are latent, and the
         # compressor / indexer are not split by attention head. o_a_proj is grouped along its rows.
         whole = [self.q_a_proj, self.kv_proj, self.o_b_proj, self.compressor, self.indexer]
         partitions = {p: None for module in whole if module is not None for p in module.parameters()}
         o_groups = (self.o_a_proj.out_features // self.o_a_proj.n_groups,) * self.o_a_proj.n_groups
         return partitions | {
-            self.q_b_proj.weight: head_partitions(self.num_heads, (self.head_dim,), heads_per_block),
+            self.q_b_proj.weight: (self.head_dim,) * self.num_heads,
             self.o_a_proj.weight: o_groups,
         }
 

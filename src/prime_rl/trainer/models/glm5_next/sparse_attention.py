@@ -6,7 +6,6 @@ from torch import nn
 
 from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
-from prime_rl.trainer.models.layers.attn import head_partitions
 from prime_rl.trainer.models.layers.norms import LayerNorm, RMSNorm, RMSNormConfig
 from prime_rl.utils.cp import CPContext, gather_for_cp
 
@@ -235,16 +234,12 @@ class SparseMlaAttention(nn.Module):
 
         self.cp_context = CPContext()
 
-    def muon_head_partitions(
-        self, heads_per_block: int, split_values: bool
-    ) -> dict[nn.Parameter, tuple[int, ...] | None]:
-        # As in GLM-5: the down-projections and indexer are whole, and o_proj holds its heads along the columns
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Split q_b_proj per head; kv_b_proj, down-projections, indexer, and o_proj stay whole (DeepSeek-V4.1)
         partitions: dict[nn.Parameter, tuple[int, ...] | None] = {p: None for p in self.indexer.parameters()}
         return partitions | {
-            self.q_b_proj.weight: head_partitions(self.num_heads, (self.qk_head_dim,), heads_per_block),
-            self.kv_b_proj.weight: head_partitions(self.num_heads, (self.qk_head_dim, self.v_head_dim), heads_per_block)
-            if split_values
-            else None,
+            self.q_b_proj.weight: (self.qk_head_dim,) * self.num_heads,
+            self.kv_b_proj.weight: None,
             self.q_a_proj.weight: None,
             self.kv_a_proj_with_mqa.weight: None,
             self.o_proj.weight: None,
