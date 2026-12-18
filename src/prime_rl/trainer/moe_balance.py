@@ -8,6 +8,7 @@ Supports:
 """
 
 from collections import defaultdict
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -261,3 +262,24 @@ class MoEBalancer:
         metrics["router/bias/absmax"] = absmax
         metrics["router/bias/std"] = std
         return metrics
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return persistent step-level balancer state for checkpointing (currently SMEBU momentum)."""
+        if isinstance(self.config, SMEBUBalanceConfig) and self._smebu_momentum:
+            return {
+                "smebu_momentum": {
+                    str(layer_idx): momentum
+                    for (layer_idx, _, _), momentum in zip(self.entries, self._smebu_momentum, strict=True)
+                }
+            }
+        return {}
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        """Restore checkpointed balancer state in-place."""
+        saved = state_dict.get("smebu_momentum")
+        if not isinstance(self.config, SMEBUBalanceConfig) or not isinstance(saved, dict):
+            return
+        for idx, (layer_idx, _, _) in enumerate(self.entries):
+            if (loaded := saved.get(str(layer_idx))) is not None:
+                target = self._smebu_momentum[idx]
+                target.copy_(loaded.to(device=target.device, dtype=target.dtype))

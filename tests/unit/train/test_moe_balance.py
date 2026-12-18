@@ -454,3 +454,91 @@ def test_moe_balance_config_parsing_and_validators():
     # RL rejects model.moe_balance
     with pytest.raises(ValidationError, match="supervised training"):
         TrainerConfig(model={"moe_balance": {"type": "aux_loss_free"}})
+
+
+def test_smebu_state_dict_and_dcp_checkpoint_roundtrip(tmp_path):
+    """SMEBU momentum survives DCP save/load via AppState so resumed training matches uninterrupted training."""
+    import torch.distributed.checkpoint as dcp
+
+    from prime_rl.trainer.ckpt import AppState, Progress, SafeFileSystemReader, SafeLoadPlanner
+
+    torch.manual_seed(11)
+    cfg = SMEBUBalanceConfig(update_rate=1e-2, momentum=0.9, scale=2.0)
+
+    # Uninterrupted reference run (3 steps)
+    model_ref = TinyMoEModel(num_layers=2, num_experts=4, top_k=2)
+    opt_ref = torch.optim.SGD(model_ref.parameters(), lr=1e-3)
+    balancer_ref = MoEBalancer(model_ref, cfg, seq_rows=1)
+
+    step_counts = [
+        torch.tensor([[80.0, 10.0, 5.0, 5.0], [20.0, 60.0, 10.0, 10.0]], dtype=torch.float64),
+        torch.tensor([[60.0, 20.0, 15.0, 5.0], [10.0, 50.0, 30.0, 10.0]], dtype=torch.float64),
+        torch.tensor([[10.0, 70.0, 10.0, 10.0], [45.0, 15.0, 25.0, 15.0]], dtype=torch.float64),
+    ]
+
+    for counts in step_counts[:2]:
+        balancer_ref.update(expert_counts=counts)
+
+    # Save DCP checkpoint after step 2
+    ckpt_dir = tmp_path / "step_2"
+    app_save = AppState(model_ref, [opt_ref], Progress(step=2), moe_balancer=balancer_ref)
+    dcp.save({"app": app_save}, checkpoint_id=str(ckpt_dir), no_dist=True)
+
+    # Continue uninterrupted reference for step 3
+    balancer_ref.update(expert_counts=step_counts[2])
+
+    # Resume a fresh model + balancer from checkpoint, then run step 3
+    model_resumed = TinyMoEModel(num_layers=2, num_experts=4, top_k=2)
+    opt_resumed = torch.optim.SGD(model_resumed.parameters(), lr=1e-3)
+    balancer_resumed = MoEBalancer(model_resumed, cfg, seq_rows=1)
+    reader = SafeFileSystemReader(ckpt_dir)
+    saved_keys = set(reader.read_metadata().state_dict_metadata)
+    progress_resumed = Progress()
+    app_load = AppState(
+        model_resumed,
+        [opt_resumed],
+        progress_resumed,
+        saved_keys=saved_keys,
+        moe_balancer=balancer_resumed,
+    )
+    dcp.load({"app": app_load}, storage_reader=reader, planner=SafeLoadPlanner(), no_dist=True)
+
+    assert progress_resumed.step == 2
+    balancer_resumed.update(expert_counts=step_counts[2])
+
+    for ref_moe, res_moe in zip(model_ref.moes, model_resumed.moes, strict=True):
+        torch.testing.assert_close(res_moe.router.selection_bias, ref_moe.router.selection_bias)
+    for ref_m, res_m in zip(balancer_ref._smebu_momentum, balancer_resumed._smebu_momentum, strict=True):
+        torch.testing.assert_close(res_m, ref_m)
+
+
+def test_smebu_resume_from_checkpoint_without_balancer_state(tmp_path):
+    """Loading a checkpoint saved without moe_balancer state succeeds and leaves SMEBU momentum at zero."""
+    import torch.distributed.checkpoint as dcp
+
+    from prime_rl.trainer.ckpt import AppState, Progress, SafeFileSystemReader, SafeLoadPlanner
+
+    torch.manual_seed(13)
+    model_old = TinyMoEModel(num_layers=2, num_experts=4, top_k=2)
+    opt_old = torch.optim.SGD(model_old.parameters(), lr=1e-3)
+    ckpt_dir = tmp_path / "legacy_ckpt"
+    dcp.save({"app": AppState(model_old, [opt_old], Progress(step=5))}, checkpoint_id=str(ckpt_dir), no_dist=True)
+
+    model_new = TinyMoEModel(num_layers=2, num_experts=4, top_k=2)
+    opt_new = torch.optim.SGD(model_new.parameters(), lr=1e-3)
+    balancer_new = MoEBalancer(model_new, SMEBUBalanceConfig(update_rate=1e-2, momentum=0.9), seq_rows=1)
+    reader = SafeFileSystemReader(ckpt_dir)
+    saved_keys = set(reader.read_metadata().state_dict_metadata)
+    progress_new = Progress()
+    app_load = AppState(
+        model_new,
+        [opt_new],
+        progress_new,
+        saved_keys=saved_keys,
+        moe_balancer=balancer_new,
+    )
+    dcp.load({"app": app_load}, storage_reader=reader, planner=SafeLoadPlanner(), no_dist=True)
+
+    assert progress_new.step == 5
+    for m in balancer_new._smebu_momentum:
+        torch.testing.assert_close(m, torch.zeros_like(m))

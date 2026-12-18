@@ -302,6 +302,23 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     if config.val is not None and isinstance(config, PretrainTrainerConfig):
         validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir)
 
+    cp_enabled = parallel_dims.cp_enabled
+    cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
+    dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
+    cp_size = parallel_dims.cp
+
+    balancer: MoEBalancer | None = None
+    if config.model.moe_balance is not None:
+        if is_tt_moe_model(model):
+            balancer = MoEBalancer(
+                model,
+                config.model.moe_balance,
+                seq_rows=config.data.micro_batch_size,
+                dp_cp_group=dp_cp_group,
+            )
+        else:
+            logger.warning("model.moe_balance is set, but this model has no MoE layers; ignoring it")
+
     # Optionally, resume training from a checkpoint
     progress = Progress()
 
@@ -315,6 +332,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             progress,
             dataloader=dataloader if not skip.skip_dataloader else None,
             path=external_local_path,
+            moe_balancer=balancer,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
@@ -344,23 +362,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # an already-running worker (the run silently restarts the data from the beginning
     # and re-saves the stale position).
     dataiter = iter(dataloader)
-
-    cp_enabled = parallel_dims.cp_enabled
-    cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
-    dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
-    cp_size = parallel_dims.cp
-
-    balancer: MoEBalancer | None = None
-    if config.model.moe_balance is not None:
-        if is_tt_moe_model(model):
-            balancer = MoEBalancer(
-                model,
-                config.model.moe_balance,
-                seq_rows=config.data.micro_batch_size,
-                dp_cp_group=dp_cp_group,
-            )
-        else:
-            logger.warning("model.moe_balance is set, but this model has no MoE layers; ignoring it")
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
@@ -641,7 +642,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
-            ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
+            ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
@@ -788,7 +789,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     if config.ckpt is not None or step_action is not None:
         controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
+        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
         ckpt_manager.wait()
         if not paused:
             ckpt_manager.maybe_clean()
