@@ -513,9 +513,19 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 The master rank deletes past checkpoints in a background thread, so training steps do not wait for the deletion. If the deletions fall behind the saves, the trainer logs a warning and waits for them, and the end of training waits for any deletions still running.
 
+A LoRA run's checkpoint step also holds `step_<N>/adapter/manifest.json`, which describes the adapter in the trainer checkpoint. The trainer writes it before `trainer/.metadata`, so every complete step has it. To get the adapter in the PEFT format, export it with `tools/convert_dcp_to_bf16.py` (see [Exporting Checkpoints](#exporting-checkpoints)). The manifest records:
+
+- the base model: its name, plus its Hub commit when the trainer loaded it from the Hub cache, or the SHA-256 of each safetensors file when `model.name` is a local directory;
+- the adapter's rank, alpha, target modules and dtype (a list if its parameters mix dtypes);
+- its layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
+- whether the trainer checkpoint holds the base (`adapter_only`);
+- the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
+
+With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress, so its size follows the adapter instead of the base. A LoRA run on an HF model loads the base from `model.name` when it resumes, so it can resume from either kind of step. It first checks that `model.name` is the base recorded in the step's manifest and stops if it is not; it then reads only the adapter, optimizer state and progress from the step, even one that holds the base. A step saved before the manifest existed loads the base it holds. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
+
 ### Asynchronous Checkpoints
 
-By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues, along with the model and tokenizer files, the dataloader state and `mapping.json`:
+By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues, along with the model and tokenizer files, a LoRA run's `adapter/`, the dataloader state and `mapping.json`:
 
 ```bash
 uv run rl @ rl.toml --ckpt.interval 2 --trainer.ckpt.async-save
@@ -550,7 +560,7 @@ keep_last = 10             # remote; both None keeps every step
 keep_interval = 500
 ```
 
-Credentials and the endpoint come from the object store's standard environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for S3/R2; `GOOGLE_*` / `AZURE_*` for `gs://` / `az://`). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk and pulls remote steps (including external `--resume.dir` forks). Node 0's sync process also uploads the step's model files (`config.json`, tokenizer), and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
+Credentials and the endpoint come from the object store's standard environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for S3/R2; `GOOGLE_*` / `AZURE_*` for `gs://` / `az://`). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk and pulls remote steps (including external `--resume.dir` forks). Node 0's sync process also uploads the step's model files (`config.json`, tokenizer) and a LoRA run's `adapter/`, and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
 
 On resume, the latest complete step on disk or in the remote is picked. A step that is only in the remote is pulled by each node's sync process while the trainer builds its model, each node fetching a share of its files, and the trainer waits for the pull only when it loads the checkpoint. The checkpoint directory must be shared by every node, as for any multi-node checkpoint. The trainer waits for the final upload before it exits, and raises if a sync process failed. In `rl`, the orchestrator also mirrors `step_<N>/orchestrator/` (including its snapshot ledger when enabled) to the same `[ckpt.remote]` store via a non-blocking background worker, committing `orchestrator/progress.pt` last, and `rl --resume` picks the latest step whose trainer and orchestrator checkpoints are both complete (failing fast if the remote holds newer trainer-only steps). You can also fork from an external remote step by passing `--resume.dir s3://bucket/parent/checkpoints/step_<N>` (or `s3a://`, `gs://`, `az://`, `azure://`, `abfs://`, `abfss://`, `file://`), which prefetches the parent step into an isolated local cache and deletes the cached copy immediately after loading.
 
@@ -757,7 +767,7 @@ Frozen fields include the model, tokenizer, renderer, transports, monitors, logg
 
 ### Exporting Checkpoints
 
-Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). It exports full fine-tunes only — LoRA checkpoints are rejected.
+Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). For a LoRA run, it exports the adapter instead: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as a filesystem weight broadcast writes them. This works for steps saved with or without `ckpt.adapter_only`.
 
 ```bash
 # stream one decoder layer at a time on CPU
