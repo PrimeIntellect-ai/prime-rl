@@ -1,3 +1,4 @@
+import sys
 from collections import defaultdict
 
 import torch
@@ -28,12 +29,14 @@ from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.utils.logger import get_logger
 
-try:
-    from fla.modules import FusedRMSNormGated
 
-    _NORM_MODULES: tuple[type[nn.Module], ...] = (Norm, nn.LayerNorm, nn.RMSNorm, FusedRMSNormGated)
-except ImportError:
-    _NORM_MODULES = (Norm, nn.LayerNorm, nn.RMSNorm)
+def _norm_module_types() -> tuple[type[nn.Module], ...]:
+    """Return norm module classes without eagerly importing optional model-family kernels such as ``fla``."""
+    fla_modules = sys.modules.get("fla.modules")
+    fused_cls = getattr(fla_modules, "FusedRMSNormGated", None)
+    if isinstance(fused_cls, type) and issubclass(fused_cls, nn.Module):
+        return (Norm, nn.LayerNorm, nn.RMSNorm, fused_cls)
+    return (Norm, nn.LayerNorm, nn.RMSNorm)
 
 
 def setup_optimizer(
@@ -160,9 +163,8 @@ def muon_param_groups(
         ngram_table_params = {
             p for module in model.modules() if isinstance(module, NGramTable) for p in module.parameters()
         }
-        norm_params = {
-            p for module in model.modules() if isinstance(module, _NORM_MODULES) for p in module.parameters()
-        }
+        norm_types = _norm_module_types()
+        norm_params = {p for module in model.modules() if isinstance(module, norm_types) for p in module.parameters()}
         for n, p in model.named_parameters():
             if p in ngram_table_params:
                 ngram_table_names.add(n)
