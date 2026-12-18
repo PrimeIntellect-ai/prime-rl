@@ -293,9 +293,7 @@ def write_slurm_script(config: RLConfig, config_dir: Path, log_dir: Path, script
         is_disaggregated = inference is not None and inference.deployment.type == "disaggregated"
         script = template.render(
             **config.slurm.template_vars,
-            node_map=node_map(
-                placement, config.deployment.num_infer_replicas, config.deployment.orchestrator_on_inference
-            ),
+            node_map=node_map(placement, config.num_infer_replicas, config.deployment.orchestrator_on_inference),
             engine_keys=[key for key in ENGINE_KEYS if key in placement],
             env_worker_pools=[
                 (env_worker_pool_key(split, name), split, name)
@@ -356,7 +354,7 @@ def rl_slurm(config: RLConfig):
         components = [("rl", config_dir / RL_CONFIG), *component_config_entries(config_dir, keys)]
         logger.info(f"Configs:\n{format_config_message(config_dir, 'rl', components)}")
 
-        has_infer = config.deployment.infer_nodes_per_replica > 0
+        has_infer = config.deployment.total_infer_nodes > 0
         log_message = format_log_message(
             log_dir=log_dir,
             trainer=True,

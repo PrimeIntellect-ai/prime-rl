@@ -22,7 +22,7 @@ import torch
 from obstore.exceptions import NotFoundError
 from obstore.store import ObjectStore, from_url
 from torch import nn
-from torch.distributed.checkpoint import FileSystemWriter, StorageReader
+from torch.distributed.checkpoint import DefaultSavePlanner, FileSystemWriter, StorageReader
 from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
@@ -183,6 +183,27 @@ def _chunk_write_items(items: list[WriteItem], max_file_bytes: int) -> list[list
     return files
 
 
+class CheckpointSavePlanner(DefaultSavePlanner):
+    """DCP's save planner with plan caching: after a process's first save, a rank sends its local plan to rank 0 only
+    when it changed, and rank 0 reuses the cached global plan and metadata otherwise.
+
+    DCP alone counts a plan as unchanged when its write items keep their names, offsets and sizes, so a change to a
+    tensor's dtype or to the state dict's nesting would leave a stale ``.metadata``. This planner resends on any
+    difference. Rank 0 merges cached plans by position in the group, so each save path, which always runs on the same
+    process group, caches under its own ``cache_key``."""
+
+    def __init__(self, cache_key: str):
+        super().__init__(enable_plan_caching=True)
+        self._cached_plans_key = f"{type(self).__name__}/{cache_key}"
+
+    def create_local_plan(self) -> SavePlan:
+        plan = super().create_local_plan()
+        if not plan.usable and self.plan != SavePlanner._cached_save_plan[self._cached_plans_key]:
+            self._pending_local_plan = self.plan
+            return self.plan
+        return plan
+
+
 class CheckpointWriter(FileSystemWriter):
     """DCP's file writer, with each rank's shard split into files of at most ``max_file_bytes``.
 
@@ -193,7 +214,11 @@ class CheckpointWriter(FileSystemWriter):
     node training GLM-4.5-Air with full offload. With bounded files that copy is at most about two files per writer thread.
 
     Model weights (``app.model.*``) are placed in their own layer-ordered files ahead of optimizer/progress tensors so
-    ``ckpt_sync`` can upload and commit inference weights first without uploading optimizer state."""
+    ``ckpt_sync`` can upload and commit inference weights first without uploading optimizer state.
+
+    With ``CheckpointSavePlanner``, a save after the first sees empty plans in ``prepare_local_plan`` and
+    ``prepare_global_plan``, and ``write_data`` gets the final plan cached from an earlier save. Keep per-save state
+    out of the ``prepare_*`` hooks: it would not reach ``write_data``."""
 
     def __init__(self, path: Path, max_file_bytes: int = MAX_CHECKPOINT_FILE_BYTES, **kwargs: Any):
         super().__init__(path, **kwargs)
@@ -946,7 +971,12 @@ class CheckpointManager:
 
         if not self.config.async_save:
             self._write_files(path, dataloader_state, get_dcp_group(), stale_remote)
-            dcp_save({"app": app_state}, storage_writer=CheckpointWriter(path), process_group=get_dcp_group())
+            dcp_save(
+                {"app": app_state},
+                storage_writer=CheckpointWriter(path),
+                planner=CheckpointSavePlanner("sync"),
+                process_group=get_dcp_group(),
+            )
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
         return self._async_save(app_state, path, dataloader_state, stale_remote, start_time)
@@ -1029,7 +1059,12 @@ class CheckpointManager:
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
         writer = CheckpointWriter(path, per_thread_copy_ahead=0)
-        dcp_save(staging.wait(), storage_writer=writer, process_group=self.write_group)
+        dcp_save(
+            staging.wait(),
+            storage_writer=writer,
+            planner=CheckpointSavePlanner("async"),
+            process_group=self.write_group,
+        )
 
     def _build_mapping(self, model: nn.Module) -> None:
         """Build the prime -> HF conversion of the saved model weights (``mapping.json``), so a reader can
