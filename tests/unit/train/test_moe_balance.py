@@ -241,7 +241,7 @@ def test_exact_quantile_biases_matches_bf16_order_statistic():
 def test_quantile_split_batch_invariance(estimator: str):
     model_whole = _make_skewed_model(seed=4)
     model_split = _make_skewed_model(seed=4)
-    cfg = QuantileBalanceConfig(estimator=estimator, bins=512)
+    cfg = QuantileBalanceConfig(quantile_estimator=estimator, quantile_bins=512, seq_aux_coeff=0.0)
     bal_whole = MoEBalancer(model_whole, cfg)
     bal_split = MoEBalancer(model_split, cfg)
 
@@ -261,7 +261,7 @@ def test_quantile_split_batch_invariance(estimator: str):
 def test_quantile_balances_skewed_router_in_one_step(estimator: str):
     torch.manual_seed(5)
     model = _make_skewed_model(seed=5)
-    cfg = QuantileBalanceConfig(estimator=estimator, bins=1024)
+    cfg = QuantileBalanceConfig(quantile_estimator=estimator, quantile_bins=1024)
     balancer = MoEBalancer(model, cfg)
     x = torch.randn(4, 128, 16) + 0.5
 
@@ -275,6 +275,8 @@ def test_quantile_balances_skewed_router_in_one_step(estimator: str):
     model(x)
     metrics = balancer.update()
     assert "router/bias/absmax" in metrics
+    assert "router/bias/std" in metrics
+    assert "loss/seq_balance" in metrics
     if estimator == "histogram":
         assert "router/qb/bin_width" in metrics
         assert "router/qb/edge_share" in metrics
@@ -394,18 +396,18 @@ def test_balancer_validation_errors():
         MoEBalancer(no_bias_model, AuxLossFreeBalanceConfig())
 
     sqrt_model = TinyMoEModel(num_layers=1, score_func="sqrtsoftplus")
-    with pytest.raises(ValueError, match="estimator = 'exact'"):
-        MoEBalancer(sqrt_model, QuantileBalanceConfig(estimator="histogram"))
+    with pytest.raises(ValueError, match="quantile_estimator = 'exact'"):
+        MoEBalancer(sqrt_model, QuantileBalanceConfig(quantile_estimator="histogram"))
     # Exact estimator works for unbounded score functions.
-    MoEBalancer(sqrt_model, QuantileBalanceConfig(estimator="exact"))
+    MoEBalancer(sqrt_model, QuantileBalanceConfig(quantile_estimator="exact"))
 
 
 def test_balancer_ignores_no_grad_and_preserves_state_dict_keys():
     for cfg in (
         AuxLossFreeBalanceConfig(seq_aux_coeff=1e-4),
         SMEBUBalanceConfig(seq_aux_coeff=1e-4),
-        QuantileBalanceConfig(estimator="histogram", bins=64, seq_aux_coeff=1e-4),
-        QuantileBalanceConfig(estimator="exact", seq_aux_coeff=1e-4),
+        QuantileBalanceConfig(quantile_estimator="histogram", quantile_bins=64, seq_aux_coeff=1e-4),
+        QuantileBalanceConfig(quantile_estimator="exact", seq_aux_coeff=1e-4),
     ):
         model = _make_skewed_model(seed=9)
         keys_before = set(model.state_dict().keys())
@@ -437,19 +439,28 @@ def test_moe_balance_config_parsing_and_validators():
     assert isinstance(sft_smebu.model.moe_balance, SMEBUBalanceConfig)
     assert sft_smebu.model.moe_balance.seq_aux_coeff == 1e-4
 
-    sft_qb = SFTTrainerConfig(model={"moe_balance": {"type": "quantile", "estimator": "exact", "lei_coeff": 1e-3}})
+    sft_qb = SFTTrainerConfig(
+        model={"moe_balance": {"type": "quantile", "quantile_estimator": "exact", "lei_coeff": 1e-3}}
+    )
     assert isinstance(sft_qb.model.moe_balance, QuantileBalanceConfig)
-    assert sft_qb.model.moe_balance.estimator == "exact"
+    assert sft_qb.model.moe_balance.quantile_estimator == "exact"
+    assert sft_qb.model.moe_balance.seq_aux_coeff == 1e-4
 
     # Pure bias updates are allowed with frozen router
     sft_frozen_ok = SFTTrainerConfig(model={"freeze_moe_router": True, "moe_balance": {"type": "smebu"}})
     assert sft_frozen_ok.model.freeze_moe_router is True
+    sft_qb_frozen_ok = SFTTrainerConfig(
+        model={"freeze_moe_router": True, "moe_balance": {"type": "quantile", "seq_aux_coeff": 0.0}}
+    )
+    assert sft_qb_frozen_ok.model.freeze_moe_router is True
 
     # seq_aux_coeff / lei_coeff with frozen router must fail validation
     with pytest.raises(ValidationError, match="unfrozen MoE routers"):
         SFTTrainerConfig(model={"freeze_moe_router": True, "moe_balance": {"type": "smebu", "seq_aux_coeff": 1e-4}})
     with pytest.raises(ValidationError, match="unfrozen MoE routers"):
         SFTTrainerConfig(model={"freeze_moe_router": True, "moe_balance": {"type": "quantile", "lei_coeff": 1e-3}})
+    with pytest.raises(ValidationError, match="unfrozen MoE routers"):
+        SFTTrainerConfig(model={"freeze_moe_router": True, "moe_balance": {"type": "quantile"}})
 
     # RL rejects model.moe_balance
     with pytest.raises(ValidationError, match="supervised training"):

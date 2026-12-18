@@ -44,6 +44,7 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         "prime_kernels::select_indexed_blocks",
         "prime_kernels::indexed_attention_plan",
         "prime_rl::record_moe_routing_statistics",
+        "prime_rl::router_topk",
         "prime_rl::record_quantile_histogram",
         "prime_rl::record_quantile_histogram_fused",
         "prime_rl::record_quantile_counts",

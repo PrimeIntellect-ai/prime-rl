@@ -306,7 +306,11 @@ class MoERuntimeConfig(BaseConfig):
 
 
 class MoEBalanceConfigBase(BaseConfig):
-    """Shared optional auxiliary routing losses for MoE load balancing."""
+    """Shared optional auxiliary routing losses and kernel settings for MoE load balancing."""
+
+    fast_router_kernels: bool = False
+    """Use faster router kernels with the same results: the ``histogram`` estimator counts required biases in one fused
+    Triton kernel per MoE layer (atomic adds), and ``router_topk`` takes one warp per token."""
 
     seq_aux_coeff: float = Field(0.0, ge=0.0)
     """Coefficient of DeepSeek-V3 / Trinity Large's sequence-wise balance loss (``alpha * sum_i f_i P_i`` per packed
@@ -357,16 +361,16 @@ class QuantileBalanceConfig(MoEBalanceConfigBase):
 
     type: Literal["quantile"] = "quantile"
 
-    estimator: Literal["histogram", "exact"] = "histogram"
+    quantile_estimator: Literal["histogram", "exact"] = "histogram"
     """``histogram`` (QB-H, Kimi K3) accumulates a per-expert histogram on ``[b_min - 1, b_max + 1]`` and interpolates
     the quantile (requires scores in ``[0, 1]``, i.e. ``sigmoid`` or ``softmax``). ``exact`` (QB-E, arXiv 2609.28053)
     counts exact BF16 values per expert and finds the exact quantile via two 256-bin radix all-reduces."""
 
-    bins: int = Field(1024, ge=2)
-    """Number of histogram bins per expert for ``estimator = "histogram"``."""
+    quantile_bins: int = Field(1024, ge=2)
+    """Number of histogram bins per expert for ``quantile_estimator = "histogram"``."""
 
-    fast_kernels: bool = False
-    """Use the fused Triton histogram kernel on CUDA for ``estimator = "histogram"``."""
+    seq_aux_coeff: float = Field(1e-4, ge=0.0)
+    """Weight of DeepSeek-V3's sequence-wise balance loss (DeepSeek-V3's default ``1e-4``). 0 turns it off."""
 
 
 MoEBalanceConfig: TypeAlias = Annotated[

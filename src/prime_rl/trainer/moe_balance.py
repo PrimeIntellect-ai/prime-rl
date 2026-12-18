@@ -68,6 +68,7 @@ class MoEBalancer:
             assert router.selection_bias is not None
             device = router.selection_bias.device
             router.balancing = True
+            router.fast_kernels = config.fast_router_kernels
             router.seq_rows = seq_rows
             router.seq_aux_coeff = config.seq_aux_coeff
             router.lei_coeff = config.lei_coeff
@@ -76,7 +77,7 @@ class MoEBalancer:
             if config.seq_aux_coeff > 0:
                 router.register_buffer(
                     "seq_balance_stats",
-                    torch.zeros(2, dtype=torch.float64, device=device),
+                    torch.zeros(2, device=device),
                     persistent=False,
                 )
 
@@ -86,17 +87,16 @@ class MoEBalancer:
                         f"Quantile balancing requires top_k < num_experts, got top_k={router.top_k}, "
                         f"num_experts={router.num_experts}."
                     )
-                if config.estimator == "histogram" and router.score_func not in ("sigmoid", "softmax"):
+                if config.quantile_estimator == "histogram" and router.score_func not in ("sigmoid", "softmax"):
                     raise ValueError(
                         "Quantile histogram balancing requires router score_func in ('sigmoid', 'softmax') so scores "
-                        f"lie in [0, 1], got {router.score_func!r}; set estimator = 'exact' instead."
+                        f"lie in [0, 1], got {router.score_func!r}; set quantile_estimator = 'exact' instead."
                     )
-                router.quantile_mode = config.estimator
-                router.fast_kernels = config.fast_kernels
-                if config.estimator == "histogram":
+                router.quantile_mode = config.quantile_estimator
+                if config.quantile_estimator == "histogram":
                     router.register_buffer(
                         "quantile_hist",
-                        torch.zeros(router.num_experts, config.bins, dtype=torch.int32, device=device),
+                        torch.zeros(router.num_experts, config.quantile_bins, dtype=torch.int32, device=device),
                         persistent=False,
                     )
                 else:
@@ -113,7 +113,7 @@ class MoEBalancer:
             logger = get_logger()
             detail = f"type={config.type}"
             if isinstance(config, QuantileBalanceConfig):
-                detail += f", estimator={config.estimator}"
+                detail += f", quantile_estimator={config.quantile_estimator}"
             if config.seq_aux_coeff > 0:
                 detail += f", seq_aux_coeff={config.seq_aux_coeff}"
             if config.lei_coeff > 0:
@@ -173,31 +173,26 @@ class MoEBalancer:
         assert isinstance(self.config, QuantileBalanceConfig)
         groups: dict[tuple[int, int], list[TokenChoiceTopKRouter]] = defaultdict(list)
         for _, _, router in self.entries:
-            groups[(router.num_experts, self.config.bins)].append(router)
+            groups[(router.num_experts, self.config.quantile_bins)].append(router)
 
-        grids: list[torch.Tensor] = []
-        edge_counts: list[torch.Tensor] = []
-        total_counts: list[torch.Tensor] = []
+        bin_widths: list[torch.Tensor] = []
+        edge_shares: list[torch.Tensor] = []
         for routers in groups.values():
             stacked = torch.stack([router.quantile_hist for router in routers]).long()
             for router in routers:
                 router.quantile_hist.zero_()
             self._all_reduce_sum(stacked)
-            edge_counts.append(stacked[:, :, 0].sum() + stacked[:, :, -1].sum())
-            total_counts.append(stacked.sum())
             for router, hist in zip(routers, stacked):
                 assert router.selection_bias is not None
                 grid = histogram_grid(router.selection_bias)
-                grids.append(grid)
                 updated = histogram_quantile_biases(hist, grid, router.top_k)
                 router.selection_bias.copy_(torch.where(hist.sum() > 0, updated, router.selection_bias))
+                bin_widths.append((grid[1] - grid[0]) / hist.shape[1])
+                edge_shares.append((hist[:, 0].sum() + hist[:, -1].sum()).float() / hist.sum().clamp(min=1).float())
 
-        stacked_grids = torch.stack(grids)
-        total = torch.stack(total_counts).sum()
-        edge_share = torch.stack(edge_counts).sum().float() / total.clamp(min=1).float()
         return {
-            "router/qb/bin_width": ((stacked_grids[:, 1] - stacked_grids[:, 0]) / self.config.bins).mean(),
-            "router/qb/edge_share": edge_share,
+            "router/qb/bin_width": torch.stack(bin_widths).mean(),
+            "router/qb/edge_share": torch.stack(edge_shares).mean(),
         }
 
     def _update_quantile_exact(self) -> dict[str, torch.Tensor]:
@@ -249,7 +244,7 @@ class MoEBalancer:
         elif isinstance(self.config, SMEBUBalanceConfig):
             metrics = self._update_smebu(expert_counts)
         elif isinstance(self.config, QuantileBalanceConfig):
-            if self.config.estimator == "histogram":
+            if self.config.quantile_estimator == "histogram":
                 metrics = self._update_quantile_histogram()
             else:
                 metrics = self._update_quantile_exact()
@@ -258,7 +253,7 @@ class MoEBalancer:
 
         metrics.update(self._collect_seq_balance_metric())
         absmax = torch.stack([router.selection_bias.abs().max() for _, _, router in self.entries]).max()
-        std = torch.stack([router.selection_bias.std(correction=0) for _, _, router in self.entries]).mean()
+        std = torch.stack([router.selection_bias.std() for _, _, router in self.entries]).mean()
         metrics["router/bias/absmax"] = absmax
         metrics["router/bias/std"] = std
         return metrics
