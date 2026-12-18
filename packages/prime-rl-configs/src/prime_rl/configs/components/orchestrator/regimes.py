@@ -158,7 +158,15 @@ def prepare_group_regimes(data: Any) -> Any:
         TypeAdapter(dict[str, TrainRegimeConfig]).validate_python(resolved["regimes"])
     except ValidationError:
         return resolved  # report group regime errors once on train.regimes, not once per source
-    _, group_base_lp_type = _base_length_penalty(data.get("algo"))
+    group_algo = data.get("algo")
+    group_algo_type = (
+        getattr(group_algo, "type", None)
+        if isinstance(group_algo, BaseModel)
+        else (group_algo.get("type") or "grpo")
+        if isinstance(group_algo, dict)
+        else "grpo"
+    )
+    _, group_base_lp_type = _base_length_penalty(group_algo)
     resolved_regimes = resolved["regimes"]
     sources = []
     for source in data["source"]:
@@ -172,6 +180,13 @@ def prepare_group_regimes(data: Any) -> Any:
         src_clears_or_switches_lp = False
         if (isinstance(src_algo, dict) and "length_penalty" in src_algo) or isinstance(src_algo, BaseModel):
             src_base_lp, src_lp_type = _base_length_penalty(src_algo)
+            if (
+                isinstance(src_algo, dict)
+                and src_algo.get("type") in (None, group_algo_type)
+                and isinstance(src_base_lp, dict)
+                and "type" not in src_base_lp
+            ):
+                src_lp_type = group_base_lp_type
             src_clears_or_switches_lp = src_base_lp is None or (
                 _LENGTH_PENALTY_HAS_TYPE and group_base_lp_type is not None and src_lp_type != group_base_lp_type
             )
