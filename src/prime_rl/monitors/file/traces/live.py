@@ -20,6 +20,7 @@ import json
 import sys
 import threading
 import time
+from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,8 +81,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
 def read_live(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """``(dispatch, trace)`` folded from one live file, None when the file vanished
     (its episode finished), nothing has landed in it yet, or it does not fold."""
-    from verifiers.v1.delta import EpisodeAssembly
-
+    EpisodeAssembly = import_module("verifiers.v1.delta").EpisodeAssembly
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -103,9 +103,7 @@ class LiveFolds:
     by a long-lived reader (the dashboard); the CLI folds from scratch."""
 
     def __init__(self, factory=None) -> None:
-        if factory is None:
-            from verifiers.v1.delta import EpisodeAssembly as factory
-        self.factory = factory
+        self.factory = factory if factory is not None else import_module("verifiers.v1.delta").EpisodeAssembly
         self._folds: dict[Path, tuple[int, dict[str, Any], EpisodeAssembly]] = {}
         # the list and the single-trace endpoints serve from one cache on a thread pool:
         # a delta must fold once, and a caller serializes a copy, never the growing fold

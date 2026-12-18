@@ -637,6 +637,7 @@ body.resizing { user-select: none; }
 #config-view div.j-line:hover, #config-view summary.j-line:hover { background: rgba(255, 255, 255, 0.05); }
 .j-ellip { color: var(--grey-4); }
 details.j-fold[open] > summary .j-ellip { display: none; }
+#config-view details.j-fold:nth-child(n+8) { content-visibility: auto; contain-intrinsic-block-size: auto 4lh; min-width: max-content; }
 mark.hit {
   background: rgba(182, 255, 60, 0.22);
   color: var(--grey-6);
@@ -766,6 +767,7 @@ mark.hit {
 #step-label { display: inline-flex; align-items: center; gap: 7px; color: var(--grey-5); }
 .eval-dot { display: inline-block; width: 4px; height: 4px; border-radius: 50%; background: var(--grey-5); }
 
+#tab-traces[hidden] { display: flex !important; position: absolute; inset: 0; visibility: hidden; content-visibility: hidden; }
 #episode-table-wrap { flex: 1; overflow: auto; border: 1px solid var(--hairline); background: var(--grey-1); min-height: 0; }
 #episode-table .vpad td { padding: 0; border: 0; }
 /* fixed columns: a poll that swaps rows in or out never reflows the table. The sized
@@ -1331,7 +1333,7 @@ details.entry[open] > summary { border-bottom: 1px solid var(--hairline); }
 details.entry[open] > summary > .entry-preview { visibility: hidden; }
 .entry-chev { color: var(--grey-4); font-size: 10px; transition: transform 0.12s; }
 details.entry[open] > summary .entry-chev { transform: rotate(90deg); }
-#tm-messages details.entry > .entry-body, .replay-event:nth-last-child(n+7) { content-visibility: auto; contain-intrinsic-block-size: auto 12lh; }
+#tm-messages details.entry > .entry-body, .replay-event:not(:last-child) { content-visibility: auto; contain-intrinsic-block-size: auto 12lh; }
 .entry-body { padding: 10px 14px; font-size: 12px; white-space: pre-wrap; word-break: break-word; color: var(--grey-5); }
 .chip {
   font-size: 10px;

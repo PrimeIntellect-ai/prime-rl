@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 import time
-from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -40,7 +39,7 @@ __all__ = [
 
 def __getattr__(name: str):
     if name in ("PrimeMonitor", "EVAL_ID_VAR"):
-        return getattr(import_module("prime_rl.monitors.prime"), name)
+        return getattr(__import__("prime_rl.monitors.prime", fromlist=[name]), name)
     raise AttributeError(name)
 
 
