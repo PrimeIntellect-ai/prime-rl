@@ -1144,7 +1144,8 @@ class DynamicBudgetController:
 
         if (
             (old_dyn.target_cost, old_dyn.target_time) != (new_dyn.target_cost, new_dyn.target_time)
-            or old_config.models != config.models
+            or old_config.model != config.model
+            or old_config.model_overrides != config.model_overrides
             or old_config.tools != config.tools
         ):
             self.fresh_count = 0

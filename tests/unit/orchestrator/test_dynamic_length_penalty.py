@@ -15,6 +15,7 @@ from prime_rl.configs.blocks.length_penalty import (
     DynamicLengthPenaltyConfig,
     LengthPenaltyConfig,
     ModelPricingConfig,
+    ToolPricingConfig,
 )
 from prime_rl.configs.components.orchestrator.sources import TrainConfig
 from prime_rl.env.heads import AgentHead, EpisodeHead, TaskHead, TraceHead
@@ -540,3 +541,64 @@ def test_train_source_persists_algorithm_state_and_emits_algo_metrics():
     src3.load_state_dict(legacy_ckpt, reopen=False)
     assert algo3.budget_controller is not None
     assert algo3.budget_controller.updates == 0
+
+
+def test_live_reconfigure_unchanged_targets_and_pricing_changes():
+    """Live reconfigure without changing targets preserves fresh samples for controller tweaks
+    and resets fresh samples when model, model_overrides, or tools pricing changes."""
+    base_dyn = DynamicLengthPenaltyConfig(target_cost=100.0, target_time=50.0, min_samples=10)
+    ctrl = DynamicBudgetController(LengthPenaltyConfig(model=_unit_pricing(), dynamic=base_dyn))
+    ctrl.observe_group([_make_episode(cost_units=120.0, time_s=40.0, version=0, ep_id="r1")])
+    assert ctrl.fresh_count == 1
+    prev_lc = ctrl.effective_lambda_cost
+    prev_lt = ctrl.effective_lambda_time
+
+    # Tweaking step_size / max_weight with identical targets and pricing keeps accumulated samples.
+    ctrl.reconfigure(
+        LengthPenaltyConfig(
+            model=_unit_pricing(),
+            dynamic=DynamicLengthPenaltyConfig(
+                target_cost=100.0, target_time=50.0, min_samples=10, step_size=0.25, max_weight=2.0
+            ),
+        )
+    )
+    assert ctrl.fresh_count == 1
+    assert ctrl.revision == 0
+    assert ctrl.effective_lambda_cost == pytest.approx(prev_lc)
+    assert ctrl.effective_lambda_time == pytest.approx(prev_lt)
+
+    # Updating model pricing resets accumulated fresh samples.
+    ctrl.reconfigure(
+        LengthPenaltyConfig(
+            model=ModelPricingConfig(output_cost_per_million=2_000_000.0, output_tokens_per_second=1.0),
+            dynamic=base_dyn,
+        )
+    )
+    assert ctrl.fresh_count == 0
+    assert ctrl.fresh_cost_sum == 0.0
+    assert ctrl.fresh_time_sum == 0.0
+
+    # Updating model_overrides resets accumulated fresh samples.
+    ctrl.observe_group([_make_episode(cost_units=120.0, time_s=40.0, version=0, ep_id="r2")])
+    assert ctrl.fresh_count == 1
+    ctrl.reconfigure(
+        LengthPenaltyConfig(
+            model=ModelPricingConfig(output_cost_per_million=2_000_000.0, output_tokens_per_second=1.0),
+            model_overrides={"fast": ModelPricingConfig(output_cost_per_million=500_000.0)},
+            dynamic=base_dyn,
+        )
+    )
+    assert ctrl.fresh_count == 0
+
+    # Updating tools pricing resets accumulated fresh samples.
+    ctrl.observe_group([_make_episode(cost_units=120.0, time_s=40.0, version=0, ep_id="r3")])
+    assert ctrl.fresh_count == 1
+    ctrl.reconfigure(
+        LengthPenaltyConfig(
+            model=ModelPricingConfig(output_cost_per_million=2_000_000.0, output_tokens_per_second=1.0),
+            model_overrides={"fast": ModelPricingConfig(output_cost_per_million=500_000.0)},
+            tools=ToolPricingConfig(costs={"web_search": 0.01}),
+            dynamic=base_dyn,
+        )
+    )
+    assert ctrl.fresh_count == 0
