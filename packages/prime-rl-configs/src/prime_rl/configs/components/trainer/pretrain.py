@@ -2,9 +2,9 @@ from typing import Annotated, TypeAlias
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import AdminTokenUse, ComponentConfig
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, trainer_ports
 from prime_rl.configs.components.trainer.data import PretrainDataConfig, ValConfig
 from prime_rl.configs.components.trainer.model import InitConfig, ScratchInit, TrainerModelConfig
 from prime_rl.configs.components.trainer.optim import (
@@ -94,6 +94,9 @@ class PretrainTrainerConfig(PretrainTrainerSection, ComponentConfig):
 
     def admin_token_use(self) -> AdminTokenUse:
         return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return trainer_ports(self.control, self.weight_broadcast, placement)
 
     weight_broadcast: WeightBroadcastConfig | None = None
     """Weight transport for online evals. None without online evals."""

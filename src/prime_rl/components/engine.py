@@ -10,7 +10,7 @@ from pathlib import Path
 from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.endpoints import WILDCARD_HOSTS
-from prime_rl.configs.components.engine import EngineConfig
+from prime_rl.configs.components.engine import NIXL_SIDE_CHANNEL_BASE_PORT, EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -25,7 +25,6 @@ from prime_rl.utils.rdma import rdma_net_devices
 from prime_rl.utils.startup import inference_env, start_component, unset_defaults
 from prime_rl.utils.wiring import Wiring, interface_of
 
-NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 AUTOTUNE_CACHE_VAR = "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
 NVSHMEM_LIB = Path("/tmp/deepep_build/nvshmem/lib")
 RANK_SERVER = "--rank-server"

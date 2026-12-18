@@ -16,15 +16,13 @@ from typing import Any
 
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
-from prime_rl.configs.components.mooncake import MooncakeMasterConfig
+from prime_rl.configs.components.mooncake import MOONCAKE_METADATA_PORT, MOONCAKE_RPC_PORT, MooncakeMasterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import cleanup_processes, wait_for_port
 from prime_rl.utils.startup import start_component
 from prime_rl.utils.wiring import Wiring
 
-MOONCAKE_RPC_PORT = 50051
-MOONCAKE_METADATA_PORT = 8080
 MOONCAKE_CLIENT_PORT = 50052
 MOONCAKE_LOCAL_BUFFER_SIZE = 4294967296
 MOONCAKE_MASTER_WAIT_TIMEOUT_S = 3600.0

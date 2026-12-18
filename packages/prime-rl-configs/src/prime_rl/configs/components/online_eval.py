@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import AdminTokenUse, ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig, resolve_client_roles
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
@@ -96,6 +96,9 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
 
     run_name: str | None = None
     """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return [] if self.control is None else [LaunchPort(name="control", port=self.control.port)]
 
     model: str | None = None
     """Name the inference server serves the model under. The name stays fixed across

@@ -4,8 +4,17 @@ from pathlib import Path
 
 from pydantic import Field
 
-from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.base import ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
+
+MOONCAKE_RPC_PORT = 50051
+"""Port of the Mooncake master's RPC service."""
+
+MOONCAKE_METADATA_PORT = 8080
+"""Port of the master's HTTP metadata server."""
+
+MOONCAKE_METRICS_PORT = 9003
+"""Port of the master's Prometheus metrics: the default of ``mooncake_master``."""
 
 
 class MooncakeMasterConfig(ComponentConfig):
@@ -20,6 +29,13 @@ class MooncakeMasterConfig(ComponentConfig):
 
     disk_path: Path | None = None
     """Optional shared disk-offload root (``-enable_offload=true -root_fs_dir``)."""
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return [
+            LaunchPort(name="rpc", port=MOONCAKE_RPC_PORT),
+            LaunchPort(name="metadata", port=MOONCAKE_METADATA_PORT),
+            LaunchPort(name="metrics", port=MOONCAKE_METRICS_PORT, metrics=True),
+        ]
 
 
 EXTERNAL_STORE_VARS = ("MOONCAKE_MASTER_HOST", "MOONCAKE_CONFIG_PATH")

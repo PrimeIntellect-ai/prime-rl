@@ -123,11 +123,13 @@ dump_launch(config)  # {"launch.json": ..., "<entrypoint>.json": ..., "<key>.jso
   "components": {
     "trainer": {"role": "trainer", "command": ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"],
                 "kind": "task", "stop_grace_s": 3600, "admin_token": {"sends": null, "checks": null, "optional": false},
+                "ports": [{"name": "rendezvous", "port": 29500, "count": 1, "nodes": "first", "metrics": false}],
                 "replicas": 1, "nodes": 2, "gpus_per_node": 8, "colocate": [], "colocate_node": 0},
     "orchestrator": {"role": "orchestrator", "command": ["orchestrator"], "kind": "task",
                      "admin_token": {"sends": "PRIME_RL_ADMIN_TOKEN", "checks": null, "optional": false}, ...},
     "engine": {"role": "engine", "command": ["engine"], "kind": "service", "stop_grace_s": 60,
-               "admin_token": {"sends": null, "checks": "PRIME_RL_ADMIN_TOKEN", "optional": true}, "gpus_per_node": 8, ...},
+               "admin_token": {"sends": null, "checks": "PRIME_RL_ADMIN_TOKEN", "optional": true},
+               "ports": [{"name": "http", "port": 8100, "count": 8, "nodes": "all", "metrics": true}], "gpus_per_node": 8, ...},
     "router": {"role": "router", "command": ["router"], "kind": "service", "colocate": ["engine"], ...}
   }
 }
@@ -145,6 +147,8 @@ A launcher runs a run in two steps, and adds no flag of its own:
 - The node agent writes a task's done marker to `configs/attempt_<n>/done/<key>.done`. A launcher that tracks exits itself does not need them.
 
 `role` says what a component is, whatever its key: `trainer`, `orchestrator`, `engine` (also `engine-prefill` and `engine-decode`), `router`, `env_worker_pool`, `online_eval`, `modelexpress` or `mooncake`. A launcher picks networking, metrics and sandboxing by it, never by the key.
+
+`ports` lists what each component listens on, so a launcher can open services, network policies and metrics scrapers without reading the component configs. Each entry is `count` consecutive ports from `port` (one per API server of an engine that runs a server per rank) on every node of the component, or with `nodes = "first"` only on the first node of each replica (e.g. the trainer's rendezvous). `metrics` marks a port that serves Prometheus metrics at `/metrics`. Components that share a node never list the same port. An env worker pool's sample server takes a port from the OS and is not listed: the pool tells its peers the address.
 
 `replicas`, `nodes` and `gpus_per_node` size each component. `colocate` is a hint, never a requirement: it packs a component onto the nodes of other ones, to save nodes. A launcher may give any component nodes of its own instead, e.g. untrusted ones such as the orchestrator and `envs/*` in sandboxed CPU pods: processes find each other through `PRL_HOSTS` either way.
 

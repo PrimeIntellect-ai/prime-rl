@@ -3053,6 +3053,7 @@ MODELEXPRESS = {"type": "modelexpress", "port": 9000}
 ENTRYPOINTS = {
     "rl": lambda: rl_config(),
     "rl-inference-eval": lambda: rl_config(inference={}, orchestrator=RL_EVAL),
+    "rl-control": lambda: rl_config(inference={}, trainer={"control": {}}, orchestrator={"control": {}}),
     "rl-multi-node": lambda: rl_config(deployment=MULTI_NODE_RL, inference={}, slurm={}),
     "rl-multi-node-pd": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_INFERENCE, slurm={}),
     "rl-modelexpress": lambda: rl_config(inference={}, weight_broadcast=MODELEXPRESS),
@@ -3321,3 +3322,75 @@ def test_legacy_num_infer_replicas_rejects_inflated_num_infer_nodes_override(tmp
         args=["@", legacy.as_posix(), "--deployment.num-infer-nodes", "12", "--deployment.num-infer-replicas", "None"],
     )
     assert (cfg.deployment.total_infer_nodes, cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (12, 1, 12)
+
+
+def launch_of(config):
+    from prime_rl.configs.base import LAUNCH_FILE, Launch, dump_launch
+
+    return Launch.model_validate_json(dump_launch(config)[LAUNCH_FILE])
+
+
+@pytest.mark.parametrize("build", ENTRYPOINTS.values(), ids=ENTRYPOINTS.keys())
+def test_components_on_one_node_list_no_port_twice(build):
+    """A launcher opens each listed port on the nodes of its component, so two components that share a node must
+    not list the same port."""
+    from prime_rl.entrypoints.node_agent import node_map
+
+    config = build()
+    launch = launch_of(config)
+    own = [where for where in launch.components.values() if not where.colocate]
+    deployment = getattr(config, "deployment", None)
+    single_node = deployment is None or deployment.type == "single_node"
+    num_nodes = 1 if single_node else sum(where.replicas * where.nodes for where in own)
+    by_node: dict[int, dict[int, str]] = {}
+    for key, nodes in node_map(launch.components, num_nodes).items():
+        component = launch.components[key]
+        assert len({port.name for port in component.ports}) == len(component.ports)
+        for index, node in enumerate(nodes):
+            for port in component.ports:
+                if port.nodes == "first" and index % component.nodes != 0:
+                    continue
+                for number in range(port.port, port.port + port.count):
+                    other = by_node.setdefault(node, {}).setdefault(number, f"{key}/{port.name}")
+                    assert other == f"{key}/{port.name}", f"{key} and {other} both list port {number} on node {node}"
+
+
+def test_launch_lists_the_ports_that_peers_reach():
+    config = rl_config(
+        deployment={**MULTI_NODE_RL, "num_train_nodes": 2},
+        inference=PD_INFERENCE,
+        trainer={"control": {}},
+        orchestrator={"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
+        weight_broadcast={"type": "nccl"},
+        slurm={},
+    )
+    launch = launch_of(config)
+    components = config.components()
+    ports = {key: {port.name: port for port in where.ports} for key, where in launch.components.items()}
+
+    for engine in components["router"].engines:
+        http = ports[engine.component]["http"]
+        assert (http.port, http.count, http.metrics) == (engine.port, engine.servers_per_node, True)
+        assert ports[engine.component]["nixl-side-channel"].count == engine.servers_per_node
+    trainer = components["trainer"]
+    assert ports["orchestrator"]["rollouts"].port == trainer.rollout_transport.port
+    assert ports["trainer"]["weight-broadcast"].port == trainer.weight_broadcast.port
+    assert ports["trainer"]["control"].port == trainer.control.port
+    assert ports["trainer"]["rendezvous"].nodes == "first"
+    pools = {key: ports[key]["broker"].port for key in components if key.startswith("envs/")}
+    assert pools and pools == components["orchestrator"].env_worker_pool_ports
+
+
+def test_launch_lists_the_metrics_ports_of_the_services():
+    from prime_rl.configs.base import Placement
+
+    mooncake = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
+    llmd = InferenceConfig(slurm={}, kv_cache_offload=mooncake, router={"type": "llm-d"})
+    launch = launch_of(llmd)
+    metrics = {key: [port.port for port in where.ports if port.metrics] for key, where in launch.components.items()}
+    assert metrics["router"] == [llmd.components()["router"].prometheus_port]
+    assert metrics["mooncake"] == [9003]
+    assert metrics["engine"] == [llmd.engine_config().server.port]
+    # Without a configured port, the llm-d EPP serves its metrics on its default.
+    router = llmd.components()["router"].model_copy(update={"prometheus_port": None})
+    assert [port.port for port in router.ports(Placement()) if port.metrics] == [9090]
