@@ -1,12 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Loop message controllers, batched over streams.
-
-A controller blends a fp32 message into a fp32 sublayer input `dest`: from
-`h = down(rms([dest, message]))` (bf16), `out = (1 - tanh(forget(h))) * dest +
-tanh(gain(h)) * message` in fp32, unfused as the reference. The output feeds
-the sublayer's RMSNorm, applied in the same kernel.
-"""
+"""Loop message controllers, batched over streams (Hopper split-block optimized)."""
 
 import torch
 from vllm.triton_utils import tl, tldevice, triton
@@ -23,30 +17,39 @@ def _pair_rms_norm_kernel(
     T,
     eps,
     D: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK_A: tl.constexpr,
+    BLOCK_B: tl.constexpr,
 ):
     s = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < D
-    dest = tl.load(Dest + s * stride_dest_s + t * D + cols, mask, other=0)
-    message = tl.load(Message + (s * T + t) * D + cols, mask, other=0)
-    dest_rstd = rsqrt(tl.div_rn(tl.sum(dest * dest), D) + eps)
-    message_rstd = rsqrt(tl.div_rn(tl.sum(message * message), D) + eps)
+    da = tl.arange(0, BLOCK_A)
+    db = BLOCK_A + tl.arange(0, BLOCK_B)
+    ma = da < D
+    mb = db < D
+    d_base = Dest + s * stride_dest_s + t * D
+    m_base = Message + (s * T + t) * D
+    dest_a = tl.load(d_base + da, ma, other=0)
+    dest_b = tl.load(d_base + db, mb, other=0)
+    msg_a = tl.load(m_base + da, ma, other=0)
+    msg_b = tl.load(m_base + db, mb, other=0)
+    dest_rstd = rsqrt(tl.div_rn(tl.sum(dest_a * dest_a) + tl.sum(dest_b * dest_b), D) + eps)
+    msg_rstd = rsqrt(tl.div_rn(tl.sum(msg_a * msg_a) + tl.sum(msg_b * msg_b), D) + eps)
     out = Out + (s * T + t) * (2 * D)
-    tl.store(out + cols, (dest * dest_rstd).to(Out.dtype.element_ty), mask)
-    tl.store(out + D + cols, (message * message_rstd).to(Out.dtype.element_ty), mask)
+    tl.store(out + da, (dest_a * dest_rstd).to(Out.dtype.element_ty), ma)
+    tl.store(out + db, (dest_b * dest_rstd).to(Out.dtype.element_ty), mb)
+    tl.store(out + D + da, (msg_a * msg_rstd).to(Out.dtype.element_ty), ma)
+    tl.store(out + D + db, (msg_b * msg_rstd).to(Out.dtype.element_ty), mb)
 
 
 def pair_rms_norm(dest: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """bf16 `(S, T, 2D)` `[rms(dest), rms(message)]` of fp32 `(S, T, D)`
-    inputs, weightless; `dest` may broadcast over streams (stride 0)."""
     num_streams, num_tokens, d = message.shape
     assert dest.shape == message.shape and message.is_contiguous()
     assert dest.stride(1) == d and dest.stride(2) == 1
     assert dest.dtype == message.dtype == torch.float32
     out = message.new_empty((num_streams, num_tokens, 2 * d), dtype=torch.bfloat16)
     if num_tokens:
+        block_a = triton.next_power_of_2(d + 1) // 2
+        block_b = max(triton.next_power_of_2(max(d - block_a, 1)), 16)
         _pair_rms_norm_kernel[(num_streams, num_tokens)](
             dest,
             message,
@@ -55,8 +58,9 @@ def pair_rms_norm(dest: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
             num_tokens,
             1e-6,
             D=d,
-            BLOCK=triton.next_power_of_2(d),
-            num_warps=8,
+            BLOCK_A=block_a,
+            BLOCK_B=block_b,
+            num_warps=4,
         )
     return out
 
@@ -73,22 +77,36 @@ def _blend_rms_norm_kernel(
     T,
     norm_eps,
     D: tl.constexpr,
-    BLOCK: tl.constexpr,
+    BLOCK_A: tl.constexpr,
+    BLOCK_B: tl.constexpr,
 ):
     s = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < D
+    da = tl.arange(0, BLOCK_A)
+    db = BLOCK_A + tl.arange(0, BLOCK_B)
+    ma = da < D
+    mb = db < D
     row = s * T + t
-    dest = tl.load(Dest + s * stride_dest_s + t * D + cols, mask, other=0)
-    message = tl.load(Message + row * D + cols, mask, other=0)
-    gain = tldevice.tanh(tl.load(GainForget + row * (2 * D) + cols, mask, other=0))
-    forget = tldevice.tanh(tl.load(GainForget + row * (2 * D) + D + cols, mask, other=0))
-    x = (1.0 - forget) * dest + gain * message
-    rstd = rsqrt(tl.div_rn(tl.sum(x * x), D) + norm_eps)
-    y = x * rstd
-    y = y * tl.load(NormW + s * stride_w_s + cols, mask, other=0).to(tl.float32)
-    tl.store(Out + row * D + cols, y.to(Out.dtype.element_ty), mask)
+    d_base = Dest + s * stride_dest_s + t * D
+    m_base = Message + row * D
+    gf_base = GainForget + row * (2 * D)
+    dest_a = tl.load(d_base + da, ma, other=0)
+    dest_b = tl.load(d_base + db, mb, other=0)
+    msg_a = tl.load(m_base + da, ma, other=0)
+    msg_b = tl.load(m_base + db, mb, other=0)
+    ga = tldevice.tanh(tl.load(gf_base + da, ma, other=0).to(tl.float32))
+    gb = tldevice.tanh(tl.load(gf_base + db, mb, other=0).to(tl.float32))
+    fa = tldevice.tanh(tl.load(gf_base + D + da, ma, other=0).to(tl.float32))
+    fb = tldevice.tanh(tl.load(gf_base + D + db, mb, other=0).to(tl.float32))
+    xa = (1.0 - fa) * dest_a + ga * msg_a
+    xb = (1.0 - fb) * dest_b + gb * msg_b
+    rstd = rsqrt(tl.div_rn(tl.sum(xa * xa) + tl.sum(xb * xb), D) + norm_eps)
+    nw_base = NormW + s * stride_w_s
+    ya = xa * rstd * tl.load(nw_base + da, ma, other=0).to(tl.float32)
+    yb = xb * rstd * tl.load(nw_base + db, mb, other=0).to(tl.float32)
+    out = Out + row * D
+    tl.store(out + da, ya.to(Out.dtype.element_ty), ma)
+    tl.store(out + db, yb.to(Out.dtype.element_ty), mb)
 
 
 def blend_rms_norm(
@@ -98,18 +116,16 @@ def blend_rms_norm(
     norm_weight: torch.Tensor,
     norm_eps: float,
 ) -> torch.Tensor:
-    """bf16 `(S, T, D)` RMSNorm (row `s` of `norm_weight` `(S, D)`) of
-    `(1 - tanh(forget)) * dest + tanh(gain) * message`, with fp32 `(S, T, D)`
-    `dest` (may broadcast over streams) and `message`, and fp32 `(S, T, 2D)`
-    `gain_forget` = `[gain, forget]`. `norm_weight` may broadcast too."""
     num_streams, num_tokens, d = message.shape
     assert dest.shape == message.shape and message.is_contiguous()
     assert dest.stride(1) == d and dest.stride(2) == 1
     assert gain_forget.shape == (num_streams, num_tokens, 2 * d)
-    assert gain_forget.is_contiguous() and gain_forget.dtype == torch.float32
+    assert gain_forget.is_contiguous() and gain_forget.dtype in (torch.float32, torch.bfloat16)
     assert norm_weight.shape == (num_streams, d) and norm_weight.stride(1) == 1
     out = message.new_empty((num_streams, num_tokens, d), dtype=torch.bfloat16)
     if num_tokens:
+        block_a = triton.next_power_of_2(d + 1) // 2
+        block_b = max(triton.next_power_of_2(max(d - block_a, 1)), 16)
         _blend_rms_norm_kernel[(num_streams, num_tokens)](
             dest,
             message,
@@ -121,9 +137,9 @@ def blend_rms_norm(
             num_tokens,
             norm_eps,
             D=d,
-            BLOCK=triton.next_power_of_2(d),
-            num_warps=8,
-            # The blend is unfused (no FMA), as the reference.
+            BLOCK_A=block_a,
+            BLOCK_B=block_b,
+            num_warps=4,
             enable_fp_fusion=False,
         )
     return out

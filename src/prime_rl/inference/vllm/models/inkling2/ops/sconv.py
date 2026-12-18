@@ -530,6 +530,7 @@ def _attn_prologue_kernel(
     rel_out_ptr,
     cu_seqlens_q_ptr,
     seq_lens_ptr,
+    num_reqs,
     stride_q,
     stride_r,
     rel_threshold,
@@ -559,6 +560,7 @@ def _attn_prologue_kernel(
                 QR_TOKENS,
                 tl.program_id(2) - 3,
                 T,
+                num_reqs,
                 q_ptr,
                 r_ptr,
                 q_scale_ptr,
@@ -678,6 +680,10 @@ def _kv_conv_tile(
     d_idx = tl.arange(0, D)
     coff = head * D + d_idx
     t_mask = toff < T
+    # Skip padded DP tiles early (zero KV/conv writes when all slots < 0)
+    tile_slots = tl.load(slot_ptr + toff, mask=t_mask, other=-1)
+    if tl.max(tile_slots, axis=0) < 0:
+        return
     if is_v:
         x_ptr = v_ptr
         w_ptr = wv_ptr
@@ -866,6 +872,7 @@ def attention_prologue(
         rel_out,
         cu_seqlens_q,
         seq_lens,
+        seq_lens.shape[0],
         q.stride(0),
         r.stride(0),
         rel_threshold,

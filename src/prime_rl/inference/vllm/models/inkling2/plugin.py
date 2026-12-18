@@ -55,6 +55,19 @@ def _register_parsers() -> None:
 
 def register() -> None:
     _patch_deep_gemm_situ()
+    from .ops.moe_opt import (
+        patch_agrs_allreduce_combine,
+        patch_h100_moe_config,
+        patch_local_situ_and_mul,
+        patch_prefix_aware_dp_routing,
+        patch_wgmma_ep8_moe,
+    )
+
+    patch_h100_moe_config()
+    patch_local_situ_and_mul()
+    patch_wgmma_ep8_moe()
+    patch_agrs_allreduce_combine()
+    patch_prefix_aware_dp_routing()
     _register_parsers()
     from transformers import AutoConfig
     from vllm.model_executor.models.registry import ModelRegistry

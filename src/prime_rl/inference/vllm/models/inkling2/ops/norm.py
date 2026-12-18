@@ -87,6 +87,7 @@ def qr_clip_rel_tokens(
     num_t: tl.constexpr,
     chunk,
     T,
+    num_reqs,
     Q,
     R,
     QScale,
@@ -129,9 +130,13 @@ def qr_clip_rel_tokens(
     q_cols = tl.arange(0, D)[None, :]
     r_cols = tl.arange(0, D_REL)[None, :]
     e_idx = tl.arange(0, BLOCK_E)[None, :]
+    actual_T = tl.load(CuSeqlensQ + num_reqs)
+    T_eff = tl.minimum(T, actual_T)
+    if t0 >= T_eff:
+        return
     for i in tl.static_range(num_t):
         t = (t0 + i).to(tl.int64)
-        if t < T and chunk < 0:
+        if t < T_eff and chunk < 0:
             tau = tl.load(Tau + t) if HAS_TAU else 1.0
             q = _l2_clip(
                 Q + t * stride_q,
@@ -145,7 +150,7 @@ def qr_clip_rel_tokens(
                 HAS_TAU,
             )
             tl.store(QOut + t * H * D + heads * D + q_cols, q, h_mask)
-        elif t < T:
+        elif t < T_eff:
             seq = tl.load(SeqIdx + t)
             q_start = tl.load(CuSeqlensQ + seq)
             q_len = tl.load(CuSeqlensQ + seq + 1) - q_start
