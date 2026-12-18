@@ -11,8 +11,11 @@ programs (split-KV) and merge the partial outputs in a second launch.
 """
 
 import torch
+from vllm.platforms import current_platform
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.utils.platform_utils import num_compute_units
+
+from . import strict
 
 _LOG2E = 1.4426950408889634
 _BLOCK_N = 64
@@ -40,20 +43,21 @@ def _rel_attention_kernel(
     scale_log2,
     num_splits,
     num_tokens,
-    stride_qt,
-    stride_qh,
-    stride_kb,
-    stride_kp,
-    stride_kh,
-    stride_vb,
-    stride_vp,
-    stride_vh,
-    stride_bt,
-    stride_bh,
+    stride_qt: tl.constexpr,
+    stride_qh: tl.constexpr,
+    stride_kb: tl.constexpr,
+    stride_kp: tl.constexpr,
+    stride_kh: tl.constexpr,
+    stride_vb: tl.constexpr,
+    stride_vp: tl.constexpr,
+    stride_vh: tl.constexpr,
+    stride_bt: tl.constexpr,
+    stride_bh: tl.constexpr,
     stride_ot,
     stride_oh,
     stride_lh,
     stride_table,
+    FAST_PAGED: tl.constexpr,
     GROUP: tl.constexpr,
     D: tl.constexpr,
     PAGE: tl.constexpr,
@@ -126,12 +130,19 @@ def _rel_attention_kernel(
     for i in range(num_iters):
         keys = (n_first + i * step) * BLOCK_N + tl.arange(0, BLOCK_N)
         key_valid = keys < hi
-        page = tl.load(table + keys // PAGE, key_valid, other=0).to(tl.int64)
-        slot = keys % PAGE
+        if FAST_PAGED:
+            # Redirect padded lanes to an initialized key in this request.
+            # The score mask discards them before the softmax.
+            safe_keys = tl.minimum(keys, hi - 1)
+            page = tl.load(table + safe_keys // PAGE).to(tl.int64)
+            slot = safe_keys % PAGE
+        else:
+            page = tl.load(table + keys // PAGE, key_valid, other=0).to(tl.int64)
+            slot = keys % PAGE
         k = tl.load(
             K + page[:, None] * stride_kb + slot[:, None] * stride_kp + kv_head * stride_kh + d[None, :],
-            key_valid[:, None],
-            other=0.0,
+            None if FAST_PAGED else key_valid[:, None],
+            other=None if FAST_PAGED else 0.0,
         )
         s = tl.dot(q, tl.trans(k)) * scale_log2
         dist = pos[:, None] - keys[None, :]
@@ -153,8 +164,8 @@ def _rel_attention_kernel(
         l_i = l_i * alpha + tl.sum(p, 1)
         v = tl.load(
             V + page[:, None] * stride_vb + slot[:, None] * stride_vp + kv_head * stride_vh + d[None, :],
-            key_valid[:, None],
-            other=0.0,
+            None if FAST_PAGED else key_valid[:, None],
+            other=None if FAST_PAGED else 0.0,
         )
         acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         m_i = m_new
@@ -272,9 +283,8 @@ def plan_decode_attention(
 
     A split-KV program holds all queries of one request for one KV head.
     Local layers (`rel_extent`: the window) split the key blocks of the
-    window, full layers the whole context, so that the batch launches two
-    programs per compute unit. The count depends only on the batch, not the
-    KV lengths, so it holds for every replay of a CUDA graph.
+    window, full layers the whole context. The count is independent of KV
+    lengths, so it holds for every replay of a CUDA graph.
     """
     block_h = triton.next_power_of_2(num_heads // num_kv_heads)
     if max_query_len * block_h > _DECODE_BLOCK_M:
@@ -285,7 +295,12 @@ def plan_decode_attention(
     if is_local:
         # One key block of the window per split, at most.
         max_splits = triton.cdiv(rel_extent - 1, _BLOCK_N) + 1
-    return max(1, min(max_splits, _SPLIT_PROGRAMS_PER_CU * num_cus // work))
+    programs = _SPLIT_PROGRAMS_PER_CU
+    if num_heads == 24 and num_kv_heads == 8 and max_query_len <= 4 and current_platform.is_device_capability(100):
+        # B200 Mini TP1. Extra splits keep long global reads from stalling
+        # mixed-length batches after the shorter requests finish.
+        programs = 4 if is_local else 24
+    return max(1, min(max_splits, programs * num_cus // work))
 
 
 def rel_decode_attention(
@@ -416,7 +431,7 @@ def _launch(
     assert q.stride(2) == key_cache.stride(3) == value_cache.stride(3) == 1
     block_h = triton.next_power_of_2(group)
     # Rows (tokens x heads) per program: at least one 16-row MFMA tile.
-    block_m = min(128, max(16, triton.next_power_of_2(max_seqlen_q * block_h)))
+    block_m = 128 if strict.ENABLED else min(128, max(16, triton.next_power_of_2(max_seqlen_q * block_h)))
     block_q = max(1, block_m // block_h)
     num_reqs = cache_seqlens.shape[0]
     split = out is None or lse is None
@@ -431,6 +446,20 @@ def _launch(
     assert out.stride(2) == 1
     if num_tokens == 0:
         return out, lse
+    # Measured B200 TP1 decode. Preserve the key tile and reduction order.
+    pipelined = (
+        not strict.ENABLED
+        and split
+        and not draft
+        and 1 <= max_seqlen_q <= 4
+        and num_kv_heads == 8
+        and group == 3
+        and head_dim == 128
+        and page == 16
+        and q.dtype == key_cache.dtype == value_cache.dtype == torch.bfloat16
+        and q.is_cuda
+        and torch.cuda.get_device_capability(q.device) == (10, 0)
+    )
     _rel_attention_kernel[grid](
         q,
         key_cache,
@@ -458,6 +487,7 @@ def _launch(
         out.stride(1),
         lse.stride(0),
         block_table.stride(0),
+        FAST_PAGED=pipelined,
         GROUP=group,
         D=head_dim,
         PAGE=page,
@@ -468,8 +498,9 @@ def _launch(
         BLOCK_Q=block_q,
         BLOCK_H=block_h,
         BLOCK_N=_BLOCK_N,
-        num_warps=4 if block_m <= 64 else 8,
-        num_stages=1,
+        num_warps=2 if pipelined else (4 if block_m <= 64 else 8),
+        num_stages=2 if pipelined else 1,
+        **({"enable_fp_fusion": False} if strict.ENABLED else {}),
     )
     return out, lse
 

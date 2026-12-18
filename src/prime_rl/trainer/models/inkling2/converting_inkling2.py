@@ -75,7 +75,7 @@ class InterleavedGateUp(ConvOp):
         return (slice(None),) * self.dim + (slice(offset, None, 2),)
 
 
-def conversion_chain(config) -> list[ConvOp]:
+def conversion_chain(config, *, preserve_fp32_queries: bool = False) -> list[ConvOp]:
     ops: list[ConvOp] = [
         # Text backbone prefix. `model.visual.*` (vision tower) and `mtp.*` have no
         # prime counterpart and are dropped.
@@ -135,6 +135,9 @@ def conversion_chain(config) -> list[ConvOp]:
     # `model.attn_res.*` keeps its checkpoint name via the prefix rename. The release stores
     # these tensors in FP32; training keeps them in the model dtype (FSDP requires one storage
     # dtype) and the export upcasts them back.
+    if preserve_fp32_queries:
+        return ops
+
     loop_queries = ()
     if config.loop_core_layers:
         loop_queries = ("model.middle_cycle_cross_pass_queries", "model.middle_cycle_cross_pass_kv_queries")

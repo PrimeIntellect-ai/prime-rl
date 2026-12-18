@@ -36,12 +36,15 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.interfaces import SupportsEagle3
+from vllm.models.inkling2.nvidia.dspark import Inkling2DSparkModel
 from vllm.sequence import IntermediateTensors
 
 from .attention import Inkling2Attention
 from .configs import Inkling2MMConfig, Inkling2ModelConfig
 from .conv_state import InklingConvState
 from .moe import Inkling2MoE
+from .ops import strict
 from .ops.attention import compute_log_scaling_tau
 from .ops.attn_res import attn_res
 from .ops.loop import blend_rms_norm, pair_rms_norm
@@ -155,9 +158,9 @@ class Inkling2LoopControllers(nn.Module):
         broadcast over streams) and `message`, each output RMS-normalized
         with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
         pair = pair_rms_norm(dest, message)
-        hidden = torch.bmm(pair, self.down[streams].transpose(1, 2))
+        hidden = strict.bmm(pair, self.down[streams].transpose(1, 2))
         # fp32 gates from the bf16 projection, like the trainer.
-        gain_forget = torch.bmm(hidden.float(), self.gain_forget[streams].float().transpose(1, 2))
+        gain_forget = strict.bmm(hidden.float(), self.gain_forget[streams].float().transpose(1, 2))
         return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
 
 
@@ -452,13 +455,12 @@ class Inkling2LoopModel(Inkling2Model):
         self, positions: torch.Tensor, inputs_embeds: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Prelude, `num_passes` core passes, then the coda."""
-        if self.aux_hidden_state_layers:
-            raise NotImplementedError("DSpark drafts are not supported for looped Inkling2")
+        aux_hidden_states = []
         stack = self._new_stack(inputs_embeds)
         tau = self._log_scaling_tau(positions)
         num_blocks = restart_blocks = 0
         bank = None
-        for i, pass_idx in self.visits:
+        for visit, (i, pass_idx) in enumerate(self.visits):
             if i == self.loop_core.start:
                 if pass_idx == 0:
                     restart_blocks = num_blocks
@@ -469,16 +471,21 @@ class Inkling2LoopModel(Inkling2Model):
                     # previous pass added after it is the bank of the messages.
                     bank = stack[restart_blocks + 1 : num_blocks + 1].clone()
                     num_blocks = restart_blocks
+            if visit in self.aux_hidden_state_layers:
+                aux_hidden_states.append(stack[num_blocks].clone())
             num_blocks = self._run_layer(i, stack, num_blocks, positions, tau, pass_idx, bank if pass_idx else None)
-        return self._mix(
+        out = self._mix(
             stack[:num_blocks],
             stack[num_blocks],
             self.attn_res.output_query,
             self.norm,
         )[0]
+        if self.aux_hidden_state_layers:
+            return out, [*aux_hidden_states, out]
+        return out
 
 
-class Inkling2ForCausalLM(nn.Module):
+class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
     """Text-only Inkling2 (`Inkling2ForConditionalGeneration` and its looped
     `Inkling2LoopForConditionalGeneration`, minus images)."""
 
@@ -541,7 +548,7 @@ class Inkling2ForCausalLM(nn.Module):
         )
 
     def get_language_model(self) -> nn.Module:
-        return self.model
+        return self
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = tuple(layers)
@@ -563,6 +570,8 @@ class Inkling2ForCausalLM(nn.Module):
         return self.model(positions, inputs_embeds)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        if strict.ENABLED:
+            return strict.rows(lambda x: self.logits_processor(self.lm_head, x), hidden_states)
         return self.logits_processor(self.lm_head, hidden_states)
 
     def _load_experts(
@@ -716,3 +725,19 @@ class Inkling2ForCausalLM(nn.Module):
         for part in dotted_name.split("."):
             module = getattr(module, part)
         return module
+
+
+class Inkling2MiniDraft(Inkling2DSparkModel):
+    """Use a shorter proposal block for two-token verification on Mini."""
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        spec = vllm_config.speculative_config
+        assert spec is not None
+        config = spec.draft_model_config.hf_config
+        if (
+            spec.target_model_config.hf_config.model_type == "inkling2_loop"
+            and spec.num_speculative_tokens == 2
+            and config.draft_block_size == 8
+        ):
+            config.draft_block_size = 3
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
