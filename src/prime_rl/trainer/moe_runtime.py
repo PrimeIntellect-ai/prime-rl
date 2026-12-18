@@ -94,6 +94,10 @@ def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
         import prime_kernels
 
         kernel = prime_kernels.load("mxfp8_moe")
+        if compute.backend == "gathered":
+            from prime_rl.trainer.distributed.per_rank.gathered_mxfp8 import GatheredMXFP8Compute
+
+            return GatheredMXFP8Compute(kernel, compute.recipe == "mxfp8_rceil_wgrad_with_hp")
         return MXFP8ExpertCompute(
             kernel=kernel,
             high_precision_wgrad=compute.recipe == "mxfp8_rceil_wgrad_with_hp",

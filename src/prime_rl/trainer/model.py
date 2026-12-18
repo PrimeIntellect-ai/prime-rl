@@ -361,6 +361,11 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         if subconfig is not None and hasattr(subconfig, "use_cache"):
             subconfig.use_cache = False
     model_config.dsa_backend = config.dsa_backend
+    if config.inkling2_causal_tail or config.inkling2_banded_window:
+        if model_config.model_type not in ("inkling2_loop", "inkling2_loop_text"):
+            raise ValueError("Inkling 2 Mini attention options require an Inkling 2 loop model.")
+        model_config.use_causal_tail = config.inkling2_causal_tail
+        model_config.use_banded_window = config.inkling2_banded_window
     if model_config.model_type == "deepseek_v4":
         model_config.kv_precision = config.dsv4_kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend

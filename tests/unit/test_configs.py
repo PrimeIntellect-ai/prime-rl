@@ -637,6 +637,13 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
                 "dispatch": {"type": "deepep"},
             },
         },
+        {
+            "ep": 8,
+            "moe": {
+                "compute": {"type": "mxfp8", "backend": "gathered"},
+                "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
+            },
+        },
         # The FP8 gathered experts run on every transport of the per-rank dispatch.
         {
             "ep": 8,
@@ -748,6 +755,10 @@ def test_moe_compute_apply_to_cli(selection, selected):
         ),
         (
             {"ep": 2, "moe": {"compute": {"type": "bf16", "backend": "gathered"}}},
+            'requires model.moe.dispatch.token_copies = "per_rank"',
+        ),
+        (
+            {"ep": 2, "moe": {"compute": {"type": "mxfp8", "backend": "gathered"}}},
             'requires model.moe.dispatch.token_copies = "per_rank"',
         ),
     ],
