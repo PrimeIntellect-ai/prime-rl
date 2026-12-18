@@ -574,7 +574,18 @@ class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
         # Per-tensor cache of this rank's expert ids (see `_load_experts`).
         self._local_expert_ids: dict[str, tuple[int, ...]] = {}
         model_cls = Inkling2Model if text_config.loop_config is None else Inkling2LoopModel
+        from .ops.moe_opt import (
+            patch_agrs_allreduce_combine,
+            patch_flashinfer_dp_ep_autotune,
+            register_full_attn_prefix,
+        )
+
+        patch_flashinfer_dp_ep_autotune()
+        patch_agrs_allreduce_combine()
         self.model = model_cls(text_config, quant_config, f"{prefix}model")
+        for layer in self.model.layers:
+            if not layer.is_local:
+                register_full_attn_prefix(layer.attn.prefix)
         self.lm_head = ParallelLMHead(text_config.padded_vocab_size, text_config.hidden_size)
         self.logits_processor = LogitsProcessor(
             text_config.padded_vocab_size,
