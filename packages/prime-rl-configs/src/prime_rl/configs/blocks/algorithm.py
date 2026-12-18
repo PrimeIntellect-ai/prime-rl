@@ -166,7 +166,7 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Linear cost + critical-path time penalty subtracted from each reward before the GRPO baseline: ``r - min(lambda_cost * cost + lambda_time * time, max_penalty)``. By default, ``cost`` emulates legacy token cost (``1.0`` per 1M uncached input tokens + ``1.0`` per 1M output tokens across trainable calls, ``0.0`` cached input, ``max_penalty = 1.0``, skipping solved-all/solved-none groups and ``skip_stop_conditions``); set ``model``/``model_overrides``/``tools`` and ``lambda_time`` for full API pricing and critical-path latency over the causal execution DAG. None disables it. Live-editable mid-run."""
+    """Linear cost + critical-path time penalty subtracted from each reward before the GRPO baseline: ``r - min(lambda_cost * cost + lambda_time * time, max_penalty)``. By default, ``cost`` emulates legacy token cost (``1.0`` per 1M uncached input tokens + ``1.0`` per 1M output tokens, ``0.0`` cached input, ``max_penalty = 1.0``, skipping solved-all/solved-none groups and ``skip_stop_conditions``); set ``model``/``model_overrides``/``tools`` and ``lambda_time`` for full API pricing and critical-path latency over the causal execution DAG. None disables it. Live-editable mid-run."""
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
