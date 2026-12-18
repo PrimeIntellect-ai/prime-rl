@@ -35,18 +35,19 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.model_loader.weight_utils import copy_weight_, default_weight_loader
+from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+from vllm.models.inkling2.nvidia.attention import Inkling2Attention
+from vllm.models.inkling2.nvidia.ops.attention import compute_log_scaling_tau
+from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
+from vllm.models.inkling2.nvidia.ops.loop import blend_rms_norm, pair_rms_norm
+from vllm.models.inkling2.nvidia.ops.norm import rms_norm
+from vllm.models.inkling2.nvidia.ops.sconv import shift_rel_proj
+from vllm.models.inkling2.nvidia.sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv
 from vllm.sequence import IntermediateTensors
 
-from .attention import Inkling2Attention
 from .configs import Inkling2MMConfig, Inkling2ModelConfig
-from .conv_state import InklingConvState
 from .moe import Inkling2MoE
-from .ops.attention import compute_log_scaling_tau
-from .ops.attn_res import attn_res
-from .ops.loop import blend_rms_norm, pair_rms_norm
-from .ops.norm import rms_norm
-from .sconv import ATTN_STREAM, MLP_STREAM, Inkling2ShortConv
 
 # TP-sharded short-conv streams save 8x conv-page bytes in the KV cache but add
 # two all-gathers per layer; off by default (decode is collective-latency bound).
@@ -156,9 +157,45 @@ class Inkling2LoopControllers(nn.Module):
         with its row of `norm_weight` `(S, D)`: bf16 `(S, T, D)`."""
         pair = pair_rms_norm(dest, message)
         hidden = torch.bmm(pair, self.down[streams].transpose(1, 2))
-        # fp32 gates from the bf16 projection, like the trainer.
-        gain_forget = torch.bmm(hidden.float(), self.gain_forget[streams].float().transpose(1, 2))
+        # bf16 Tensor-Core GEMM with fp32 output (matches vLLM 0.35 nvidia/loop.py).
+        gain_forget = torch.bmm(hidden, self.gain_forget[streams].transpose(1, 2), out_dtype=torch.float32)
         return blend_rms_norm(dest, message, gain_forget, norm_weight, norm_eps)
+
+
+def _patch_attention_for_rl(attn: Inkling2Attention) -> Inkling2Attention:
+    """Make vLLM 0.35.0 Inkling2Attention safe for prime-rl layerwise RL weight reload.
+
+    1. vLLM 0.35.0 attaches `lambda p, w: p.data.copy_(...)` to `q_scale` and `r_scale`.
+       `vllm`'s `reload/layerwise.py` binds and swaps the destination parameter by argument
+       name (`param`), so a loader whose first parameter is named `p` copies into the
+       throwaway meta tensor instead of the materialized GPU parameter, silently leaving
+       `q_scale` and `r_scale` stuck at dummy init weights across RL reloads.
+    2. `process_weights_after_loading` reassigns `self.rel_proj_shifted = shift_rel_proj(...)`;
+       copying in place after initial creation preserves CUDA-graph addresses across RL reloads.
+    """
+    tp_rank = get_tensor_model_parallel_rank()
+
+    def _load_tp_head_scale(param: nn.Parameter, loaded_weight: torch.Tensor) -> None:
+        copy_weight_(param.data, loaded_weight.narrow(0, tp_rank * param.shape[0], param.shape[0]))
+
+    for param in (attn.q_scale, attn.r_scale):
+        param.weight_loader = _load_tp_head_scale
+
+    def _process_weights_after_loading(self: Inkling2Attention = attn) -> None:
+        shifted = shift_rel_proj(self.rel_logits_proj, self.is_local)
+        existing = getattr(self, "rel_proj_shifted", None)
+        if (
+            existing is not None
+            and existing.shape == shifted.shape
+            and existing.dtype == shifted.dtype
+            and existing.device == shifted.device
+        ):
+            existing.copy_(shifted)
+        else:
+            self.rel_proj_shifted = shifted
+
+    attn.process_weights_after_loading = _process_weights_after_loading
+    return attn
 
 
 class Inkling2DecoderLayer(nn.Module):
@@ -191,12 +228,14 @@ class Inkling2DecoderLayer(nn.Module):
             conv_state(f"{prefix}.conv_state.pass{pass_idx}") for pass_idx in range(1, num_passes)
         )
         self.conv_states = (self.conv_state, *self.pass_conv_states)
-        self.attn = Inkling2Attention(
-            config,
-            self.is_local,
-            self.conv_state,
-            prefix=f"{prefix}.attn",
-            pass_conv_states=tuple(self.pass_conv_states),
+        self.attn = _patch_attention_for_rl(
+            Inkling2Attention(
+                config,
+                self.is_local,
+                self.conv_state,
+                prefix=f"{prefix}.attn",
+                pass_conv_states=tuple(self.pass_conv_states),
+            )
         )
         eps = config.rms_norm_eps
         # Local layers: attn_norm; full layers: q/k/v_input_norm, stacked.
@@ -290,7 +329,7 @@ class Inkling2Model(nn.Module):
         """
         if self.tp_size == 1 or not self.sharded_conv:
             return conv(x, positions, addend, residual, out, owner)
-        width = conv.shard_width
+        width = conv.weight.shape[0]
         shard = x.narrow(1, self.tp_rank * width, width)
         conv_out = conv(shard, positions, owner=owner)
         conv_full = get_tp_group().all_gather(conv_out, dim=1)

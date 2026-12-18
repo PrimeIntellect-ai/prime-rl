@@ -106,6 +106,8 @@ class Inkling2ModelConfig(PreTrainedConfig):
         self.mlp_up_softcap = mlp_up_softcap
         self.route_scale = route_scale
         self.use_gate_bias = use_gate_bias
+        self.loop_share_cache = bool(kwargs.pop("loop_share_cache", False))
+        self.loop_share_cache = bool(kwargs.pop("loop_share_cache", False))
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
     @property
