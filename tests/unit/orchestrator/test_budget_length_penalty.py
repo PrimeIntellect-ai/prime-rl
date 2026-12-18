@@ -304,7 +304,9 @@ def test_sync_parallel_subagents_critical_path_no_sibling_pollution():
 
     graph = extract_execution_graph(b.build())
     cfg = LengthPenaltyConfig(
-        model=ModelPricingConfig(output_cost_per_million=1000.0, output_tokens_per_second=100.0),
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0, output_cost_per_million=1000.0, output_tokens_per_second=100.0
+        ),
     )
     budget = evaluate_budget(graph, cfg)
 
@@ -990,7 +992,9 @@ def test_trace_level_metered_resource_cost_does_not_perturb_turn_latency():
 
     # Harness-reported cost is used by default; web_search keeps its modeled 1.5s latency (not actual 2.0s!).
     cfg = LengthPenaltyConfig(
-        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0, output_cost_per_million=0.0, output_tokens_per_second=100.0
+        ),
         tools=ToolPricingConfig(latencies={"web_search": 1.5}),
     )
     budget = evaluate_budget(graph, cfg)
@@ -999,7 +1003,9 @@ def test_trace_level_metered_resource_cost_does_not_perturb_turn_latency():
 
     # Live TOML override tools.costs["gpu_h100_second"] overrides harness cost cleanly.
     cfg_live = LengthPenaltyConfig(
-        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0, output_cost_per_million=0.0, output_tokens_per_second=100.0
+        ),
         tools=ToolPricingConfig(costs={"gpu_h100_second": 0.002}, latencies={"web_search": 1.5}),
     )
     assert evaluate_budget(graph, cfg_live).cost == pytest.approx(0.08)
@@ -1231,3 +1237,69 @@ def test_physical_fork_continuation_and_unmerged_concurrent_root_preservation():
     g2 = extract_execution_graph(b2.build())
     assert not any(e.dst == 3 for e in g2.edges)
     assert any(e.src == 1 and e.dst == 4 for e in g2.edges)
+
+
+def test_default_pricing_and_non_trainable_compaction_matches_legacy_cost():
+    """Default LengthPenaltyConfig emulates legacy CostLengthPenaltyConfig:
+    - 1.0 per 1M uncached input tokens, 0.0 per 1M cached input tokens, 1.0 per 1M output tokens
+    - max_penalty = 1.0, include_non_trainable_calls = False
+    - Discarded compaction_attempt branches are excluded from cost by default (included when
+      include_non_trainable_calls=True), while critical-path time still includes their latency.
+    """
+    default_cfg = LengthPenaltyConfig()
+    assert default_cfg.model.input_cost_per_million == 1.0
+    assert default_cfg.model.cached_input_cost_per_million == 0.0
+    assert default_cfg.model.output_cost_per_million == 1.0
+    assert default_cfg.max_penalty == 1.0
+    assert default_cfg.include_non_trainable_calls is False
+
+    b = _TraceBuilder()
+    u0 = b.add_user(None)
+    # Turn 0 (trainable): new_in=500, cached=0, out=100
+    c0 = b.add_turn(u0, input_tokens=500, output_tokens=100, start=0.0, end=1.0)
+    # Turn 1 (trainable, same prefix): total_in=750 -> cached=600, new_in=150, out=200
+    u1 = b.add_user(c0, "continue")
+    c1 = b.add_turn(u1, input_tokens=750, output_tokens=200, start=1.0, end=3.0)
+    # Discarded compaction_attempt (non-trainable leaf): new_in=900, out=300 + tool call
+    u_fail = b.add_user(None, "failed compaction")
+    b.add_turn(
+        u_fail,
+        input_tokens=900,
+        output_tokens=300,
+        start=3.0,
+        end=6.0,
+        links=[(c1, "compaction_attempt")],
+        tool_calls=[ToolCall(id="tc_fail", name="web_search", arguments="{}")],
+    )
+    # Successful compaction continuation (trainable): new_in=400, out=150
+    u_ok = b.add_user(None, "compacted summary")
+    b.add_turn(
+        u_ok,
+        input_tokens=400,
+        output_tokens=150,
+        start=6.0,
+        end=7.5,
+        links=[(c1, "compaction")],
+    )
+
+    trace = b.build()
+    graph = extract_execution_graph(trace)
+    assert [c.trainable for c in graph.calls] == [True, True, False, True]
+
+    # Default (include_non_trainable_calls=False): excludes discarded compaction attempt & its tool.
+    # Trainable tokens: new_in = 500 + 150 + 400 = 1050; out = 100 + 200 + 150 = 450 -> 1500 / 1e6.
+    cfg_default = LengthPenaltyConfig(
+        lambda_cost=1.0,
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(costs={"web_search": 0.5}, default_latency_seconds=0.0),
+    )
+    budget_default = evaluate_budget(graph, cfg_default)
+    assert budget_default.cost == pytest.approx(1500 / 1e6)
+    # Critical path time still accounts for all committed calls on the critical path:
+    # max(c0+c1+fail=6.0s, c0+c1+ok=4.5s) -> 6.0s.
+    assert budget_default.time == pytest.approx(6.0)
+
+    # Opt-in (include_non_trainable_calls=True): bills discarded compaction attempt (900+300)/1e6 + 0.5 tool.
+    cfg_all = cfg_default.model_copy(update={"include_non_trainable_calls": True})
+    budget_all = evaluate_budget(graph, cfg_all)
+    assert budget_all.cost == pytest.approx((1500 + 1200) / 1e6 + 0.5)

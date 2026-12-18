@@ -46,6 +46,7 @@ class CallNode(BaseModel):
     uncached_input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
+    trainable: bool = True
     is_cancelled: bool = False
     tools: list[ToolEvent] = Field(default_factory=list)
 
@@ -766,6 +767,8 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 )
                 edges.append(Edge(src=idx, dst=None, actual_gap_s=trailing_gap, tool_refs=blocking_refs))
 
+    branches = trace.branches
+    trainable_nodes = {c.node for branch in branches if branch.trainable for c in branch.calls if c.node is not None}
     call_nodes = [
         CallNode(
             node=call.node,  # type: ignore[arg-type]
@@ -773,6 +776,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             uncached_input_tokens=uncached_in[idx],
             cached_input_tokens=cached_in[idx],
             output_tokens=output_toks[idx],
+            trainable=(not branches) or (call.node in trainable_nodes),
             is_cancelled=is_cancelled[idx],
             tools=tools_per_call[idx],
         )
@@ -855,15 +859,16 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
 
     n = len(calls)
 
-    # 1. Total additive cost across every model call, turn tool event, and trace-level resource event.
+    # 1. Total additive cost across billable model calls, turn tool events, and trace-level resource events.
     model_cost = 0.0
     t_models = [0.0] * n
     for idx, call in enumerate(calls):
         pricing = config.model_overrides.get(call.model or "", config.model)
-        model_cost += _model_call_cost(call, pricing)
         t_models[idx] = _model_call_time(call, pricing)
-        for ev in call.tools:
-            tool_cost += _resolve_tool_cost(ev, config)
+        if config.include_non_trainable_calls or call.trainable:
+            model_cost += _model_call_cost(call, pricing)
+            for ev in call.tools:
+                tool_cost += _resolve_tool_cost(ev, config)
 
     # 2. Index incoming causal edges and trailing leaf tool edges.
     incoming: list[list[Edge]] = [[] for _ in range(n)]
