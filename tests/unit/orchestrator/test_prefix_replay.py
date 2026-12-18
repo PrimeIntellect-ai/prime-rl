@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -25,17 +24,12 @@ from prime_rl.configs.components.orchestrator.sources import (
     prefix_replay_tag_ratios,
 )
 from prime_rl.env.fork import (
-    FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
     FORK_POINTS_KEY,
     FORK_PREFIX_NODES_KEY,
     ForkPoint,
-    acknowledge_fork_point,
-    current_fork_point,
     emit_fork_point,
     extract_fork_points,
-    fork_point_scope,
-    is_fork_point_acknowledged,
     mask_prefix_nodes,
 )
 from prime_rl.env.heads import EpisodeHead, TaskHead, TraceHead, _versions, trace_head
@@ -186,22 +180,18 @@ def test_train_config_inherits_and_overrides_prefix_replay_per_env():
 # ── ForkPoint & loss masking tests ────────────────────────────────────────────
 
 
-def test_emit_extract_and_context_scope():
+def test_emit_and_extract_fork_points():
     info: dict = {}
     fp = ForkPoint(
-        messages=[{"role": "user", "content": "Are you sure? Check your work."}],
         tag="end_of_rollout",
-        metadata={"turn": 5, "checkpoint_id": "ckpt-1"},
+        restore_path="/tmp/ckpt-1.restore",
+        prefix_nodes=5,
+        user_message="Are you sure? Check your work.",
     )
     emit_fork_point(info, fp)
     parsed = extract_fork_points(info)
     assert len(parsed) == 1
     assert parsed[0] == fp
-
-    assert current_fork_point() is None
-    with fork_point_scope(fp):
-        assert current_fork_point() == fp
-    assert current_fork_point() is None
 
 
 def test_fork_point_all_snapshots_extracts_from_inline_restore():
@@ -548,8 +538,8 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
     picked_tags: set[str] = set()
     for seed in range(20):
         pool = PrefixReplayPool({"env": 1.0}, seed=seed)
-        fp_pass = ForkPoint(metadata={"outcome": "pass"})
-        fp_fail = ForkPoint(metadata={"outcome": "fail"})
+        fp_pass = ForkPoint(restore_path="/tmp/pass.restore")
+        fp_fail = ForkPoint(restore_path="/tmp/fail.restore")
         pool.record_group(
             "env",
             _make_task("t1"),
@@ -561,8 +551,8 @@ def test_pool_samples_uniformly_including_succeeded_rollouts():
         )
         chosen = pool.sample_for_env("env", "g-pick")
         assert chosen is not None
-        picked_tags.add(chosen.fork_point.metadata["outcome"])
-    assert picked_tags == {"pass", "fail"}
+        picked_tags.add(chosen.fork_point.restore_path)
+    assert picked_tags == {"/tmp/pass.restore", "/tmp/fail.restore"}
 
 
 def test_pool_protects_shared_restore_paths_until_release():
@@ -616,7 +606,6 @@ def test_train_source_dispatches_forked_groups_and_preserves_multi_env_ratios():
     source = TrainSource([env_a, env_b], prefix_replay=pool)
 
     fp = ForkPoint(
-        messages=[{"role": "user", "content": "Are you sure?"}],
         snapshot={"id": "snap-a"},
         restore_path="/tmp/snap-a.restore",
     )
@@ -660,7 +649,7 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
     sampler = source.curricula["test_env"].sampler
 
     req0 = source.next_task(step=0)
-    fp = ForkPoint(messages=[{"role": "user", "content": "Check your work."}])
+    fp = ForkPoint(restore_path="/tmp/check.restore")
     fresh_group = [
         _make_episode("test_env", req0.group_id, 1.0, [fp], ep_id="e1"),
         _make_episode("test_env", req0.group_id, 0.0, [], ep_id="e2"),
@@ -729,99 +718,36 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     assert picked.fork_point.snapshot == {"id": "s-resumed-fresh"}
 
 
-# ── Worker & acknowledgement tests ────────────────────────────────────────────
-
-
-def test_fork_point_acknowledgement_scope():
-    assert not is_fork_point_acknowledged()
-    fp = ForkPoint(messages=[{"role": "user", "content": "hi"}], prefix_nodes=1)
-    with fork_point_scope(fp):
-        assert not is_fork_point_acknowledged()
-        acknowledge_fork_point()
-        assert is_fork_point_acknowledged()
-    assert not is_fork_point_acknowledged()
+# ── Worker restore tests ──────────────────────────────────────────────────────
 
 
 @pytest.mark.asyncio
-async def test_fork_point_acknowledgement_propagates_from_child_tasks_and_threads():
-    fp = ForkPoint(messages=[{"role": "user", "content": "hi"}], prefix_nodes=1)
-
-    with fork_point_scope(fp):
-
-        async def _child_task() -> None:
-            acknowledge_fork_point()
-
-        await asyncio.create_task(_child_task())
-        assert is_fork_point_acknowledged()
-    assert not is_fork_point_acknowledged()
-
-    with fork_point_scope(fp):
-        await asyncio.to_thread(acknowledge_fork_point)
-        assert is_fork_point_acknowledged()
-    assert not is_fork_point_acknowledged()
-
-
-@pytest.mark.asyncio
-async def test_worker_requires_fork_acknowledgement_without_restore():
+async def test_worker_rejects_fork_point_without_restore():
     from verifiers.v1.configs.client import EvalClientConfig
     from verifiers.v1.configs.sampling import SamplingConfig
 
     from prime_rl.env.types import RunRequest
     from prime_rl.env.worker import EnvWorker
 
-    async def _run_with_mode(mode: str) -> vf.Episode:
-        trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
-        ep = vf.Episode(
-            id="ep-1",
-            task=vf.TraceTask(type="test", key="k0", data={}),
-            traces=[trace],
-            reward=1.0,
-        )
-        dummy_slot = SimpleNamespace(traces=[])
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(slots=lambda task: (SimpleNamespace(traces=[]),), run_slot=AsyncMock())
+    worker._gate = None
+    worker._slots = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
 
-        async def _run_slot(slot, ctx, gate, on_trace=None):
-            if mode == "ack_fn":
-                acknowledge_fork_point()
-            elif mode == "ack_info":
-                ep.traces[0].info[FORK_APPLIED_KEY] = True
-            return ep
-
-        worker = EnvWorker.__new__(EnvWorker)
-        worker._build_task = lambda task_data: _make_task("k0")
-        worker.env = SimpleNamespace(slots=lambda task: (dummy_slot,), run_slot=_run_slot)
-        worker._gate = None
-        worker._slots = {}
-        worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
-
-        fp = ForkPoint(messages=[{"role": "user", "content": "check"}], prefix_nodes=1, tag="reflection")
-        req = RunRequest(
-            task_data={},
-            client=EvalClientConfig(),
-            model="test-model",
-            sampling=SamplingConfig(),
-            env_name="test_env",
-            group_id="g1",
-            fork_point=fp.model_dump(mode="json"),
-        )
+    fp = ForkPoint(prefix_nodes=1, tag="end_of_rollout")
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g1",
+        fork_point=fp.model_dump(mode="json"),
+    )
+    with pytest.raises(ValueError, match="requires a restore_path or restore payload"):
         await worker._run(req, b"client-1", b"req-1")
-        return ep
-
-    ep_unack = await _run_with_mode("none")
-    assert FORK_DEPTH_KEY not in ep_unack.traces[0].info
-    assert np.all(ep_unack.traces[0].nodes[0].mask)
-    assert ep_unack.traces[0].nodes[0].sampled is True
-
-    ep_ack_fn = await _run_with_mode("ack_fn")
-    assert ep_ack_fn.traces[0].info[FORK_DEPTH_KEY] == 1
-    assert not np.any(ep_ack_fn.traces[0].nodes[0].mask)
-    assert ep_ack_fn.traces[0].nodes[0].sampled is False
-    assert np.all(ep_ack_fn.traces[0].nodes[1].mask)
-
-    ep_ack_info = await _run_with_mode("ack_info")
-    assert ep_ack_info.traces[0].info[FORK_DEPTH_KEY] == 1
-    assert not np.any(ep_ack_info.traces[0].nodes[0].mask)
-    assert ep_ack_info.traces[0].nodes[0].sampled is False
-    assert np.all(ep_ack_info.traces[0].nodes[1].mask)
 
 
 @pytest.mark.asyncio
@@ -1388,7 +1314,7 @@ def test_pool_rollout_selection_strategies():
                     "env",
                     "g",
                     1.0 if i < n_pass else 0.0,
-                    [ForkPoint(tag="t", metadata={"passed": i < n_pass})],
+                    [ForkPoint(tag="t", restore_path=f"/tmp/{'pass' if i < n_pass else 'fail'}-{i}.restore")],
                     ep_id=f"e{i}",
                 )
                 for i in range(16)
@@ -1396,7 +1322,7 @@ def test_pool_rollout_selection_strategies():
             pool.record_group("env", _make_task("task"), 16, group)
             fork = pool.sample_for_env("env", f"g-{trial}")
             assert fork is not None
-            if fork.fork_point.metadata["passed"]:
+            if fork.fork_point.restore_path and "/pass-" in fork.fork_point.restore_path:
                 picked_pass += 1
         return picked_pass / trials
 
@@ -1426,7 +1352,7 @@ def test_pool_position_selection_strategies_and_immediate_retirement():
                 {"env": {"t": PrefixReplayTagConfig(ratio=1.0, position=strategy)}},
                 seed=trial,
             )
-            fps = [ForkPoint(tag="t", metadata={"pos": i}, restore_path=f"/tmp/p{i}.restore") for i in range(4)]
+            fps = [ForkPoint(tag="t", prefix_nodes=i, restore_path=f"/tmp/p{i}.restore") for i in range(4)]
             group = [
                 _make_episode("env", "g", 1.0, fps, ep_id="e0"),
                 _make_episode("env", "g", 0.0, [], ep_id="e1"),
@@ -1437,7 +1363,8 @@ def test_pool_position_selection_strategies_and_immediate_retirement():
             assert len(retired) == 3
             fork = pool.sample_for_env("env", "g-out")
             assert fork is not None
-            pos = fork.fork_point.metadata["pos"]
+            pos = fork.fork_point.prefix_nodes
+            assert pos is not None
             assert f"/tmp/p{pos}.restore" not in retired
             counts[pos] += 1
         return counts
@@ -1711,7 +1638,6 @@ async def test_env_worker_injects_user_message_on_restore_and_message_only(tmp_p
     assert restore_file is not None
 
     captured_slots: list[RunSlot] = []
-    captured_fps: list[ForkPoint | None] = []
 
     class _FakeEnv:
         def slots(self, task):
@@ -1719,12 +1645,9 @@ async def test_env_worker_injects_user_message_on_restore_and_message_only(tmp_p
 
         async def run_slot(self, slot, ctx, gate, on_trace=None):
             captured_slots.append(slot)
-            captured_fps.append(current_fork_point())
             trace = _make_real_trace(num_nodes=4, tokens_per_node=2)
-            if isinstance(slot.restore, dict):
-                trace.id = slot.restore["id"]
-            else:
-                acknowledge_fork_point()
+            assert isinstance(slot.restore, dict)
+            trace.id = slot.restore["id"]
             return vf.Episode(
                 id=slot.id,
                 task=vf.TraceTask(type="test", key="k0", data={}),
@@ -1771,30 +1694,6 @@ async def test_env_worker_injects_user_message_on_restore_and_message_only(tmp_p
     ]
     assert FORK_POINTS_KEY not in restored_ckpt_session["info"]
     assert restored_ckpt_session["info"][FORK_PREFIX_NODES_KEY] == 2
-
-    # 2. Message-only fork: user_message is appended onto current_fork_point().messages.
-    req_msg = RunRequest(
-        task_data={},
-        client=EvalClientConfig(),
-        model="test-model",
-        sampling=SamplingConfig(),
-        env_name="test_env",
-        group_id="g2",
-        fork_point=ForkPoint(
-            tag="end_of_rollout",
-            messages=[{"role": "user", "content": "2+2"}, {"role": "assistant", "content": "4"}],
-            prefix_nodes=2,
-            depth=1,
-            user_message="Verify your answer.",
-        ).model_dump(mode="json"),
-    )
-    await worker._run(req_msg, b"client-1", b"req-msg")
-    assert captured_fps[1] is not None
-    assert captured_fps[1].messages == [
-        {"role": "user", "content": "2+2"},
-        {"role": "assistant", "content": "4"},
-        {"role": "user", "content": "Verify your answer."},
-    ]
 
 
 @pytest.mark.asyncio
