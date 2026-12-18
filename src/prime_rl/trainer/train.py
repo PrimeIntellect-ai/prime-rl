@@ -618,6 +618,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         optimizer.zero_grad()
         balance_metrics = balancer.update(expert_counts=step_stats.get("expert_counts")) if balancer is not None else {}
         ckpt_manager.prepare_async_save(model, [optimizer], progress)
+        if gc_handler is not None:
+            gc_handler.freeze(collect=not ckpt_manager.config.async_save)
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]

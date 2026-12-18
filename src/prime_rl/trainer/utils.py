@@ -57,9 +57,20 @@ class GarbageCollection:
     def __init__(self, interval: int = 50):
         assert interval > 0, "gc interval must be a positive integer"
         self.interval = interval
+        self.frozen = False
         gc.disable()
         triton.knobs.autotuning.listener = self._collect_after_failed_autotune
         self._collect()
+
+    def freeze(self, collect: bool) -> None:
+        """On the first call, freeze every live object out of later collections, after a full collection if
+        ``collect``."""
+        if self.frozen:
+            return
+        if collect:
+            gc.collect()
+        gc.freeze()
+        self.frozen = True
 
     def run(self, step: int):
         if step > 0 and step % self.interval == 0:
