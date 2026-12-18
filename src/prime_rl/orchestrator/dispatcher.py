@@ -411,7 +411,11 @@ class Dispatcher:
                 max(
                     [
                         env.config.group_size,
-                        *(r.group_size for r in getattr(env.config, "regime", ()) if r.group_size is not None),
+                        *(
+                            r.group_size
+                            for r in getattr(env.config, "regimes", {}).values()
+                            if r.group_size is not None
+                        ),
                     ]
                 )
                 for env in self.train_envs or ()

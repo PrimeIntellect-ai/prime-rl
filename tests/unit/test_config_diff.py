@@ -34,6 +34,7 @@ class Root(BaseModel):
     optional: Leaf | None = None
     live_optional: Annotated[Leaf | None, Live()] = None
     source: list[Source] = [Source(name="math"), Source(name="code")]
+    regimes: dict[str, Source] = {"low": Source(name="low"), "high": Source(name="high")}
     algo: Algo = Algo()
     default_algo: Annotated[Algo, Frozen()] = Algo()
 
@@ -50,6 +51,17 @@ class Root(BaseModel):
         (Root(source=[Source(name="code"), Source(name="math")]), [], ["source[0].name", "source[1].name"]),
         (Root(source=[Source(name="math")]), [], ["source"]),
         (Root(source=[Source(name="math"), Source(name="code"), Source(name="chat")]), [], ["source"]),
+        (
+            Root(regimes={"low": Source(name="low", weight=2.0), "high": Source(name="high")}),
+            ["regimes.low.weight"],
+            [],
+        ),
+        (
+            Root(regimes={"low": Source(name="renamed"), "high": Source(name="high")}),
+            [],
+            ["regimes.low.name"],
+        ),
+        (Root(regimes={"low": Source(name="low")}), [], ["regimes"]),
         (Root(algo=Algo(penalty=Leaf())), ["algo.penalty"], []),
         (Root(algo=Algo(kind="echo")), [], ["algo.kind"]),
         (Root(algo=Algo(kind="echo", penalty=Leaf())), ["algo.penalty"], ["algo.kind"]),
@@ -65,6 +77,9 @@ class Root(BaseModel):
         "source_reordered",
         "source_removed",
         "source_added",
+        "regime_reweighted",
+        "regime_frozen_field",
+        "regime_removed",
         "live_field_in_unmarked_subconfig",
         "frozen_field_beside_live_field",
         "live_and_frozen_change_together",
