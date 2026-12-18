@@ -478,22 +478,25 @@ async function readColumns({run, store}, active) {
   if (reset) Object.assign(store, {
     version: data.version, columns: [], byKey: new Map(), timeKeys: new Set(), windowKeys: new Set(),
   });
+  if (reset || data.columns.length) store.matches = new Map();
   for (const [slot, key, producer, axis] of data.columns) {
-    if (!store.byKey.has(key)) store.byKey.set(key, new Map());
-    const p = store.columns[slot] ??= Object.assign(new Map(), {slot, run, key, cursor: 0});
-    store.byKey.get(key).set(producer, p);
+    if (!store.columns[slot]) {
+      const column = store.columns[slot] = {slot, producer};
+      if (store.byKey.has(key)) store.byKey.get(key).push(column);
+      else store.byKey.set(key, [column]);
+    }
     if (axis & 1) store.timeKeys.add(key);
     if (axis & 2) store.windowKeys.add(key);
   }
   for (const [slot, [cursor, values]] of Object.entries(data.pages)) {
-    const p = store.columns[slot];
+    const p = store.columns[slot].points;
     for (let i = 0; i < values.length; i += 2) p.set(values[i], values[i+1]);
     p.cursor = cursor;
   }
   const more = data.offset < data.size && data.offset > store.offset || !reset && points.some(p => p.cursor < data.offset);
   const rebuild = reset || store.byKey.size > store.renderedKeys * 1.25;
   Object.assign(store, {offset: data.offset, maxStep: data.step});
-  const touched = Object.keys(data.pages).filter(id => data.pages[id][1].length).map(id => store.columns[id].key);
+  const touched = Object.keys(data.pages).filter(id => data.pages[id][1].length).map(id => store.columns[id].points.key);
   return {rebuild, changed: data.columns.length, more, touched};
 }
 
@@ -1508,11 +1511,13 @@ function compareStores() {
 
 /* split panels fan a regex out into one card per matched key */
 function splitPanelKeys(panel) {
-  const re = new RegExp(`^(?:${panel.regex})$`);
-  const keys = new Set();
-  for (const { store } of compareStores())
-    for (const key of store.byKey.keys()) if (re.test(key) && (!activeFilter || activeFilter.test(key))) keys.add(key);
-  return [...keys].sort();
+  const keys = new Set(compareStores().flatMap(({store}) => keysMatching(panel.regex, store)));
+  return [...keys].filter(key => !activeFilter || activeFilter.test(key)).sort();
+}
+
+// Only displayed columns need a point map and a read cursor.
+function columnPoints(column, run, key) {
+  return column.points ??= Object.assign(new Map(), {slot: column.slot, run, key, cursor: 0});
 }
 
 function resolvePanel(panel) {
@@ -1521,14 +1526,13 @@ function resolvePanel(panel) {
     let keys;
     if (panel.metric) keys = store.byKey.has(panel.metric) ? [panel.metric] : [];
     else if (panel.metrics) keys = panel.metrics.filter((k) => store.byKey.has(k));
-    else {
-      const re = new RegExp(`^(?:${panel.regex})$`);
-      keys = [...store.byKey.keys()].filter((k) => re.test(k)).sort();
-    }
+    else keys = keysMatching(panel.regex, store);
     if (activeFilter) keys = keys.filter((k) => activeFilter.test(k));
     for (const key of keys)
-      for (const [producer, points] of store.byKey.get(key))
-        series.push({ key, producer, points, run, time: store.timeKeys.has(key), window: store.windowKeys.has(key) });
+      for (const column of store.byKey.get(key)) {
+        const points = columnPoints(column, run, key);
+        series.push({ key, producer: column.producer, points, run, time: store.timeKeys.has(key), window: store.windowKeys.has(key) });
+      }
   }
   return series;
 }
@@ -2027,21 +2031,27 @@ function addSection(body, name, count, display = name) {
 /* one section per path prefix: the keys right under it are its panes, the deeper
    ones nest as sections of their own */
 function renderKeyTree(parent, name, keys, depth) {
-  const display = depth === 1 ? name : name.split("/").pop();
-  const { div, grid } = addSection(parent, name, keys.length, display);
+  const part = Object.assign(document.createElement("div"), { className: "metric-part", count: keys.length });
+  part.classList.toggle("closed", !activeFilter && state.metrics.collapsedSections.has(name));
+  part.dataset.name = name;
+  part.indent = Math.max(0, depth - 1) * 14;
+  part.keys = depth ? [] : keys;
+  lazyObserver.observe(parent.appendChild(part));
+  if (!depth) return;
   const children = new Map();
   for (const key of keys) {
     const segments = key.split("/");
     // a bare key (no path) is a pane of its own top-level section
-    if (segments.length <= depth + 1) renderPanelCard(grid, { metric: key }, true);
+    if (segments.length <= depth + 1) part.keys.push(key);
     else {
       const segment = segments[depth];
       if (!children.has(segment)) children.set(segment, []);
       children.get(segment).push(key);
     }
   }
-  if (grid.children.length) applyPaneOrder(grid);
-  else grid.remove();
+  if (!children.size) return;
+  const div = parent.appendChild(document.createElement("div"));
+  div.className = "metric-children";
   for (const [segment, childKeys] of children) renderKeyTree(div, `${name}/${segment}`, childKeys, depth + 1);
 }
 
@@ -2069,13 +2079,21 @@ function renderMetricsBody() {
       if (observer !== lazyObserver) return;
       for (const en of entries) {
         const part = en.target, c = part.__entry;
+        if (!part.isConnected) continue;
         if (!c && en.isIntersecting) {
-          observer.unobserve(part);
-          const {div, grid} = addSection(part.parentElement, part.dataset.name, part.keys.length);
-          div.open = part.open;
-          part.replaceWith(div);
+          const name = part.dataset.name;
+          const {div, grid} = addSection(part, name, part.count, part.indent ? name.split("/").pop() : name);
+          div.open = !part.classList.contains("closed");
           for (const key of part.keys) renderPanelCard(grid, {metric: key}, true);
-          applyPaneOrder(grid);
+          if (part.keys.length) applyPaneOrder(grid);
+          else grid.remove();
+        } else if (!c && part.firstChild) {
+          for (const card of part.querySelectorAll(".chart-card")) {
+            observer.unobserve(card);
+            card.__entry?.u?.destroy();
+          }
+          m.charts = m.charts.filter(c => !part.contains(c.card));
+          part.replaceChildren();
         } else if (en.isIntersecting) mountChart(c);
         else if (c?.u) {
           c.u.root.parentElement.remove();
@@ -2083,6 +2101,7 @@ function renderMetricsBody() {
           c.u = null;
         }
       }
+      if (!m.active?.size && !entries.some(en => en.target.__entry)) return;
       m.refresh = true;
       if (!m.fetching && rowsChartHere()) fetchMetrics();
     },
@@ -2146,24 +2165,18 @@ function renderMetricsBody() {
   if (m.allLayout === "flat") {
     // a bare key with no path is its own section
     const sections = [...bySegment(keys, (segments) => segments.slice(0, -1).join("/") || segments[0])].sort(([a], [b]) => a.localeCompare(b));
-    for (const [parent, group] of sections) {
-      const part = Object.assign(document.createElement("details"), {className: "section", keys: group});
-      part.dataset.name = parent;
-      part.open = activeFilter || !m.collapsedSections.has(parent);
-      part.style.setProperty("--count", group.length);
-      lazyObserver.observe(body.appendChild(part));
-    }
-    resizeCharts();
-    return;
+    for (const [parent, group] of sections) renderKeyTree(body, parent, group, 0);
+  } else {
+    for (const [group, groupKeys] of bySegment(keys, (segments) => segments[0])) renderKeyTree(body, group, groupKeys, 1);
   }
-  for (const [group, groupKeys] of bySegment(keys, (segments) => segments[0])) renderKeyTree(body, group, groupKeys, 1);
+  resizeCharts();
 }
 
 /* the latest value of a key with the first logged one as the base to read its change from */
 function keyTrend(key) {
   const producers = state.metrics.byKey.get(key);
-  if (!producers?.size) return null;
-  const points = producers.values().next().value;
+  if (!producers?.length) return null;
+  const points = columnPoints(producers[0], state.run, key);
   state.metrics.tiles.add(points);
   if (!points.size) return null;
   let minX = Infinity, maxX = -Infinity;
@@ -2174,9 +2187,13 @@ function keyTrend(key) {
   return { key, x: maxX, v: points.get(maxX), baseX: minX, base: points.get(minX) };
 }
 
-function keysMatching(regex) {
-  const re = new RegExp(`^(?:${regex})$`);
-  return [...state.metrics.byKey.keys()].filter((k) => re.test(k)).sort();
+function keysMatching(regex, store = state.metrics) {
+  if (!store.byKey.size) return [];
+  if (!store.matches.has(regex)) {
+    const re = new RegExp(`^(?:${regex})$`);
+    store.matches.set(regex, [...store.byKey.keys()].filter(k => re.test(k)).sort());
+  }
+  return store.matches.get(regex);
 }
 
 /* the change from the base value beside a tile's headline, green when it moved the right way */
@@ -2254,7 +2271,10 @@ function trainTilesHtml() {
    latest values, so they are rebuilt on their own (their hover cards join paneTips) */
 function updateTrainHead() {
   const head = document.querySelector("#overview-body .ov-head");
-  if (head) head.innerHTML = trainProgressHtml() + trainTilesHtml();
+  if (!head) return;
+  head.tipStart ??= paneTips.length;
+  paneTips.length = head.tipStart;
+  head.innerHTML = trainProgressHtml() + trainTilesHtml();
 }
 
 /* a step cell on the overview opens the batch shipped at that step */
@@ -2524,7 +2544,10 @@ async function loadConfigAttempt() {
   state.config.files = data.files;
   renderConfigAttempts();
   const commandFile = configFileFor("command");
-  state.config.commandText = commandFile ? await fetchConfigText(commandFile) : "";
+  const command = commandFile && fetchConfigText(commandFile);
+  const current = configFileFor(state.config.fmt) || configFileFor("toml") || configFileFor("json");
+  const [commandText] = await Promise.all([command, current && fetchConfigText(current)]);
+  state.config.commandText = commandText || "";
   renderConfigCommand();
   if (!configFileFor("toml") && !configFileFor("json")) {
     renderConfigFormat();
@@ -2708,6 +2731,7 @@ function renderLogPanes() {
       .join("");
   renderLogCompMenu();
   const container = $("#log-panes");
+  for (const stream of container.querySelectorAll(".log-pane-stream")) stream.observer?.disconnect();
   container.innerHTML = "";
   const panes = enabledPanes();
   // pick default files for every enabled component (used by both views)
@@ -2810,22 +2834,45 @@ function renderLogPane(el) {
   const drop = old.indexOf(shown[0]);
   const overlap = drop < 0 || drop > 512 ? [] : old.slice(drop);
   const keep = overlap.every((line, i) => shown[i] === line) ? overlap.length : 0;
-  const rows = shown.slice(keep)
-    .map(
-      (line) =>
-        `<div class="ll">${badge ? `<span class="lgb"><span class="lgb-badge">${esc(compName(line.component))}</span></span>` : ""}` +
-        `<span class="ltext">${ansiToHtml(logText(line))}</span></div>`
-    );
-  const blocks = Object.groupBy(rows, (_, i) => Math.floor(i / 48));
-  if (!keep) stream.replaceChildren();
-  else for (let i = 0; i < drop; i++) {
+  const row = (line) =>
+    `<div class="ll">${badge ? `<span class="lgb"><span class="lgb-badge">${esc(compName(line.component))}</span></span>` : ""}` +
+    `<span class="ltext">${ansiToHtml(logText(line))}</span></div>`;
+  // Keep offscreen text selectable and searchable without building every ANSI span.
+  const paint = (block, visible) => {
+    if (visible) block.innerHTML = block.lines.map(row).join("");
+    else block.textContent = block.lines.map(l => logText(l).replace(ANSI_RE, "")).join("\n");
+  };
+  stream.observer ??= new IntersectionObserver(entries => {
+    for (const {target, isIntersecting} of entries)
+      if (target.isConnected && target.nextElementSibling?.nextElementSibling && !!target.firstElementChild !== isIntersecting)
+        paint(target, isIntersecting);
+  }, {root: stream, rootMargin: "400px"});
+  if (!keep) {
+    stream.observer.disconnect();
+    stream.replaceChildren();
+  } else for (let left = drop; left > 0;) {
     const block = stream.firstElementChild;
-    block.firstElementChild.remove();
-    if (!block.childElementCount) block.remove();
+    left -= block.lines.splice(0, left).length;
+    if (block.lines.length) paint(block, !!block.firstElementChild);
+    else {
+      stream.observer.unobserve(block);
+      block.remove();
+    }
   }
-  if (keep && stream.lastElementChild.childElementCount + rows.length <= 48)
-    stream.lastElementChild.insertAdjacentHTML("beforeend", rows.join(""));
-  else stream.insertAdjacentHTML("beforeend", Object.values(blocks).map(lines => `<div class="log-block">${lines.join("")}</div>`).join(""));
+  const blocks = Object.values(Object.groupBy(shown.slice(keep), (_, i) => Math.floor(i / 48)));
+  for (const lines of blocks) {
+    let block = stream.lastElementChild;
+    if (!block || block.lines.length + lines.length > 48) {
+      block = document.createElement("div");
+      block.className = "log-block";
+      block.lines = [];
+      stream.appendChild(block);
+      stream.observer.observe(block);
+    }
+    block.lines.push(...lines);
+    if (block.firstElementChild) block.insertAdjacentHTML("beforeend", lines.map(row).join(""));
+    else paint(block, lines === blocks.at(-1) || lines === blocks.at(-2));
+  }
   el.querySelector(".lp-count").textContent = `${fmtCompact(lines.length)} lines`;
   if (pinned) stream.scrollTop = stream.scrollHeight;
 }
@@ -2913,7 +2960,8 @@ async function loadRollouts() {
   const previousTarget = traces.steps.at(-1);
   const wasFollowing = traces.step == null || traces.step === previousTarget?.step;
   const data = await api(`/api/runs/${encodeURIComponent(state.run)}/rollouts`);
-  traces.steps = data.steps;
+  if (traces !== state.traces) return;
+  if (JSON.stringify(data.steps) !== JSON.stringify(traces.steps)) traces.steps = data.steps;
   const target = data.steps.at(-1);
   // Follow new work while the user is on the latest preferred step. Keep a
   // manually selected historical step stable, especially while its modal is open.
@@ -2934,13 +2982,7 @@ function clampStep() {
   if (traces.mode === "step" && !steps.includes(traces.step)) traces.step = steps.at(-1) ?? null;
 }
 
-function renderStepControl() {
-  const traces = state.traces;
-  const steps = traces.steps;
-  const idx = steps.findIndex((s) => s.step === traces.step);
-  // over thousands of steps one block per step floods the DOM — cap the bar and
-  // let each block stand for a bucket of steps (click selects the bucket's last)
-  const perCell = Math.max(1, Math.ceil(steps.length / 240));
+function stepCells(steps, perCell, idx) {
   const cells = [];
   for (let b = 0; b * perCell < steps.length; b++) {
     const slice = steps.slice(b * perCell, (b + 1) * perCell);
@@ -2953,18 +2995,30 @@ function renderStepControl() {
     );
   }
   if (!cells.length) cells.push(`<span class="sb-cell placeholder"></span>`);
-  const signature = cells.join("");
-  if (signature === traces.stepControlSignature && steps.length <= 240) return;
-  traces.stepControlSignature = signature;
-  $("#step-blocks").innerHTML = signature;
+  return cells.join("");
+}
+
+function renderStepControl() {
+  const {steps, step} = state.traces;
+  const idx = steps.findIndex(s => s.step === step);
+  // Cap the bar at 240 cells, even for long runs.
+  const perCell = Math.max(1, Math.ceil(steps.length / 240));
+  const bar = $("#step-blocks");
+  if (bar.steps !== steps) {
+    bar.innerHTML = stepCells(steps, perCell, idx);
+    bar.steps = steps;
+  } else if (bar.selected !== idx) {
+    for (let b = 0; b < bar.children.length; b++) bar.children[b].classList.toggle("on", b * perCell <= idx);
+  }
+  bar.selected = idx;
   $("#step-prev").disabled = idx <= 0;
   $("#step-next").disabled = idx < 0 || idx >= steps.length - 1;
-  const info = stepInfo(traces.step);
+  const info = stepInfo(step);
   const hasEval = info?.kinds.includes("eval");
   $("#step-label").innerHTML =
-    traces.step == null
+    step == null
       ? `<span class="muted">no steps yet</span>`
-      : `step ${traces.step}${steps.length > 1 ? `<span class="muted">/${steps[steps.length - 1].step}</span>` : ""}` +
+      : `step ${step}${steps.length > 1 ? `<span class="muted">/${steps[steps.length - 1].step}</span>` : ""}` +
         (hasEval ? ' <span class="eval-dot" title="eval rollouts"></span>' : "");
 }
 
@@ -3146,12 +3200,14 @@ async function loadHistogram() {
   qs.delete("end");
   qs.delete("sort");
   qs.delete("order");
+  traces.histRequest = qs;
   let data;
   try {
     data = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes/histogram?${qs}`);
   } catch {
     return;
   }
+  if (state.traces !== traces || traces.mode !== "stream" || traces.histRequest !== qs) return;
   traces.hist = data;
   renderHistogram();
 }
@@ -3175,6 +3231,9 @@ function renderHistogram() {
   if (!data || !data.bins.length) return;
   if (!host.clientWidth) return; // not laid out yet - the observer redraws once it is
   const width = Math.max(320, host.clientWidth);
+  const signature = JSON.stringify([data, width, state.traces.bin]);
+  if (host.signature === signature) return;
+  host.signature = signature;
   state.traces.histWidth = width;
   const bins = data.bins;
   const max = Math.max(...bins.map((b) => b[1]), 1);
@@ -3250,9 +3309,12 @@ function histTipHtml(start, count, bin) {
   );
 }
 
-const fmtClock = (t, seconds = true) =>
-  new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(seconds && { second: "2-digit" }) });
-const fmtDay = (t) => new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+const shortTime = {hour: "2-digit", minute: "2-digit"};
+const minuteClock = new Intl.DateTimeFormat([], shortTime);
+const secondClock = new Intl.DateTimeFormat([], {...shortTime, second: "2-digit"});
+const dayStamp = new Intl.DateTimeFormat([], {month: "short", day: "numeric"});
+const fmtClock = (t, seconds = true) => (seconds ? secondClock : minuteClock).format(t * 1000);
+const fmtDay = (t) => dayStamp.format(t * 1000);
 
 function fmtBin(seconds) {
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -3271,14 +3333,13 @@ function fmtStamp(epoch) {
 function fmtSpan(dispatched, arrived, elapsed) {
   if (!dispatched && !arrived) return "";
   const took = elapsed != null ? ` <span class="muted">(${fmtDuration(elapsed)})</span>` : "";
-  const time = { hour: "2-digit", minute: "2-digit", second: "2-digit" };
-  const stamp = (epoch) => `<span class="day">${fmtDay(epoch)}</span>${new Date(epoch * 1000).toLocaleTimeString([], time)}`;
+  const stamp = (epoch) => `<span class="day">${fmtDay(epoch)}</span>${fmtClock(epoch)}`;
   const from = dispatched ? new Date(dispatched * 1000) : null;
   const to = arrived ? new Date(arrived * 1000) : null;
   const left = from ? stamp(dispatched) : "–";
   if (!to) return `${left} → –${took}`;
   const sameDay = from && from.toDateString() === to.toDateString();
-  return `${left} → ${sameDay ? to.toLocaleTimeString([], time) : stamp(arrived)}${took}`;
+  return `${left} → ${sameDay ? fmtClock(arrived) : stamp(arrived)}${took}`;
 }
 
 function episodeRowHtml(ep) {
@@ -3330,14 +3391,14 @@ function traceRows() {
   const t = state.traces;
   const streaming = state.filter.status.live && t.mode === "stream";
   // an episode already in the table hides its live row (the done event may trail it)
-  const loaded = new Set((t.episodes || []).flatMap((ep) => ep.trace_ids || []));
-  const live = streaming ? [...liveRows(), ...landingRows().filter(liveMatches)].filter((r) => !loaded.has(r.trace)).sort((a, b) => (b.started ?? 0) - (a.started ?? 0)) : [];
+  const loaded = streaming && (t.live.length || t.landing.size) ? new Set(t.episodes.flatMap(ep => ep.trace_ids || [])) : null;
+  const live = loaded ? [...liveRows(), ...landingRows(loaded).filter(liveMatches)].filter((r) => !loaded.has(r.trace)).sort((a, b) => (b.started ?? 0) - (a.started ?? 0)) : [];
   const episodes = state.filter.status.done ? t.episodes || [] : [];
-  return [...live.map((r) => ({ live: r })), ...episodes.map((ep) => ({ ep }))];
+  return {live, episodes, length: live.length + episodes.length};
 }
 
-function traceRowHtml(row) {
-  return row.live ? liveRowHtml(row.live) : episodeRowHtml(row.ep);
+function traceRowHtml(rows, i) {
+  return i < rows.live.length ? liveRowHtml(rows.live[i]) : episodeRowHtml(rows.episodes[i - rows.live.length]);
 }
 
 /* windowed table: only rows in (and around) the viewport exist in the DOM, spacer
@@ -3358,14 +3419,18 @@ function renderEpisodeRows(reset = false) {
     return;
   }
   if (!episodeRowH) {
-    tbody.innerHTML = traceRowHtml(rows[0]);
+    tbody.innerHTML = traceRowHtml(rows, 0);
     episodeRowH = tbody.firstElementChild?.offsetHeight || 28;
   }
   wrap.lastRender = wrap.scrollTop;
-  const start = Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 20);
-  const end = Math.min(rows.length, start + Math.ceil(wrap.clientHeight / episodeRowH) + 40);
+  const start = Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 4);
+  const end = Math.min(rows.length, start + Math.ceil(wrap.clientHeight / episodeRowH) + 8);
   const pad = (h) => (h > 0 ? `<tr class="vpad"><td colspan="11" style="height:${h}px"></td></tr>` : "");
-  tbody.innerHTML = pad(start * episodeRowH) + rows.slice(start, end).map(traceRowHtml).join("") + pad((rows.length - end) * episodeRowH);
+  const html = pad(start * episodeRowH) + Array.from({length: end - start}, (_, i) => traceRowHtml(rows, start + i)).join("") + pad((rows.length - end) * episodeRowH);
+  if (tbody.rendered !== html || !tbody.querySelector("tr:not(.empty)")) {
+    tbody.innerHTML = html;
+    tbody.rendered = html;
+  }
 }
 
 async function initTraces() {
@@ -3421,7 +3486,7 @@ async function loadLive({ render = true } = {}) {
     traces.liveAt = Date.now();
     if (landed && render && !traces.fetching) loadEpisodes({ poll: true });
   }
-  if (render) renderLiveRows(); // an unchanged set still ticks its elapsed times
+  if (render && (!data.unchanged || traces.live.length || traces.landing.size || currentLive)) renderLiveRows(); // an unchanged set still ticks its elapsed times
   return !data.unchanged;
 }
 
@@ -3429,9 +3494,8 @@ const LANDING_MS = 15000;
 
 /* live rows whose episode has not reached the table yet; a row whose episode is
    loaded, or that waited too long, is dropped */
-function landingRows() {
+function landingRows(loaded) {
   const t = state.traces;
-  const loaded = new Set((t.episodes || []).flatMap((ep) => ep.trace_ids || []));
   const now = Date.now();
   for (const [trace, row] of t.landing) if (loaded.has(trace) || now - row.landedAt > LANDING_MS) t.landing.delete(trace);
   return [...t.landing.values()];
@@ -3522,9 +3586,7 @@ async function refreshTraces() {
     if (state.traces !== traces) return;
     await loadRollouts();
     if (state.traces !== traces) return;
-    await loadEpisodes({ poll: true });
-    if (state.traces !== traces) return;
-    await loadHistogram();
+    await Promise.all([loadEpisodes({ poll: true }), loadHistogram()]);
   } finally {
     traces.fetching = false;
   }
@@ -3816,6 +3878,9 @@ function closeDrawer() {
   $("#trace-modal").hidden = true;
   $("#drawer-backdrop").hidden = true;
   $("#tm-back").hidden = true;
+  entriesObserver?.disconnect();
+  entriesObserver = replay = null;
+  for (const id of ["tm-messages", "tm-timeline", "tm-meta", "sg-inspector-body"]) $(`#${id}`).replaceChildren();
   currentEpisode = null;
   currentTimeline = null;
   pendingTimelineNode = null;
@@ -3881,7 +3946,9 @@ function alignedSignal(node, values) {
 
 /* per-episode normalization constants for the token-signal overlays, plus the
    run's IPO eps for the stable mask (server-stamped on annotated traces) */
+const signalScales = new WeakMap();
 function episodeSignalScales(trace) {
+  if (signalScales.has(trace)) return signalScales.get(trace);
   let maxAbsAdv = 0, maxEntropy = 0, maxKl = 0;
   for (const node of trace.nodes || []) {
     for (const a of node.advantages || []) maxAbsAdv = Math.max(maxAbsAdv, Math.abs(a));
@@ -3894,7 +3961,9 @@ function episodeSignalScales(trace) {
         maxKl = Math.max(maxKl, Math.exp(dlp) - dlp - 1);
       }
   }
-  return { maxAbsAdv, maxEntropy, maxKl, eps: trace.train_annotations?.eps ?? 0.1 };
+  const scales = { maxAbsAdv, maxEntropy, maxKl, eps: trace.train_annotations?.eps ?? 0.1 };
+  signalScales.set(trace, scales);
+  return scales;
 }
 
 const SIGNAL_LABELS = {
@@ -4515,7 +4584,7 @@ function renderMessages(ep, trace, branches) {
   const previous = currentLive && container.querySelector("details.entry[data-node]");
   const anchor = previous ? entryPath.indexOf(+previous.dataset.node) : entryPath.length;
   let start = currentLive ? Math.max(0, Math.min(anchor, entryPath.length - 12)) : 0;
-  let rendered = currentLive ? entryPath.length : Math.min(entryPath.length, Math.max(CHUNK, lastMark + 3, targetPosition + 1));
+  let rendered = currentLive ? entryPath.length : Math.min(entryPath.length, Math.max(signal ? 6 : 12, lastMark + 3, targetPosition + 1));
   const unlinkedCallsHtml = indexedCalls
     .filter(({ call }) => !Number.isInteger(call.node) || call.node < 0 || call.node >= (trace.nodes || []).length)
     .map((item) => {
@@ -4566,7 +4635,7 @@ function renderMessages(ep, trace, branches) {
   if (rendered < entryPath.length) {
     const sentinel = container.querySelector("#tm-more");
     entriesObserver = new IntersectionObserver((hits) => {
-      if (!hits.some((h) => h.isIntersecting)) return;
+      if (!sentinel.isConnected || !hits.some((h) => h.isIntersecting)) return;
       const next = entryPath.slice(rendered, rendered + CHUNK).map(entryHtml).join("");
       rendered += CHUNK;
       sentinel.insertAdjacentHTML("beforebegin", next);
@@ -5762,6 +5831,10 @@ function setReplayThinking(show) {
   replay.showThinking = show;
   const control = $("#replay-show-thinking");
   if (control) control.checked = show;
+  if (!replay.events.some(({node}) => node.message?.reasoning_content != null || node.message?.reasoning != null)) {
+    if (replay.cursor) replay.cursor.thinking = show;
+    return;
+  }
   replay.lastFrame = -1;
   paintReplay(true);
 }
@@ -5902,6 +5975,7 @@ function renderEpisode() {
   const timeline = traceView === "timeline";
   const semantic = traceView === "semantic";
   const replaying = traceView === "replay";
+  if (!replaying) replay = null;
   const graph = timeline || semantic;
   const evidence = currentEvidenceView != null;
   const semanticAvailable = timelineHasSemantic();
@@ -6169,14 +6243,7 @@ function citeChipHtml(id, ctx) {
    repeats inside the text, optional prefix/suffix (verbatim adjacent text) pick
    the right occurrence. */
 function findQuotes(text, quote, prefix = "", suffix = "") {
-  const map = [];
-  let normed = "";
-  for (let i = 0; i < text.length; i++) {
-    const ws = /\s/.test(text[i]);
-    if (ws && (!normed || normed.endsWith(" "))) continue;
-    normed += ws ? " " : text[i];
-    map.push(i);
-  }
+  const normed = text.replace(/\s\s+|[^\S ]/g, " ");
   const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
   const q = norm(quote);
   if (!q) return [];
@@ -6186,9 +6253,16 @@ function findQuotes(text, quote, prefix = "", suffix = "") {
   for (let at = normed.indexOf(q); at >= 0; at = normed.indexOf(q, at + 1)) {
     if (pre && !normed.slice(0, at).trimEnd().endsWith(pre)) continue;
     if (post && !normed.slice(at + q.length).trimStart().startsWith(post)) continue;
-    ranges.push([map[at], map[at + q.length - 1] + 1]);
+    ranges.push([at, at + q.length]);
   }
-  return ranges;
+  if (!ranges.length || normed.length === text.length) return ranges;
+  // Recover source offsets only for matches where whitespace collapsed.
+  const map = new Uint32Array(normed.length);
+  for (let i = 0, j = 0; i < text.length; i++) {
+    if (i && /\s/.test(text[i]) && /\s/.test(text[i - 1])) continue;
+    map[j++] = i;
+  }
+  return ranges.map(([lo, hi]) => [map[lo], map[hi - 1] + 1]);
 }
 
 const findQuote = (...args) => findQuotes(...args)[0] || null;
@@ -6258,7 +6332,7 @@ async function resolveCitation(c, cache) {
   if (!list.total) return { matched: false, reason: `episode ${c.episode} not found` };
   if (list.total > 1) return { matched: false, reason: `episode ${c.episode} is not unique` };
   const line = list.episodes[0].line;
-  const epKey = `${base}/${line}`;
+  const epKey = `${base}/${line}/transcript`;
   if (!cache.episodes.has(epKey))
     cache.episodes.set(
       epKey,
@@ -6606,8 +6680,8 @@ function syncDressedSelects() {
     const span = wrap.querySelector(".dd-btn span");
     // a labelled select names itself and leaves its value to the menu, where the
     // active option is already marked - the same as the filter button
-    if (label) span.innerHTML = `<b class="dd-label">${esc(label)}</b>`;
-    else span.textContent = chosen;
+    if (label && span.textContent !== label) span.innerHTML = `<b class="dd-label">${esc(label)}</b>`;
+    if (!label && span.textContent !== chosen) span.textContent = chosen;
     const btn = wrap.querySelector(".dd-btn");
     btn.disabled = select.disabled;
     // a chosen option with nothing to offer greys the trigger too, and hovering it
@@ -6657,10 +6731,14 @@ function runEnvs() {
 function syncFilterControls() {
   const f = state.filter;
   const t = state.traces;
-  f.envs = runEnvs();
+  const envs = runEnvs();
+  const changed = envs.length !== f.envs.length || envs.some((e, i) => e !== f.envs[i]);
+  f.envs = envs;
   if (f.env && !f.envs.includes(f.env)) f.env = "";
-  for (const sel of document.querySelectorAll(".flt-env"))
-    sel.innerHTML = `<option value="">all envs</option>` + f.envs.map((e) => `<option value="${esc(e)}" ${e === f.env ? "selected" : ""}>${esc(e)}</option>`).join("");
+  for (const sel of document.querySelectorAll(".flt-env")) {
+    if (changed || sel.options.length !== envs.length + 1) sel.innerHTML = `<option value="">all envs</option>` + envs.map(e => `<option value="${esc(e)}">${esc(e)}</option>`).join("");
+    if (sel.value !== f.env) sel.value = f.env;
+  }
   for (const button of document.querySelectorAll(".flt-kinds button")) {
     button.classList.toggle("on", !!f.kinds[button.dataset.kind]);
     // note a kind this run never produced, but leave it toggleable: disabling it
@@ -6703,8 +6781,7 @@ async function applyFilter({ reload = true } = {}) {
   if (state.tab === "overview" && state.metrics.loaded) renderMetricsBody();
   if (state.traces.loaded) {
     if (reload) {
-      await loadEpisodes();
-      await loadHistogram();
+      await Promise.all([loadEpisodes(), loadHistogram()]);
     } else {
       renderEpisodeRows(true);
       $("#trace-status").textContent = traceStatusText();
@@ -6769,14 +6846,17 @@ for (const [tab, view] of Object.entries(CHART_VIEWS)) {
       state.metrics.searches[tab] = $(view.search).value;
       renderMetricsBody();
       savePrefs();
-    }, 250)
+    }, 50)
   );
-  $(`#${tab}-collapse`)?.addEventListener("click", () =>
-    document.querySelectorAll(`${view.body} details.section`).forEach((s) => (s.open = false))
-  );
-  $(`#${tab}-expand`)?.addEventListener("click", () =>
-    document.querySelectorAll(`${view.body} details.section`).forEach((s) => (s.open = true))
-  );
+  for (const action of ["collapse", "expand"]) $(`#${tab}-${action}`)?.addEventListener("click", () => {
+    const closed = action === "collapse";
+    for (const part of document.querySelectorAll(`${view.body} .metric-part`)) {
+      part.classList.toggle("closed", closed);
+      if (part.firstChild) part.firstChild.open = !closed;
+      if (!activeFilter) state.metrics.collapsedSections[closed ? "add" : "delete"](part.dataset.name);
+    }
+    savePrefs();
+  });
   $(`#${tab}-smooth`).addEventListener("input", (e) => {
     state.metrics.smooth = +e.target.value;
     syncSmoothControls();
@@ -6792,9 +6872,9 @@ for (const body of chartBodies())
     "toggle",
     (e) => {
       const section = e.target;
-      if (!section.matches?.("details.section")) return;
+      if (!section.isConnected || !section.matches?.("details.section")) return;
+      section.parentElement.classList.toggle("closed", !section.open);
       if (activeFilter || section.open !== state.metrics.collapsedSections.has(section.dataset.name)) return;
-      if (section.open) resizeCharts();
       if (section.open) state.metrics.collapsedSections.delete(section.dataset.name);
       else state.metrics.collapsedSections.add(section.dataset.name);
       savePrefs();
@@ -6875,9 +6955,10 @@ $("#log-panes").addEventListener("click", (e) => {
   if (!btn) return;
   const comp = btn.closest(".log-pane").dataset.comp;
   state.logs.maximized = state.logs.maximized === comp ? null : comp;
-  renderLogPanes();
-  dressLogPaneSelects();
-  renderAllLogPanes();
+  $("#log-panes").classList.toggle("maxed", !!state.logs.maximized);
+  btn.closest(".log-pane").classList.toggle("maximized", !!state.logs.maximized);
+  btn.title = state.logs.maximized ? "restore" : "maximize";
+  btn.textContent = state.logs.maximized ? "⤡" : "⤢";
 });
 $("#log-comp-menu").addEventListener("change", async (e) => {
   const box = e.target.closest("[data-comp]");
@@ -6954,8 +7035,7 @@ async function setTraceMode(mode, inModal = false) {
   traces.mode = mode;
   traces.bin = null;
   clampStep();
-  await loadEpisodes();
-  if (mode === "stream") await loadHistogram();
+  await Promise.all([loadEpisodes(), loadHistogram()]);
   savePrefs();
   if (inModal) await reopenFirstEpisode();
 }
@@ -7052,7 +7132,7 @@ $("#episode-table-wrap").addEventListener(
   "scroll",
   rafThrottle(() => {
     const wrap = $("#episode-table-wrap");
-    if (Math.abs(wrap.scrollTop - wrap.lastRender) >= episodeRowH * 19) renderEpisodeRows();
+    if (Math.abs(wrap.scrollTop - wrap.lastRender) >= episodeRowH * 3) renderEpisodeRows();
     if (wrap.scrollTop + wrap.clientHeight > wrap.scrollHeight - 400) loadMoreEpisodes();
   })
 );
@@ -7423,8 +7503,12 @@ $("#tm-meta").addEventListener("click", (e) => {
 });
 
 function resizeCharts() {
-  const body = $("#metrics-body");
-  body.style.setProperty("--cols", Math.max(1, Math.floor((body.clientWidth + 2) / (state.metrics.paneMin + 12))));
+  // Keep offscreen sections as tall as their grids.
+  const body = $("#metrics-body"), width = body.clientWidth - 10;
+  for (const part of body.querySelectorAll(".metric-part")) {
+    const cols = Math.max(1, Math.floor((width - part.indent + 12) / (state.metrics.paneMin + 12)));
+    part.style.setProperty("--rows", Math.ceil(part.keys.length / cols));
+  }
   for (const body of chartBodies()) body.style.setProperty("--pane-h", `${chartHeight()}px`);
   drawSwarms();
   drawTiming();

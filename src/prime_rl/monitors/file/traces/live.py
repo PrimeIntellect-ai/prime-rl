@@ -69,7 +69,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
     for line in data[:end].splitlines():
         if not line.strip():
             continue
-        delta = msgspec.json.decode(line)
+        delta = msgspec.json.decode(line, type=getattr(assembly, "delta_type", dict))
         dispatch = delta.pop("dispatch", dispatch)
         # KeyError("open") when a file lost its header line, IndexError when it lost a
         # delta that later links point into (the live buffer drops the oldest under load)
