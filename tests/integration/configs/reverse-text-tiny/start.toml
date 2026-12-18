@@ -39,7 +39,6 @@ env.agent.runtime.type = "subprocess"
 [inference]
 
 [inference.vllm]
-max_model_len = 2048
 # CUDA graph capture, torch.compile and FlashInfer autotuning take longer at startup than they save in five steps
 enforce_eager = true
 enable_flashinfer_autotune = false

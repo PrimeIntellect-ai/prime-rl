@@ -1,3 +1,4 @@
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -6,6 +7,30 @@ from tests.conftest import ProcessResult
 
 if TYPE_CHECKING:
     import torch
+
+
+# GPU CI runs several runs side by side on the same GPUs, each with its own offset (scripts/modal_ci.py)
+PORT_OFFSET = int(os.environ.get("TEST_PORT_OFFSET", "0"))
+REF_PORT = 8001 + PORT_OFFSET
+
+
+def shared_gpu_args() -> list[str]:
+    """`rl` arguments that let runs share the GPUs: each has its own ports and a small KV cache, which its tiny model
+    does not fill, instead of one that takes the rest of the memory."""
+    return [
+        "--inference.server.port",
+        str(8000 + PORT_OFFSET),
+        "--orchestrator.model.client.base-url",
+        f"http://localhost:{8000 + PORT_OFFSET}/v1",
+        "--rollout-transport.port",
+        str(5555 + PORT_OFFSET),
+        "--inference.vllm.max-model-len",
+        "2048",
+        "--inference.vllm.gpu-memory-utilization",
+        "0.1",
+        "--inference.vllm.kv-cache-memory-bytes",
+        str(8 * 2**30),
+    ]
 
 
 def strip_escape_codes(text: str) -> str:
@@ -211,11 +236,11 @@ def check_avg_mismatch_kl_in_range(
         )
 
 
-def convert_checkpoint(converter: str, *args: Path) -> None:
-    """Run ``tools/convert_<converter>.py`` on a checkpoint."""
+def convert_checkpoint(script: str, *args: Path) -> None:
+    """Run a checkpoint converter of `tools/` on a checkpoint."""
     import subprocess
 
-    cmd = ["uv", "run", "python", f"tools/convert_{converter}.py", *[str(arg) for arg in args]]
+    cmd = ["uv", "run", "python", script, *[str(arg) for arg in args]]
     subprocess.run(cmd, check=True, timeout=600)
 
 
