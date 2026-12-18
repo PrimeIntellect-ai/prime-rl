@@ -216,6 +216,38 @@ def test_regime_length_penalty_default_type_and_source_algo_inheritance():
     assert cfg3.batch_size == 12
 
 
+def test_regime_length_penalty_inheritance_without_type_discriminator(monkeypatch):
+    from prime_rl.configs.components.orchestrator import sources as sources_mod
+
+    monkeypatch.setattr(sources_mod, "_LENGTH_PENALTY_HAS_TYPE", False)
+    raw = {
+        "algo": {
+            "type": "grpo",
+            "length_penalty": {
+                "max_penalty": 1.0,
+                "model": {"input_cost_per_million": 1.0, "output_cost_per_million": 4.0},
+            },
+        },
+        "regimes": {
+            "low": {
+                "weight": 0.3,
+                "length_penalty": {"lambda_cost": 0.08, "model": {"output_cost_per_million": 6.0}},
+            },
+            "high": {"weight": 0.7, "disable_length_penalty": True},
+        },
+    }
+    resolved = sources_mod._inherit_regime_length_penalties(raw)
+    low_lp = resolved["regimes"]["low"]["length_penalty"]
+    assert "type" not in low_lp
+    assert low_lp == {
+        "max_penalty": 1.0,
+        "lambda_cost": 0.08,
+        "model": {"input_cost_per_million": 1.0, "output_cost_per_million": 6.0},
+    }
+    # default_length_penalty_type is a no-op when LengthPenaltyConfig has no `type` discriminator.
+    assert sources_mod.TrainRegimeConfig.default_length_penalty_type({"lambda_cost": 0.05}) == {"lambda_cost": 0.05}
+
+
 def test_regime_validation_errors():
     # Empty regime name.
     with pytest.raises(ValueError, match="empty"):
