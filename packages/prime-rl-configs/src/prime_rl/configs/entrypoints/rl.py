@@ -43,6 +43,7 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_key,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
@@ -227,21 +228,20 @@ class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     """Run the trainer and inference on separate nodes as one SLURM job."""
 
     num_infer_nodes: int | None = Field(None, ge=0)
-    """Inference nodes per replica. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
+    """Total inference nodes (or nodes per replica when deprecated ``num_infer_replicas`` is set). If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
-    num_infer_replicas: int = Field(1, ge=1)
-    """Independent inference replicas. Total inference nodes = ``num_infer_nodes * num_infer_replicas``."""
+    # TODO: remove the num_infer_replicas backcompat shim in 0.14.0.
+    num_infer_replicas: int | None = Field(None, ge=1)
+    """Deprecated legacy multiplier. When unset, ``num_infer_nodes`` is total inference nodes."""
 
     orchestrator_on_inference: bool = False
     """Run the orchestrator on the last inference node instead of trainer rank 0 (frees host RAM on the trainer node)."""
 
     @property
-    def infer_nodes_per_replica(self) -> int:
-        return self.num_infer_nodes or 0
-
-    @property
     def total_infer_nodes(self) -> int:
-        return self.infer_nodes_per_replica * self.num_infer_replicas
+        if not self.num_infer_nodes:
+            return 0
+        return self.num_infer_nodes * (self.num_infer_replicas or 1)
 
 
 RLDeploymentConfig: TypeAlias = Annotated[
@@ -313,6 +313,20 @@ class RLConfig(EntrypointConfig):
         return self.output_dir / self.run.dir
 
     @property
+    def infer_nodes_per_replica(self) -> int:
+        if self.deployment.type != "multi_node" or self.deployment.total_infer_nodes == 0 or self.inference is None:
+            return 0
+        if self.inference.deployment.type in ("multi_node", "disaggregated"):
+            return self.inference.deployment.num_nodes
+        return 1
+
+    @property
+    def num_infer_replicas(self) -> int:
+        if self.infer_nodes_per_replica == 0:
+            return 0
+        return self.deployment.total_infer_nodes // self.infer_nodes_per_replica
+
+    @property
     def env_worker_pool_replicas(self) -> int | None:
         """Multi-node runs start one replica of each env worker pool per inference node."""
         if self.deployment.type == "multi_node" and self.deployment.total_infer_nodes > 0:
@@ -365,9 +379,11 @@ class RLConfig(EntrypointConfig):
         vllm = inference.vllm
         # A scratch init reaches the engines with the trainer's startup broadcast.
         setup_dummy_load(inference, self.trainer.model.init.type == "scratch")
-        if self.trainer.model.lora is not None:
+        lora = self.trainer.model.lora
+        # A merged adapter reaches inference inside plain weights
+        if lora is not None and not lora.merge_for_inference:
             vllm.enable_lora = True
-            set_max_lora_rank(vllm, self.trainer.model.lora.rank)
+            set_max_lora_rank(vllm, lora.rank)
         if self.trainer.enable_router_replay:
             vllm.enable_return_routed_experts = True
         compute = self.trainer.model.moe.compute
@@ -387,7 +403,7 @@ class RLConfig(EntrypointConfig):
         if self.deployment.type == "single_node":
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
         elif inference.vllm.enable_expert_parallel:
-            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.deployment.infer_nodes_per_replica)
+            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.infer_nodes_per_replica)
         else:
             inference.fit_engines(self.deployment.gpus_per_node)
         return inference
@@ -460,7 +476,7 @@ class RLConfig(EntrypointConfig):
                 # gpus_per_node / tp). ADMIN_URLS lists all prefill ranks, then all decode ranks, per replica.
                 stride = self.deployment.gpus_per_node // inference.vllm.tensor_parallel_size
                 roles = ["prefill"] * (pd.num_prefill_nodes * stride) + ["decode"] * (pd.num_decode_nodes * stride)
-                orchestrator.inference_metrics_roles = roles * self.deployment.num_infer_replicas
+                orchestrator.inference_metrics_roles = roles * self.num_infer_replicas
         return build_component_config(
             OrchestratorConfig,
             orchestrator,
@@ -509,7 +525,13 @@ class RLConfig(EntrypointConfig):
     @property
     def launches_orchestrator(self) -> bool:
         """A multi-node run without inference nodes trains only: it starts no orchestrator."""
-        return not (self.deployment.type == "multi_node" and self.deployment.infer_nodes_per_replica == 0)
+        return not (self.deployment.type == "multi_node" and self.deployment.total_infer_nodes == 0)
+
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The config of the Mooncake master that the run starts, or None unless Mooncake KV offload is enabled."""
+        if self.inference is None:
+            return None
+        return mooncake_master_config(self.inference.kv_cache_offload_by_role)
 
     def components(self) -> dict[str, ComponentConfig]:
         components: dict[str, ComponentConfig] = {"trainer": self.trainer_config()}
@@ -520,6 +542,9 @@ class RLConfig(EntrypointConfig):
             return components
         components["orchestrator"] = self.orchestrator_config()
         components.update(self.engine_configs())
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            components["mooncake"] = mooncake
         router = self.router_config()
         if router is not None:
             components["router"] = router
@@ -534,7 +559,7 @@ class RLConfig(EntrypointConfig):
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
         if self.modelexpress_server_config() is not None:
             placement["modelexpress-server"] = Placement()
-        if deployment.type == "multi_node" and deployment.infer_nodes_per_replica == 0:
+        if deployment.type == "multi_node" and deployment.total_infer_nodes == 0:
             return placement
         if self.inference is None:
             engines = {}
@@ -542,10 +567,12 @@ class RLConfig(EntrypointConfig):
             engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
         else:
             engines = self.inference.engine_placement(
-                deployment.num_infer_replicas, deployment.infer_nodes_per_replica, deployment.gpus_per_node
+                self.num_infer_replicas, self.infer_nodes_per_replica, deployment.gpus_per_node
             )
         placement["orchestrator"] = Placement()
         placement.update(engines)
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement()
         if self.router_config() is not None:
             placement["router"] = Placement()
         for name in self.env_worker_pool_configs():
@@ -639,13 +666,16 @@ class RLConfig(EntrypointConfig):
         if self.deployment.num_infer_nodes is None:
             self.deployment.num_infer_nodes = inferred_nodes
         elif (
-            self.inference is not None
-            and self.inference.deployment.type == "multi_node"
+            self.deployment.num_infer_replicas is not None
+            and self.inference is not None
+            and self.deployment.num_infer_nodes > 0
             and self.deployment.num_infer_nodes != inferred_nodes
         ):
             raise ValueError(
-                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal "
-                f"inference.deployment.num_nodes ({inferred_nodes}) for multi-node inference."
+                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the inference replica "
+                f"size ({inferred_nodes}) when deprecated deployment.num_infer_replicas "
+                f"({self.deployment.num_infer_replicas}) is set. Unset deployment.num_infer_replicas "
+                "(e.g. --deployment.num-infer-replicas None) to specify total inference nodes."
             )
         return self
 
@@ -654,7 +684,7 @@ class RLConfig(EntrypointConfig):
         if self.deployment.type == "multi_node":
             if self.slurm is None:
                 raise ValueError("Must use SLURM for multi-node deployment.")
-            num_infer_nodes = self.deployment.infer_nodes_per_replica
+            num_infer_nodes = self.deployment.total_infer_nodes
             if num_infer_nodes > 0 and not self.inference:
                 raise ValueError("Must configure inference when using multi-node deployment with inference nodes.")
             if num_infer_nodes == 0 and self.inference:
@@ -666,6 +696,11 @@ class RLConfig(EntrypointConfig):
                 raise ValueError(
                     "Must use fake data (trainer.data.fake) when num_infer_nodes = 0, "
                     "since no orchestrator or inference server will be running."
+                )
+            if num_infer_nodes > 0 and num_infer_nodes % self.infer_nodes_per_replica != 0:
+                raise ValueError(
+                    f"deployment.num_infer_nodes ({num_infer_nodes}) must be divisible by "
+                    f"inference nodes per replica ({self.infer_nodes_per_replica})."
                 )
         return self
 
@@ -764,21 +799,24 @@ class RLConfig(EntrypointConfig):
         """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
 
         Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
-        filesystem when LoRA is enabled (not yet supported by in-memory transfer), when no
+        filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
         inference server is configured, or with ``rollout_transport.retain`` (a restarted
         trainer cannot rejoin an in-memory transfer group).
         """
         retain = self.rollout_transport.retain
+        lora = self.trainer.model.lora
+        sends_adapter = lora is not None and not lora.merge_for_inference
         if self.weight_broadcast is None:
-            if self.trainer.model.lora is not None or self.inference is None or retain:
+            if sends_adapter or self.inference is None or retain:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
                 self.weight_broadcast = NCCLWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and self.trainer.model.lora is not None:
+        if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
-                "have no disk artifact to load from."
+                "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
+                "send merged weights instead."
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
@@ -837,7 +875,8 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def warn_lora_without_inference(self):
-        if self.trainer.model.lora is not None and self.inference is None:
+        lora = self.trainer.model.lora
+        if lora is not None and not lora.merge_for_inference and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",
@@ -876,34 +915,6 @@ class RLConfig(EntrypointConfig):
                 "`enable_return_sampling_mask = true` on the standalone server's config so it "
                 "returns the sampling masks and sampler logprobs the trainer needs.",
                 stacklevel=2,
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_mooncake_offload_requires_slurm(self):
-        if (
-            self.slurm is None
-            and self.inference is not None
-            and self.inference.kv_cache_offload is not None
-            and self.inference.kv_cache_offload.type == "mooncake"
-        ):
-            raise ValueError(
-                "Mooncake KV offload requires SLURM — the per-node store is launched by the sbatch "
-                "template. Use inference.kv_cache_offload.type='native' for local runs."
-            )
-        return self
-
-    @model_validator(mode="after")
-    def validate_disaggregated_nodes(self):
-        if self.inference is None or self.inference.deployment.type != "disaggregated":
-            return self
-        if self.deployment.type != "multi_node":
-            return self
-        expected_infer_nodes = self.inference.deployment.num_nodes
-        if self.deployment.infer_nodes_per_replica != expected_infer_nodes:
-            raise ValueError(
-                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the derived "
-                f"disaggregated inference nodes per replica ({expected_infer_nodes})."
             )
         return self
 

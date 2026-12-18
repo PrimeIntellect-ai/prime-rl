@@ -97,6 +97,9 @@ EXPECTED_PARSERS: list[tuple[str, str | None, str | None]] = [
     ("Qwen/Qwen3.5-397B-A17B", "qwen3_coder", "qwen3"),
     # Qwen3.6
     ("Qwen/Qwen3.6-35B-A3B", "qwen3_coder", "qwen3"),
+    # Qwen4
+    ("Qwen/Qwen4-35B-A3B", "qwen4", "qwen4"),
+    ("Qwen/Qwen4-35B-A3B-FP8", "qwen4", "qwen4"),
     # Qwen3.8
     ("Qwen/Qwen3.8-27B", "qwen3_coder", "qwen3"),
     ("Qwen/Qwen3.8-27B-FP8", "qwen3_coder", "qwen3"),

@@ -13,6 +13,7 @@ from prime_rl.trainer.activation_checkpointing import (
     ATTENTION_SELECTIVE_TARGETS,
     TokenChunkedCheckpointWrapper,
     _mandatory_checkpoint_policy,
+    _matches_name,
     _selective_checkpoint_policy,
     get_activation_checkpoint_wrapper,
 )
@@ -411,3 +412,25 @@ def test_attn_mode_skips_second_attention_forward_and_recomputes_qkv_and_mlp():
     assert compiled_stats["attn"]["saved_mm"] == 0
     assert compiled_stats["selective"]["saved_mm"] > 0
     assert compiled_stats["attn"]["saved_getitem"] == 2  # (out, lse)
+
+
+DISPATCH_TRANSFER = {"dispatch", "dispatch_routes", "up"}
+COMBINE_TRANSFER = {"down", "combine"}
+
+
+@pytest.mark.parametrize(
+    "targets,saved",
+    [
+        ({"prime_rl_moe::up"}, DISPATCH_TRANSFER),
+        ({"prime_rl_moe::dispatch"}, DISPATCH_TRANSFER),
+        ({"prime_rl_moe::combine"}, COMBINE_TRANSFER),
+        ({"prime_rl_moe::down"}, COMBINE_TRANSFER),
+        ({"prime_rl_moe"}, DISPATCH_TRANSFER | COMBINE_TRANSFER),
+        ({"prime_rl::grouped_mm"}, set()),
+    ],
+)
+def test_gathered_transfers_are_saved_with_their_takers(targets, saved):
+    """A gathered dispatch transfer's start and the operations that take it are saved together, so a replayed start
+    never leaves a transfer pending and a replayed taker never waits for a transfer the forward took."""
+    ops = DISPATCH_TRANSFER | COMBINE_TRANSFER
+    assert {op for op in ops if _matches_name(f"prime_rl_moe::{op}", frozenset(targets))} == saved
