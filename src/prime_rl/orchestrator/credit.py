@@ -26,6 +26,12 @@ SHAPED_REWARD_KEY = "shaped_reward"
 shaping: ``advantage = shaped_reward - baseline``. Unset where the advantage is not a reward minus a
 baseline."""
 
+BUDGET_COST_KEY = "budget_cost"
+"""``trace.info`` key of the trace's evaluated total cost when a length penalty is active."""
+
+BUDGET_TIME_KEY = "budget_time"
+"""``trace.info`` key of the trace's evaluated critical-path time (seconds) when a length penalty is active."""
+
 
 def branch_token_advantages(trace: TraceHead) -> dict[int, np.ndarray] | None:
     """The advantages of a trace credited per token, by branch index: one per trainable token
@@ -73,3 +79,13 @@ def trace_rl_weight(trace: TraceHead) -> float | None:
 def trace_shaped_reward(trace: TraceHead) -> float | None:
     """The reward the trace's advantage derives from, or None if it was assigned none."""
     return trace.info.get(SHAPED_REWARD_KEY)
+
+
+def trace_budget_cost(trace: TraceHead) -> float | None:
+    """The trace's evaluated total cost, or None if no length penalty ran on it."""
+    return trace.info.get(BUDGET_COST_KEY)
+
+
+def trace_budget_time(trace: TraceHead) -> float | None:
+    """The trace's evaluated critical-path time in seconds, or None if no length penalty ran on it."""
+    return trace.info.get(BUDGET_TIME_KEY)

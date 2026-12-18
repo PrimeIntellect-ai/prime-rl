@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from verifiers.v1.trace import Error, RunInfo, Timing
 from verifiers.v1.types import Usage
 
+from prime_rl.orchestrator.algo.budget import ExecutionGraph
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNLABELED
 
 MAX_ERROR_CHARS = 4000
@@ -33,16 +34,6 @@ class TaskHead(BaseModel):
     key: str | None = None
     hash: str | None = None
     idx: int | None = None
-
-
-class LengthTokens(BaseModel):
-    """Model-generated and new input tokens on the trace's trainable branches, counted once
-    per call, split by whether a sub-agent made the call (GRPO's length penalty)."""
-
-    output: float = 0.0
-    input: float = 0.0
-    subagent_output: float = 0.0
-    subagent_input: float = 0.0
 
 
 class TraceHead(BaseModel):
@@ -85,7 +76,9 @@ class TraceHead(BaseModel):
     branch_advantages: dict[int, Any] = Field(default_factory=dict, exclude=True)
     """The orchestrator's advantages of a trace credited per token, by branch index, one
     float32 per trainable token (`assign_advantages`). Never serialized."""
-    length_tokens: LengthTokens = Field(default_factory=LengthTokens)
+    execution_graph: ExecutionGraph = Field(default_factory=ExecutionGraph)
+    """Compact causal execution skeleton (model calls, deterministic cached/uncached tokens,
+    causal edges, and tool events) used by GRPO's cost and critical-path time penalty."""
     versions: dict[int, int] = Field(default_factory=dict)
     """Sampled tokens per policy version that sampled them (``UNLABELED``: the engine reported none)."""
 
@@ -189,22 +182,19 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
 
 def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     """Training credit and token layouts require several passes over the graph."""
-    from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
+    from prime_rl.orchestrator.algo.budget import extract_execution_graph
     from prime_rl.orchestrator.algo.routing import trainable_nodes
     from prime_rl.orchestrator.trajectories import trainable_token_layout
 
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
-    output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
     return dict(
         has_sampled_tokens=any(np.any(node.mask) for node in trace.nodes),
         trainable_tokens=sum(int(np.count_nonzero(node.mask)) for node in trainable),
         trainable_turns=sum(node.sampled for node in on_trainable_branch.values()),
         trainable_branches=[branch.index for branch in trace.branches if branch.trainable],
         token_layout=trainable_token_layout(trace),
-        length_tokens=LengthTokens(
-            output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
-        ),
+        execution_graph=extract_execution_graph(trace),
         versions=_versions(trace),
     )
 
