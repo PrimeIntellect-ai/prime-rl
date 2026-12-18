@@ -46,6 +46,7 @@ from prime_rl.trainer.model import (
     setup_model,
     take_moe_routing_stats,
 )
+from prime_rl.trainer.moe_balance import MoEBalancer
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
 from prime_rl.trainer.perf import get_perf_counter
@@ -343,6 +344,18 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
 
+    balancer: MoEBalancer | None = None
+    if config.model.moe_balance is not None:
+        if is_tt_moe_model(model):
+            balancer = MoEBalancer(
+                model,
+                config.model.moe_balance,
+                seq_rows=config.data.micro_batch_size,
+                dp_cp_group=dp_cp_group,
+            )
+        else:
+            logger.warning("model.moe_balance is set, but this model has no MoE layers; ignoring it")
+
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
         input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
@@ -587,6 +600,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         logger.debug("Optimizer step")
         optimizer.step()
         optimizer.zero_grad()
+        balance_metrics = balancer.update(expert_counts=step_stats.get("expert_counts")) if balancer is not None else {}
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -597,8 +611,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             if grad_norm is not None
             else {}
         )
-        step_stats, norms = to_host(step_stats, norms)
+        step_stats, norms, balance_metrics = to_host(step_stats, norms, balance_metrics)
         result = step_result(step_stats, parallel_dims)
+        if balance_metrics:
+            result.metrics.update({name: value.item() for name, value in balance_metrics.items()})
         loss = result.loss_sum / step_stats["loss_tokens"].item() if step_stats["loss_tokens"] > 0 else 0.0
         grad_norm_value = norms["grad_norm"].item() if norms else None
         forward_backward_time = forward_backward_start.elapsed_time(forward_backward_end) / 1000
