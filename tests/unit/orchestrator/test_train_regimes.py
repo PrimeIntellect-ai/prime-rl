@@ -195,15 +195,25 @@ def test_regime_length_penalty_default_type_and_source_algo_inheritance():
                 "algo": {"type": "grpo", "length_penalty": None},
                 "regimes": {"only": {"length_penalty": {"num_output_tokens_weight": 0.15}}},
             },
+            {
+                "name": "partial_cost",
+                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "algo": {"length_penalty": {"num_input_tokens_weight": 0.6}},
+            },
         ],
     )
-    flipped, standalone = cfg2.train.source
+    flipped, standalone, partial_cost = cfg2.train.source
     assert flipped.regimes["low"].sampling_overrides() == {"reasoning_effort": "medium", "max_tokens": 1024}
     assert isinstance(flipped.regimes["low"].length_penalty, LinearLengthPenaltyConfig)
     assert flipped.regimes["low"].length_penalty.num_output_tokens_weight == pytest.approx(0.3)
     assert flipped.regimes["high"].sampling_overrides() == {"reasoning_effort": "xhigh"}
     assert isinstance(standalone.regimes["only"].length_penalty, LinearLengthPenaltyConfig)
     assert standalone.regimes["only"].length_penalty.num_output_tokens_weight == pytest.approx(0.15)
+    assert isinstance(partial_cost.algo.length_penalty, CostLengthPenaltyConfig)
+    assert partial_cost.algo.length_penalty.num_input_tokens_weight == pytest.approx(0.6)
+    assert isinstance(partial_cost.regimes["low"].length_penalty, CostLengthPenaltyConfig)
+    assert partial_cost.regimes["low"].length_penalty.weight == pytest.approx(8e-6)
+    assert partial_cost.regimes["low"].length_penalty.num_input_tokens_weight == pytest.approx(0.6)
 
     # 4) When every regime overrides group_size, resolve_batching checks the reachable
     #    regime group sizes rather than an unused source.group_size.
