@@ -515,6 +515,20 @@ def _storage_key(tensor: torch.Tensor) -> tuple:
     return local.untyped_storage()._cdata, local.storage_offset(), tuple(local.shape)
 
 
+def _filter_saved_state(state: dict[str, Any], saved_keys: set[str], prefix: str) -> dict[str, Any]:
+    """Filter a nested state dict down to leaves present in ``saved_keys`` so DCP load skips missing optional keys."""
+    filtered: dict[str, Any] = {}
+    for key, value in state.items():
+        full_key = f"{prefix}.{key}"
+        if isinstance(value, dict):
+            sub = _filter_saved_state(value, saved_keys, full_key)
+            if sub:
+                filtered[key] = sub
+        elif full_key in saved_keys:
+            filtered[key] = value
+    return filtered
+
+
 class AppState(Stateful):
     """
     A wrapper for checkpointing the trainer with sharded weights and optimizer
@@ -532,9 +546,11 @@ class AppState(Stateful):
         optimizer_state: bool = True,
         masters_in_optimizer_state: bool = False,
         saved_keys: set[str] | None = None,
+        moe_balancer: Stateful | None = None,
     ):
         self.model = model
         self.progress = progress
+        self.moe_balancer = moe_balancer
         self.optimizer_state = optimizer_state
         """False leaves the optimizer state out (``ckpt.skip_optimizer``, ``model.init`` from a step directory). The
         model weights that full offload keeps in its optimizer, its FP32 masters, still load."""
@@ -580,6 +596,15 @@ class AppState(Stateful):
         if self.progress is not None:
             progress_state_dict = asdict(self.progress)
             state_dict["progress"] = progress_state_dict
+        if (
+            self.optimizer_state
+            and self.moe_balancer is not None
+            and (balancer_state := self.moe_balancer.state_dict())
+        ):
+            if self.saved_keys is None:
+                state_dict["moe_balancer"] = balancer_state
+            elif filtered := _filter_saved_state(balancer_state, self.saved_keys, "app.moe_balancer"):
+                state_dict["moe_balancer"] = filtered
         return state_dict
 
     def async_state_dict(self) -> dict[str, Any]:
@@ -671,6 +696,8 @@ class AppState(Stateful):
         if self.progress is not None:
             for key, value in state_dict["progress"].items():
                 setattr(self.progress, key, value)
+        if self.optimizer_state and self.moe_balancer is not None and "moe_balancer" in state_dict:
+            self.moe_balancer.load_state_dict(state_dict["moe_balancer"])
 
 
 @dataclass(frozen=True)
@@ -957,6 +984,7 @@ class CheckpointManager:
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
         stale_remote: tuple[int, str | None] | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> tuple[Staging | None, Future] | None:
         """Save the trainer checkpoint to a given path. With ``async_save``, returns what ``_async_save`` does.
         ``stale_remote`` is another timeline's step this save replaces in the remote, and the version of its
@@ -964,7 +992,7 @@ class CheckpointManager:
         self.logger.debug(f"Saving training checkpoint to {path}")
         start_time = time.perf_counter()
 
-        app_state = AppState(model, optimizers, progress)
+        app_state = AppState(model, optimizers, progress, moe_balancer=moe_balancer)
         # A copy, so a background write holds this step's position of the local dataloader
         dataloader_state = copy.deepcopy(dataloader.state_dict()) if dataloader is not None else None
         self._build_mapping(model)
@@ -1095,12 +1123,13 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
+        moe_balancer: Stateful | None = None,
     ):
         """Load the trainer checkpoint from a given path (in-place)."""
         self.logger.debug(f"Loading training checkpoint from {path}")
         start_time = time.perf_counter()
 
-        _load_app_state(path, model, optimizers, progress, model_only=self.skip_optimizer)
+        _load_app_state(path, model, optimizers, progress, model_only=self.skip_optimizer, moe_balancer=moe_balancer)
 
         # Load the dataloader
         if dataloader is not None:
@@ -1145,6 +1174,7 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> None:
         """Stream the trainer checkpoint directly from object storage into memory/GPUs (0 bytes written to disk)."""
         self.logger.info(f"Streaming training checkpoint from {remote_source.label}")
@@ -1173,6 +1203,7 @@ class CheckpointManager:
             model_only=self.skip_optimizer,
             storage_reader=reader,
             metadata=metadata,
+            moe_balancer=moe_balancer,
         )
         if dataloader is not None:
             self._load_remote_dataloader(remote_source, dataloader)
@@ -1231,18 +1262,19 @@ class CheckpointManager:
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
         path: Path | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> None:
         """Load the trainer checkpoint for a given step (in-place). ``path`` overrides
         where the checkpoint is read from (an external run's local ``step_<N>/trainer``)."""
         if (remote_source := self._resolve_remote_source(step, path)) is not None:
-            self.load_from_remote(remote_source, model, optimizers, progress, dataloader)
+            self.load_from_remote(remote_source, model, optimizers, progress, dataloader, moe_balancer=moe_balancer)
             source_label: Path | str = remote_source.label
         else:
             ckpt_path = path if path is not None else self.get_ckpt_path(step)
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
             check_model_config(self.model_files.config, ckpt_path.parent)
-            self.load_from_path(ckpt_path, model, optimizers, progress, dataloader)
+            self.load_from_path(ckpt_path, model, optimizers, progress, dataloader, moe_balancer=moe_balancer)
             source_label = ckpt_path
         if progress is not None and progress.step != step:
             raise RuntimeError(
@@ -1257,6 +1289,7 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> None:
         """Save the full checkpoint state for a specified step. With ``async_save``, this returns once the state is
         staged (without optimizer offload, once staging started) and the write finishes in the background: call
@@ -1268,7 +1301,15 @@ class CheckpointManager:
         stale_remote = (step, self.stale_orchestrator_versions.get(step)) if step in self.stale_remote_steps else None
         self.stale_remote_steps.discard(step)
         self.stale_orchestrator_versions.pop(step, None)
-        futures = self.save_to_path(ckpt_path, model, optimizers, progress, dataloader, stale_remote=stale_remote)
+        futures = self.save_to_path(
+            ckpt_path,
+            model,
+            optimizers,
+            progress,
+            dataloader,
+            stale_remote=stale_remote,
+            moe_balancer=moe_balancer,
+        )
         if futures is None:
             self._register(step)
         else:
@@ -1623,6 +1664,7 @@ def _load_app_state(
     model_only: bool,
     storage_reader: StorageReader | None = None,
     metadata: Metadata | None = None,
+    moe_balancer: Stateful | None = None,
 ) -> None:
     if storage_reader is None:
         storage_reader = SafeFileSystemReader(path)
@@ -1641,6 +1683,7 @@ def _load_app_state(
         optimizer_state=not model_only,
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
+        moe_balancer=moe_balancer,
     )
     dcp_load(
         state_dict={"app": app_state},
