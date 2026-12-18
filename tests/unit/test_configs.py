@@ -3330,7 +3330,11 @@ def launch_of(config):
     return Launch.model_validate_json(dump_launch(config)[LAUNCH_FILE])
 
 
-@pytest.mark.parametrize("build", ENTRYPOINTS.values(), ids=ENTRYPOINTS.keys())
+# ``eval`` runs its components itself: it writes no launch files.
+LAUNCHED = {name: build for name, build in ENTRYPOINTS.items() if name != "eval"}
+
+
+@pytest.mark.parametrize("build", LAUNCHED.values(), ids=LAUNCHED.keys())
 def test_components_on_one_node_list_no_port_twice(build):
     """A launcher opens each listed port on the nodes of its component, so two components that share a node must
     not list the same port."""
