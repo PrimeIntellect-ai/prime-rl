@@ -151,26 +151,6 @@ class NewtonSchulzConfig(BaseConfig):
         return self
 
 
-class SinkhornConfig(BaseConfig):
-    """Sinkhorn-balanced Nesterov momentum (DeepSeek-V4.1, Algorithm 1) for token embeddings, LM head, and n-gram
-    tables. No weight decay; one momentum buffer per parameter."""
-
-    iters: int = Field(11, ge=1)
-    """Alternating row/column L2 normalizations. Must be odd so the last step normalizes rows (DeepSeek-V4.1 uses 11)."""
-
-    tau: float = Field(1e-3, ge=0)
-    """Rows whose L2 norm is at most ``tau`` times the mean row norm are zeroed (DeepSeek-V4.1 uses 1e-3)."""
-
-    ngram_lr_scale: float = Field(1.0, gt=0)
-    """Learning-rate multiplier for n-gram tables (DeepSeek-V4.1 uses 5.0 for Engram). Applied inside the optimizer step so it holds through the learning-rate schedule."""
-
-    @model_validator(mode="after")
-    def iters_odd(self):
-        if self.iters % 2 == 0:
-            raise ValueError(f"optim.embeddings.iters must be odd, got {self.iters}")
-        return self
-
-
 class MuonConfig(BaseOptimizerConfig):
     """Muon on the weight matrices and AdamW (or Sinkhorn on embeddings) on the remaining params."""
 
@@ -197,11 +177,11 @@ class MuonConfig(BaseOptimizerConfig):
     newton_schulz: NewtonSchulzConfig = NewtonSchulzConfig()
     """Polynomial schedule for Newton-Schulz orthogonalization."""
 
-    decay_bias_and_scales: bool = True
-    """If False, AdamW biases (named ``*bias``) and 1-D non-normalization parameters (scales, gates, attention sinks) get no weight decay while normalization weights remain decayed (DeepSeek-V4.1 uses False)."""
+    decay_norms: bool = True
+    """Apply weight decay to normalization weights (RMSNorm, LayerNorm, etc.). Biases and 1-D non-normalization scales always have zero weight decay."""
 
-    embeddings: SinkhornConfig | None = None
-    """Sinkhorn update for token embeddings, LM head, and n-gram tables. If None, they use AdamW (DeepSeek-V4.1 uses ``iters = 11, tau = 1e-3, ngram_lr_scale = 5.0``)."""
+    sinkhorn_embeddings: bool = False
+    """Use Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1: 11 iterations, tau = 1e-3, 5x LR on n-gram tables) instead of AdamW for token embeddings, LM head, and n-gram tables."""
 
 
 class DimuonConfig(MuonConfig):
@@ -219,9 +199,6 @@ class DimuonConfig(MuonConfig):
 
     newton_schulz: NewtonSchulzConfig = NewtonSchulzConfig(method="polar_express", steps=5, dtype="fp16")
     """Polynomial schedule for Newton-Schulz orthogonalization (Tinker uses 5-step Polar Express in fp16)."""
-
-    damping: float = Field(1e-4, gt=0)
-    """Diagonal conditioner damping in ``(energy / peak + damping)^(-1/4)`` (Tinker uses 1e-4)."""
 
     bf16_momentum: bool = False
     """Keep Dimuon momentum in bf16 between steps (as Tinker)."""

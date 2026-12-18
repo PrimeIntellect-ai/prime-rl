@@ -18,7 +18,6 @@ from prime_rl.configs.components.trainer.optim import (
     DimuonConfig,
     MuonConfig,
     NewtonSchulzConfig,
-    SinkhornConfig,
 )
 from prime_rl.configs.components.trainer.pretrain import PretrainDimuonConfig
 from prime_rl.trainer.models.fusions import apply_model_fusions
@@ -116,22 +115,19 @@ def test_config_validation():
     # NewtonSchulzConfig rejects non-5 steps with method="default"
     with pytest.raises(ValidationError):
         NewtonSchulzConfig(method="default", steps=6)
-    # SinkhornConfig rejects even iters
-    with pytest.raises(ValidationError):
-        SinkhornConfig(iters=10)
     # DimuonConfig defaults match Tinker
     dimuon = DimuonConfig()
     assert dimuon.type == "dimuon"
     assert dimuon.mu == 0.9 and dimuon.nesterov is False
     assert dimuon.newton_schulz == NewtonSchulzConfig(method="polar_express", steps=5, dtype="fp16")
-    assert dimuon.damping == 1e-4 and dimuon.bf16_momentum is False
+    assert dimuon.bf16_momentum is False
     assert PretrainDimuonConfig().type == "dimuon"
 
     # Full offload rejects Dimuon, Sinkhorn embeddings, and fp16 Newton-Schulz
     with pytest.raises(ValidationError, match="Dimuon"):
         TrainerConfig(model=TrainerModelConfig(offload="full"), optim=DimuonConfig())
     with pytest.raises(ValidationError, match="Sinkhorn"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(embeddings=SinkhornConfig()))
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(sinkhorn_embeddings=True))
     with pytest.raises(ValidationError, match="bf16"):
         TrainerConfig(
             model=TrainerModelConfig(offload="full"),
@@ -142,7 +138,7 @@ def test_config_validation():
         model=TrainerModelConfig(offload="full"),
         optim=MuonConfig(
             update_rms=0.18,
-            decay_bias_and_scales=False,
+            decay_norms=False,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
         ),
     )
@@ -228,22 +224,47 @@ def test_muon_param_groups_routing():
     model = TinyModel()
     named = list(model.named_parameters())
 
-    # Default: all non-matrix params go to decayed AdamW
+    # Default (decay_norms=True): norms & 2-D embeddings decayed; biases & 1-D non-norm scale always no_decay
     default_groups = muon_param_groups(MuonConfig(), named, model)
-    assert [(g["algorithm"], len(g["params"])) for g in default_groups] == [("muon", 1), ("adamw", 9)]
+    default_by_tag = {
+        (g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in default_groups
+    }
+    assert default_by_tag[("muon", "default", None)] == {model.linear.weight}
+    assert default_by_tag[("adamw", "default", None)] == {
+        model.embed_tokens.weight,
+        *model.ngram.parameters(),
+        model.norm.weight,
+        model.ln.weight,
+        model.lm_head.weight,
+    }
+    assert default_by_tag[("adamw", 0.0, None)] == {model.linear.bias, model.ln.bias, model.lm_head.bias, model.scale}
 
-    # decay_bias_and_scales=False + Sinkhorn embeddings (DeepSeek-V4.1)
-    dsv4 = MuonConfig(
-        decay_bias_and_scales=False,
-        embeddings=SinkhornConfig(iters=11, tau=1e-3, ngram_lr_scale=5.0),
-    )
+    # decay_norms=False: norm weights also move to no_decay
+    no_norm_decay = muon_param_groups(MuonConfig(decay_norms=False), named, model)
+    no_norm_by_tag = {
+        (g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in no_norm_decay
+    }
+    assert no_norm_by_tag[("adamw", "default", None)] == {
+        model.embed_tokens.weight,
+        *model.ngram.parameters(),
+        model.lm_head.weight,
+    }
+    assert no_norm_by_tag[("adamw", 0.0, None)] == {
+        model.norm.weight,
+        model.ln.weight,
+        model.linear.bias,
+        model.ln.bias,
+        model.lm_head.bias,
+        model.scale,
+    }
+
+    # sinkhorn_embeddings=True (DeepSeek-V4.1): embeddings & lm_head -> Sinkhorn (1x), ngram -> Sinkhorn (5x)
+    dsv4 = MuonConfig(sinkhorn_embeddings=True)
     groups = muon_param_groups(dsv4, named, model)
     by_tag = {(g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in groups}
     assert by_tag[("muon", "default", None)] == {model.linear.weight}
-    # Norms stay decayed; biases (linear.bias, ln.bias, lm_head.bias) and non-norm 1-D scale get no decay
     assert by_tag[("adamw", "default", None)] == {model.norm.weight, model.ln.weight}
     assert by_tag[("adamw", 0.0, None)] == {model.linear.bias, model.ln.bias, model.lm_head.bias, model.scale}
-    # Embeddings & lm_head.weight go to Sinkhorn (lr_scale=1.0); ngram goes to Sinkhorn (lr_scale=5.0)
     assert by_tag[("sinkhorn", 0.0, 1.0)] == {model.embed_tokens.weight, model.lm_head.weight}
     assert by_tag[("sinkhorn", 0.0, 5.0)] == set(model.ngram.parameters())
 
@@ -259,7 +280,7 @@ def test_muon_param_groups_routing():
 
     # Dimuon uses algorithm="dimuon" for matrix groups
     dimuon_groups = muon_param_groups(DimuonConfig(), named, model)
-    assert [g["algorithm"] for g in dimuon_groups] == ["dimuon", "adamw"]
+    assert [g["algorithm"] for g in dimuon_groups] == ["dimuon", "adamw", "adamw"]
 
 
 def test_muon_matrix_and_head_partitions():

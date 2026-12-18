@@ -88,7 +88,7 @@ class BaseTrainerConfig(BaseConfig):
             return self
         if self.optim.type == "dimuon":
             raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
-        if self.optim.embeddings is not None:
+        if self.optim.sinkhorn_embeddings:
             raise ValueError(
                 "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
             )

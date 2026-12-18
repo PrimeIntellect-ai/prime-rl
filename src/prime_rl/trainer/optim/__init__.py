@@ -134,13 +134,19 @@ def _create_optimizer(
             )
 
 
+# DeepSeek-V4.1 Algorithm 1 defaults for Sinkhorn embeddings
+SINKHORN_ITERS = 11
+SINKHORN_TAU = 1e-3
+SINKHORN_NGRAM_LR_SCALE = 5.0
+
+
 def muon_param_groups(
     config: MuonConfig,
     named_params: list[tuple[str, nn.Parameter]],
     model: nn.Module | None = None,
 ) -> list[dict]:
-    """Partition ``named_params`` into Muon/Dimuon, AdamW (decayed and optional no-decay), and optional Sinkhorn
-    embedding param groups."""
+    """Partition ``named_params`` into Muon/Dimuon, AdamW (decayed and no-decay), and optional Sinkhorn embedding
+    param groups."""
     # Match by name: under full offload, ``named_params`` holds the CPU masters, which carry the model params' names.
     ngram_table_names: set[str] = set()
     norm_param_names: set[str] = set()
@@ -171,12 +177,14 @@ def muon_param_groups(
         return True
 
     def decayed(n: str, p: nn.Parameter) -> bool:
-        if config.decay_bias_and_scales:
-            return True
-        return not (n.endswith("bias") or (p.ndim < 2 and n not in norm_param_names))
+        if n.endswith("bias"):
+            return False
+        if n in norm_param_names:
+            return config.decay_norms
+        return p.ndim >= 2
 
     def route(n: str, p: nn.Parameter) -> str:
-        if config.embeddings is not None and is_embedding(n, p):
+        if config.sinkhorn_embeddings and is_embedding(n, p):
             return "ngram" if n in ngram_table_names else "embeddings"
         if muon_enabled(n, p):
             if "mlp.experts" in n:
@@ -202,12 +210,11 @@ def muon_param_groups(
         "adamw": dict(algorithm="adamw"),
         "no_decay": dict(algorithm="adamw", weight_decay=0.0),
     }
-    if config.embeddings is not None:
-        e = config.embeddings
-        sinkhorn = dict(algorithm="sinkhorn", weight_decay=0.0, tau=e.tau, iters=e.iters)
+    if config.sinkhorn_embeddings:
+        sinkhorn = dict(algorithm="sinkhorn", weight_decay=0.0, tau=SINKHORN_TAU, iters=SINKHORN_ITERS)
         groups |= {
             "embeddings": dict(sinkhorn, lr_scale=1.0),
-            "ngram": dict(sinkhorn, lr_scale=e.ngram_lr_scale),
+            "ngram": dict(sinkhorn, lr_scale=SINKHORN_NGRAM_LR_SCALE),
         }
     # The main matrix and AdamW groups always exist, even if empty.
     return [dict(params=routed[k], **g) for k, g in groups.items() if routed[k] or k in ("matrix", "adamw")]
@@ -235,7 +242,6 @@ def _create_muon_optimizer(
         refine_steps=config.newton_schulz.refine_steps,
         dtype=config.newton_schulz.dtype,
     )
-    damping = config.damping if isinstance(config, DimuonConfig) else 1e-4
     bf16_momentum = config.bf16_momentum if isinstance(config, DimuonConfig) else False
 
     # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
@@ -249,7 +255,6 @@ def _create_muon_optimizer(
         nesterov=config.nesterov,
         update_rms=config.update_rms,
         newton_schulz=schedule,
-        damping=damping,
         bf16_momentum=bf16_momentum,
         matrix_partitions=partitions,
     )
