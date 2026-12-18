@@ -150,6 +150,14 @@ class InklingConvState(nn.Module, AttentionLayerBase):
         # attention page up to the conv page rather than the reverse.
         raw_head_size = 2 * head_dim + 2 * hidden_per_head
         self.head_size = -raw_head_size % 8 + raw_head_size
+        # HMA already allocates a full padded attention page. Expose that
+        # stride as a contiguous page so NIXL can register a complete region.
+        vllm_config = get_current_vllm_config()
+        if vllm_config.kv_transfer_config is not None:
+            width, remainder = divmod(2 * head_dim * vllm_config.cache_config.block_size, kernel_size)
+            if remainder or width < self.head_size:
+                raise ValueError("PD needs a full attention-sized conv page. Enable sharded conv or raise block size")
+            self.head_size = width
         self.sliding_window = kernel_size
         self.block_size = kernel_size
         # Per-head D-sub-range (offset, width) for each stream. Streams share
@@ -160,7 +168,6 @@ class InklingConvState(nn.Module, AttentionLayerBase):
             (2 * head_dim, hidden_per_head),  # _ATTN
             (2 * head_dim + hidden_per_head, hidden_per_head),  # _MLP
         )
-        vllm_config = get_current_vllm_config()
         self._dtype = vllm_config.model_config.dtype
         assert self._dtype == torch.bfloat16, f"sconv SWA cache supports bfloat16 only, got {self._dtype}"
         # Register in the forward context so the runner enumerates this owner as
