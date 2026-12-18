@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Annotated, Any, get_args
 
 import verifiers.v1 as vf
@@ -9,6 +10,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     field_serializer,
+    field_validator,
     model_validator,
 )
 from pydantic.fields import FieldInfo
@@ -69,6 +71,24 @@ class EnvConfig(BaseConfig):
         return self
 
 
+def _base_length_penalty(algo: Any) -> tuple[dict[str, Any] | BaseModel | None, str | None]:
+    """Return ``(length_penalty, effective_type)`` from a raw or validated ``algo`` block.
+
+    Matches ``GRPOAlgoConfig.default_length_penalty_type``: a raw dict without ``type``
+    defaults to ``"linear"``.
+    """
+    base_lp: dict[str, Any] | BaseModel | None = None
+    if isinstance(algo, BaseModel):
+        base_lp = getattr(algo, "length_penalty", None)
+    elif isinstance(algo, dict):
+        base_lp = algo.get("length_penalty")
+    if isinstance(base_lp, BaseModel):
+        return base_lp, getattr(base_lp, "type", None)
+    if isinstance(base_lp, dict):
+        return base_lp, base_lp.get("type") or "linear"
+    return None, None
+
+
 def _inherit_regime_length_penalties(data: Any) -> Any:
     """Fill partial regime ``length_penalty`` dicts from the block's ``algo.length_penalty``
     when the regime omits ``type`` or names the same ``type``."""
@@ -77,30 +97,20 @@ def _inherit_regime_length_penalties(data: Any) -> Any:
     regimes = data.get("regimes")
     if not isinstance(regimes, dict) or not regimes:
         return data
-    algo = data.get("algo")
-    base_lp: dict[str, Any] | BaseModel | None = None
-    if isinstance(algo, BaseModel):
-        base_lp = getattr(algo, "length_penalty", None)
-    elif isinstance(algo, dict):
-        base_lp = algo.get("length_penalty")
-    if base_lp is None:
+    base_lp, base_type = _base_length_penalty(data.get("algo"))
+    if base_lp is None or base_type is None:
         return data
-    base_type = (
-        getattr(base_lp, "type", None)
-        if isinstance(base_lp, BaseModel)
-        else (base_lp.get("type") if isinstance(base_lp, dict) else None)
-    )
     updated: dict[str, Any] = {}
     changed = False
     for name, regime in regimes.items():
         if isinstance(regime, dict) and isinstance(regime.get("length_penalty"), dict):
             lp = regime["length_penalty"]
             lp_type = lp.get("type")
-            if lp_type is None or (base_type is not None and lp_type == base_type):
+            if lp_type is None or lp_type == base_type:
                 merged_lp = (
                     vf.merge_defaults(base_lp, lp) if isinstance(base_lp, BaseModel) else deep_merge(base_lp, lp)
                 )
-                regime = {**regime, "length_penalty": merged_lp}
+                regime = {**regime, "length_penalty": {"type": base_type, **merged_lp}}
                 changed = True
         updated[name] = regime
     if not changed:
@@ -108,27 +118,70 @@ def _inherit_regime_length_penalties(data: Any) -> Any:
     return {**data, "regimes": updated}
 
 
-def _merge_regime_defaults(defaults: dict[str, "TrainRegimeConfig"], own: dict[str, Any]) -> dict[str, Any]:
-    """Merge group-level ``regimes`` with a source's overrides key by key.
+def _merge_raw_regime_defaults(
+    raw_defaults: dict[str, Any],
+    raw_own: Any,
+    *,
+    group_base_lp_type: str | None = None,
+) -> dict[str, Any]:
+    """Merge raw group-level ``regimes`` with a source's overrides key by key before
+    ``algo.length_penalty`` inheritance runs on each source.
 
     An explicit empty dict (``regimes = {}``) opts the source out of group regimes.
     Otherwise, each shared regime merges field-by-field so a source can tweak a single
     knob (e.g. ``regimes.low.length_penalty.weight = 2e-6`` or ``regimes.med.weight = 0``)
     without duplicating the entire regime map.
     """
-    if not own:
+    if isinstance(raw_own, dict) and not raw_own:
         return {}
-    merged: dict[str, Any] = {name: cfg.model_copy(deep=True) for name, cfg in defaults.items()}
-    for name, override in own.items():
-        if name in defaults and isinstance(override, dict):
-            base = defaults[name]
-            # Switching between length_penalty and disable_length_penalty on a source override
-            # replaces the group's mutually exclusive flag cleanly.
+    merged: dict[str, Any] = {
+        name: cfg.model_copy(deep=True) if isinstance(cfg, BaseModel) else deepcopy(cfg)
+        for name, cfg in raw_defaults.items()
+    }
+    if not isinstance(raw_own, dict):
+        return merged
+    for name, override in raw_own.items():
+        if name not in raw_defaults or not isinstance(override, dict):
+            merged[name] = override
+            continue
+        base = raw_defaults[name]
+        ov_sampling = override.get("sampling")
+        ov_has_sampling_effort = isinstance(ov_sampling, dict) and "reasoning_effort" in ov_sampling
+        if isinstance(base, BaseModel):
+            b_model = base
             if override.get("disable_length_penalty") is True and "length_penalty" not in override:
-                base = base.model_copy(update={"length_penalty": None})
+                b_model = b_model.model_copy(update={"length_penalty": None})
             elif override.get("length_penalty") is not None and "disable_length_penalty" not in override:
-                base = base.model_copy(update={"disable_length_penalty": False})
-            merged[name] = vf.merge_defaults(base, override)
+                b_model = b_model.model_copy(update={"disable_length_penalty": False})
+            if "reasoning_effort" in override and not ov_has_sampling_effort and b_model.sampling is not None:
+                s_dump = b_model.sampling.model_dump(exclude_unset=True)
+                if "reasoning_effort" in s_dump:
+                    s_dump.pop("reasoning_effort")
+                    b_model = b_model.model_copy(
+                        update={"sampling": vf.SamplingConfig.model_validate(s_dump) if s_dump else None}
+                    )
+            elif ov_has_sampling_effort and "reasoning_effort" not in override:
+                b_model = b_model.model_copy(update={"reasoning_effort": None})
+            merged[name] = vf.merge_defaults(b_model, override)
+        elif isinstance(base, dict):
+            b = deepcopy(base)
+            # Switching between length_penalty and disable_length_penalty replaces the group's flag cleanly.
+            if override.get("disable_length_penalty") is True and "length_penalty" not in override:
+                b.pop("length_penalty", None)
+            elif override.get("length_penalty") is not None and "disable_length_penalty" not in override:
+                b.pop("disable_length_penalty", None)
+            # Switching between reasoning_effort shorthand and sampling.reasoning_effort replaces cleanly.
+            if "reasoning_effort" in override and not ov_has_sampling_effort and isinstance(b.get("sampling"), dict):
+                b["sampling"].pop("reasoning_effort", None)
+            elif ov_has_sampling_effort and "reasoning_effort" not in override:
+                b.pop("reasoning_effort", None)
+            # Switching length_penalty.type on a source replaces the group's penalty dict cleanly.
+            if isinstance(b.get("length_penalty"), dict) and isinstance(override.get("length_penalty"), dict):
+                b_lp_type = b["length_penalty"].get("type") or group_base_lp_type or "linear"
+                o_lp_type = override["length_penalty"].get("type")
+                if o_lp_type is not None and o_lp_type != b_lp_type:
+                    b.pop("length_penalty", None)
+            merged[name] = deep_merge(b, override)
         else:
             merged[name] = override
     return merged
@@ -137,21 +190,15 @@ def _merge_regime_defaults(defaults: dict[str, "TrainRegimeConfig"], own: dict[s
 def inherit_defaults(defaults: dict[str, Any], source: dict) -> dict:
     """Fill in one raw source with its group's ``defaults`` (field name to validated
     group value). A config block such as ``sampling`` is filled in key by key with
-    ``vf.merge_defaults``; a map of config blocks such as ``regimes`` merges per entry;
-    a plain value such as ``group_size`` is used only when the source leaves it unset.
-    The source's own values always win, and a block that the source passes as an
-    already-built config is kept as is."""
+    ``vf.merge_defaults``; a plain value such as ``group_size`` is used only when the
+    source leaves it unset. The source's own values always win, and a block that the
+    source passes as an already-built config is kept as is."""
     merged = dict(source)
     for name, value in defaults.items():
         own = source.get(name)
         if isinstance(value, BaseModel):
             if own is None or isinstance(own, dict):
                 merged[name] = vf.merge_defaults(value, own)
-        elif isinstance(value, dict) and any(isinstance(v, BaseModel) for v in value.values()):
-            if name not in source or own is None:
-                merged[name] = {k: v.model_copy(deep=True) if isinstance(v, BaseModel) else v for k, v in value.items()}
-            elif isinstance(own, dict):
-                merged[name] = _merge_regime_defaults(value, own)
         elif name not in source:
             merged[name] = value
     return merged
@@ -191,6 +238,13 @@ class TrainRegimeConfig(BaseConfig):
 
     group_size: Annotated[int | None, Live()] = Field(None, ge=1)
     """Optional per-regime group size override; None inherits the source's ``group_size``."""
+
+    @field_validator("length_penalty", mode="before")
+    @classmethod
+    def default_length_penalty_type(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {"type": "linear", **value}
+        return value
 
     @field_serializer("sampling")
     def _sampling_overrides(self, sampling: vf.SamplingConfig | None) -> dict | None:
@@ -272,7 +326,7 @@ class TrainSourceConfig(EnvConfig):
 
     @model_validator(mode="after")
     def validate_regimes(self):
-        if any(not name for name in self.regimes):
+        if any(not name.strip() for name in self.regimes):
             raise ValueError(f"Source '{self.resolved_name}' has an empty regime name.")
         if self.regimes and sum(r.weight for r in self.regimes.values()) <= 0:
             raise ValueError(
@@ -412,12 +466,53 @@ class TrainConfig(SourceGroupConfig):
 
     @model_validator(mode="before")
     @classmethod
-    def _resolve_group_regime_length_penalties(cls, data: Any) -> Any:
-        return _inherit_regime_length_penalties(data)
+    def _prepare_group_regimes(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_regimes = data.get("regimes")
+        resolved = _inherit_regime_length_penalties(data)
+        if not isinstance(raw_regimes, dict) or not raw_regimes or not isinstance(data.get("source"), list):
+            return resolved
+        try:
+            TypeAdapter(dict[str, TrainRegimeConfig]).validate_python(resolved["regimes"])
+        except ValidationError:
+            return resolved  # report group regime errors once on train.regimes, not once per source
+        _, group_base_lp_type = _base_length_penalty(data.get("algo"))
+        resolved_regimes = resolved["regimes"]
+        sources = []
+        for source in data["source"]:
+            if not isinstance(source, dict):
+                sources.append(source)
+                continue
+            # Use raw group regimes when the source keeps a compatible algo.length_penalty so
+            # source-level algo.length_penalty overrides flow into partial regime penalties;
+            # fall back to group-resolved regimes if the source clears or switches penalty type.
+            src_algo = source.get("algo")
+            src_clears_or_switches_lp = False
+            if isinstance(src_algo, dict) and "length_penalty" in src_algo:
+                _, src_lp_type = _base_length_penalty(src_algo)
+                src_clears_or_switches_lp = src_lp_type is None or (
+                    group_base_lp_type is not None and src_lp_type != group_base_lp_type
+                )
+            elif isinstance(src_algo, BaseModel):
+                _, src_lp_type = _base_length_penalty(src_algo)
+                src_clears_or_switches_lp = src_lp_type is None or (
+                    group_base_lp_type is not None and src_lp_type != group_base_lp_type
+                )
+            defaults_for_source = resolved_regimes if src_clears_or_switches_lp else raw_regimes
+            sources.append(
+                {
+                    **source,
+                    "regimes": _merge_raw_regime_defaults(
+                        defaults_for_source, source.get("regimes"), group_base_lp_type=group_base_lp_type
+                    ),
+                }
+            )
+        return {**resolved, "source": sources}
 
     @model_validator(mode="after")
     def validate_group_regimes(self):
-        if any(not name for name in self.regimes):
+        if any(not name.strip() for name in self.regimes):
             raise ValueError("Training regime names must be non-empty.")
         return self
 

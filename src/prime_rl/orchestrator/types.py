@@ -159,6 +159,11 @@ class GroupState:
     group_id: uuid.UUID | None = None
     regime: str | None = None
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Rollout checkpoints written before `regime` existed lack it in `__dict__`.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("regime", None)
+
 
 @dataclass
 class TrainBatch:
