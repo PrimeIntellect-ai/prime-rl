@@ -406,7 +406,17 @@ class Dispatcher:
         if now - self.admission_window_start >= self.admission_window_s:
             self.admission_window_start = now
             self.admissions_in_window = 0
-        min_burst = max((env.config.group_size for env in self.train_envs or ()), default=8)
+        min_burst = max(
+            (
+                max(
+                    [r.group_size or env.config.group_size for r in regimes.values()]
+                    if (regimes := getattr(env.config, "regimes", None))
+                    else [env.config.group_size]
+                )
+                for env in self.train_envs or ()
+            ),
+            default=8,
+        )
         burst_cap = max(min_burst, self.max_inflight // 10)
         return burst_cap - self.admissions_in_window
 
@@ -718,6 +728,7 @@ class Dispatcher:
             target_episodes=rollouts,
             policy_version_at_start=self.policy.version,
             group_id=uuid.UUID(request.group_id) if request.group_id else None,
+            regime=request.regime,
         )
 
     async def schedule_group_episode(self, group_id: uuid.UUID, group: GroupState, resumed: bool = False) -> bool:
@@ -751,8 +762,9 @@ class Dispatcher:
         else:
             cache_salt = None
 
-        # A group samples with the settings of the step it was opened at, also across a live update.
-        sampling = env.sampling_at(group.step)
+        # A group samples with the settings of the step and regime it was opened with, also across a live update.
+        regime = getattr(group, "regime", None)
+        sampling = env.sampling_at(group.step, regime=regime) if regime is not None else env.sampling_at(group.step)
         run = self._run_info(group)
         record = monitors.record_request(group.kind, str(group_id))
         live_traces = monitors.wants_live(group.kind, str(group_id))

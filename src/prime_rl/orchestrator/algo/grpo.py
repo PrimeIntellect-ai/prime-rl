@@ -1,18 +1,24 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
-from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
+from prime_rl.configs.blocks.length_penalty import (
+    CostLengthPenaltyConfig,
+    LengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
+)
 from prime_rl.orchestrator.algo.base import Algorithm, is_solved_all, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
     from prime_rl.orchestrator.clients import InferenceClient
+
+_UNSET: Any = object()
 
 
 def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
@@ -68,37 +74,43 @@ class GRPOAlgorithm(Algorithm):
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
 
-    async def score_group(self, episodes: list[EpisodeHead]) -> None:
+    async def score_group(
+        self,
+        episodes: list[EpisodeHead],
+        *,
+        length_penalty: LengthPenaltyConfig | None = _UNSET,
+    ) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
-        length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
+        active_length_penalty = self.length_penalty if length_penalty is _UNSET else length_penalty
+        if active_length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
             # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
             shaped_rewards = rewards
-        elif isinstance(length_penalty, CostLengthPenaltyConfig):
+        elif isinstance(active_length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
             # Subagent tokens count like the main agent's.
             lengths = [trace.length_tokens for trace in traces]
             cost = torch.tensor(
                 [
-                    length_penalty.num_output_tokens_weight * (length.output + length.subagent_output)
-                    + length_penalty.num_input_tokens_weight * (length.input + length.subagent_input)
+                    active_length_penalty.num_output_tokens_weight * (length.output + length.subagent_output)
+                    + active_length_penalty.num_input_tokens_weight * (length.input + length.subagent_input)
                     for length in lengths
                 ],
                 dtype=torch.float64,
             )
-            penalty = (length_penalty.weight * cost).clamp(0, 1)
+            penalty = (active_length_penalty.weight * cost).clamp(0, 1)
             exempt = torch.tensor(
-                [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
+                [trace.stop_condition in active_length_penalty.skip_stop_conditions for trace in traces],
+                dtype=torch.bool,
             )
             penalty = penalty.masked_fill(exempt, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         else:
             subagent_weight = (
-                length_penalty.subagent_token_weight
-                if isinstance(length_penalty, LinearSubagentLengthPenaltyConfig)
+                active_length_penalty.subagent_token_weight
+                if isinstance(active_length_penalty, LinearSubagentLengthPenaltyConfig)
                 else 1.0
             )
             lengths = [trace.length_tokens for trace in traces]
@@ -110,9 +122,9 @@ class GRPOAlgorithm(Algorithm):
             )
             turns = torch.tensor([trace.trainable_turns for trace in traces], dtype=rewards.dtype)
             penalty_frac = (
-                length_penalty.num_output_tokens_weight * (output / output.max().clamp(min=1))
-                + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
-                + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
+                active_length_penalty.num_output_tokens_weight * (output / output.max().clamp(min=1))
+                + active_length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
+                + active_length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
             )
             penalty = rewards.mean() * penalty_frac
             shaped_rewards = rewards - penalty

@@ -301,7 +301,15 @@ class OrchestratorSection(BaseConfig):
 
     @model_validator(mode="after")
     def resolve_batching(self):
-        group_sizes = [source.group_size for source in self.train.source] or [self.train.group_size]
+        group_sizes = [
+            size
+            for source in self.train.source
+            for size in (
+                [r.group_size or source.group_size for r in source.regimes.values()]
+                if source.regimes
+                else [source.group_size]
+            )
+        ] or [self.train.group_size]
         if any(self.batch_size % size for size in group_sizes):
             raise ValueError(
                 f"Batch size {self.batch_size} must be divisible by every train source's group_size {sorted(set(group_sizes))}"

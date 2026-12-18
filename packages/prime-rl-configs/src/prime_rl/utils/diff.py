@@ -2,10 +2,11 @@
 
 A field is frozen unless it is ``Annotated`` with ``Live()``. A live field changes freely
 with everything below it, including swapping its value for None or for another config
-class. An unmarked sub-config is compared field by field, and so is an unmarked list of
-sub-configs of the same length, by position: live fields below them stay live. Any other
-change to an unmarked field is frozen. A sub-config annotated with ``Frozen()`` is frozen
-with everything below it, live fields included."""
+class. An unmarked sub-config is compared field by field, and so are an unmarked list of
+sub-configs of the same length (by position) and an unmarked dict of sub-configs with the
+same keys (by key): live fields below them stay live. Any other change to an unmarked field
+is frozen. A sub-config annotated with ``Frozen()`` is frozen with everything below it,
+live fields included."""
 
 from dataclasses import dataclass, field
 from typing import Any
@@ -81,6 +82,16 @@ def _diff_value(old: Any, new: Any, path: str, diff: ConfigDiff, live: bool | No
         for index, (old_item, new_item) in enumerate(zip(old, new)):
             _diff_value(old_item, new_item, f"{path}[{index}]", diff, live)
         return
+    if (
+        isinstance(old, dict)
+        and isinstance(new, dict)
+        and old.keys() == new.keys()
+        and any(isinstance(item, BaseModel) for item in (*old.values(), *new.values()))
+    ):
+        # Maps of configs (e.g. regimes) compare by key; adding or removing keys is frozen.
+        for key in old:
+            _diff_value(old[key], new[key], f"{path}.{key}" if path else str(key), diff, live)
+        return
     if live:
         diff.changes.append(ConfigChange(path=path, old=to_jsonable_python(old), new=to_jsonable_python(new)))
     else:
@@ -108,6 +119,18 @@ def frozen_raw_changes(
                 if isinstance(item, BaseModel) and isinstance(raw_value[index], dict):
                     changes += frozen_raw_changes(item, dumped[name][index], raw_value[index], item_path, field_live)
                 elif raw_value[index] != dumped[name][index]:
+                    changes.append(item_path)
+        elif (
+            isinstance(value, dict)
+            and isinstance(raw_value, dict)
+            and value.keys() == raw_value.keys()
+            and any(isinstance(item, BaseModel) for item in value.values())
+        ):
+            for key, item in value.items():
+                item_path = f"{field_path}.{key}"
+                if isinstance(item, BaseModel) and isinstance(raw_value[key], dict):
+                    changes += frozen_raw_changes(item, dumped[name][key], raw_value[key], item_path, field_live)
+                elif raw_value[key] != dumped[name][key]:
                     changes.append(item_path)
         else:
             changes.append(field_path)

@@ -1,7 +1,15 @@
 from typing import Annotated, Any, get_args
 
 import verifiers.v1 as vf
-from pydantic import AliasChoices, BaseModel, Field, SerializeAsAny, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    SerializeAsAny,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from verifiers.v1.configs.agent import agent_config_fields
 
@@ -9,6 +17,11 @@ from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.algorithm import AlgoConfig, GRPOAlgoConfig
 from prime_rl.configs.components.env_worker_pool import ServeConfig
 from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
+from prime_rl.configs.components.orchestrator.regimes import (
+    TrainRegimeConfig,
+    inherit_regime_length_penalties,
+    prepare_group_regimes,
+)
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.utils.diff import Frozen, Live
 
@@ -50,9 +63,10 @@ class EnvConfig(BaseConfig):
     def validate_env(self):
         if not self.env_id:
             raise ValueError('no env configured — set env = { taskset = { id = "<id>" } }')
-        if self.resolved_name == "agg":
+        if self.resolved_name in {"agg", "regime"}:
             raise ValueError(
-                'Environment name "agg" is reserved for cross-env metric aggregation. Use a different name or id.'
+                f'Environment name "{self.resolved_name}" is reserved for orchestrator metric aggregation. '
+                "Use a different name or id."
             )
         return self
 
@@ -110,6 +124,35 @@ class TrainSourceConfig(EnvConfig):
     sampler on finite RL sources (excluding ``debug``), and the standard sampler on streaming
     tasksets, ``debug``, and distillation algorithms (``opd``, ``opsd``, ``sft``)."""
 
+    regimes: dict[str, TrainRegimeConfig] = Field(default_factory=dict)
+    """Per-group training regimes for this source, inherited key-by-key from
+    ``[orchestrator.train.regimes]``. Set ``regimes = {}`` to opt a source out of
+    group regimes, or override individual entries (e.g. ``regimes.low.weight = 0``
+    or ``regimes.low.length_penalty.weight = 2e-6``)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_regime_length_penalties(cls, data: Any) -> Any:
+        return inherit_regime_length_penalties(data)
+
+    @model_validator(mode="after")
+    def validate_regimes(self):
+        if any(not name.strip() for name in self.regimes):
+            raise ValueError(f"Source '{self.resolved_name}' has an empty regime name.")
+        if self.regimes and sum(r.weight for r in self.regimes.values()) <= 0:
+            raise ValueError(
+                f"Source '{self.resolved_name}' must have at least one regime with weight > 0 "
+                "(or set regimes = {} to disable regimes)."
+            )
+        if not isinstance(self.algo, GRPOAlgoConfig):
+            for name, regime in self.regimes.items():
+                if regime.length_penalty is not None or regime.disable_length_penalty:
+                    raise ValueError(
+                        f"Regime '{name}' on source '{self.resolved_name}' configures length_penalty, "
+                        f"which is only supported for GRPO sources (got algo.type='{self.algo.type}')."
+                    )
+        return self
+
     @model_validator(mode="after")
     def validate_policy_sampling(self):
         if self.algo.rollout_model != "policy":
@@ -138,6 +181,13 @@ class TrainSourceConfig(EnvConfig):
                     f"Agent '{name}' in policy source '{self.resolved_name}' sets sampling {sorted(unsupported)}. "
                     "Set distribution parameters on the source's sampling config; agent sampling only supports "
                     f"{sorted(agent_options)}."
+                )
+        for name, regime in self.regimes.items():
+            if unsupported := regime.sampling_overrides().keys() - agent_options:
+                raise ValueError(
+                    f"Regime '{name}' in policy source '{self.resolved_name}' sets sampling "
+                    f"{sorted(unsupported)}. Set distribution parameters on the source's sampling config; "
+                    f"regime sampling only supports {sorted(agent_options)}."
                 )
         return self
 
@@ -220,6 +270,21 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    regimes: Annotated[dict[str, TrainRegimeConfig], Frozen()] = Field(default_factory=dict)
+    """Per-group training regimes inherited key-by-key by every training source unless a
+    source overrides individual entries or opts out with ``regimes = {}``."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _prepare_group_regimes(cls, data: Any) -> Any:
+        return prepare_group_regimes(data)
+
+    @model_validator(mode="after")
+    def validate_group_regimes(self):
+        if any(not name.strip() for name in self.regimes):
+            raise ValueError("Training regime names must be non-empty.")
+        return self
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):
