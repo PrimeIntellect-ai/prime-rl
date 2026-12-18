@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
-from prime_rl.orchestrator.algo.base import Algorithm, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, is_solved_all, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.algo.budget import penalty_for_trace
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 from prime_rl.orchestrator.credit import BUDGET_COST_KEY, BUDGET_TIME_KEY
@@ -34,8 +34,8 @@ class GRPOAlgorithm(Algorithm):
             return
 
         length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces):
-            # Solved-none groups are never trained on and are not charged a budget penalty.
+        if length_penalty is None or is_solved_all(traces) or is_solved_none(traces):
+            # Solved-all and solved-none groups are not trained on and are not charged a budget penalty.
             shaped_rewards = [float(trace.reward) for trace in traces]
         else:
             shaped_rewards = []

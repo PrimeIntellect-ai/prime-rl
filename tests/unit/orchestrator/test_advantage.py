@@ -216,7 +216,7 @@ def test_grpo_length_weighted_baseline():
     # b = (30 * 0.7 + 10 * (-0.1)) / 40 = 20 / 40 = 0.5
     cfg = LengthPenaltyConfig(
         lambda_cost=1.0,
-        model=ModelPricingConfig(output_cost_per_million=10_000.0),
+        model=ModelPricingConfig(input_cost_per_million=0.0, output_cost_per_million=10_000.0),
     )
     group = [
         _build_episode(1.0, sampled_lengths=[10, 20], obs_lengths=[5]),
@@ -343,7 +343,7 @@ def test_grpo_reconfigure_applies_new_length_penalty():
 
 OUTPUT_ONLY = LengthPenaltyConfig(
     lambda_cost=1.0,
-    model=ModelPricingConfig(output_cost_per_million=10_000.0),
+    model=ModelPricingConfig(input_cost_per_million=0.0, output_cost_per_million=10_000.0),
 )
 
 
@@ -353,15 +353,44 @@ OUTPUT_ONLY = LengthPenaltyConfig(
         (None, [1.0, 0.0], [1.0, 0.0]),
         # 0.01 * output_tokens on [10, 40] -> penalties [0.1, 0.4]
         (OUTPUT_ONLY, [1.0, 0.0], [0.9, -0.4]),
-        # solved-all groups still get penalized when scored (TrainSink controls solved-all skipping)
-        (OUTPUT_ONLY, [1.0, 1.0], [0.9, 0.6]),
-        # solved-none groups are not charged
+        # solved-all and solved-none groups are not charged
+        (OUTPUT_ONLY, [1.0, 1.0], [1.0, 1.0]),
         (OUTPUT_ONLY, [0.0, 0.0], [0.0, 0.0]),
     ],
 )
 def test_grpo_shaped_reward(length_penalty, rewards, expected):
     heads = _grpo_heads(_make_group(rewards, completion_lengths=[10, 40]), length_penalty=length_penalty)
     assert _shaped(heads) == pytest.approx(expected)
+
+
+def test_default_length_penalty_emulates_legacy_cost():
+    """Setting only lambda_cost with default LengthPenaltyConfig emulates legacy CostLengthPenaltyConfig:
+    1:0:1 (new_input, cached_input, output) per 1M tokens, max_penalty=1.0 clip, skipping solved-all/none
+    and skip_stop_conditions."""
+    # Two-turn episode: turn 0 has 1 new prompt token + 10 output; turn 1 has 5 new obs tokens (cached=11) + 20 output
+    # Total legacy cost tokens = (1 + 10) + (5 + 20) = 36 tokens.
+    # Single-turn episode: 1 new prompt token + 10 output = 11 tokens.
+    cfg = LengthPenaltyConfig(lambda_cost=10_000.0)  # equivalent to legacy weight = 0.01 per token
+    group = [
+        _build_episode(1.0, sampled_lengths=[10, 20], obs_lengths=[5]),
+        _build_episode(0.0, sampled_lengths=[10]),
+    ]
+    heads = _grpo_heads(group, length_penalty=cfg)
+    assert _shaped(heads) == pytest.approx([1.0 - 0.36, 0.0 - 0.11])
+
+    # Default max_penalty=1.0 clips large penalties, while max_penalty=None leaves them unclipped.
+    huge_cfg = LengthPenaltyConfig(lambda_cost=1_000_000.0)  # 1.0 per token -> raw penalties [36.0, 11.0]
+    clipped_heads = _grpo_heads(
+        [_build_episode(1.0, sampled_lengths=[10, 20], obs_lengths=[5]), _build_episode(0.0, sampled_lengths=[10])],
+        length_penalty=huge_cfg,
+    )
+    assert _shaped(clipped_heads) == pytest.approx([0.0, -1.0])
+
+    unclipped_heads = _grpo_heads(
+        [_build_episode(1.0, sampled_lengths=[10, 20], obs_lengths=[5]), _build_episode(0.0, sampled_lengths=[10])],
+        length_penalty=huge_cfg.model_copy(update={"max_penalty": None}),
+    )
+    assert _shaped(unclipped_heads) == pytest.approx([1.0 - 36.0, 0.0 - 11.0])
 
 
 @pytest.mark.parametrize("length_weighted_baseline", [False, True])
@@ -388,7 +417,7 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
         group = _make_group(rewards, completion_lengths=[10, 40, 25, 5], num_turns=[1, 3, 2, 1])
         traces = [head.traces[0] for head in _grpo_heads(group, length_penalty, length_weighted_baseline)]
         shaped = np.array([trace_shaped_reward(trace) for trace in traces])
-        skipped = length_penalty is None or all(r <= 0.0 for r in rewards)
+        skipped = length_penalty is None or all(r <= 0.0 for r in rewards) or all(r >= 1.0 for r in rewards)
         if skipped:
             assert np.allclose(shaped, rewards)
         else:
