@@ -418,7 +418,7 @@ def _resolve_causal_structure(
                 continue
             best_prev: tuple[float, int] | None = None
             for other_cid, other_chain in enumerate(chains):
-                if other_cid == cid or other_chain[0] >= root:
+                if other_cid == cid or other_chain[0] >= root or other_chain[0] in phys_fork_parent:
                     continue
                 other_last = other_chain[-1]
                 other_end = selected[other_last][1].time.end
@@ -431,12 +431,14 @@ def _resolve_causal_structure(
                 merged_any = True
                 break
 
-    # Pass 3b: link physical forks and wall-clock-enclosed subagents against the finalized chains.
+    # Pass 3b: link physical forks, wall-clock-enclosed subagents, and any unlinked parallel
+    # continuations whose predecessor tail was already claimed by an overlapping chain in Pass 3a.
     chain_of_node = {k: chain for chain in chains for k in chain}
     for cid, chain in enumerate(chains):
         root = chain[0]
         if not _is_unlinked_candidate(chain):
             continue
+        c_start = selected[root][1].time.start
         c_end = max(selected[k][1].time.end for k in chain)
 
         if root in phys_fork_parent:
@@ -454,6 +456,22 @@ def _resolve_causal_structure(
             _, _, u, v = best_enclosing
             spawn_parent[root] = u
             return_parents[v].add(chain[-1])
+            continue
+
+        if c_start > 0.0:
+            best_spawn: tuple[float, int] | None = None
+            for other_cid, other_chain in enumerate(chains):
+                if other_cid == cid or other_chain[0] >= root:
+                    continue
+                for k in other_chain:
+                    if k >= root:
+                        continue
+                    k_end = selected[k][1].time.end
+                    if 0.0 < k_end <= c_start:
+                        if best_spawn is None or k_end > best_spawn[0]:
+                            best_spawn = (k_end, k)
+            if best_spawn is not None:
+                spawn_parent[root] = best_spawn[1]
 
     # Rebuild finalized chains and propagate cancellation across each cancelled agent chain.
     chains, chain_by_root = _build_chains(same_agent_prev)
@@ -865,7 +883,10 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
             total_model_cp = cp_model[idx]
             total_tool_cp = cp_tool[idx]
     for edge in trailing:
-        if has_non_cancelled and calls[edge.src].is_cancelled:
+        if has_non_cancelled and (
+            calls[edge.src].is_cancelled
+            or (edge.tool_refs and all(calls[owner_idx].is_cancelled for owner_idx, _ in edge.tool_refs))
+        ):
             continue
         w = _edge_weight(edge, calls, config)
         end_t = finish[edge.src] + w

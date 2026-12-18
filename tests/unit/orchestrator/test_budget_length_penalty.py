@@ -1091,3 +1091,87 @@ def test_expanded_async_tool_and_terminal_background_await_and_fork_across_compa
     # Because compaction p1 -> p2 merges before fork-join resolution, F1 attaches its return edge to p2!
     # Critical path: p0(1.0) + F1(8.0) + p2(1.0) = 10.0s (NOT max(p0+F1=9.0, p0+p1+p2=3.0) = 9.0s!)
     assert evaluate_budget(extract_execution_graph(b3.build()), cfg).time == pytest.approx(10.0)
+
+
+def test_overlapping_unlinked_continuations_physical_fork_preservation_and_cancelled_leaf_await():
+    """Regression tests for:
+    1. Pass 3a rebuilt chains not orphaning a later overlapping continuation.
+    2. Pass 3a not extending a physical fork chain before Pass 3b resolves its parent join.
+    3. Cancelled subagent leaf awaiting a non-cancelled launcher's background job not inflating time.
+    """
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(default_latency_seconds=0.0),
+    )
+
+    # 1. Rebuilt chain [A, B] must not orphan later overlapping continuation C (starts after A ended).
+    b1 = _TraceBuilder()
+    u_a = b1.add_user(None, "A")
+    b1.add_turn(u_a, input_tokens=100, output_tokens=200, start=0.0, end=10.0)  # A: 2.0s model
+    u_b = b1.add_user(None, "B")
+    b1.add_turn(u_b, input_tokens=100, output_tokens=100, start=12.0, end=30.0)  # B: 1.0s model
+    u_c = b1.add_user(None, "C")
+    b1.add_turn(u_c, input_tokens=100, output_tokens=500, start=15.0, end=25.0)  # C: 5.0s model
+    # C must link after A (not become a disconnected root at t=0):
+    # Critical path: A(2.0) + C(5.0) = 7.0s (would be 5.0s if C were orphaned!).
+    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(7.0)
+
+    # 2. Pass 3a must not append an unlinked chain onto a physical fork before its join return resolves.
+    b2 = _TraceBuilder()
+    u2 = b2.add_user(None)
+    p0 = b2.add_turn(
+        u2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_f", name="fork", arguments="{}")],
+    )
+    # Physical fork F runs [1.2, 5.0] (4.0s model).
+    f_u = b2.add_user(p0, "fork")
+    b2.add_turn(f_u, input_tokens=100, output_tokens=400, start=1.2, end=5.0)
+    # Parent resumes via ToolMessage at p1 [1.5, 3.0], then joins at p2 [10.0, 11.0] (1.0s model).
+    tf = b2.add_tool_result(p0, "tc_f", "fork")
+    p1 = b2.add_turn(tf, input_tokens=100, output_tokens=100, start=1.5, end=3.0)
+    u_p2 = b2.add_user(p1, "continue")
+    b2.add_turn(u_p2, input_tokens=100, output_tokens=100, start=10.0, end=11.0)
+    # Unlinked stray chain X runs [6.0, 20.0] (starts after F ended at 5.0, ends after p2 started at 10.0).
+    u_x = b2.add_user(None, "stray")
+    b2.add_turn(u_x, input_tokens=100, output_tokens=100, start=6.0, end=20.0)
+    # F must NOT absorb X; F joins cleanly to p2 -> p0(1.0) + F(4.0) + p2(1.0) = 6.0s!
+    # (If F had absorbed X, F->p2 join would drop because X ends at 20.0 > 10.0, giving 5.0s or 6.0s via X.)
+    g2 = extract_execution_graph(b2.build())
+    assert any(e.src == 1 and e.dst == 3 for e in g2.edges)
+
+    # 3. Cancelled subagent leaf awaiting a non-cancelled launcher's background job must NOT inflate time.
+    b3 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u3 = b3.add_user(None)
+    l0 = b3.add_turn(
+        u3,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_bg", name="launch_bg", arguments="{}")],
+    )
+    # Cancelled subagent leaf awaits bg1 (launched by non-cancelled l0) with huge job_duration_s=40.0.
+    sub_u = b3.add_user(l0, "subagent")
+    sub_leaf = b3.add_turn(
+        sub_u,
+        input_tokens=100,
+        output_tokens=100,
+        start=1.2,
+        end=2.0,
+        tool_calls=[ToolCall(id="tc_await", name="await_bg", arguments="{}")],
+    )
+    # Main parent finishes cleanly at t=2.5 (1.0s model) and cancels sub_leaf.
+    t_main = b3.add_tool_result(l0, "tc_bg", "launch_bg")
+    main_end = b3.add_turn(t_main, input_tokens=100, output_tokens=100, start=1.5, end=2.5)
+    b3.nodes[sub_leaf].semantic_parents.append(vf.ParentLink(node=main_end, type="subagent_cancel"))
+    trace3 = b3.build()
+    trace3.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "tc_bg", "kind": "launch_bg", "latency_s": 0.2, "job_id": "bg1"},
+        {"tool_call_id": "tc_await", "kind": "await_bg", "awaits_job_id": "bg1", "job_duration_s": 40.0},
+    ]
+    # Main parent critical path is l0(1.0) + 0.2 + main(1.0) = 2.2s; cancelled leaf's 40s await must be ignored!
+    assert evaluate_budget(extract_execution_graph(trace3), cfg).time == pytest.approx(2.2)
