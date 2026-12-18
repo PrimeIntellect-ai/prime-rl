@@ -38,8 +38,12 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    # Lazy-load PrimeMonitor so read-only callers (e.g. dashboard -> monitors.file.traces)
+    # do not pull in prime_runs and training configs on import.
     if name in ("PrimeMonitor", "EVAL_ID_VAR"):
-        return getattr(__import__("prime_rl.monitors.prime", fromlist=[name]), name)
+        from prime_rl.monitors import prime
+
+        return getattr(prime, name)
     raise AttributeError(name)
 
 
