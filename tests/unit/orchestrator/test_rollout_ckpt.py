@@ -453,7 +453,9 @@ def test_a_resumed_dispatcher_continues_the_inflight_episodes_first():
 
 def test_dropping_a_resumed_group_wakes_dispatcher_without_a_second_result():
     async def run():
-        d = dispatcher(FakeEnv())
+        env = FakeEnv()
+        env.uses_live_policy = True
+        d = dispatcher(env)
         d.metrics = DispatcherMetrics()
         resumed = group(to_schedule=2, emitted=2)
         d.resume_open_work([resumed], [])
@@ -466,6 +468,18 @@ def test_dropping_a_resumed_group_wakes_dispatcher_without_a_second_result():
         assert d.current_inflight == 0
         (result,) = d.queued_results()
         assert isinstance(result, GroupCancellation) and result.count == 2
+        assert (result.policy_version, result.task_type, result.task_key, result.task_hash) == (
+            2,
+            "Task",
+            resumed.task.key,
+            resumed.task.hash,
+        )
+        drained = d.metrics.drained(train_envs={"test"}, eval_envs=set())
+        assert (
+            drained["dispatcher/cancelled/train"],
+            drained["dispatcher/stale_train/inflight"],
+            drained["dispatcher/stale_train/unscheduled"],
+        ) == (2.0, 1.0, 1.0)
 
     asyncio.run(run())
 
