@@ -403,6 +403,26 @@ def _resolve_causal_structure(
                     best = cand
         return best
 
+    def _phys_fork_join_start(fork_chain: list[int], cur_chains: list[list[int]]) -> float | None:
+        """Start time of the earliest parent-chain call that a physical fork joins back to, if any."""
+        u = phys_fork_parent.get(fork_chain[0])
+        if u is None:
+            return None
+        f_end = max(selected[k][1].time.end for k in fork_chain)
+        if f_end <= 0.0:
+            return None
+        parent_chain = next((ch for ch in cur_chains if u in ch), None)
+        if parent_chain is None:
+            return None
+        for k in parent_chain:
+            if k > fork_chain[-1] and selected[k][1].time.start >= f_end:
+                return selected[k][1].time.start
+        return None
+
+    # Track tails that Pass 3a extends so Pass 3b can still anchor overlapping parallel
+    # continuations that started after those tails ended without serializing unrelated roots
+    # or stealing outgoing edges from physical-fork leaves.
+    pass3a_claimed_tails: set[int] = set()
     merged_any = True
     while merged_any:
         merged_any = False
@@ -418,8 +438,14 @@ def _resolve_causal_structure(
                 continue
             best_prev: tuple[float, int] | None = None
             for other_cid, other_chain in enumerate(chains):
-                if other_cid == cid or other_chain[0] >= root or other_chain[0] in phys_fork_parent:
+                if other_cid == cid or other_chain[0] >= root:
                     continue
+                if other_chain[0] in phys_fork_parent:
+                    # Only attach a compaction continuation inside a joining physical fork if
+                    # it finishes before the fork's parent join; otherwise keep the join intact.
+                    join_start = _phys_fork_join_start(other_chain, chains)
+                    if join_start is not None and c_end > join_start:
+                        continue
                 other_last = other_chain[-1]
                 other_end = selected[other_last][1].time.end
                 if 0.0 < other_end <= c_start and other_last < root:
@@ -427,6 +453,7 @@ def _resolve_causal_structure(
                         best_prev = (other_end, other_last)
             if best_prev is not None:
                 same_agent_prev[root] = best_prev[1]
+                pass3a_claimed_tails.add(best_prev[1])
                 chains, _ = _build_chains(same_agent_prev)
                 merged_any = True
                 break
@@ -458,18 +485,15 @@ def _resolve_causal_structure(
             return_parents[v].add(chain[-1])
             continue
 
-        if c_start > 0.0:
+        if c_start > 0.0 and pass3a_claimed_tails:
             best_spawn: tuple[float, int] | None = None
-            for other_cid, other_chain in enumerate(chains):
-                if other_cid == cid or other_chain[0] >= root:
+            for k in pass3a_claimed_tails:
+                if k >= root:
                     continue
-                for k in other_chain:
-                    if k >= root:
-                        continue
-                    k_end = selected[k][1].time.end
-                    if 0.0 < k_end <= c_start:
-                        if best_spawn is None or k_end > best_spawn[0]:
-                            best_spawn = (k_end, k)
+                k_end = selected[k][1].time.end
+                if 0.0 < k_end <= c_start:
+                    if best_spawn is None or k_end > best_spawn[0]:
+                        best_spawn = (k_end, k)
             if best_spawn is not None:
                 spawn_parent[root] = best_spawn[1]
 
