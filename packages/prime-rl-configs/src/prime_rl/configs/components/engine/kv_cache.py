@@ -5,6 +5,12 @@ from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig
 
+MOONCAKE_CLIENT_PORT = 50052
+"""Port of the first ``mooncake_client`` on an engine node. Client ``k`` listens on this plus ``k``."""
+
+MOONCAKE_MAX_CLIENTS = 8
+"""Most ``mooncake_client`` processes on one engine node: one per NUMA node of its RDMA NICs."""
+
 
 class CPUOffloadTier(BaseConfig):
     """CPU/DRAM tier of KV cache offload."""

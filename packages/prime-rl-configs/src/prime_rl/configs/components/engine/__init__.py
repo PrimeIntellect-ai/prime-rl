@@ -10,8 +10,11 @@ from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
 from prime_rl.configs.components.engine.kv_cache import (
+    MOONCAKE_CLIENT_PORT,
+    MOONCAKE_MAX_CLIENTS,
     HiSparseConfig,
     KVCacheOffloadConfig,
+    MooncakeKVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
 from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
@@ -157,6 +160,9 @@ class EngineConfig(EngineSection, ComponentConfig):
         if self.server_per_rank and self.vllm.enable_expert_parallel and self.vllm.data_parallel_size > servers:
             # The expert parallel group spans nodes; its first node runs the group's coordinator.
             ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
+        if isinstance(self.kv_cache_offload, MooncakeKVCacheOffloadConfig):
+            # The node starts one client per NUMA node of its RDMA NICs, which only the node knows: list the most.
+            ports.append(LaunchPort(name="mooncake-client", port=MOONCAKE_CLIENT_PORT, count=MOONCAKE_MAX_CLIENTS))
         return ports
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()

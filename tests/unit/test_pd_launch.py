@@ -564,6 +564,17 @@ def test_mooncake_numa_planning_and_hca_helpers(monkeypatch, tmp_path: Path):
     ]
     assert store_dev_8gpu == ",".join(all_8)
 
+    # One client per NUMA node beyond the ports that launch.json lists would leave a client unreachable.
+    with pytest.raises(ValueError, match="at most 8 Mooncake clients"):
+        plan_mooncake_clients(
+            offload,
+            device_name="",
+            mbind_ok=False,
+            discovered_devices=[f"mlx5_{i}" for i in range(9)],
+            device_numa_groups={i: [f"mlx5_{i}"] for i in range(9)},
+            gpu_numa_nodes=set(range(9)),
+        )
+
 
 def test_slurm_mooncake_master_is_a_launch_service_and_engines_join_it(tmp_path: Path, monkeypatch):
     """A SLURM job starts the Mooncake master from launch.json on the first engine node; each engine joins the store
