@@ -208,7 +208,6 @@ def muon_param_groups(
         "experts": dict(matrix_group, distributed_mesh_name=None),
         "router": matrix_group,
         "adamw": dict(algorithm="adamw"),
-        "no_decay": dict(algorithm="adamw", weight_decay=0.0),
     }
     if config.sinkhorn_embeddings:
         sinkhorn = dict(algorithm="sinkhorn", weight_decay=0.0, tau=SINKHORN_TAU, iters=SINKHORN_ITERS)
@@ -216,6 +215,8 @@ def muon_param_groups(
             "embeddings": dict(sinkhorn, lr_scale=1.0),
             "ngram": dict(sinkhorn, lr_scale=SINKHORN_NGRAM_LR_SCALE),
         }
+    # Keep no_decay last so adding or removing it never shifts earlier group indices on checkpoint resume.
+    groups["no_decay"] = dict(algorithm="adamw", weight_decay=0.0)
     # The main matrix and AdamW groups always exist, even if empty.
     return [dict(params=routed[k], **g) for k, g in groups.items() if routed[k] or k in ("matrix", "adamw")]
 

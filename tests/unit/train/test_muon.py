@@ -774,3 +774,147 @@ def _sharded_worker(rank: int, world_size: int, tmp_dir: str, matrix_algorithm: 
 def test_sharded_muon_and_dimuon_with_uneven_and_empty_shards_matches_and_resumes(tmp_path, matrix_algorithm):
     """Uneven and empty Shard(0) / Shard(1) shards: matches unsharded Muon/Dimuon/Sinkhorn, and DCP resumes."""
     mp.spawn(_sharded_worker, args=(4, str(tmp_path), matrix_algorithm), nprocs=4, join=True)
+
+
+def _resume_no_decay_worker(rank: int, tmp_dir: str) -> None:
+    from pathlib import Path
+
+    from prime_rl.trainer.ckpt import AppState, _load_app_state
+    from prime_rl.trainer.utils import get_dcp_group
+
+    torch.set_num_threads(1)
+    dist.init_process_group("gloo", init_method=f"file://{tmp_dir}/process_group", rank=rank, world_size=1)
+    try:
+
+        class ModelWithBias(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.linear = nn.Linear(8, 8, bias=True)
+                self.norm = RMSNorm(RMSNormConfig(hidden_size=8))
+                self.scale = nn.Parameter(torch.ones(8))
+
+        def step_n(model: nn.Module, opt: Muon, steps: int = 2) -> None:
+            for s in range(steps):
+                torch.manual_seed(50 + s)
+                for p in model.parameters():
+                    p.grad = torch.randn_like(p)
+                opt.step()
+
+        # 1. Legacy 2-group checkpoint [muon, adamw] (as saved on main) -> 3-group [muon, adamw, no_decay]
+        torch.manual_seed(0)
+        legacy_model = ModelWithBias()
+        legacy_opt = Muon(
+            [
+                dict(params=[legacy_model.linear.weight], algorithm="muon"),
+                dict(
+                    params=[
+                        legacy_model.embed_tokens.weight,
+                        legacy_model.linear.bias,
+                        legacy_model.norm.weight,
+                        legacy_model.scale,
+                    ],
+                    algorithm="adamw",
+                ),
+            ],
+            lr=1e-2,
+            weight_decay=0.1,
+        )
+        step_n(legacy_model, legacy_opt)
+        legacy_path = Path(tmp_dir) / "legacy"
+        dcp.save(
+            {"app": AppState(legacy_model, [legacy_opt], progress=None)},
+            checkpoint_id=str(legacy_path),
+            process_group=get_dcp_group(),
+        )
+
+        new_model = ModelWithBias()
+        new_opt = Muon(
+            muon_param_groups(MuonConfig(), list(new_model.named_parameters()), new_model),
+            lr=1e-2,
+            weight_decay=0.1,
+        )
+        assert len(new_opt.param_groups) == 3
+        _load_app_state(legacy_path, new_model, [new_opt], progress=None, model_only=False)
+        assert [g["step"] for g in new_opt.param_groups] == [2, 2, 2]
+        assert new_opt.param_groups[1]["weight_decay"] == 0.1
+        assert new_opt.param_groups[2]["weight_decay"] == 0.0
+        for (name, ref_p), (_, loaded_p) in zip(legacy_model.named_parameters(), new_model.named_parameters()):
+            assert torch.equal(ref_p, loaded_p), name
+            for key, ref_val in legacy_opt.state[ref_p].items():
+                assert torch.equal(ref_val, new_opt.state[loaded_p][key]), f"{name}.{key}"
+
+        # 2. Reverse direction on a bias-free model: 3-group (decay_norms=False) -> 2-group (decay_norms=True)
+        class BiasFreeModel(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.embed_tokens = nn.Embedding(16, 8)
+                self.linear = nn.Linear(8, 8, bias=False)
+                self.norm = RMSNorm(RMSNormConfig(hidden_size=8))
+
+        torch.manual_seed(1)
+        split_model = BiasFreeModel()
+        split_opt = Muon(
+            muon_param_groups(MuonConfig(decay_norms=False), list(split_model.named_parameters()), split_model),
+            lr=1e-2,
+            weight_decay=0.1,
+        )
+        assert len(split_opt.param_groups) == 3
+        step_n(split_model, split_opt)
+        split_path = Path(tmp_dir) / "split"
+        dcp.save(
+            {"app": AppState(split_model, [split_opt], progress=None)},
+            checkpoint_id=str(split_path),
+            process_group=get_dcp_group(),
+        )
+
+        merged_model = BiasFreeModel()
+        merged_opt = Muon(
+            muon_param_groups(MuonConfig(decay_norms=True), list(merged_model.named_parameters()), merged_model),
+            lr=1e-2,
+            weight_decay=0.1,
+        )
+        assert len(merged_opt.param_groups) == 2
+        _load_app_state(split_path, merged_model, [merged_opt], progress=None, model_only=False)
+        assert [g["step"] for g in merged_opt.param_groups] == [2, 2]
+        for (name, ref_p), (_, loaded_p) in zip(split_model.named_parameters(), merged_model.named_parameters()):
+            assert torch.equal(ref_p, loaded_p), name
+            for key, ref_val in split_opt.state[ref_p].items():
+                assert torch.equal(ref_val, merged_opt.state[loaded_p][key]), f"{name}.{key}"
+
+        # 3. Real algorithm mismatches (e.g. Sinkhorn <-> AdamW) are still rejected
+        sinkhorn_model = BiasFreeModel()
+        sinkhorn_opt = Muon(
+            muon_param_groups(
+                MuonConfig(sinkhorn_embeddings=True), list(sinkhorn_model.named_parameters()), sinkhorn_model
+            ),
+            lr=1e-2,
+            weight_decay=0.1,
+        )
+        assert len(sinkhorn_opt.param_groups) == 3
+        step_n(sinkhorn_model, sinkhorn_opt)
+        sinkhorn_path = Path(tmp_dir) / "sinkhorn"
+        dcp.save(
+            {"app": AppState(sinkhorn_model, [sinkhorn_opt], progress=None)},
+            checkpoint_id=str(sinkhorn_path),
+            process_group=get_dcp_group(),
+        )
+        with pytest.raises(ValueError, match="param groups"):
+            _load_app_state(sinkhorn_path, merged_model, [merged_opt], progress=None, model_only=False)
+
+        plain_path = Path(tmp_dir) / "plain"
+        dcp.save(
+            {"app": AppState(merged_model, [merged_opt], progress=None)},
+            checkpoint_id=str(plain_path),
+            process_group=get_dcp_group(),
+        )
+        with pytest.raises(ValueError, match="param groups"):
+            _load_app_state(plain_path, sinkhorn_model, [sinkhorn_opt], progress=None, model_only=False)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_muon_checkpoint_resume_across_no_decay_split(tmp_path):
+    """Legacy [muon, adamw] checkpoints resume into [muon, adamw, no_decay] (and vice versa), while real
+    algorithm/group mismatches still fail."""
+    mp.spawn(_resume_no_decay_worker, args=(str(tmp_path),), nprocs=1, join=True)
