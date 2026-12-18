@@ -5,13 +5,13 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, default_output_dir
+from prime_rl.configs.base import BaseConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.log import SupervisedLogConfig, TrainerLogConfig
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig, RunConfig
-from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastSection
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig, WeightBroadcastSection
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
@@ -24,6 +24,28 @@ from prime_rl.configs.components.trainer.optim import (
     SchedulerConfig,
     validate_scheduler,
 )
+
+RENDEZVOUS_PORT = 29500
+"""Port of the torchrun rendezvous of a trainer on several nodes, on its first node."""
+
+
+def trainer_ports(
+    control: ControlConfig | None, weight_broadcast: WeightBroadcastConfig | None, placement: Placement
+) -> list[LaunchPort]:
+    """The ports a trainer at ``placement`` listens on."""
+    ports = []
+    if placement.nodes > 1:
+        ports.append(LaunchPort(name="rendezvous", port=RENDEZVOUS_PORT, nodes="first"))
+    if control is not None:
+        ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
+    if weight_broadcast is not None and weight_broadcast.type == "nccl":
+        ports.append(LaunchPort(name="weight-broadcast", port=weight_broadcast.port, nodes="first"))
+    if weight_broadcast is not None and weight_broadcast.type == "modelexpress":
+        # Each local rank serves its NIXL metadata on the base port plus its device id.
+        ports.append(
+            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node)
+        )
+    return ports
 
 
 class BaseTrainerConfig(BaseConfig):

@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig
+from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
@@ -129,6 +129,11 @@ class EngineSection(BaseConfig):
         return [self.vllm.speculative_config] if self.vllm.speculative_config else []
 
 
+NIXL_SIDE_CHANNEL_BASE_PORT = 5600
+"""NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
+``k``."""
+
+
 class EngineConfig(EngineSection, ComponentConfig):
     """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
 
@@ -140,6 +145,19 @@ class EngineConfig(EngineSection, ComponentConfig):
         # A standalone server checks only a token that its operator supplies: a token the launcher made would lock
         # out every client. A server that requires one fails to start without it.
         return AdminTokenUse(checks=self.server.admin_token_var, optional=True)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
+        if self.pd_sidecar is not None:
+            port = self.server.port + self.pd_sidecar.port_offset
+            ports.append(LaunchPort(name="pd-sidecar", port=port, count=servers))
+        if self.pd_kv_transfer is not None:
+            ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
+        if self.server_per_rank and self.vllm.enable_expert_parallel and self.vllm.data_parallel_size > servers:
+            # The expert parallel group spans nodes; its first node runs the group's coordinator.
+            ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
+        return ports
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Transport the engine receives updated weights over. It selects the vLLM worker extension."""

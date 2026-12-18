@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from prime_rl.configs.base import copy_validated
-from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
+from prime_rl.configs.components.router import EPP_METRICS_PORT, LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger
@@ -23,7 +23,6 @@ from prime_rl.utils.wiring import Wiring
 EPP_GRPC_PORT = 9002
 # Not 9003: mooncake_master serves its metrics there and can share the router's node.
 EPP_GRPC_HEALTH_PORT = 9013
-EPP_METRICS_PORT = 9090
 ENVOY_ADMIN_PORT = 9901
 RESOLVE_TIMEOUT_S = 600.0
 """How long the router waits for an engine host's name to resolve: the pods of a run start at once, so a peer's

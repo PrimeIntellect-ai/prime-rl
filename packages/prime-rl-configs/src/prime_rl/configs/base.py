@@ -43,6 +43,25 @@ class AdminTokenUse(BaseModel, frozen=True):
     """It checks only a token, or digest, that the launcher's environment supplies: a launcher makes none for it."""
 
 
+class LaunchPort(BaseModel, frozen=True):
+    """A port that a component listens on for its peers or for a metrics scraper."""
+
+    name: str
+    """What the port serves, unique within the component (e.g. ``http``, ``control``, ``rollouts``)."""
+
+    port: int = Field(ge=1, le=65535)
+    """The first port."""
+
+    count: int = Field(1, ge=1)
+    """Consecutive ports from ``port``: one per server, for a component that runs several on a node."""
+
+    nodes: Literal["all", "first"] = "all"
+    """The nodes that listen: every node of the component, or only the first node of each replica."""
+
+    metrics: bool = False
+    """Whether the port serves Prometheus metrics at ``/metrics``."""
+
+
 class ComponentConfig(BaseConfig):
     """Config of a component process (trainer, orchestrator, router, ...): resolved by an entrypoint, or by an
     external launcher such as a Kubernetes operator, and read by one process."""
@@ -62,6 +81,10 @@ class ComponentConfig(BaseConfig):
 
     def admin_token_use(self) -> AdminTokenUse:
         return AdminTokenUse()
+
+    def ports(self, placement: "Placement") -> list[LaunchPort]:
+        """The ports the component listens on when it runs at ``placement``."""
+        return []
 
 
 class Placement(BaseConfig):
@@ -175,6 +198,11 @@ class LaunchComponent(Placement):
     """How the component uses the run's admin token. A launcher gives the raw token in ``PRL_ADMIN_TOKEN`` only to a
     component that sends it, and its SHA-256 digest in ``PRL_ADMIN_TOKEN_SHA256`` to one that only checks it."""
 
+    ports: list[LaunchPort] = []
+    """``ComponentConfig.ports``: what the component listens on, for a launcher's services, network policies and
+    metrics scrapers. A port that the OS assigns (an env worker pool's sample server) is not listed: the component
+    tells its peers about it."""
+
 
 class LaunchStep(BaseModel):
     """A command that a launcher runs once, before it starts the components."""
@@ -229,7 +257,8 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     """Every file a launcher needs to start the run of ``config``, by path.
 
     - ``launch.json`` (``Launch``): how to start each component (see ``ComponentConfig.role``, ``command`` and
-      ``kind``), where (``Placement``), how it uses the admin token, and the init step to run once before them.
+      ``kind``), where (``Placement``), how it uses the admin token, what it listens on, and the init step to run
+      once before them.
     - ``<key>.json``: the config of each component of ``config.components()``.
     - ``<entrypoint>.json``: the resolved entrypoint config, which the init step reads.
 
@@ -247,6 +276,7 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
                 command=type(component).command,
                 kind=type(component).kind,
                 admin_token=component.admin_token_use(),
+                ports=component.ports(placement[key]),
                 **placement[key].model_dump(),
             )
             for key, component in components.items()

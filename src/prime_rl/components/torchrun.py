@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.base import RENDEZVOUS_PORT
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.utils.config import cli
@@ -19,7 +20,6 @@ from prime_rl.utils.startup import start_component, trainer_env
 from prime_rl.utils.utils import get_free_port
 from prime_rl.utils.wiring import Wiring
 
-RENDEZVOUS_PORT = 29500
 TRAINERS = (TrainerConfig, SFTTrainerConfig, PretrainTrainerConfig)
 
 
