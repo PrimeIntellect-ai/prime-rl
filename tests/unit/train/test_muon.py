@@ -191,9 +191,9 @@ def test_segments_and_orthogonalize_packed_matrices_each_on_their_own():
         (mla, (16, 8) * 3),
         (qkv_whole_v, (8, 8, 8, 8, 16)),
     ]
-    outs = orthogonalize([x for x, _ in specs], [p for _, p in specs], DEFAULT, [1e-8] * len(specs))
+    outs = orthogonalize([x for x, _ in specs], [p for _, p in specs], DEFAULT)
     for out, (x, parts) in zip(outs, specs):
-        expected = torch.cat([newton_schulz(part, DEFAULT, 1e-8) for part in x.split(parts, dim=-2)], dim=-2)
+        expected = torch.cat([newton_schulz(part, DEFAULT) for part in x.split(parts, dim=-2)], dim=-2)
         torch.testing.assert_close(out, expected, atol=1e-2, rtol=0)
 
 
@@ -216,6 +216,7 @@ def test_muon_param_groups_routing():
             self.embed_tokens = nn.Embedding(32, 16)
             self.ngram = NGramTable(num_rows=16, head_dim=8, max_ngram_size=3, num_heads=2)
             self.linear = nn.Linear(16, 16, bias=True)
+            self.visual = nn.Sequential(nn.Linear(16, 16, bias=True), RMSNorm(RMSNormConfig(hidden_size=16)))
             self.norm = RMSNorm(RMSNormConfig(hidden_size=16))
             self.ln = nn.LayerNorm(16)
             self.scale = nn.Parameter(torch.ones(16))
@@ -224,7 +225,7 @@ def test_muon_param_groups_routing():
     model = TinyModel()
     named = list(model.named_parameters())
 
-    # Default (decay_norms=True): norms & 2-D embeddings decayed; biases & 1-D non-norm scale always no_decay
+    # Default (decay_norms=True): norms, ViT weights, & 2-D embeddings decayed; biases & 1-D scale always no_decay
     default_groups = muon_param_groups(MuonConfig(), named, model)
     default_by_tag = {
         (g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in default_groups
@@ -233,13 +234,21 @@ def test_muon_param_groups_routing():
     assert default_by_tag[("adamw", "default", None)] == {
         model.embed_tokens.weight,
         *model.ngram.parameters(),
+        model.visual[0].weight,
+        model.visual[1].weight,
         model.norm.weight,
         model.ln.weight,
         model.lm_head.weight,
     }
-    assert default_by_tag[("adamw", 0.0, None)] == {model.linear.bias, model.ln.bias, model.lm_head.bias, model.scale}
+    assert default_by_tag[("adamw", 0.0, None)] == {
+        model.linear.bias,
+        model.visual[0].bias,
+        model.ln.bias,
+        model.lm_head.bias,
+        model.scale,
+    }
 
-    # decay_norms=False: norm weights also move to no_decay
+    # decay_norms=False: norm weights (including ViT norms) move to no_decay; ViT 2-D weights stay decayed AdamW
     no_norm_decay = muon_param_groups(MuonConfig(decay_norms=False), named, model)
     no_norm_by_tag = {
         (g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in no_norm_decay
@@ -247,12 +256,15 @@ def test_muon_param_groups_routing():
     assert no_norm_by_tag[("adamw", "default", None)] == {
         model.embed_tokens.weight,
         *model.ngram.parameters(),
+        model.visual[0].weight,
         model.lm_head.weight,
     }
     assert no_norm_by_tag[("adamw", 0.0, None)] == {
+        model.visual[1].weight,
         model.norm.weight,
         model.ln.weight,
         model.linear.bias,
+        model.visual[0].bias,
         model.ln.bias,
         model.lm_head.bias,
         model.scale,
@@ -263,8 +275,19 @@ def test_muon_param_groups_routing():
     groups = muon_param_groups(dsv4, named, model)
     by_tag = {(g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in groups}
     assert by_tag[("muon", "default", None)] == {model.linear.weight}
-    assert by_tag[("adamw", "default", None)] == {model.norm.weight, model.ln.weight}
-    assert by_tag[("adamw", 0.0, None)] == {model.linear.bias, model.ln.bias, model.lm_head.bias, model.scale}
+    assert by_tag[("adamw", "default", None)] == {
+        model.visual[0].weight,
+        model.visual[1].weight,
+        model.norm.weight,
+        model.ln.weight,
+    }
+    assert by_tag[("adamw", 0.0, None)] == {
+        model.linear.bias,
+        model.visual[0].bias,
+        model.ln.bias,
+        model.lm_head.bias,
+        model.scale,
+    }
     assert by_tag[("sinkhorn", 0.0, 1.0)] == {model.embed_tokens.weight, model.lm_head.weight}
     assert by_tag[("sinkhorn", 0.0, 5.0)] == set(model.ngram.parameters())
 
@@ -275,12 +298,54 @@ def test_muon_param_groups_routing():
     master_by_tag = {
         (g["algorithm"], g.get("weight_decay", "default"), g.get("lr_scale")): set(g["params"]) for g in master_groups
     }
-    assert master_by_tag[("adamw", "default", None)] == {master_by_name["norm.weight"], master_by_name["ln.weight"]}
+    assert master_by_tag[("adamw", "default", None)] == {
+        master_by_name["visual.0.weight"],
+        master_by_name["visual.1.weight"],
+        master_by_name["norm.weight"],
+        master_by_name["ln.weight"],
+    }
     assert master_by_tag[("sinkhorn", 0.0, 5.0)] == {p for n, p in masters if n.startswith("ngram.")}
 
     # Dimuon uses algorithm="dimuon" for matrix groups
     dimuon_groups = muon_param_groups(DimuonConfig(), named, model)
     assert [g["algorithm"] for g in dimuon_groups] == ["dimuon", "adamw", "adamw"]
+
+
+def test_adamw_eps_is_decoupled_from_muon_dimuon_and_sinkhorn():
+    """Raising ``epsilon`` damps small AdamW gradients without affecting Newton-Schulz or Sinkhorn."""
+
+    def run(eps: float):
+        torch.manual_seed(0)
+        p_muon = nn.Parameter(torch.randn(16, 16))
+        p_dimuon = nn.Parameter(torch.randn(16, 16))
+        p_sink = nn.Parameter(torch.randn(16, 8))
+        p_adam = nn.Parameter(torch.randn(16))
+        opt = Muon(
+            [
+                dict(params=[p_muon], algorithm="muon"),
+                dict(params=[p_dimuon], algorithm="dimuon"),
+                dict(params=[p_sink], algorithm="sinkhorn", weight_decay=0.0, lr_scale=1.0, tau=1e-3, iters=11),
+                dict(params=[p_adam], algorithm="adamw"),
+            ],
+            lr=1e-2,
+            weight_decay=0.0,
+            epsilon=eps,
+        )
+        for step in range(2):
+            torch.manual_seed(10 + step)
+            p_muon.grad = torch.randn_like(p_muon) * 1e-4
+            p_dimuon.grad = torch.randn_like(p_dimuon) * 1e-4
+            p_sink.grad = torch.randn_like(p_sink) * 1e-4
+            p_adam.grad = torch.randn_like(p_adam) * 1e-4
+            opt.step()
+        return p_muon.detach(), p_dimuon.detach(), p_sink.detach(), p_adam.detach()
+
+    m1, d1, s1, a1 = run(1e-8)
+    m2, d2, s2, a2 = run(1e-2)
+    assert torch.equal(m1, m2)
+    assert torch.equal(d1, d2)
+    assert torch.equal(s1, s2)
+    assert not torch.equal(a1, a2)
 
 
 def test_muon_matrix_and_head_partitions():

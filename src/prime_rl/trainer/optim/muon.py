@@ -139,7 +139,12 @@ def _normalize(X: Tensor, safety: float, epsilon: float) -> Tensor:
     return X / (X.norm(dim=-1, keepdim=True) * safety + epsilon)
 
 
-def newton_schulz(G: Tensor, schedule: NewtonSchulz, epsilon: float) -> Tensor:
+# Numerical floor for Newton-Schulz Frobenius normalization and Sinkhorn row/column L2 normalization, kept
+# independent of AdamW's ``epsilon`` so raising AdamW eps (e.g. to damp RL softmax residuals) does not affect them.
+_NORM_EPS = 1e-8
+
+
+def newton_schulz(G: Tensor, schedule: NewtonSchulz, epsilon: float = _NORM_EPS) -> Tensor:
     """Orthogonalize every matrix of the batch ``G`` [B, m, n]. Returns [B, m, n] in ``schedule.dtype``.
 
     The Gram matrix A is the smaller of XXᵀ and XᵀX. For tall matrices this iterates X <- aX + X(bA + cA²) on
@@ -199,18 +204,18 @@ def orthogonalize(
     matrices: Sequence[Tensor],
     partitions: Sequence[tuple[int, ...]],
     schedule: NewtonSchulz,
-    epsilons: Sequence[float],
+    epsilon: float = _NORM_EPS,
 ) -> list[Tensor]:
     """Orthogonalize tensors [..., M, n] whose dim -2 packs matrices of the given row counts, one Newton-Schulz
     per matrix shape over all of them. Leading dims are batches of matrices."""
     outputs: list[Tensor | None] = [None] * len(matrices)
     classes = defaultdict(list)
-    for i, (x, parts, epsilon) in enumerate(zip(matrices, partitions, epsilons)):
+    for i, (x, parts) in enumerate(zip(matrices, partitions)):
         x = x.reshape(-1, *x.shape[-2:])
         n = x.size(-1)
         if len(set(parts)) == 1:
             # Equal partitions are a reshape: [B, P·r, n] -> [B·P, r, n]
-            classes[parts[0], n, epsilon].append((i, None, x.reshape(-1, parts[0], n)))
+            classes[parts[0], n].append((i, None, x.reshape(-1, parts[0], n)))
             continue
         outputs[i] = torch.empty(matrices[i].shape, dtype=schedule.dtype, device=x.device)
         output = outputs[i].view(x.shape)
@@ -221,8 +226,8 @@ def orthogonalize(
             )
             for offset, rows in zip(_offsets(pattern), pattern):
                 part = source.narrow(-2, offset, rows).reshape(-1, rows, n)
-                classes[rows, n, epsilon].append((i, target.narrow(-2, offset, rows), part))
-    for (_, _, epsilon), members in classes.items():
+                classes[rows, n].append((i, target.narrow(-2, offset, rows), part))
+    for members in classes.values():
         Y = newton_schulz(_batch([x for _, _, x in members]), schedule, epsilon)
         for (i, target, x), y in zip(members, Y.split([x.size(0) for _, _, x in members])):
             if target is None:
@@ -677,19 +682,17 @@ class Muon(Optimizer):
         if algorithm == "adamw":
             return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
         if algorithm == "sinkhorn":
-            return {key: group[key] for key in ("lr", "mu", "nesterov", "epsilon", "tau", "iters")} | {
+            return {key: group[key] for key in ("lr", "mu", "nesterov", "tau", "iters")} | {
                 "lr_scale": group.get("lr_scale", 1.0)
             }
         if algorithm == "dimuon":
             return {key: group[key] for key in ("lr", "mu", "weight_decay", "nesterov")} | {
                 "damping": group.get("damping", self.damping),
                 "bf16_momentum": group.get("bf16_momentum", self.bf16_momentum),
-                "ns_epsilon": group["epsilon"],
             }
-        # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr. Newton-Schulz
-        # takes its epsilon as a float, which keys its batches.
+        # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr.
         tensors = {key: torch.tensor(group[key]) for key in ("lr", "mu", "weight_decay")}
-        return tensors | {"nesterov": group["nesterov"], "ns_epsilon": group["epsilon"]}
+        return tensors | {"nesterov": group["nesterov"]}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -771,7 +774,7 @@ class Muon(Optimizer):
                 gathering = self._gather(plan.buckets[i + 1], hyperparameters, grads)
             for chunk in local[i]:
                 self._update_local(chunk, hyperparameters, grads)
-            orthogonalized = self._orthogonalize_and_scatter(bucket, work, recv, send, hyperparameters)
+            orthogonalized = self._orthogonalize_and_scatter(bucket, work, recv, send)
             if scattering is not None:
                 self._apply(*scattering, hyperparameters)
             scattering = (bucket, *orthogonalized, conditioners)
@@ -874,8 +877,7 @@ class Muon(Optimizer):
         buffer = torch.empty(sum(_local(m.param).numel() for m in matrices), dtype=torch.bfloat16, device=device)
         updates = self._shard_views(buffer, matrices)
         conditioners = self._prepare_updates(matrices, updates, hyperparameters, grads)
-        epsilons = [hyperparameters[m.param]["ns_epsilon"] for m in matrices]
-        updates = orthogonalize(updates, [m.partitions for m in matrices], self.schedule, epsilons)
+        updates = orthogonalize(updates, [m.partitions for m in matrices], self.schedule)
         self._update(matrices, updates, conditioners, hyperparameters)
 
     def _gather(
@@ -892,7 +894,7 @@ class Muon(Optimizer):
         return work, recv, send, conditioners
 
     def _orthogonalize_and_scatter(
-        self, bucket: _Bucket, work: dist.Work, recv: Tensor, send: Tensor, hyperparameters: dict[Tensor, dict]
+        self, bucket: _Bucket, work: dist.Work, recv: Tensor, send: Tensor
     ) -> tuple[dist.Work, Tensor, Tensor]:
         """Orthogonalize the matrices this rank owns and send each rank its shards back."""
         work.wait()
@@ -905,8 +907,7 @@ class Muon(Optimizer):
         matrices = [piece.view(shape) for piece, shape in zip(buffer.split([math.prod(s) for s in shapes]), shapes)]
         for j, (m, matrix) in enumerate(zip(bucket.owned, matrices)):
             torch.cat([shards[q][j].view(m.local_shape(q)) for q in range(world_size)], dim=m.sharding.dim, out=matrix)
-        epsilons = [hyperparameters[m.param]["ns_epsilon"] for m in bucket.owned]
-        outputs = orthogonalize(matrices, [m.partitions for m in bucket.owned], self.schedule, epsilons)
+        outputs = orthogonalize(matrices, [m.partitions for m in bucket.owned], self.schedule)
         scattered = [
             output.narrow(m.sharding.dim, m.sharding.offsets[q], m.sharding.sizes[q]).reshape(-1)
             for q in range(world_size)
@@ -981,7 +982,7 @@ class Muon(Optimizer):
         U = U * (row_norms > h["tau"] * mean_row_norm).unsqueeze(1)
         for k in range(h["iters"]):
             if k % 2 == 0:
-                U = U / (_norms(U, 1, columns) + h["epsilon"]).unsqueeze(1)
+                U = U / (_norms(U, 1, columns) + _NORM_EPS).unsqueeze(1)
             else:
-                U = U / (_norms(U, 0, rows) + h["epsilon"]).unsqueeze(0)
+                U = U / (_norms(U, 0, rows) + _NORM_EPS).unsqueeze(0)
         X.sub_(U.to(X.dtype), alpha=h["lr"] * h["lr_scale"] * self.update_rms * math.sqrt(param.shape[1]))

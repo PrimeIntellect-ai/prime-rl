@@ -139,6 +139,13 @@ SINKHORN_ITERS = 11
 SINKHORN_TAU = 1e-3
 SINKHORN_NGRAM_LR_SCALE = 5.0
 
+# Vision encoder submodules stay on AdamW (switching an AdamW-pretrained ViT to Muon degrades VLM quality).
+_VISION_MODULES = ("visual", "vision_tower", "vision_model")
+
+
+def _is_vision_param(name: str) -> bool:
+    return any(part in _VISION_MODULES for part in name.split("."))
+
 
 def muon_param_groups(
     config: MuonConfig,
@@ -170,6 +177,8 @@ def muon_param_groups(
         if p.ndim < 2:
             return False
         if "lm_head" in n or "embed_tokens" in n or n in ngram_table_names:
+            return False
+        if _is_vision_param(n):
             return False
         # Expert biases should not go to Muon (and would also raise under EP).
         if "mlp.experts" in n and n.endswith("_bias"):

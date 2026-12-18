@@ -169,7 +169,7 @@ class MuonConfig(BaseOptimizerConfig):
     """β2 for the AdamW sub-optimizer used on non-Muon params."""
 
     eps: float = Field(1e-8, gt=0)
-    """Epsilon for the AdamW sub-optimizer, Sinkhorn normalizations, and Newton-Schulz normalization."""
+    """Epsilon for the AdamW sub-optimizer (raising e.g. to 1e-6 or 1e-5 damps low-magnitude softmax residual drift in RL on the LM head / embeddings / norms; Newton-Schulz and Sinkhorn always use a fixed 1e-8 floor)."""
 
     update_rms: float = Field(0.2, gt=0)
     """RMS of each Muon update matrix (and Sinkhorn learning-rate correction), so Muon reuses the AdamW learning rate. DeepSeek-V4.1 uses 0.18."""
