@@ -30,6 +30,7 @@ from prime_rl.env.fork import (
     FORK_APPLIED_KEY,
     FORK_DEPTH_KEY,
     FORK_POINTS_KEY,
+    FORK_PREFIX_NODES_KEY,
     ForkPoint,
     fork_point_scope,
     is_fork_point_acknowledged,
@@ -238,12 +239,16 @@ def read_restore(path: str) -> tuple[str, dict] | None:
         return None
 
 
-def spill_fork_restores(episode: Episode) -> None:
+def spill_fork_restores(episode: Episode) -> list[Path]:
     """Spill any inline ``ForkPoint.restore`` payloads on ``episode`` to ``<run_dir>/prefix_replay/``
-    so ``EpisodeHead`` stays small over ZMQ while preserving all snapshot refs for GC."""
+    so ``EpisodeHead`` stays small over ZMQ while preserving all snapshot refs for GC.
+
+    Failures on optional prefix-replay data are isolated and logged so they never discard a
+    completed rollout or its training samples.
+    """
     root = save_root()
     if root is None:
-        return
+        return []
     to_spill: list[tuple[dict, ForkPoint, str]] = []
     for trace in episode.traces:
         raw = trace.info.get(FORK_POINTS_KEY)
@@ -251,21 +256,49 @@ def spill_fork_restores(episode: Episode) -> None:
             continue
         for entry in raw:
             if isinstance(entry, dict) and isinstance(entry.get("restore"), dict) and not entry.get("restore_path"):
-                fp = ForkPoint.model_validate(entry)
+                try:
+                    fp = ForkPoint.model_validate(entry)
+                except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on bad fork metadata
+                    get_logger().warning(f"Skipping malformed inline fork point on trace {trace.id}: {exc!r}")
+                    entry.pop("restore", None)
+                    continue
                 to_spill.append((entry, fp, uuid.uuid4().hex))
     if not to_spill:
-        return
+        return []
     spill_dir = root / "prefix_replay"
-    paths = write_restores(spill_dir, [(file_id, entry["restore"]) for entry, _, file_id in to_spill])
+    try:
+        paths = write_restores(spill_dir, [(file_id, entry["restore"]) for entry, _, file_id in to_spill])
+    except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on spill I/O error
+        get_logger().warning(f"Failed to spill prefix-replay restore points under {spill_dir}: {exc!r}")
+        for entry, fp, _ in to_spill:
+            all_snaps = fp.all_snapshots()
+            if all_snaps:
+                entry["snapshots"] = all_snaps
+                entry.pop("snapshot", None)
+            entry.pop("restore", None)
+        return []
+    written: list[Path] = []
     for (entry, fp, _), path in zip(to_spill, paths, strict=True):
-        if path is None:
-            continue
-        entry.pop("restore", None)
-        entry["restore_path"] = str(path)
         all_snaps = fp.all_snapshots()
         if all_snaps:
             entry["snapshots"] = all_snaps
             entry.pop("snapshot", None)
+        entry.pop("restore", None)
+        if path is not None:
+            entry["restore_path"] = str(path)
+            written.append(path)
+    return written
+
+
+def strip_inline_fork_restores(episode: Episode) -> None:
+    """Drop heavy inline ``ForkPoint.restore`` blobs on non-train (eval) rollouts without writing files."""
+    for trace in episode.traces:
+        raw = trace.info.get(FORK_POINTS_KEY)
+        if not isinstance(raw, list):
+            continue
+        for entry in raw:
+            if isinstance(entry, dict):
+                entry.pop("restore", None)
 
 
 class EnvWorker:
@@ -303,6 +336,8 @@ class EnvWorker:
         self._slots: dict[str, RunSlot] = {}
         # Discard callbacks for episodes the hook kept, by run request, until their reply is sent.
         self._kept: dict[bytes, Callable[[], None]] = {}
+        # Local prefix-replay restore files spilled during reply(), unlinked if delivery fails.
+        self._spilled: dict[bytes, list[Path]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
         self._algorithms: dict[str, Algorithm] = {}
         self._scorer = ScoreClient(_sample_server) if _sample_server is not None else None
@@ -370,6 +405,10 @@ class EnvWorker:
         restored = await asyncio.to_thread(read_restore, restore_path) if restore_path is not None else None
         if not is_checkpoint_resume and restored is None and fork_point is not None and fork_point.restore is not None:
             restored = (fork_point.restore.get("episode_id") or uuid.uuid4().hex, fork_point.restore)
+        if not is_checkpoint_resume and restored is None and fork_point is not None and fork_point.restore_path:
+            raise FileNotFoundError(
+                f"Prefix-replay restore file {fork_point.restore_path!r} is not readable on this worker"
+            )
         prefix_nodes = 0
         restored_prefix_nodes: dict[str, int] = {}
         if restored is not None:
@@ -377,42 +416,48 @@ class EnvWorker:
             if fork_point is not None and not is_checkpoint_resume:
                 # Prefix-replay forks share a restore point across a group, so each rollout needs
                 # both a fresh episode ID and fresh trace IDs to avoid collisions across siblings.
-                # Also strip inherited fork points so a forked rollout only emits new post-fork points.
+                # Also strip inherited fork points so a forked rollout only emits new post-fork points,
+                # and record original prefix node counts so rollout-checkpoint resume masks only them.
                 if isinstance(point, dict) and "episode_point" in point:
                     forked_calls: list[dict] = []
+                    restored_trace_dicts: dict[str, dict] = {}
                     for entry in point.get("calls") or ():
                         entry = dict(entry)
                         if "trace" in entry and isinstance(entry["trace"], dict):
                             trace = dict(entry["trace"])
                             new_trace_id = uuid.uuid4().hex
                             trace["id"] = new_trace_id
-                            if isinstance(trace.get("info"), dict):
-                                info = dict(trace["info"])
-                                info.pop(FORK_POINTS_KEY, None)
-                                trace["info"] = info
+                            count = len(trace.get("nodes") or [])
+                            info = dict(trace["info"]) if isinstance(trace.get("info"), dict) else {}
+                            info.pop(FORK_POINTS_KEY, None)
+                            info[FORK_PREFIX_NODES_KEY] = count
+                            trace["info"] = info
                             entry["trace"] = trace
-                            restored_prefix_nodes[new_trace_id] = len(trace.get("nodes") or [])
+                            restored_prefix_nodes[new_trace_id] = count
+                            restored_trace_dicts[new_trace_id] = trace
                         forked_calls.append(entry)
-                    forked_point = {**point, "calls": forked_calls}
-                    slot = RunSlot(task, restore=forked_point)
-                    forked_point["episode_id"] = slot.id
                     if fork_point.prefix_nodes is not None and len(restored_prefix_nodes) == 1:
                         only_id = next(iter(restored_prefix_nodes))
                         restored_prefix_nodes[only_id] = fork_point.prefix_nodes
+                        restored_trace_dicts[only_id]["info"][FORK_PREFIX_NODES_KEY] = fork_point.prefix_nodes
+                    forked_point = {**point, "calls": forked_calls}
+                    slot = RunSlot(task, restore=forked_point)
+                    forked_point["episode_id"] = slot.id
                 else:
                     trace = dict(point)
                     restored_trace_id = uuid.uuid4().hex
                     trace["id"] = restored_trace_id
-                    if isinstance(trace.get("info"), dict):
-                        info = dict(trace["info"])
-                        info.pop(FORK_POINTS_KEY, None)
-                        trace["info"] = info
-                    slot = RunSlot(task, restore=trace)
-                    restored_prefix_nodes[restored_trace_id] = (
+                    count = (
                         fork_point.prefix_nodes
                         if fork_point.prefix_nodes is not None
                         else len(trace.get("nodes") or [])
                     )
+                    info = dict(trace["info"]) if isinstance(trace.get("info"), dict) else {}
+                    info.pop(FORK_POINTS_KEY, None)
+                    info[FORK_PREFIX_NODES_KEY] = count
+                    trace["info"] = info
+                    slot = RunSlot(task, restore=trace)
+                    restored_prefix_nodes[restored_trace_id] = count
             else:
                 slot = RunSlot(task, id=episode_id, restore=point)
         else:
@@ -446,7 +491,16 @@ class EnvWorker:
                     fork_depth = max(1, int(fork_point.depth))
                     if is_checkpoint_resume:
                         # Checkpoint continuation of an already-forked episode: preserve identity
-                        # and post-fork pre-checkpoint tokens, just keep the fork-depth stamp.
+                        # and post-fork pre-checkpoint tokens, mask only original pre-fork prefix
+                        # nodes (checkpoints save before post-run_slot masking), and keep fork depth.
+                        masked_any = False
+                        for trace in episode.traces:
+                            saved_prefix = trace.info.get(FORK_PREFIX_NODES_KEY)
+                            if isinstance(saved_prefix, int) and saved_prefix > 0:
+                                mask_prefix_nodes(episode, saved_prefix, trace_id=trace.id)
+                                masked_any = True
+                        if not masked_any and fork_point.prefix_nodes and fork_point.prefix_nodes > 0:
+                            mask_prefix_nodes(episode, fork_point.prefix_nodes)
                         for trace in episode.traces:
                             trace.info[FORK_DEPTH_KEY] = fork_depth
                     elif fork_acknowledged:
@@ -486,7 +540,12 @@ class EnvWorker:
         stamp_dispatch(episode, req.run, req.env_name, req.group_id)
 
         def reply() -> RunResponse:
-            spill_fork_restores(episode)
+            if req.train is not None:
+                spilled = spill_fork_restores(episode)
+                if spilled and hasattr(self, "_spilled"):
+                    self._spilled[request_id] = spilled
+            else:
+                strip_inline_fork_restores(episode)
             response = RunResponse(head=episode_head(episode).model_dump(mode="json"))
             if req.record is not None:
                 response.record = episode.to_json(float_decimals=req.record.float_decimals)
@@ -634,6 +693,10 @@ class EnvWorker:
                     self._remember_delivered(request_id.decode(), discard)
                 else:
                     discard()
+            spilled = self._spilled.pop(request_id, None) if hasattr(self, "_spilled") else None
+            if spilled and not delivered:
+                for path in spilled:
+                    path.unlink(missing_ok=True)
 
     def _remember_delivered(self, request_id: str, discard: Callable[[], None]) -> None:
         self._delivered[request_id] = (time.monotonic(), discard)

@@ -271,11 +271,7 @@ class PrefixReplayPool:
             )
             bucket = self._candidates.setdefault((env_name, tag_key), {})
             prev = bucket.get(task_key)
-            if prev is None or (candidate.step, candidate.depth, candidate.reward_variance) >= (
-                prev.step,
-                prev.depth,
-                prev.reward_variance,
-            ):
+            if prev is None or candidate.step >= prev.step:
                 if prev is not None:
                     self._retire_restore_paths(prev.fork_points())
                 bucket[task_key] = candidate

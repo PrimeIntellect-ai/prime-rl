@@ -383,9 +383,9 @@ class Orchestrator:
             if open_work is not None:
                 names = set(self.train_envs.names)
                 for group in open_work["groups"]:
-                    if group.env_name in names and group.fork_point is not None:
+                    if group.env_name in names and group.fork_point is not None and group.group_id is not None:
                         self.prefix_replay.adopt_in_use(
-                            str(group.id), group.env_name, group.task, group.rollouts, group.fork_point
+                            str(group.group_id), group.env_name, group.task, group.target_episodes, group.fork_point
                         )
             if (
                 self._resume_ckpt_path is not None
@@ -978,13 +978,13 @@ class Orchestrator:
             payload = (batch.samples, batch.cohort.episodes, effective_episodes)
             self.release_future = asyncio.get_running_loop().run_in_executor(None, release_and_trim, *payload)
 
+            if not final:
+                await self.take_queued_batch()
+
         if retired_restore_paths:
             self.cleanup_prefix_replay_files(retired_restore_paths)
         if self.train_envs is not None and self.has_unheld_orphan_snapshots():
             await self.sweep_snapshots()
-
-            if not final:
-                await self.take_queued_batch()
 
     async def finish(self) -> None:
         """``FINISHING``: wait for inference to apply the policy the trainer trains on the
@@ -1474,11 +1474,27 @@ class Orchestrator:
 
     def cleanup_prefix_replay_files(self, restore_paths: list[str]) -> None:
         """Unlink confined local ``.restore`` files no longer needed by prefix replay."""
+        allowed_roots: list[Path] = [self.config.output_dir]
+        ckpt_manager = getattr(self, "ckpt_manager", None)
+        if ckpt_manager is not None:
+            ckpt_dir = getattr(ckpt_manager, "ckpt_dir", None)
+            if ckpt_dir is not None:
+                allowed_roots.append(ckpt_dir)
+                allowed_roots.append(ckpt_dir.parent)
         for path in restore_paths:
+            resolved: Path | None = None
+            last_exc: ValueError | None = None
+            for root in allowed_roots:
+                try:
+                    resolved = confined(path, root=root)
+                    break
+                except ValueError as exc:
+                    last_exc = exc
+            if resolved is None:
+                get_logger().warning(f"Refusing to remove prefix-replay restore file: {last_exc}")
+                continue
             try:
-                confined(path, root=self.config.output_dir).unlink(missing_ok=True)
-            except ValueError as exc:
-                get_logger().warning(f"Refusing to remove prefix-replay restore file: {exc}")
+                resolved.unlink(missing_ok=True)
             except OSError as exc:
                 get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
 

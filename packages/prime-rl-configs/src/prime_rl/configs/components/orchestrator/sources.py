@@ -30,7 +30,7 @@ PositionSelectionStrategy = Literal["uniform", "early", "late", "first", "last"]
 class PrefixReplayTagConfig(BaseConfig):
     """Per-tag rollout prefix replay configuration."""
 
-    ratio: float = Field(0.0, ge=0.0, le=1.0)
+    ratio: float = Field(ge=0.0, le=1.0)
     """Probability of drawing a fork for this tag on a new task draw (sum across tags <= 1.0)."""
 
     group: GroupSelectionStrategy = "abs_adv"
