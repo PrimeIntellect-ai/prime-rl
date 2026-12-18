@@ -239,8 +239,8 @@ PRIME_LOG_LEVEL = "debug"
 
 Each process sets these itself when it starts, the same way on every launcher (local, SLURM, Kubernetes). Precedence, low to high:
 
-1. The environment the process inherits.
-2. The process's own defaults — **your `env_vars` override these**.
+1. The process's own defaults, including values it detects on the node (e.g. `NCCL_IB_HCA`, `UCX_NET_DEVICES`).
+2. The environment the process inherits from its launcher (your shell, a SLURM job, a pod spec).
 3. Your top-level `[env_vars]`.
 4. Your `[component.env_vars]`.
 

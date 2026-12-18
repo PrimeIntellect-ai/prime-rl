@@ -75,6 +75,12 @@ def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
     return resolved_config_dir, attempt_log_dir
 
 
+def attempt_run_dir() -> Path | None:
+    """The run dir of the attempt this process is pinned to (see ``prepare_attempt_dirs``), if it is pinned."""
+    config_dir = os.environ.get("PRL_ATTEMPT_CONFIG_DIR")
+    return Path(config_dir).parents[2] if config_dir else None
+
+
 def config_attempt(path: Path) -> tuple[Path, Path] | None:
     """The config and log dir of the attempt that holds the config at ``path``, when it is in a run's
     ``configs/<attempt>/resolved``. A ``latest`` attempt resolves to the one it points at now."""

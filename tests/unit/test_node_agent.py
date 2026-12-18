@@ -27,10 +27,8 @@ from prime_rl.utils.config import find_package_resource
 from prime_rl.utils.startup import (
     ADMIN_TOKEN_DIGEST_VAR,
     ADMIN_TOKEN_VAR,
-    common_env,
     pin_attempt,
     scope_admin_token,
-    start_component,
 )
 from prime_rl.utils.wiring import Wiring
 
@@ -620,15 +618,6 @@ def test_a_process_outside_a_run_writes_no_log(tmp_path):
     )
     assert out.stdout == b"parent\nchild\n"
     assert not (tmp_path / "logs").exists()
-
-
-def test_a_process_sets_its_env_defaults_under_its_config_env_vars(monkeypatch):
-    monkeypatch.setenv("OMP_NUM_THREADS", "8")
-    monkeypatch.setattr(sys, "argv", ["engine"])
-    config = rl_config().components()["engine"].model_copy(update={"env_vars": {"UCX_TLS": "rc"}})
-    start_component("Engine", config, {"UCX_TLS": "all", "VLLM_X": "1"})
-    assert os.environ["OMP_NUM_THREADS"] == common_env()["OMP_NUM_THREADS"]
-    assert (os.environ["UCX_TLS"], os.environ["VLLM_X"]) == ("rc", "1")
 
 
 def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwise(tmp_path, monkeypatch):
