@@ -18,6 +18,7 @@ import functools
 import heapq
 import importlib.util
 import math
+import os
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -107,7 +108,14 @@ def newton_schulz(G: Tensor, schedule: NewtonSchulz, epsilon: float) -> Tensor:
     The Gram matrix A is the smaller of XXᵀ and XᵀX. For tall matrices this iterates X <- aX + X(bA + cA²) on
     A = XᵀX, the transpose of the wide iteration, without transposing X."""
     X = G.to(torch.bfloat16).reshape(G.size(0), -1)
-    X = _normalize(X, schedule.safety, epsilon).reshape(G.shape).to(schedule.dtype)
+    # A graph compiled first on tiny conv rows may reuse its tiny reduction tile for multi-million-element rows.
+    if os.getenv("PRIME_MUON_TILED_NORM") == "1" and X.is_cuda and X.is_contiguous() and X.shape[-1] >= 65536:
+        from prime_rl.trainer.optim.tiled_norm import tiled
+
+        X = tiled(X, schedule.safety, epsilon)
+    else:
+        X = _normalize(X, schedule.safety, epsilon)
+    X = X.reshape(G.shape).to(schedule.dtype)
     tall = X.size(-2) > X.size(-1)
     # QuACK needs 16-byte aligned rows
     gemm_symmetric = _quack_gemm_symmetric() if X.is_cuda and X.size(-1) % 8 == 0 and X.size(-2) % 8 == 0 else None

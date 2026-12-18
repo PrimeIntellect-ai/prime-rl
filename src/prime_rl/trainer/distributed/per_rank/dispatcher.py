@@ -82,7 +82,7 @@ def _rank_by_key(keys: Tensor, num_keys: int) -> tuple[Tensor, Tensor]:
     # histc has a static output size; bincount's depends on the largest key.
     counts = torch.histc(keys.float(), bins=num_keys, min=0, max=num_keys).to(torch.int64)
     order = stable_argsort(keys.to(torch.int32))
-    ranks = torch.empty_like(keys)
+    ranks = torch.empty_like(keys, dtype=torch.int64)
     ranks[order] = torch.arange(keys.numel(), device=keys.device) - (torch.cumsum(counts, dim=0) - counts)[keys[order]]
     return counts, ranks
 
