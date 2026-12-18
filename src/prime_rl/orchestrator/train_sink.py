@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -166,11 +167,13 @@ class TrainSink(Reconfigurable):
         on_result: Callable[[list[EpisodeHead]], bool] | None = None,
         on_groups_closed: Callable[[Iterable[str]], None] | None = None,
         group_size: Callable[[str], int | None] | None = None,
+        group_regime: Callable[[str], str | None] | None = None,
     ) -> None:
         """``on_groups_closed`` receives the ids of every group that closes: a group
         that finalized without anything to ship, or one whose batch shipped (`shipped`).
         ``group_size`` returns the size a group was drawn with, or None if unknown; an
-        unknown group takes its env's current group size."""
+        unknown group takes its env's current group size. ``group_regime`` returns the
+        regime a group was drawn with, or None when the group has no regime."""
         self.config = config
         self.train_envs = train_envs
         self.progress = progress
@@ -178,6 +181,7 @@ class TrainSink(Reconfigurable):
         self.on_result = on_result
         self.on_groups_closed = on_groups_closed
         self.group_size = group_size
+        self.group_regime = group_regime
 
         self.rollout_window = RolloutWindow()
         self.pending_groups: dict[str, list[EpisodeHead]] = defaultdict(list)
@@ -387,6 +391,7 @@ class TrainSink(Reconfigurable):
             episode_env_name(group[0]) if group else (failures[0].env_name if failures else cancellation.env_name)
         )
         env = self.train_envs.get(env_name)
+        regime = self.group_regime(group_id) if self.group_regime is not None else None
         traces = [trace for episode in group for trace in episode.traces]
         task_idx = next((trace.task.idx for trace in traces), None)
         num_errored = (
@@ -403,7 +408,7 @@ class TrainSink(Reconfigurable):
         if cancellation is not None and cancellation.reason in ("shutdown", "stale"):
             if cancellation.reason == "stale":
                 self._close([group_id])
-            self._record_group(group, failures, cancellation, env_name, admitted=False, cancelled=group)
+            self._record_group(group, failures, cancellation, env_name, regime=regime, admitted=False, cancelled=group)
             self._record_zero_output(group, [], n_owed, reason="cancelled")
             get_logger().debug(
                 f"Dropped group | env={env_name} task_idx={task_idx} | "
@@ -420,11 +425,24 @@ class TrainSink(Reconfigurable):
             elif is_solved_none(survivors):
                 skipped_outcome = "solved none"
         if survivors and skipped_outcome is None:
-            await env.algorithm.score_group(group)
+            has_penalty_override, penalty_override = (
+                env.regime_length_penalty(regime) if regime is not None else (False, None)
+            )
+            if has_penalty_override and isinstance(env.algorithm, GRPOAlgorithm):
+                await env.algorithm.score_group(group, length_penalty=penalty_override)
+            else:
+                await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False
         if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])
-            self._record_group(group, failures, cancellation, env_name, admitted=admitted and skipped_outcome is None)
+            self._record_group(
+                group,
+                failures,
+                cancellation,
+                env_name,
+                regime=regime,
+                admitted=admitted and skipped_outcome is None,
+            )
             if not survivors:
                 reason = "no trainable survivors"
             elif skipped_outcome is not None:
@@ -480,7 +498,7 @@ class TrainSink(Reconfigurable):
 
         if not samples_by_trace:
             self._close([group_id])
-            self._record_group(group, failures, cancellation, env_name)
+            self._record_group(group, failures, cancellation, env_name, regime=regime)
             self._record_zero_output(group, survivors, n_owed, reason="zero advantage")
             return
 
@@ -497,7 +515,9 @@ class TrainSink(Reconfigurable):
             if any(trace.id in samples_by_trace for trace in episode.traces)
             and not any(trace.id in queued for trace in episode.traces)
         ]
-        self._record_group(group, failures, cancellation, env_name, queued_trace_ids=queued, cancelled=stale)
+        self._record_group(
+            group, failures, cancellation, env_name, regime=regime, queued_trace_ids=queued, cancelled=stale
+        )
         # A fully-voided group shipped nothing — advance the zero-output tally
         # instead of resetting it, or a stalled trainer plus a tight bound
         # could void groups forever without ever surfacing the warning.
@@ -514,6 +534,7 @@ class TrainSink(Reconfigurable):
         cancellation: GroupCancellation | None,
         env_name: str,
         *,
+        regime: str | None = None,
         admitted: bool = True,
         cancelled: Iterable[EpisodeHead] = (),
         queued_trace_ids: set[str] | None = None,
@@ -521,7 +542,12 @@ class TrainSink(Reconfigurable):
         episodes = TrainEpisodes(cancelled={episode.id for episode in cancelled})
         episodes.extend(group, admitted=admitted)
         self.rollout_window.observe(
-            episodes, failures, cancellation, env_name=env_name, queued_trace_ids=queued_trace_ids or set()
+            episodes,
+            failures,
+            cancellation,
+            env_name=env_name,
+            regime=regime,
+            queued_trace_ids=queued_trace_ids or set(),
         )
 
     def take_rollout_window(self, *, force: bool = False) -> RolloutWindow | None:

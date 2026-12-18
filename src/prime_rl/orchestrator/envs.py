@@ -28,8 +28,14 @@ import verifiers.v1 as vf
 from renderers import RendererConfig
 
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
+from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
 from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
-from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSourceConfig, TrainSourceConfig
+from prime_rl.configs.components.orchestrator.sources import (
+    EnvConfig,
+    EvalSourceConfig,
+    TrainRegimeConfig,
+    TrainSourceConfig,
+)
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
 from prime_rl.env.heads import EpisodeHead
@@ -143,8 +149,8 @@ class Env:
         num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
         get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
-    def sampling_at(self, step: int) -> vf.SamplingConfig:
-        """The sampling for work dispatched at ``step``."""
+    def sampling_at(self, step: int, regime: str | None = None) -> vf.SamplingConfig:
+        """The sampling for work dispatched at ``step`` (optionally under ``regime``)."""
         return self.sampling
 
     async def run(
@@ -270,6 +276,10 @@ class TrainEnv(Env):
         self.sampling = self.build_sampling(config)
         # Sampling by the first step it applies to; live updates add entries.
         self.sampling_by_step: dict[int, vf.SamplingConfig] = {0: self.sampling}
+        self.regime_sampling_by_step: dict[int, dict[str, vf.SamplingConfig]] = {
+            0: self.build_regime_sampling(config, self.sampling)
+        }
+        self._regimes_by_name: dict[str, TrainRegimeConfig] = {r.name: r for r in config.regime}
         # Truncated policy sampling must ship the sampling masks the trainer replays.
         self.requires_sampling_masks = config.sampling.truncates_distribution() and self.uses_live_policy
         self.requires_sampler_logprobs = config.sampling.logprobs is not None and self.uses_live_policy
@@ -284,19 +294,53 @@ class TrainEnv(Env):
             logprobs=(config.sampling.logprobs or True) if self.uses_live_policy else None,
         )
 
-    def sampling_at(self, step: int) -> vf.SamplingConfig:
-        return self.sampling_by_step[max(start for start in self.sampling_by_step if start <= step)]
+    @staticmethod
+    def build_regime_sampling(config: TrainSourceConfig, base: vf.SamplingConfig) -> dict[str, vf.SamplingConfig]:
+        resolved: dict[str, vf.SamplingConfig] = {}
+        for regime in config.regime:
+            if regime.sampling is None:
+                resolved[regime.name] = base
+            else:
+                merged = vf.merge_defaults(base, regime.sampling.model_dump(exclude_unset=True))
+                resolved[regime.name] = vf.SamplingConfig.model_validate(merged)
+        return resolved
+
+    def sampling_at(self, step: int, regime: str | None = None) -> vf.SamplingConfig:
+        start = max(s for s in self.sampling_by_step if s <= step)
+        base = self.sampling_by_step[start]
+        if regime is None:
+            return base
+        return self.regime_sampling_by_step.get(start, {}).get(regime, base)
+
+    def regime_length_penalty(self, regime: str | None) -> tuple[bool, LengthPenaltyConfig | None]:
+        """Return ``(has_override, length_penalty)`` for groups drawn under ``regime``.
+        When ``has_override`` is False, the env's default algorithm length penalty applies."""
+        if regime is None:
+            return False, None
+        cfg = self._regimes_by_name.get(regime)
+        if cfg is None:
+            return False, None
+        if cfg.disable_length_penalty:
+            return True, None
+        if cfg.length_penalty is not None:
+            return True, cfg.length_penalty
+        return False, None
 
     def reconfigure(self, config: TrainSourceConfig, step: int) -> None:
         """Adopt this source's new config. Its sampling applies to work dispatched from
         ``step`` on; earlier groups keep sampling, and train, with the old settings. Its
         algorithm's length penalty applies to every group scored from now on, including
         groups that started before the update."""
-        if config.sampling != self.config.sampling:
+        regime_sampling_changed = [(r.name, r.sampling) for r in config.regime] != [
+            (r.name, r.sampling) for r in self.config.regime
+        ]
+        if config.sampling != self.config.sampling or regime_sampling_changed:
             self.sampling = self.build_sampling(config)
             self.sampling_by_step[step] = self.sampling
+            self.regime_sampling_by_step[step] = self.build_regime_sampling(config, self.sampling)
         if config.algo != self.config.algo:
             self.algorithm.reconfigure(config.algo)
+        self._regimes_by_name = {r.name: r for r in config.regime}
         self.config = config
 
     async def setup(self) -> None:

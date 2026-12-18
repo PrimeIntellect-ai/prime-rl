@@ -1,12 +1,23 @@
 from typing import Annotated, Any, get_args
 
 import verifiers.v1 as vf
-from pydantic import AliasChoices, BaseModel, Field, SerializeAsAny, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    SerializeAsAny,
+    TypeAdapter,
+    ValidationError,
+    field_serializer,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from verifiers.v1.configs.agent import agent_config_fields
+from verifiers.v1.utils.generic import deep_merge
 
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.algorithm import AlgoConfig, GRPOAlgoConfig
+from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
 from prime_rl.configs.components.env_worker_pool import ServeConfig
 from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
@@ -50,11 +61,51 @@ class EnvConfig(BaseConfig):
     def validate_env(self):
         if not self.env_id:
             raise ValueError('no env configured — set env = { taskset = { id = "<id>" } }')
-        if self.resolved_name == "agg":
+        if self.resolved_name in {"agg", "regime"}:
             raise ValueError(
-                'Environment name "agg" is reserved for cross-env metric aggregation. Use a different name or id.'
+                f'Environment name "{self.resolved_name}" is reserved for orchestrator metric aggregation. '
+                "Use a different name or id."
             )
         return self
+
+
+def _inherit_regime_length_penalties(data: Any) -> Any:
+    """Fill partial regime ``length_penalty`` dicts from the block's ``algo.length_penalty``
+    when the regime omits ``type`` or names the same ``type``."""
+    if not isinstance(data, dict):
+        return data
+    regimes = data.get("regime")
+    if not isinstance(regimes, list) or not regimes:
+        return data
+    algo = data.get("algo")
+    base_lp: dict[str, Any] | BaseModel | None = None
+    if isinstance(algo, BaseModel):
+        base_lp = getattr(algo, "length_penalty", None)
+    elif isinstance(algo, dict):
+        base_lp = algo.get("length_penalty")
+    if base_lp is None:
+        return data
+    base_type = (
+        getattr(base_lp, "type", None)
+        if isinstance(base_lp, BaseModel)
+        else (base_lp.get("type") if isinstance(base_lp, dict) else None)
+    )
+    updated: list[Any] = []
+    changed = False
+    for regime in regimes:
+        if isinstance(regime, dict) and isinstance(regime.get("length_penalty"), dict):
+            lp = regime["length_penalty"]
+            lp_type = lp.get("type")
+            if lp_type is None or (base_type is not None and lp_type == base_type):
+                merged_lp = (
+                    vf.merge_defaults(base_lp, lp) if isinstance(base_lp, BaseModel) else deep_merge(base_lp, lp)
+                )
+                regime = {**regime, "length_penalty": merged_lp}
+                changed = True
+        updated.append(regime)
+    if not changed:
+        return data
+    return {**data, "regime": updated}
 
 
 def inherit_defaults(defaults: dict[str, Any], source: dict) -> dict:
@@ -70,8 +121,59 @@ def inherit_defaults(defaults: dict[str, Any], source: dict) -> dict:
             if own is None or isinstance(own, dict):
                 merged[name] = vf.merge_defaults(value, own)
         elif name not in source:
-            merged[name] = value
+            if isinstance(value, list):
+                merged[name] = [item.model_copy(deep=True) if isinstance(item, BaseModel) else item for item in value]
+            else:
+                merged[name] = value
     return merged
+
+
+class TrainRegimeConfig(BaseConfig):
+    """One per-group training regime sampled when a group opens.
+
+    Regimes vary per-group generation options (such as ``reasoning_effort`` or
+    ``max_tokens``), optional GRPO ``length_penalty``, and optional ``group_size``
+    without duplicating ``[[orchestrator.train.source]]`` or spawning extra env
+    worker pools. All rollouts in a group share the regime sampled at draw time.
+    """
+
+    name: str = Field(min_length=1)
+    """Unique regime name used for source filtering (``regimes``) and metrics
+    (``train/regime/<name>/...``). Frozen across live updates."""
+
+    weight: Annotated[float, Live()] = Field(1.0, gt=0, allow_inf_nan=False)
+    """Relative sampling weight among a source's active regimes."""
+
+    sampling: Annotated[vf.SamplingConfig | None, Live()] = None
+    """Per-group sampling overrides merged onto the source's sampling config.
+    For live-policy sources, restricted to the same non-distribution options as
+    agent overrides (``max_tokens`` / ``max_completion_tokens``,
+    ``reasoning_effort``, ``chat_template_kwargs``, ``skip_special_tokens``)."""
+
+    length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
+    """Optional GRPO length penalty override for groups drawn under this regime.
+    Unset inherits the source's ``algo.length_penalty`` (unless
+    ``disable_length_penalty = true``). A partial dict inherits unset fields from
+    the source's ``algo.length_penalty`` when its ``type`` matches or is omitted."""
+
+    disable_length_penalty: Annotated[bool, Live()] = False
+    """Disable length penalty for this regime even when the source configures
+    ``algo.length_penalty`` (e.g. an unpenalized max-effort anchor)."""
+
+    group_size: Annotated[int | None, Live()] = Field(None, ge=1)
+    """Optional per-regime group size override; None inherits the source's ``group_size``."""
+
+    @field_serializer("sampling")
+    def _sampling_overrides(self, sampling: vf.SamplingConfig | None) -> dict | None:
+        return sampling.model_dump(exclude_unset=True) if sampling is not None else None
+
+    @model_validator(mode="after")
+    def validate_length_penalty_flags(self):
+        if self.disable_length_penalty and self.length_penalty is not None:
+            raise ValueError(
+                f"Regime '{self.name}' cannot set both 'length_penalty' and 'disable_length_penalty = true'."
+            )
+        return self
 
 
 def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
@@ -110,6 +212,48 @@ class TrainSourceConfig(EnvConfig):
     sampler on finite RL sources (excluding ``debug``), and the standard sampler on streaming
     tasksets, ``debug``, and distillation algorithms (``opd``, ``opsd``, ``sft``)."""
 
+    regime: list[TrainRegimeConfig] = Field(default_factory=list)
+    """Per-group training regimes for this source, inherited from ``[orchestrator.train].regime``
+    unless overridden. One regime is sampled per opened group weighted by ``regime.weight``;
+    all rollouts in that group share the sampled regime's sampling, length penalty, and group size."""
+
+    regimes: list[str] | None = None
+    """Optional allowlist of regime names to activate for this source from its inherited
+    ``regime`` list. ``None`` activates all regimes; ``[]`` disables regimes for this source."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_regime_length_penalties(cls, data: Any) -> Any:
+        return _inherit_regime_length_penalties(data)
+
+    @model_validator(mode="after")
+    def validate_regimes(self):
+        names = [r.name for r in self.regime]
+        duplicates = [n for n in names if names.count(n) > 1]
+        if duplicates:
+            raise ValueError(f"Source '{self.resolved_name}' has duplicate regime names: {sorted(set(duplicates))}.")
+        if self.regimes is not None:
+            dup_selected = [n for n in self.regimes if self.regimes.count(n) > 1]
+            if dup_selected:
+                raise ValueError(
+                    f"Source '{self.resolved_name}' lists duplicate names in regimes: {sorted(set(dup_selected))}."
+                )
+            by_name = {r.name: r for r in self.regime}
+            if unknown := [n for n in self.regimes if n not in by_name]:
+                raise ValueError(
+                    f"Source '{self.resolved_name}' references unknown regimes {unknown}; "
+                    f"configured regimes are {sorted(by_name)}."
+                )
+            self.regime = [by_name[n] for n in self.regimes]
+        if not isinstance(self.algo, GRPOAlgoConfig):
+            for regime in self.regime:
+                if regime.length_penalty is not None or regime.disable_length_penalty:
+                    raise ValueError(
+                        f"Regime '{regime.name}' on source '{self.resolved_name}' configures length_penalty, "
+                        f"which is only supported for GRPO sources (got algo.type='{self.algo.type}')."
+                    )
+        return self
+
     @model_validator(mode="after")
     def validate_policy_sampling(self):
         if self.algo.rollout_model != "policy":
@@ -138,6 +282,15 @@ class TrainSourceConfig(EnvConfig):
                     f"Agent '{name}' in policy source '{self.resolved_name}' sets sampling {sorted(unsupported)}. "
                     "Set distribution parameters on the source's sampling config; agent sampling only supports "
                     f"{sorted(agent_options)}."
+                )
+        for regime in self.regime:
+            if regime.sampling is None:
+                continue
+            if unsupported := regime.sampling.model_dump(exclude_unset=True).keys() - agent_options:
+                raise ValueError(
+                    f"Regime '{regime.name}' in policy source '{self.resolved_name}' sets sampling "
+                    f"{sorted(unsupported)}. Set distribution parameters on the source's sampling config; "
+                    f"regime sampling only supports {sorted(agent_options)}."
                 )
         return self
 
@@ -220,6 +373,25 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    regime: Annotated[list[TrainRegimeConfig], Frozen()] = Field(default_factory=list)
+    """Per-group training regimes that every training source inherits unless it overrides
+    ``regime`` or narrows the list with ``regimes = [...]``."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _resolve_group_regime_length_penalties(cls, data: Any) -> Any:
+        return _inherit_regime_length_penalties(data)
+
+    @model_validator(mode="after")
+    def validate_unique_regime_names(self):
+        names = [r.name for r in self.regime]
+        duplicates = [n for n in names if names.count(n) > 1]
+        if duplicates:
+            raise ValueError(
+                f"Duplicate training regime names: {sorted(set(duplicates))}. Each regime must have a unique name."
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):

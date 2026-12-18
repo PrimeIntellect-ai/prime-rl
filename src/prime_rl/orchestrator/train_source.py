@@ -63,33 +63,59 @@ class TrainSource(Reconfigurable):
         self.env_names = [env.name for env in self.envs]
         self.envs_by_name = {env.name: env for env in self.envs}
         self.weights = [float(env.config.ratio) for env in self.envs]
+        self.regime_weights: dict[str, list[float]] = {
+            env.name: [float(r.weight) for r in getattr(env.config, "regime", ())] for env in self.envs
+        }
         self._admitted: dict[str, int] = defaultdict(int)
         self._rejected: dict[str, int] = defaultdict(int)
-        # Group id -> (env name, task key, group size), in draw order. The size is fixed at
-        # draw time, so a live group size change never resizes an open group.
-        self.open_groups: dict[str, tuple[str, str, int]] = {}
-        self.reopened: deque[tuple[str, vf.Task, int]] = deque()
+        # Group id -> (env name, task key, group size[, regime name]), in draw order.
+        # Both size and regime are fixed at draw time, so live changes never alter open groups.
+        # Regime is omitted (3-tuple) when unset to stay wire-compatible with checkpoints without regimes.
+        self.open_groups: dict[str, tuple[str, str, int] | tuple[str, str, int, str]] = {}
+        self.reopened: deque[tuple[str, vf.Task, int] | tuple[str, vf.Task, int, str]] = deque()
 
     def reconfigure(self, update: ConfigUpdate) -> None:
-        ratios = {source.resolved_name: source.ratio for source in update.config.train.source}
-        self.weights = [float(ratios[name]) for name in self.env_names]
+        sources = {source.resolved_name: source for source in update.config.train.source}
+        self.weights = [float(sources[name].ratio) for name in self.env_names]
+        self.regime_weights = {
+            name: [float(r.weight) for r in getattr(sources[name], "regime", ())] for name in self.env_names
+        }
 
     def next_task(self, *, step: int) -> TaskRequest:
-        # A reopened group was already counted by its sampler, and its env is fixed.
+        # A reopened group was already counted by its sampler, and its env/regime are fixed.
         if self.reopened:
-            env_name, task, group_size = self.reopened.popleft()
+            entry = self.reopened.popleft()
+            env_name, task, group_size = entry[:3]
+            regime = entry[3] if len(entry) >= 4 else None
         else:
             env_name = self.rng.choices(self.env_names, weights=self.weights, k=1)[0]
             task = next(self.curricula[env_name].sampler)
-            group_size = self.envs_by_name[env_name].config.group_size
+            env_config = self.envs_by_name[env_name].config
+            regimes = getattr(env_config, "regime", ())
+            if regimes:
+                chosen = self.rng.choices(regimes, weights=self.regime_weights[env_name], k=1)[0]
+                regime = chosen.name
+                group_size = chosen.group_size if chosen.group_size is not None else env_config.group_size
+            else:
+                regime = None
+                group_size = env_config.group_size
         group_id = str(uuid.uuid4())
-        self.open_groups[group_id] = (env_name, task.key, group_size)
-        return TaskRequest(env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id)
+        self.open_groups[group_id] = (
+            (env_name, task.key, group_size, regime) if regime is not None else (env_name, task.key, group_size)
+        )
+        return TaskRequest(
+            env_name=env_name, task=task, step=step, rollouts=group_size, group_id=group_id, regime=regime
+        )
 
     def group_size(self, group_id: str) -> int | None:
         """The size an open group was drawn with; None once the group closed."""
         group = self.open_groups.get(group_id)
         return group[2] if group is not None else None
+
+    def group_regime(self, group_id: str) -> str | None:
+        """The regime an open group was drawn with; None if the group has no regime or closed."""
+        group = self.open_groups.get(group_id)
+        return group[3] if group is not None and len(group) >= 4 else None
 
     def close_groups(self, group_ids: Iterable[str]) -> None:
         """Close groups that shipped samples or finalized without training."""
@@ -128,7 +154,12 @@ class TrainSource(Reconfigurable):
             # Groups still waiting to re-run come last: no new task is drawn before they all re-run.
             "open_groups": [
                 *self.open_groups.values(),
-                *((env_name, task.key, group_size) for env_name, task, group_size in self.reopened),
+                *(
+                    (entry[0], entry[1].key, entry[2], entry[3])
+                    if len(entry) >= 4
+                    else (entry[0], entry[1].key, entry[2])
+                    for entry in self.reopened
+                ),
             ],
         }
 
@@ -154,14 +185,29 @@ class TrainSource(Reconfigurable):
             self._reopen(state_dict.get("open_groups", []))
 
     def adopt_open_groups(
-        self, open_groups: dict[str, tuple[str, str, int]], reopened: list[tuple[str, str, int]]
+        self,
+        open_groups: dict[str, tuple[str, str, int] | tuple[str, str, int, str] | tuple[str, str, int, str | None]],
+        reopened: list[tuple[str, str, int] | tuple[str, str, int, str] | tuple[str, str, int, str | None]],
     ) -> None:
         """Take over a rollout checkpoint's open groups as they were: ``open_groups``
-        stay open under their ids and sizes, and ``reopened`` still wait to re-run."""
-        self.open_groups = {group_id: group for group_id, group in open_groups.items() if group[0] in self.curricula}
+        stay open under their ids, sizes and regimes, and ``reopened`` still wait to re-run."""
+        self.open_groups = {
+            group_id: (
+                (group[0], group[1], group[2], group[3])
+                if len(group) >= 4 and group[3] is not None
+                else (group[0], group[1], group[2])
+            )
+            for group_id, group in open_groups.items()
+            if group[0] in self.curricula
+        }
         self._reopen(reopened)
 
-    def _reopen(self, open_groups: list[tuple[str, str] | tuple[str, str, int]]) -> None:
+    def _reopen(
+        self,
+        open_groups: list[
+            tuple[str, str] | tuple[str, str, int] | tuple[str, str, int, str] | tuple[str, str, int, str | None]
+        ],
+    ) -> None:
         removed_env: Counter[str] = Counter()
         removed_task: Counter[str] = Counter()
         for group in open_groups:
@@ -171,8 +217,14 @@ class TrainSource(Reconfigurable):
             elif (task := self.curricula[env_name].sampler.find_task(task_key)) is None:
                 removed_task[env_name] += 1
             else:
-                group_size = group[2] if len(group) == 3 else self.envs_by_name[env_name].config.group_size
-                self.reopened.append((env_name, task, group_size))
+                env_config = self.envs_by_name[env_name].config
+                group_size = group[2] if len(group) >= 3 else env_config.group_size
+                regime = group[3] if len(group) >= 4 else None
+                if regime is not None and not any(r.name == regime for r in getattr(env_config, "regime", ())):
+                    regime = None
+                self.reopened.append(
+                    (env_name, task, group_size, regime) if regime is not None else (env_name, task, group_size)
+                )
         for name, count in sorted(removed_env.items()):
             get_logger().info(f"Dropped {count} open group(s) of env {name}, which is no longer configured")
         for name, count in sorted(removed_task.items()):
