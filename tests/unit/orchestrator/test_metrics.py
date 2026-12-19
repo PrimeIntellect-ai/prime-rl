@@ -373,6 +373,39 @@ def test_eval_avg_at_k_and_pass_k():
     assert not any("avg@4" in key for key in multi_agent_out)
 
 
+def test_pass_coverage_tracks_eligible_groups_per_agent():
+    from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
+
+    episodes = [
+        mk(1.0, group_id="a"),
+        mk(0.0, group_id="a"),
+        mk(0.0, group_id="b"),
+        mk(0.0, group_id="b", has_error=True),
+        mk(0.0, group_id="c", dropped="task_defect"),
+        mk(1.0, group_id="a", agent_name="other"),
+        mk(0.5, group_id="a", agent_name="graded"),
+    ]
+    acc = EvalAccumulator("x", group_size=4)
+    for ep in episodes:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+        acc.add_episode(ep)
+
+    batch = EvalEpisodes(episodes, group_size=4).effective.metrics.to_wandb(prefix="eval/x", subset="effective")
+    for out in (batch, acc.to_wandb()):
+        prefix = "eval/x/effective/agent"
+        assert out[f"{prefix}/pass@1"] == 0.25
+        assert out[f"{prefix}/pass@1_count"] == 2
+        assert out[f"{prefix}/pass@1_coverage"] == 1.0
+        assert out[f"{prefix}/pass@2"] == 1.0
+        assert out[f"{prefix}/pass^2"] == 0.0
+        assert out[f"{prefix}/pass@2_count"] == 1
+        assert out[f"{prefix}/pass@2_coverage"] == 0.5
+        assert out[f"{prefix}/pass@4_count"] == out[f"{prefix}/pass@4_coverage"] == 0
+        assert f"{prefix}/pass@4" not in out and f"{prefix}/pass^4" not in out
+        assert out["eval/x/effective/other/pass@2_coverage"] == 0
+        assert not any("/graded/pass" in key or "/all/" in key and "/pass" in key for key in out)
+
+
 def test_compute_pass_metrics_matches_closed_form():
     out = compute_pass_metrics([1.0, 1.0, 0.0, 0.0])  # n=4, c=2
     assert out["pass@1"] == 1.0 - math.comb(2, 1) / math.comb(4, 1)
