@@ -18,10 +18,14 @@ All features are cleanly env-gated for controlled benchmarking and strict no-ops
 from __future__ import annotations
 
 import os
+import tempfile
 from functools import cache, wraps
+from pathlib import Path
 
 import torch
-from vllm.triton_utils import tl, triton
+from vllm.models.inkling2.nvidia.ops import attention_sm90 as _sm90
+from vllm.models.inkling2.nvidia.ops.norm import rsqrt as _rsqrt
+from vllm.triton_utils import tl, tldevice, triton
 
 
 def _is_sm90() -> bool:
@@ -46,60 +50,138 @@ def _sigmoid_f32(x):
 
 
 @triton.jit
-def _merge_near_far_gate_sink_kernel(
-    ONear,
-    LseNear,
-    OFar,
-    LseFar,
+def _near_rel_with_far_gate_sink_kernel(
+    Q,
+    K,
+    V,
+    Rel,
     Gate,
     Sink,
+    OFar,
+    LseFar,
     Out,
-    stride_on_t,
-    stride_on_h,
-    stride_ln_h,
-    stride_ln_t,
+    BlockTable,
+    SeqLens,
+    CuSeqlensQ,
+    softmax_scale,
+    stride_q_t,
+    stride_q_h,
+    stride_kv_blk,
+    stride_kv_slot,
+    stride_kv_h,
+    stride_rel_t,
+    stride_gate,
+    stride_sink,
     stride_of_t,
     stride_of_h,
     stride_lf_h,
     stride_lf_t,
-    stride_gate,
-    stride_sink,
-    stride_out,
+    stride_out_t,
+    stride_bt,
     H: tl.constexpr,
+    G: tl.constexpr,
     D: tl.constexpr,
+    PAGE: tl.constexpr,
+    E: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
 ):
-    """Fuse exact FP32 near+far LSE merge with Inkling2 `gate_sink` epilogue directly into BF16 `Out`."""
-    tok = tl.program_id(0).to(tl.int64)
-    head = tl.program_id(1).to(tl.int64)
+    """Single-launch near-window relative attention initialized from FA3 far-key
+    `(OFar, LseFar)` with fused `sigmoid(gate) * sigmoid(lse - sink)` epilogue.
+    Eliminates intermediate FP32 `o_near` / `lse_near` allocations and the merge launch.
+    Supports both BF16 and unit-scale E4M3 FP8 KV caches on SM90.
+    """
+    TOKENS: tl.constexpr = BLOCK_M // G
+    E_PAD: tl.constexpr = E + 256
+    LOG2E: tl.constexpr = 1.4426950408889634
+    m_tile = tl.program_id(0)
+    kv_head = tl.program_id(1)
+    req = tl.program_id(2)
+    q_start = tl.load(CuSeqlensQ + req)
+    q_len = tl.load(CuSeqlensQ + req + 1) - q_start
+    first_tok = m_tile * TOKENS
+    if first_tok >= q_len:
+        return
+    seqlen_k = tl.load(SeqLens + req)
+    past = seqlen_k - q_len
+
+    rows = tl.arange(0, BLOCK_M)
+    tok = first_tok + rows // G
+    row_valid = (rows < TOKENS * G) & (tok < q_len)
+    head = kv_head * G + rows % G
+    token = (q_start + tok).to(tl.int64)
+    pos = past + tok
+    pos_lo = past + first_tok
+    pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
+
+    n_lo = tl.maximum(pos_lo - (E - 1), 0) // BLOCK_N
+    n_hi = (tl.minimum(pos_hi + 1, seqlen_k) + BLOCK_N - 1) // BLOCK_N
+    num_iters = tl.maximum(n_hi - n_lo, 0)
+
     offs_d = tl.arange(0, D)
+    q = tl.load(
+        Q + token[:, None] * stride_q_t + head[:, None] * stride_q_h + offs_d[None, :],
+        mask=row_valid[:, None],
+        other=0.0,
+    )
+    tile_end = tl.minimum((tok // 128 + 1) * 128, q_len)
+    rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
+    rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
 
-    lse_n = tl.load(LseNear + head * stride_ln_h + tok * stride_ln_t).to(tl.float32)
-    lse_f = tl.load(LseFar + head * stride_lf_h + tok * stride_lf_t).to(tl.float32)
-    has_n = lse_n > -1e30
-    has_f = (lse_f > -1e30) and (lse_f < 1e30)
+    lse_far = tl.load(
+        LseFar + head * stride_lf_h + token * stride_lf_t,
+        mask=row_valid,
+        other=float("-inf"),
+    ).to(tl.float32)
+    has_far = row_valid & (pos >= E) & (lse_far > -1e30) & (lse_far < 1e30)
+    o_far = tl.load(
+        OFar + token[:, None] * stride_of_t + head[:, None] * stride_of_h + offs_d[None, :],
+        mask=has_far[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    m_i = tl.where(has_far, lse_far * LOG2E, float("-inf"))
+    l_i = tl.where(has_far, 1.0, 0.0)
+    acc = tl.where(has_far[:, None], o_far, 0.0)
 
-    o_n = tl.load(ONear + tok * stride_on_t + head * stride_on_h + offs_d).to(tl.float32)
-    if has_f:
-        o_f = tl.load(OFar + tok * stride_of_t + head * stride_of_h + offs_d).to(tl.float32)
-        if has_n:
-            m = tl.maximum(lse_n, lse_f)
-            w_n = tl.math.exp(lse_n - m)
-            w_f = tl.math.exp(lse_f - m)
-            denom = w_n + w_f
-            o = (w_n * o_n + w_f * o_f) / denom
-            lse = m + tl.math.log(denom)
+    qk_scale = softmax_scale * LOG2E
+    block_table = BlockTable + req.to(tl.int64) * stride_bt
+    kv_off = kv_head * stride_kv_h
+    for i in range(num_iters):
+        n = n_lo + i
+        keys = n * BLOCK_N + tl.arange(0, BLOCK_N)
+        key_valid = keys < seqlen_k
+        page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
+        kv_ptrs = page.to(tl.int64) * stride_kv_blk + (keys % PAGE) * stride_kv_slot + kv_off
+        if K.dtype.element_ty.primitive_bitwidth == 8:
+            k = _sm90._load_fp8_kv(K, kv_ptrs, key_valid, q.dtype, D).T
         else:
-            o = o_f
-            lse = lse_f
-    else:
-        o = o_n
-        lse = lse_n
+            k = tl.load(K + kv_ptrs[None, :] + offs_d[:, None], mask=key_valid[None, :], other=0.0).to(q.dtype)
+        s = tl.dot(q, k) * qk_scale
+        dist = pos[:, None] - keys[None, :]
+        visible = (dist >= 0) & (dist < E) & key_valid[None, :]
+        bias = tl.load(rel_row[:, None] + keys[None, :], mask=visible & row_valid[:, None], other=0.0)
+        s += bias.to(tl.float32) * LOG2E
+        s = tl.where(visible, s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(s - m_safe[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        if V.dtype.element_ty.primitive_bitwidth == 8:
+            v = _sm90._load_fp8_kv(V, kv_ptrs, key_valid, q.dtype, D)
+        else:
+            v = tl.load(V + kv_ptrs[:, None] + offs_d[None, :], mask=key_valid[:, None], other=0.0).to(q.dtype)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_new
 
-    cols = head * D + offs_d
-    gate = tl.load(Gate + tok * stride_gate + cols).to(tl.float32)
-    sink = tl.load(Sink + tok * stride_sink + head).to(tl.float32)
-    res = o * _sigmoid_f32(gate) * _sigmoid_f32(lse - sink)
-    tl.store(Out + tok * stride_out + cols, res.to(Out.dtype.element_ty))
+    empty = l_i == 0.0
+    o = acc / tl.where(empty, 1.0, l_i)[:, None]
+    lse = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i))) * 0.6931471805599453
+    cols = head[:, None] * D + offs_d[None, :]
+    gate = tl.load(Gate + token[:, None] * stride_gate + cols, mask=row_valid[:, None], other=0.0).to(tl.float32)
+    sink = tl.load(Sink + token * stride_sink + head, mask=row_valid, other=0.0).to(tl.float32)
+    o = o * _sigmoid_f32(gate) * _sigmoid_f32(lse - sink)[:, None]
+    tl.store(Out + token[:, None] * stride_out_t + cols, o.to(Out.dtype.element_ty), mask=row_valid[:, None])
 
 
 def _run_fa3_far(
@@ -306,8 +388,6 @@ def patch_fa3_far_decode_and_fp8() -> None:
     # 2. Extend FA3-far to pure DSpark verify/decode (`rel_decode_attention`, full-attention layers)!
     if want_dec and not getattr(nv_att.rel_decode_attention, "_inkling2_fa3_far_decode", False):
         orig_dec = nv_att.rel_decode_attention
-        # Note: nv_att.rel_attention handles window=rel_extent directly via stock attention_sm90!
-        near_rel_fn = nv_att.rel_attention
 
         def _fa3_far_rel_decode_attention(
             q,
@@ -348,45 +428,50 @@ def patch_fa3_far_decode_and_fp8() -> None:
                         block_table=block_table,
                         softmax_scale=softmax_scale,
                     )
-                    o_near = q_act.new_empty(q_act.shape, dtype=torch.float32)
-                    lse_near = q_act.new_empty((num_heads, nt), dtype=torch.float32)
-                    near_rel_fn(
+                    num_kv_heads = key_cache.shape[2]
+                    gqa_ratio = num_heads // num_kv_heads
+                    page_size = key_cache.shape[1]
+                    block_m = 32 if max_query_len * gqa_ratio <= 32 else 64
+                    tokens_per_cta = max(1, block_m // gqa_ratio)
+                    num_reqs = cache_seqlens.shape[0]
+                    grid = (triton.cdiv(max_query_len, tokens_per_cta), num_kv_heads, num_reqs)
+                    _near_rel_with_far_gate_sink_kernel[grid](
                         q_act,
                         key_cache,
                         value_cache,
-                        o_near,
-                        lse_near,
                         rel_logits,
-                        block_table=block_table,
-                        cache_seqlens=cache_seqlens,
-                        cu_seqlens_q=cu_seqlens_q,
-                        max_query_len=max_query_len,
-                        softmax_scale=softmax_scale,
-                        window=rel_extent,
-                        num_splits=1,
-                        mode=sm90.MODE_OUT_LSE,
-                    )
-                    _merge_near_far_gate_sink_kernel[(nt, num_heads)](
-                        o_near,
-                        lse_near,
-                        o_far,
-                        lse_far,
                         gate[:nt],
                         sinks[:nt],
+                        o_far,
+                        lse_far,
                         out[:nt],
-                        o_near.stride(0),
-                        o_near.stride(1),
-                        lse_near.stride(0),
-                        lse_near.stride(1),
+                        block_table,
+                        cache_seqlens,
+                        cu_seqlens_q,
+                        softmax_scale,
+                        q_act.stride(0),
+                        q_act.stride(1),
+                        key_cache.stride(0),
+                        key_cache.stride(1),
+                        key_cache.stride(2),
+                        rel_logits.stride(0),
+                        gate.stride(0),
+                        sinks.stride(0),
                         o_far.stride(0),
                         o_far.stride(1),
                         lse_far.stride(0),
                         lse_far.stride(1),
-                        gate.stride(0),
-                        sinks.stride(0),
                         out.stride(0),
+                        block_table.stride(0),
                         H=num_heads,
+                        G=gqa_ratio,
                         D=head_dim,
+                        PAGE=page_size,
+                        E=rel_extent,
+                        BLOCK_M=block_m,
+                        BLOCK_N=128,
+                        num_warps=4,
+                        num_stages=2,
                     )
                     if nt < out.shape[0]:
                         out[nt:].zero_()
@@ -446,11 +531,8 @@ def patch_fi1s_cutedsl_and_sentinel() -> None:
             config as nvl_cfg,
         )
 
-        override_inc = os.environ.get(
-            "INKLING2_SM90_SENTINEL_INC",
-            "/home/prime-creetz/prime-rl-qwen4-h200/h200_bench/sm90_sentinel_inc",
-        )
-        if not os.path.isdir(override_inc):
+        override_inc = _ensure_sm90_sentinel_inc()
+        if not override_inc:
             return
         hybrid_fp8 = os.environ.get("INKLING2_FI1S_HYBRID_FP8C", "1") == "1"
         nvl_cfg.AUTO_SENTINEL_MAX_TOKENS = int(os.environ.get("INKLING2_SENTINEL_MAX_TOKENS", "128"))
@@ -496,6 +578,311 @@ def patch_fi1s_cutedsl_and_sentinel() -> None:
             cls.combine = _combine
 
 
+def _ensure_sm90_sentinel_inc() -> str | None:
+    """Return an include directory patching FlashInfer's `moe_alltoall_sentinel.cuh`
+    to compile on SM90 (`__CUDA_ARCH__ == 900`). Generated atomically from the active
+    `flashinfer` install when `INKLING2_SM90_SENTINEL_INC` is not set."""
+    explicit = os.environ.get("INKLING2_SM90_SENTINEL_INC")
+    if explicit and os.path.isdir(explicit):
+        return explicit
+    try:
+        import flashinfer
+    except ImportError:
+        return None
+    src = Path(flashinfer.__file__).parent / "data/include/flashinfer/comm/moe_alltoall_sentinel.cuh"
+    if not src.exists():
+        return None
+    inc_root = Path(tempfile.gettempdir()) / "prime_rl_fi_sm90_sentinel_inc"
+    dst = inc_root / "flashinfer/comm/moe_alltoall_sentinel.cuh"
+    if not dst.exists():
+        orig = src.read_text()
+        needle = "(__CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1070)"
+        if needle not in orig:
+            return None
+        patched = orig.replace(
+            needle,
+            "(__CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1070)",
+            1,
+        )
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_suffix(f".tmp.{os.getpid()}")
+        tmp.write_text(patched)
+        tmp.replace(dst)
+    return str(inc_root)
+
+
+@triton.jit
+def _load_src_ar(Stack, stride_s, Last, Addend, row_off, offs, mask, n, N_STACK, HAS_ADDEND):
+    if n < N_STACK:
+        return tl.load(Stack + n * stride_s + row_off + offs, mask, other=0.0).to(tl.float32)
+    x = tl.load(Last + row_off + offs, mask, other=0.0).to(tl.float32)
+    if HAS_ADDEND:
+        x = x + tl.load(Addend + row_off + offs, mask, other=0.0).to(tl.float32)
+    return x
+
+
+@triton.jit
+def _attn_res_row_fast_kernel(
+    Stack,
+    Last,
+    Addend,
+    Queries,
+    NormW,
+    Out,
+    stride_s,
+    T,
+    eps,
+    norm_eps,
+    D: tl.constexpr,
+    N_STACK: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+    APPLY_NORM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_A: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    t = tl.program_id(1).to(tl.int64)
+    q_off = tl.program_id(0) * D
+    row_off = t * D
+    da = tl.arange(0, BLOCK_A)
+    db = BLOCK_A + tl.arange(0, BLOCK_B)
+    mask_a = da < D
+    mask_b = db < D
+    n_idx = tl.arange(0, BLOCK_N)
+    qa = tl.load(Queries + q_off + da, mask_a, other=0.0)
+    qb = tl.load(Queries + q_off + db, mask_b, other=0.0)
+
+    logits = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    inv_rms = tl.zeros((BLOCK_N,), tl.float32)
+    for n in tl.static_range(N_STACK + 1):
+        xa = _load_src_ar(Stack, stride_s, Last, Addend, row_off, da, mask_a, n, N_STACK, HAS_ADDEND)
+        xb = _load_src_ar(Stack, stride_s, Last, Addend, row_off, db, mask_b, n, N_STACK, HAS_ADDEND)
+        rstd = _rsqrt(tl.fma(tl.sum(xa * xa) + tl.sum(xb * xb), 1.0 / D, eps))
+        inv_rms = tl.where(n_idx == n, rstd, inv_rms)
+        dot = tl.sum(qa * xa) + tl.sum(qb * xb)
+        logits = tl.where(n_idx == n, dot * rstd, logits)
+
+    probs = tldevice.exp(logits - tl.max(logits))
+    inv_sum = tl.div_rn(1.0, tl.sum(probs))
+    if NORMALIZE:
+        probs = probs * inv_rms
+
+    acc_a = tl.zeros((BLOCK_A,), tl.float32)
+    acc_b = tl.zeros((BLOCK_B,), tl.float32)
+    for n in tl.static_range(N_STACK + 1):
+        p = tl.sum(tl.where(n_idx == n, probs, 0.0))
+        xa = _load_src_ar(Stack, stride_s, Last, Addend, row_off, da, mask_a, n, N_STACK, HAS_ADDEND)
+        xb = _load_src_ar(Stack, stride_s, Last, Addend, row_off, db, mask_b, n, N_STACK, HAS_ADDEND)
+        acc_a = tl.fma(p, xa, acc_a)
+        acc_b = tl.fma(p, xb, acc_b)
+    acc_a = acc_a * inv_sum
+    acc_b = acc_b * inv_sum
+    out = Out + tl.program_id(0).to(tl.int64) * T * D + row_off
+    if APPLY_NORM:
+        sum_sq = tl.sum(acc_a * acc_a) + tl.sum(acc_b * acc_b)
+        out_rstd = _rsqrt(tl.div_rn(sum_sq, D) + norm_eps)
+        wa = tl.load(NormW + q_off + da, mask_a, other=0.0).to(tl.float32)
+        wb = tl.load(NormW + q_off + db, mask_b, other=0.0).to(tl.float32)
+        acc_a = acc_a * out_rstd * wa
+        acc_b = acc_b * out_rstd * wb
+    tl.store(out + da, acc_a.to(Out.dtype.element_ty), mask_a)
+    tl.store(out + db, acc_b.to(Out.dtype.element_ty), mask_b)
+
+
+@triton.jit
+def _attn_res_q3_fused_kernel(
+    Stack,
+    Last,
+    Addend,
+    Queries,
+    NormW,
+    Out,
+    stride_s,
+    T,
+    eps,
+    norm_eps,
+    D: tl.constexpr,
+    N_STACK: tl.constexpr,
+    HAS_ADDEND: tl.constexpr,
+    NORMALIZE: tl.constexpr,
+    APPLY_NORM: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_A: tl.constexpr,
+    BLOCK_B: tl.constexpr,
+):
+    """Fused Q=3 single-program-per-token AttnRes: reads block stack 2x total instead of 9x."""
+    t = tl.program_id(0).to(tl.int64)
+    row_off = t * D
+    da = tl.arange(0, BLOCK_A)
+    db = BLOCK_A + tl.arange(0, BLOCK_B)
+    mask_a = da < D
+    mask_b = db < D
+    n_idx = tl.arange(0, BLOCK_N)
+
+    q0a = tl.load(Queries + 0 * D + da, mask_a, other=0.0)
+    q0b = tl.load(Queries + 0 * D + db, mask_b, other=0.0)
+    q1a = tl.load(Queries + 1 * D + da, mask_a, other=0.0)
+    q1b = tl.load(Queries + 1 * D + db, mask_b, other=0.0)
+    q2a = tl.load(Queries + 2 * D + da, mask_a, other=0.0)
+    q2b = tl.load(Queries + 2 * D + db, mask_b, other=0.0)
+
+    l0 = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    l1 = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    l2 = tl.full((BLOCK_N,), float("-inf"), tl.float32)
+    inv_rms = tl.zeros((BLOCK_N,), tl.float32)
+
+    for n in tl.static_range(N_STACK + 1):
+        xa = _load_src_ar(Stack, stride_s, Last, Addend, row_off, da, mask_a, n, N_STACK, HAS_ADDEND)
+        xb = _load_src_ar(Stack, stride_s, Last, Addend, row_off, db, mask_b, n, N_STACK, HAS_ADDEND)
+        rstd = _rsqrt(tl.fma(tl.sum(xa * xa) + tl.sum(xb * xb), 1.0 / D, eps))
+        inv_rms = tl.where(n_idx == n, rstd, inv_rms)
+        l0 = tl.where(n_idx == n, (tl.sum(q0a * xa) + tl.sum(q0b * xb)) * rstd, l0)
+        l1 = tl.where(n_idx == n, (tl.sum(q1a * xa) + tl.sum(q1b * xb)) * rstd, l1)
+        l2 = tl.where(n_idx == n, (tl.sum(q2a * xa) + tl.sum(q2b * xb)) * rstd, l2)
+
+    p0 = tldevice.exp(l0 - tl.max(l0))
+    inv0 = tl.div_rn(1.0, tl.sum(p0))
+    p1 = tldevice.exp(l1 - tl.max(l1))
+    inv1 = tl.div_rn(1.0, tl.sum(p1))
+    p2 = tldevice.exp(l2 - tl.max(l2))
+    inv2 = tl.div_rn(1.0, tl.sum(p2))
+    if NORMALIZE:
+        p0 = p0 * inv_rms
+        p1 = p1 * inv_rms
+        p2 = p2 * inv_rms
+
+    a0a = tl.zeros((BLOCK_A,), tl.float32)
+    a0b = tl.zeros((BLOCK_B,), tl.float32)
+    a1a = tl.zeros((BLOCK_A,), tl.float32)
+    a1b = tl.zeros((BLOCK_B,), tl.float32)
+    a2a = tl.zeros((BLOCK_A,), tl.float32)
+    a2b = tl.zeros((BLOCK_B,), tl.float32)
+    for n in tl.static_range(N_STACK + 1):
+        w0 = tl.sum(tl.where(n_idx == n, p0, 0.0))
+        w1 = tl.sum(tl.where(n_idx == n, p1, 0.0))
+        w2 = tl.sum(tl.where(n_idx == n, p2, 0.0))
+        xa = _load_src_ar(Stack, stride_s, Last, Addend, row_off, da, mask_a, n, N_STACK, HAS_ADDEND)
+        xb = _load_src_ar(Stack, stride_s, Last, Addend, row_off, db, mask_b, n, N_STACK, HAS_ADDEND)
+        a0a = tl.fma(w0, xa, a0a)
+        a0b = tl.fma(w0, xb, a0b)
+        a1a = tl.fma(w1, xa, a1a)
+        a1b = tl.fma(w1, xb, a1b)
+        a2a = tl.fma(w2, xa, a2a)
+        a2b = tl.fma(w2, xb, a2b)
+
+    a0a = a0a * inv0
+    a0b = a0b * inv0
+    a1a = a1a * inv1
+    a1b = a1b * inv1
+    a2a = a2a * inv2
+    a2b = a2b * inv2
+
+    if APPLY_NORM:
+        r0 = _rsqrt(tl.div_rn(tl.sum(a0a * a0a) + tl.sum(a0b * a0b), D) + norm_eps)
+        r1 = _rsqrt(tl.div_rn(tl.sum(a1a * a1a) + tl.sum(a1b * a1b), D) + norm_eps)
+        r2 = _rsqrt(tl.div_rn(tl.sum(a2a * a2a) + tl.sum(a2b * a2b), D) + norm_eps)
+        a0a = a0a * r0 * tl.load(NormW + 0 * D + da, mask_a, other=0.0).to(tl.float32)
+        a0b = a0b * r0 * tl.load(NormW + 0 * D + db, mask_b, other=0.0).to(tl.float32)
+        a1a = a1a * r1 * tl.load(NormW + 1 * D + da, mask_a, other=0.0).to(tl.float32)
+        a1b = a1b * r1 * tl.load(NormW + 1 * D + db, mask_b, other=0.0).to(tl.float32)
+        a2a = a2a * r2 * tl.load(NormW + 2 * D + da, mask_a, other=0.0).to(tl.float32)
+        a2b = a2b * r2 * tl.load(NormW + 2 * D + db, mask_b, other=0.0).to(tl.float32)
+
+    tl.store(Out + 0 * T * D + row_off + da, a0a.to(Out.dtype.element_ty), mask_a)
+    tl.store(Out + 0 * T * D + row_off + db, a0b.to(Out.dtype.element_ty), mask_b)
+    tl.store(Out + 1 * T * D + row_off + da, a1a.to(Out.dtype.element_ty), mask_a)
+    tl.store(Out + 1 * T * D + row_off + db, a1b.to(Out.dtype.element_ty), mask_b)
+    tl.store(Out + 2 * T * D + row_off + da, a2a.to(Out.dtype.element_ty), mask_a)
+    tl.store(Out + 2 * T * D + row_off + db, a2b.to(Out.dtype.element_ty), mask_b)
+
+
+def patch_sm90_attn_res() -> None:
+    """Fused Multi-Q register-resident `attn_res` on Hopper SM90 (`INKLING2_SM90_ATTN_RES=1`).
+    Speeds up `Q=3` (`T > 85`, 1.07-1.28x) and `Q=1` (`256 < T <= 512`, 1.19x bit-exact)
+    by keeping the full hidden row in registers and avoiding 3-pass HBM re-reads."""
+    if not _is_sm90() or os.environ.get("INKLING2_SM90_ATTN_RES", "0") != "1":
+        return
+    import vllm.models.inkling2.nvidia.ops.attn_res as nv_ar
+
+    import prime_rl.inference.vllm.models.inkling2.model as prl_ink_model
+
+    if getattr(nv_ar.attn_res, "_inkling2_sm90_ar", False):
+        return
+    orig_ar = nv_ar.attn_res
+
+    def _sm90_attn_res(stack, last, addend, queries, norm_weight, norm_eps, normalize_values, eps=1e-6):
+        num_tokens, d = last.shape
+        num_q = queries.shape[0]
+        if (
+            num_tokens > 0
+            and d <= 4096
+            and ((num_q == 3 and num_tokens > 85) or (num_q == 1 and 256 < num_tokens <= 512))
+        ):
+            num_stack = stack.shape[0]
+            apply_norm = norm_weight is not None
+            nw = norm_weight if apply_norm else queries
+            out = torch.empty(
+                (num_q, num_tokens, d), dtype=last.dtype if apply_norm else torch.float32, device=last.device
+            )
+            ba = triton.next_power_of_2(d + 1) // 2
+            bb = max(triton.next_power_of_2(d - ba), 16)
+            bn = triton.next_power_of_2(num_stack + 1)
+            if num_q == 3:
+                _attn_res_q3_fused_kernel[(num_tokens,)](
+                    stack,
+                    last,
+                    addend,
+                    queries,
+                    nw,
+                    out,
+                    stack.stride(0),
+                    num_tokens,
+                    eps,
+                    norm_eps,
+                    D=d,
+                    N_STACK=num_stack,
+                    HAS_ADDEND=addend is not None,
+                    NORMALIZE=normalize_values,
+                    APPLY_NORM=apply_norm,
+                    BLOCK_N=bn,
+                    BLOCK_A=ba,
+                    BLOCK_B=bb,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+            else:
+                _attn_res_row_fast_kernel[(num_q, num_tokens)](
+                    stack,
+                    last,
+                    addend,
+                    queries,
+                    nw,
+                    out,
+                    stack.stride(0),
+                    num_tokens,
+                    eps,
+                    norm_eps,
+                    D=d,
+                    N_STACK=num_stack,
+                    HAS_ADDEND=addend is not None,
+                    NORMALIZE=normalize_values,
+                    APPLY_NORM=apply_norm,
+                    BLOCK_N=bn,
+                    BLOCK_A=ba,
+                    BLOCK_B=bb,
+                    num_warps=8,
+                    enable_fp_fusion=False,
+                )
+            return out
+        return orig_ar(stack, last, addend, queries, norm_weight, norm_eps, normalize_values, eps)
+
+    _sm90_attn_res._inkling2_sm90_ar = True
+    nv_ar.attn_res = _sm90_attn_res
+    if hasattr(prl_ink_model, "attn_res"):
+        prl_ink_model.attn_res = _sm90_attn_res
+
+
 def install_hopper_v2_opts() -> None:
     """Install all enabled Hopper v2 optimizations (strictly scoped to Inkling2 on SM90)."""
     if not _is_sm90():
@@ -503,3 +890,4 @@ def install_hopper_v2_opts() -> None:
     patch_sm90_fp8_kv()
     patch_fa3_far_decode_and_fp8()
     patch_fi1s_cutedsl_and_sentinel()
+    patch_sm90_attn_res()
