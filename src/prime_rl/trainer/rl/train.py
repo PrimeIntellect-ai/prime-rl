@@ -850,6 +850,8 @@ def train(config: TrainerConfig):
         optimizer.step()
         optimizer.zero_grad()
         ckpt_manager.prepare_async_save(model, [optimizer], progress)
+        if gc_handler is not None:
+            gc_handler.freeze(collect=not ckpt_manager.config.async_save)
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
