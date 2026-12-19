@@ -220,12 +220,9 @@ def run(config: SFTOnlineEvalConfig) -> None:
     """Run the online evals of ``config`` in a process that ``start_component`` has set up."""
     config = wire_online_eval(config, Wiring.from_env())
     config.resume_step = resolve_online_eval_resume_step(config)
-    if (attempt := pinned_attempt_dirs()) is None:
-        raise RuntimeError(
-            "The online evals run in the attempt of the run they evaluate: start them from their config in the run's "
-            "configs/<attempt>/resolved, as launch.json does"
-        )
-    config_dir, _ = attempt
-    (config_dir / "online-eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
+    # A launcher that mounts the configs elsewhere, read-only, pins no attempt: the evals then write no config.
+    if (attempt := pinned_attempt_dirs()) is not None:
+        config_dir, _ = attempt
+        (config_dir / "online-eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     asyncio.run(run_online_eval(config))

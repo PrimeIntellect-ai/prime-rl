@@ -31,8 +31,9 @@ def test_the_online_evals_run_in_the_attempt_they_are_pinned_to(tmp_path: Path, 
     assert sorted(path.name for path in (tmp_path / "configs").iterdir()) == ["attempt_1"]
 
 
-def test_the_online_evals_refuse_to_start_an_attempt_of_their_own(monkeypatch, online_evals):
+def test_the_online_evals_run_without_an_attempt_and_write_no_config(tmp_path: Path, monkeypatch, online_evals):
     monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
     monkeypatch.delenv("PRL_ATTEMPT_LOG_DIR", raising=False)
-    with pytest.raises(RuntimeError, match=r"configs/<attempt>/resolved"):
-        online.run(online_evals)
+    monkeypatch.chdir(tmp_path)
+    online.run(online_evals)
+    assert list(tmp_path.iterdir()) == []
