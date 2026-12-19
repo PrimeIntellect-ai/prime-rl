@@ -124,7 +124,6 @@ class GRPOAlgorithm(Algorithm):
             assign_reward_advantage(trace, shaped_reward, baseline.item())
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
-            # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
-            # rl loss by the sum of rl weights, i.e. the number of groups.
+            # TrainSink renormalizes this initial weight over the group's surviving tokens in each step.
             for trace in traces:
                 assign_rl_weight(trace, 1.0 / num_tokens)

@@ -73,6 +73,15 @@ def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int
     return {str(int(value)): int(count) for value, count in zip(values, counts)}
 
 
+def _trainable_spans(versions: np.ndarray, mask: np.ndarray) -> list[list[int]]:
+    """Half-open runs by policy version, so the sink can count a truncated prefix."""
+    if not len(mask):
+        return []
+    changes = (mask[1:] != mask[:-1]) | (versions[1:] != versions[:-1])
+    bounds = [0, *(np.flatnonzero(changes) + 1).tolist(), len(mask)]
+    return [[a, b, int(versions[a])] for a, b in zip(bounds, bounds[1:]) if mask[a]]
+
+
 def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
     """A branch sample as the body an env worker keeps, and the summary the orchestrator
     decides with: its token count, which arrays it holds, and per loss component how many of
@@ -109,6 +118,7 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         "num_tokens": num_tokens,
         "fields": sorted(_fields(body)),
         "trainable": _version_counts(sample.versions, sample.mask),
+        "trainable_spans": _trainable_spans(sample.versions, sample.mask),
         "loss": loss,
     }
     if body.routed_experts is not None:

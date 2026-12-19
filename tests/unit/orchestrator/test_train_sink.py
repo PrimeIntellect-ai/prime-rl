@@ -232,6 +232,38 @@ def test_stale_queue_releases_trace_without_recounting_arrivals():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("constant", [True, False])
+@pytest.mark.parametrize("seq_len", [3, 4])
+@pytest.mark.parametrize("echo", [False, True])
+def test_prompt_weights_follow_selected_fresh_tokens(constant, seq_len, echo):
+    async def run():
+        algo = (
+            EchoAlgorithm(EchoAlgoConfig(loss_aggregation="prompt"), clients=None)
+            if echo
+            else GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=None)
+        )
+        s = sink(batch_size=3, group_size=lambda _: 2, algorithm=algo, constant=constant)
+        s.config.seq_len = seq_len
+        s.progress.step = 4
+        first = trace(reward=1.0)
+        first.nodes[2].weight_versions = [
+            WeightVersionSpan(version="3", start=0, end=1),
+            WeightVersionSpan(version="1", start=1, end=2),
+        ]
+        assert await s.add(episode([first], group="a", version=3)) is None
+        assert await s.add(episode([trace(reward=0.0)], group="a", version=3)) is None
+        assert await s.add(episode([trace(reward=1.0)], group="b", version=3)) is None
+        batch = await s.add(episode([trace(reward=0.0)], group="b", version=3))
+        a, b, c = trained(batch, step=4)
+        assert a.rl_weights.sum() == pytest.approx(1 / (seq_len - 1))
+        assert a.rl_weights.sum() + b.rl_weights.sum() == pytest.approx(1.0)
+        assert c.rl_weights.sum() == pytest.approx(1.0)
+        [remaining] = trained(await s.process_batch(), step=4)
+        assert remaining.rl_weights.sum() == pytest.approx(1.0)
+
+    asyncio.run(run())
+
+
 def test_partially_stale_trace_ships_fresh_tokens():
     async def run():
         s = sink(batch_size=1)

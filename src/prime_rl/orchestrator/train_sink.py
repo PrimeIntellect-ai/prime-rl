@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -61,6 +62,7 @@ class QueuedSample:
     """Zero-advantage tokens are out of its rl component."""
     zero_advantage: bool = False
     """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
+    prompt_group_id: str | None = None
 
     def is_fresh(self, version: int, min_version: int | None) -> bool:
         """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
@@ -133,7 +135,15 @@ def queued_samples(
             images=images or None,
         )
         zero = advantage == 0.0 if token_values is None else not token_values[int(index)].any()
-        samples.append(QueuedSample(ref, _counts(summary["trainable"]), loss, zero_advantage=zero))
+        trainable = _counts(summary["trainable"])
+        if rl_weight is not None and num_tokens < summary["num_tokens"]:
+            counts: Counter[int] = Counter()
+            for start, end, version in summary["trainable_spans"]:
+                if start >= num_tokens:
+                    break
+                counts[version] += min(end, num_tokens) - start
+            trainable = dict(counts)
+        samples.append(QueuedSample(ref, trainable, loss, zero_advantage=zero))
     return samples
 
 
@@ -460,6 +470,8 @@ class TrainSink(Reconfigurable):
                 seq_len=self.config.seq_len,
             )
             for sample in samples:
+                if isinstance(env.algorithm, GRPOAlgorithm) and env.algorithm.loss_aggregation == "prompt":
+                    sample.prompt_group_id = group_id
                 if env.requires_sampling_masks and "sampler_support_replayed" not in sample.ref.fields:
                     # Rollout logprobs are mask-renormalized; training without the masks
                     # silently biases every importance ratio.
@@ -611,6 +623,16 @@ class TrainSink(Reconfigurable):
             pruned = {trace_id: self._prune(samples, min_version) for trace_id, samples in selected}
             selected_by_trace = {trace_id: samples for trace_id, samples in pruned.items() if samples}
         samples = [sample for trace_samples in selected_by_trace.values() for sample in trace_samples]
+        # Normalize across the whole step before the planner partitions it across ranks.
+        prompt_counts: Counter[str] = Counter()
+        for sample in samples:
+            if sample.prompt_group_id is not None and not sample.zero_advantage:
+                prompt_counts[sample.prompt_group_id] += sample.num_trainable - sample.stale_tokens(min_version)
+        for sample in samples:
+            if sample.prompt_group_id is not None:
+                count = prompt_counts[sample.prompt_group_id]
+                sample.ref.rl_weight = 1.0 / count if count else 0.0
+
         shipped = set(sample_payload_urls(sample.ref for sample in samples))
         self._release(
             url
