@@ -45,10 +45,10 @@ def conversion_chain(config) -> list[ConvOp]:
         ops.append(
             Conditional(
                 predicate=lambda sd, p=p: (
-                    f"{p}.mlp.gate.e_score_correction_bias" in sd
-                    and f"{p}.mlp.experts.e_score_correction_bias" not in sd
+                    f"{p}.mlp.gate.e_score_correction_bias" in sd and f"{p}.mlp.router.selection_bias" not in sd
                 ),
                 then=[Rename(f"{p}.mlp.gate.e_score_correction_bias", f"{p}.mlp.router.selection_bias")],
+                else_=[Drop(f"{p}.mlp.gate.e_score_correction_bias")],
             )
         )
 
