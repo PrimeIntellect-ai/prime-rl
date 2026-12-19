@@ -113,6 +113,41 @@ def _packed(doc_lens: tuple[int, ...]) -> tuple[torch.Tensor, torch.Tensor]:
     return position_ids, torch.tensor(doc_lens, device="cuda")
 
 
+@pytest.mark.skipif(not dsv41_attention.cudnn_indexer_available(32, 128), reason="needs Blackwell cuDNN indexer")
+def test_cudnn_indexer_orders_the_selected_entries():
+    # A ratio-2 source with both underfilled rows and rows that need selection.
+    seq, topk = 2048, 512
+    q = torch.randn(seq, 32, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(seq // 2, 128, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(seq, 32, device="cuda", dtype=torch.bfloat16)
+    cu = torch.tensor([0, seq], device="cuda", dtype=torch.int32)
+    segments = dsv41_attention.IndexerSegments.build(cu_seqlens=cu, q_start=0, n_queries=seq, compress_rate=2)
+
+    def select():
+        return dsv41_attention.dsv41_index_topk_cudnn(
+            q,
+            k,
+            w,
+            segments.cu_seqlens_q,
+            segments.cu_seqlens_k,
+            segments.q_causal_offsets,
+            topk,
+            2,
+            segments.max_seqlen_q,
+            segments.max_seqlen_k,
+            dsv41_attention.VLLM_INDEXER_FP8_AMAX_FLOOR,
+        )
+
+    ids = select()
+    assert torch.equal(ids, select())
+    visible = (torch.arange(seq, device="cuda")[:, None] + 1) // 2
+    valid = torch.arange(topk, device="cuda") < visible
+    assert torch.equal(ids >= 0, valid)
+    assert (ids[~valid] == -1).all()
+    assert (ids < visible).all()
+    assert ((ids[:, 1:] > ids[:, :-1]) | ~valid[:, 1:]).all()
+
+
 def test_deepseek_v41_backward():
     """Every parameter that can train does, and the Lightning Indexers' still cannot."""
     model = get_model()
