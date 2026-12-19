@@ -626,6 +626,7 @@ class RolloutWindow:
     stale: int = 0
     errored: int = 0
     cancelled: int = 0
+    early_stopped: int = 0
 
     def observe(
         self,
@@ -646,6 +647,14 @@ class RolloutWindow:
         self.discarded += len(discarded) + len(failures) + cancelled
         if cancellation is not None:
             self.cancelled += sum(episode.id in episodes.cancelled for episode in discarded) + cancelled
+            if cancellation.reason == "early_stop":
+                self.early_stopped += cancelled
+                self.metrics.count("rollout/early_stop/groups", 1.0)
+                self.metrics.count("rollout/early_stop/cancelled", float(cancelled))
+            elif cancellation.reason == "infeasible":
+                self.early_stopped += cancelled
+                self.metrics.count("rollout/early_stop/infeasible_groups", 1.0)
+                self.metrics.count("rollout/early_stop/infeasible_cancelled", float(cancelled))
         else:
             self.stale += sum(episode.id in episodes.cancelled for episode in discarded) + cancelled
         self.errored += len(failures) + sum(
