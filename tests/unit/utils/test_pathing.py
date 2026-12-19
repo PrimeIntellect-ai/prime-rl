@@ -1,3 +1,6 @@
+import asyncio
+import os
+
 import pytest
 
 from prime_rl.transports.weights.base import FINISHED_MARKER, SENDER_READY_MARKER, latest_finished_broadcast
@@ -10,6 +13,7 @@ from prime_rl.utils.pathing import (
     resolve_latest_ckpt_step,
     resolve_latest_trainer_ckpt_step,
     validate_run_dir,
+    wait_for_path,
 )
 
 
@@ -174,3 +178,22 @@ def test_resolve_latest_ckpt_step_skips_incomplete_trainer_checkpoint(tmp_path):
     assert resolve_latest_ckpt_step(tmp_path) == 2
     (get_step_path(tmp_path, 3) / "trainer" / ".metadata").touch()
     assert resolve_latest_ckpt_step(tmp_path) == 3
+
+
+def test_wait_for_path_revalidates_parent_dirs(tmp_path, monkeypatch):
+    # Opening the parent dirs makes an NFS client drop a cached "not found" for a file another host created
+    path = tmp_path / "step_0" / ".mx_version"
+    path.parent.mkdir()
+    path.touch()
+    opened = []
+    real_open = os.open
+
+    def recording_open(file, flags, *args, **kwargs):
+        opened.append(os.fspath(file))
+        return real_open(file, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    asyncio.run(asyncio.wait_for(wait_for_path(path, interval=0), timeout=5))
+
+    assert os.fspath(path.parent) in opened
+    assert os.fspath(path.parent.parent) in opened
