@@ -475,7 +475,7 @@ def test_train_source_loads_a_checkpoint_without_open_groups() -> None:
     assert restored.next_task(step=2).task.key == tasks[1].key
 
 
-def test_default_difficulty_pool_never_resamples_easy_and_errors_when_exhausted() -> None:
+def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhausted() -> None:
     tasks = [make_task(i) for i in range(3)]
     curriculum = Curriculum(None, tasks)
     assert isinstance(curriculum.sampler, DifficultyPoolSampler)
@@ -483,13 +483,15 @@ def test_default_difficulty_pool_never_resamples_easy_and_errors_when_exhausted(
     assert curriculum.sampler.pools["normal"].weight == 1.0
     assert curriculum.sampler.pools["easy"].weight == 0.0
 
+    # A group mean just below 1 (e.g. 7 of 8 rollouts solved) still has signal, so its task stays in play.
     curriculum.on_result(make_rollout(tasks[0], reward=0.0))
-    curriculum.on_result(make_rollout(tasks[1], reward=0.5))
+    curriculum.on_result(make_rollout(tasks[1], reward=0.875))
     curriculum.on_result(make_rollout(tasks[2], reward=1.0))
+    assert curriculum.sampler.task_pool(tasks[1].key) == "normal"
+    assert curriculum.sampler.task_pool(tasks[2].key) == "easy"
 
     sampled = {next(curriculum.sampler).key for _ in range(30)}
-    assert tasks[2].key not in sampled
-    assert sampled <= {tasks[0].key, tasks[1].key}
+    assert sampled == {tasks[0].key, tasks[1].key}
 
     curriculum.on_result(make_rollout(tasks[0], reward=1.0))
     curriculum.on_result(make_rollout(tasks[1], reward=1.0))
