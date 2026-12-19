@@ -133,7 +133,13 @@ def dsv41_index_topk_cudnn(
         # Ties at the k-th score otherwise resolve differently from run to run; this costs nothing measurable.
         deterministic=True,
     )
-    return out["indices"].long()
+    # deterministic=True fixes membership at the cutoff. cuDNN can still
+    # permute those entries, changing the reduction order in sparse attention.
+    # Read in entry order with padding after the valid entries.
+    indices = out["indices"]
+    pad = torch.iinfo(indices.dtype).max
+    ordered = indices.masked_fill(indices < 0, pad).sort(dim=-1).values
+    return ordered.masked_fill_(ordered == pad, -1).long()
 
 
 @dsv41_index_topk_cudnn.register_fake
