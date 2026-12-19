@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 
 import torch
@@ -37,6 +38,19 @@ class SparseMlaAttentionArgs:
     dsa_backend: DSABackend
     use_index_cache: bool = False
     skip_topk: bool = False
+    rope_parameters: dict | None = None
+
+
+def yarn_apply_mscale(rope_parameters: dict | None, scaling: float) -> float:
+    # Mirrors HF: YaRN temperature lives in the softmax scale, not cos/sin,
+    # when mscale == mscale_all_dim (attention_factor is then 1.0).
+    if not rope_parameters or rope_parameters.get("rope_type", "default") == "default":
+        return scaling
+    mscale_all_dim = rope_parameters.get("mscale_all_dim", 0)
+    if not mscale_all_dim:
+        return scaling
+    mscale = 0.1 * mscale_all_dim * math.log(rope_parameters["factor"]) + 1.0
+    return scaling * mscale**2
 
 
 def apply_rope_interleave_single(
@@ -149,7 +163,7 @@ class GlmMoeDsaAttention(nn.Module):
         self.indexer = Indexer(args) if not args.skip_topk else None
         self.use_index_cache = args.use_index_cache
         self.skip_topk = args.skip_topk
-        self.scaling = self.qk_head_dim ** (-0.5)
+        self.scaling = yarn_apply_mscale(args.rope_parameters, self.qk_head_dim ** (-0.5))
         if args.dsa_backend == "cudnn_flashmla" and (
             error := cudnn_flashmla_error(self.num_heads, 1, self.kv_lora_rank)
         ):
