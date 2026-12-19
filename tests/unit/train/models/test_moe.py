@@ -306,3 +306,44 @@ def test_expert_load_stats():
     assert stats.keys() == expected.keys()
     for name, value in expected.items():
         assert stats[name].item() == pytest.approx(value)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("for_backward", [False, True])
+def test_mxfp8_mega_moe_expert_weights(for_backward):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 10:
+        pytest.skip("MXFP8 Mega MoE requires SM100")
+    deep_gemm = pytest.importorskip("deep_gemm")
+    from deep_gemm.mega import _interleave_weights, _transpose_sf_for_utccp
+
+    from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import mx_cast
+    from prime_rl.trainer.models.layers.mega_moe import MegaMoeMXFP8ExpertWeights
+
+    gate_up = torch.randn(3, 512, 384, device="cuda", dtype=torch.bfloat16)
+    down = torch.randn(3, 256, 384, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    gate_up[0].zero_()
+    gate_up[1, ::8].mul_(1024)
+    weights = MegaMoeMXFP8ExpertWeights.build(gate_up, down, for_backward)
+
+    def check(operand, w, along_rows):
+        experts, rows, cols = w.shape
+        mn, k = (cols, rows) if along_rows else (rows, cols)
+        expected, scales = mx_cast(w.reshape(-1, cols), along_rows=along_rows)
+        if along_rows:
+            scales = scales.view(cols, experts, -1).transpose(0, 1).contiguous()
+        else:
+            scales = scales.view(experts, rows, -1)
+        packed = deep_gemm.transform_sf_into_required_layout(scales, mn, k, (1, 32), experts)
+        data, sf = operand
+        assert torch.equal(data.view(torch.uint8), expected.view_as(w).view(torch.uint8))
+        torch.testing.assert_close(sf, _transpose_sf_for_utccp(packed), check_stride=True, rtol=0, atol=0)
+
+    l1 = _interleave_weights(gate_up)
+    check(weights.l1, l1, False)
+    if for_backward:
+        assert weights.l2 is None
+        check(weights.l1_t, l1, True)
+        check(weights.l2_t, down, True)
+    else:
+        assert weights.l1_t is weights.l2_t is None
+        check(weights.l2, down, False)
