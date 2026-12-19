@@ -377,7 +377,7 @@ This is intentionally simple — it does the right thing for most envs. Write a 
 
 RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
 
-A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
+A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline (`pass_rate` is the group's mean reward, floored at 0: a group with a negative mean reward is not length-penalized, since a negative scale would reward length), combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
 
 ```toml
 [orchestrator.train.algo]
