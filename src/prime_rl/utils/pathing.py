@@ -1,19 +1,19 @@
 import asyncio
 import json
 import os
+import re
 import shlex
 import shutil
 import sys
 import tempfile
-import time
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.shared import LogConfig
-from prime_rl.utils.config import BaseConfig, dump_resolved_config
+from prime_rl.configs.base import BaseConfig, dump_resolved_config
+from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.utils.logger import get_logger
 
 
@@ -78,21 +78,6 @@ def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
 def launcher_attempt_env(config_dir: Path, log_dir: Path) -> dict[str, str]:
     """Env that pins a launcher's child processes to its attempt (see ``prepare_attempt_dirs``)."""
     return {"PRL_ATTEMPT_CONFIG_DIR": str(config_dir), "PRL_ATTEMPT_LOG_DIR": str(log_dir)}
-
-
-def create_attempt_log_dir(run_dir: Path) -> Path:
-    """Create a log-only attempt for standalone processes without config dumps."""
-    logs_dir = get_log_dir(run_dir)
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    attempt_dir = logs_dir / f"attempt_{1 + max(_attempt_numbers(logs_dir), default=0)}"
-    attempt_dir.mkdir()
-    _point_latest(logs_dir, attempt_dir)
-    return attempt_dir
-
-
-def latest_log_dir(run_dir: Path) -> Path:
-    """The current attempt's log directory, via the ``logs/latest`` symlink."""
-    return get_log_dir(run_dir) / "latest"
 
 
 def shorten(name: str, max_len: int) -> str:
@@ -254,28 +239,56 @@ def env_address_file(config_dir: Path, split: str, name: str, replica: int | Non
     return config_dir / "envs" / split / f"{stem}.address"
 
 
-def write_env_worker_pool_config(
-    config_dir: Path, split: str, source: EnvConfig, log: LogConfig, store_dir: Path | None = None
-) -> Path:
-    """Write the ``EnvWorkerPoolConfig`` of a launcher-managed source
-    (``envs/<split>/<name>.json``) and return its path. The source's env and serve
-    blocks carry over; its other knobs (sampling, algo, name, ...) stay client-side. The
-    broker publishes the OS-assigned port it binds to the address file next to it. With
-    ``store_dir``, the pool keeps its training arrays in a rollout store under it."""
-    env_dir = config_dir / "envs" / split
-    env_dir.mkdir(parents=True, exist_ok=True)
-    source_dict = dump_resolved_config(source)
-    pool_config = {
-        "env": source_dict["env"],
-        "serve": source_dict.get("serve") or {},
-        "address_file": env_address_file(config_dir, split, source.resolved_name).as_posix(),
-        "log": {"level": log.level, "json_logging": log.json_logging},
-    }
-    if store_dir is not None:
-        pool_config["store_dir"] = store_dir.as_posix()
-    path = env_dir / f"{source.resolved_name}.json"
-    path.write_text(json.dumps(pool_config, indent=2))
+def write_config(path: Path, config: BaseModel) -> Path:
+    """Write a resolved config as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dump_resolved_config(config), indent=2))
     return path
+
+
+def component_config_path(config_dir: Path, key: str) -> Path:
+    """Where ``write_component_configs`` writes the config of the component ``key``."""
+    return config_dir / f"{key}.json"
+
+
+def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
+    """Write each component config to ``<key>.json``."""
+    for key, component in components.items():
+        write_config(component_config_path(config_dir, key), component)
+
+
+def env_worker_pool_names(keys: Iterable[str], split: str) -> list[str]:
+    """The env worker pools of ``split`` among the ``components()`` keys, which name them ``envs/<split>/<name>``."""
+    prefix = f"envs/{split}/"
+    return [key.removeprefix(prefix) for key in keys if key.startswith(prefix)]
+
+
+def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tuple[str, Path | str]]:
+    """The ``format_config_message`` entries for the configs of the ``components()`` keys. The env worker pools
+    are sub-entries under one ``envs`` entry."""
+    keys = list(keys)
+    entries: list[tuple[str, Path | str]] = [
+        (key, component_config_path(config_dir, key)) for key in keys if not key.startswith("envs/")
+    ]
+    env_keys = [key for key in keys if key.startswith("envs/")]
+    if env_keys:
+        entries.append(("envs", f"{config_dir}/envs/*/*.json"))
+        entries += [(f" {key.rsplit('/', 1)[-1]}", component_config_path(config_dir, key)) for key in env_keys]
+    return entries
+
+
+def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
+    """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``. The pool
+    publishes the OS-assigned port it binds to the address file next to its config."""
+    from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
+
+    return [
+        "env-worker-pool",
+        "@",
+        component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix(),
+        "--address-file",
+        env_address_file(config_dir, split, name).as_posix(),
+    ]
 
 
 def get_launcher_dir(output_dir: Path) -> Path:
@@ -312,10 +325,6 @@ def get_file_monitor_dir(output_dir: Path) -> Path:
     return output_dir / "monitors" / "file"
 
 
-def get_eval_dir(output_dir: Path) -> Path:
-    return output_dir / "eval"
-
-
 def get_broadcast_dir(output_dir: Path) -> Path:
     return output_dir / "broadcasts"
 
@@ -330,6 +339,65 @@ def get_all_ckpt_steps(ckpt_dir: Path) -> list[int]:
     return sorted([int(step_dir.name.split("_")[-1]) for step_dir in step_dirs])
 
 
+def kept_ckpt_steps(steps: list[int], keep_last: int | None, keep_interval: int | None) -> set[int]:
+    """The checkpoint steps of ``steps`` that the retention policy keeps: the newest
+    ``keep_last`` and every multiple of ``keep_interval``. Without a policy, all."""
+    if keep_last is None and keep_interval is None:
+        return set(steps)
+    kept = set(sorted(steps)[-keep_last:]) if keep_last is not None else set()
+    if keep_interval is not None:
+        kept.update(step for step in steps if step % keep_interval == 0)
+    return kept
+
+
+def is_file_name(name: str) -> bool:
+    """Whether ``name`` names a file inside whatever directory it is joined to."""
+    return bool(name) and name not in (".", "..") and name == os.path.basename(name) and "\0" not in name
+
+
+_save_root: str | None = None
+
+
+def set_save_root(root: Path | None) -> None:
+    """Name the run directory of this process: the one directory its env worker reads
+    and writes checkpoint files in (``confined``)."""
+    global _save_root
+    _save_root = None if root is None else os.path.realpath(root)
+
+
+def confined(path: str | Path) -> Path:
+    """``path`` with its links resolved, when it lies in the run directory
+    (``set_save_root``); a ``ValueError`` otherwise. The paths an env worker gets come
+    over the network, so they name no file outside its run."""
+    if _save_root is None:
+        raise ValueError("this process has no run directory to keep checkpoint files in")
+    resolved = os.path.realpath(path)
+    if not resolved.startswith(_save_root + os.sep):
+        raise ValueError(f"{str(path)!r} is outside the run directory {_save_root!r}")
+    return Path(resolved)
+
+
+def is_checkpoint_step_dir(path: str | Path) -> bool:
+    """Whether ``path`` is a trainer checkpoint step directory, whose ``trainer/`` holds the weights: a local one, or
+    an object store URL named like one (``s3://bucket/.../step_<N>``), which is not listed to check."""
+    if is_remote_url(path):
+        return re.fullmatch(r"step_\d+", str(path).rstrip("/").rpartition("/")[2]) is not None
+    return (Path(path) / "trainer").is_dir()
+
+
+def get_step_trainer_dir(step_dir: str | Path) -> str | Path:
+    """The ``trainer/`` checkpoint of a step directory. An object store URL stays a string, since ``Path`` would
+    collapse its ``://``."""
+    if is_remote_url(step_dir):
+        return f"{str(step_dir).rstrip('/')}/trainer"
+    return Path(step_dir) / "trainer"
+
+
+def has_step_dir_name(path: str | Path) -> bool:
+    """Whether ``path`` is named like a checkpoint step directory (``.../step_<N>``), which it may no longer be."""
+    return re.fullmatch(r"step_\d+", Path(path).name) is not None
+
+
 def is_ckpt_step_complete(step_dir: Path) -> bool:
     """Whether a step's trainer checkpoint finished writing. DCP writes ``.metadata`` after every rank's shards, so a
     trainer checkpoint without it was interrupted mid-write. A step without a trainer checkpoint counts as complete."""
@@ -337,14 +405,26 @@ def is_ckpt_step_complete(step_dir: Path) -> bool:
     return not trainer_dir.exists() or (trainer_dir / ".metadata").exists()
 
 
-def resolve_latest_ckpt_step(ckpt_dir: Path) -> int | None:
-    """Gets the latest complete checkpoint step from the checkpoint directory. Returns None if no checkpoints are found."""
+def is_complete_rl_ckpt(ckpt_dir: Path, orchestrator_ckpt_dir: Path, step: int) -> bool:
+    """Whether both halves of an RL run's checkpoint of ``step`` are written: the trainer's
+    (its sharded state ends with ``.metadata``) and the orchestrator's."""
+    trainer = get_step_path(ckpt_dir, step) / "trainer" / ".metadata"
+    orchestrator = get_step_path(orchestrator_ckpt_dir, step) / "orchestrator" / "progress.pt"
+    return trainer.exists() and orchestrator.exists()
+
+
+def resolve_latest_ckpt_step(ckpt_dir: Path, orchestrator_ckpt_dir: Path | None = None) -> int | None:
+    """Gets the latest complete checkpoint step from the checkpoint directory. Returns None if no checkpoints are found.
+
+    For an RL run, pass ``orchestrator_ckpt_dir``, where the orchestrator writes its half (``ckpt_dir`` holds
+    the trainer's). The two halves are written at different times, so a crash can leave a step with only one;
+    such a step does not count."""
     steps = []
     for step in get_all_ckpt_steps(ckpt_dir):
-        if is_ckpt_step_complete(get_step_path(ckpt_dir, step)):
-            steps.append(step)
-        else:
+        if not is_ckpt_step_complete(get_step_path(ckpt_dir, step)):
             get_logger().warning(f"Skipping checkpoint step {step} in {ckpt_dir}: its trainer checkpoint is incomplete")
+        elif orchestrator_ckpt_dir is None or is_complete_rl_ckpt(ckpt_dir, orchestrator_ckpt_dir, step):
+            steps.append(step)
     if len(steps) == 0:
         logger = get_logger()
         logger.warning(f"No checkpoints found in {ckpt_dir}. Starting from scratch.")
@@ -473,18 +553,26 @@ def clean_future_steps(output_dir: Path, resume_step: int) -> None:
             shutil.rmtree(get_step_path(directory, step))
 
 
-def sync_wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:
-    logger = get_logger()
-    wait_time = 0
-    logger.debug(f"Waiting for path `{path}`")
-    while True:
-        if path.exists():
-            logger.debug(f"Found path `{path}`")
-            break
-        if wait_time % log_interval == 0 and wait_time > 0:  # Every log_interval seconds
-            logger.debug(f"Waiting for path `{path}` for {wait_time} seconds")
-        time.sleep(interval)
-        wait_time += interval
+def try_rmtree(path: Path) -> None:
+    """Remove a directory tree, logging and skipping on failure."""
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        get_logger().warning(f"Failed to remove {path}: {error}, skipping cleanup")
+
+
+def marker_exists(marker: Path) -> bool:
+    """``marker.exists()`` that sees a marker the other host just created on a
+    shared NFS mount. NFS clients cache "not found" answers for the attribute
+    timeout (30 s by default); opening a directory forces the client to
+    revalidate it (close-to-open). The marker's directory may not exist yet,
+    so the one above it is opened too."""
+    for directory in (marker.parent.parent, marker.parent):
+        try:
+            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            pass
+    return marker.exists()
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:

@@ -11,27 +11,23 @@ from __future__ import annotations
 
 import torch
 from torch import Tensor, nn
-from transformers.generation import GenerationMixin
-from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_outputs import MoeModelOutputWithPast
 
-from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
+from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
 from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Attention, PackedContext
 from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.converting_deepseek_v4 import conversion_chain
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_state_dict_
 from prime_rl.trainer.models.deepseek_v4.hyperconnections import (
     DeepseekV4HyperConnection,
     DeepseekV4HyperHead,
 )
-from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4MoE
+from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4HashRouter, DeepseekV4MoE
 from prime_rl.trainer.models.deepseek_v4.rotary import DeepseekV4RotaryEmbedding
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 
 
-class DeepseekV4DecoderLayer(GradientCheckpointingLayer):
+class DeepseekV4DecoderLayer(nn.Module):
     """One hyper-connected block: mHC, attention, mHC, MoE.
 
     Both sublayers read the single sequence their `DeepseekV4HyperConnection` collapsed the
@@ -62,11 +58,13 @@ class DeepseekV4DecoderLayer(GradientCheckpointingLayer):
         *,
         packed: PackedContext,
     ) -> torch.Tensor:
-        post, comb, collapsed = self.attn_hc(mhc_states)
+        # The hyper-connections are FP32 modules (see `DeepseekV4PreTrainedModel.fp32_modules`): called through
+        # `forward`, so that their FSDP hooks stay out of the compiled layer.
+        post, comb, collapsed = self.attn_hc.forward(mhc_states)
         attn_output, _ = self.self_attn(self.input_layernorm(collapsed), packed=packed)
         mhc_states = self.attn_hc.update_states(post, comb, attn_output, mhc_states)
 
-        post, comb, collapsed = self.ffn_hc(mhc_states)
+        post, comb, collapsed = self.ffn_hc.forward(mhc_states)
         mlp_output = self.mlp(
             self.post_attention_layernorm(collapsed), input_ids=input_ids, routed_experts=routed_experts
         )
@@ -93,8 +91,6 @@ KEEP_IN_FP32_MODULES = (
 
 class DeepseekV4PreTrainedModel(PreTrainedModelPrimeRL):
     config: DeepseekV4Config
-    config_class = DeepseekV4Config
-    base_model_prefix = "model"
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
@@ -106,10 +102,16 @@ class DeepseekV4PreTrainedModel(PreTrainedModelPrimeRL):
         init_std = self.config.initializer_range
         if isinstance(module, (DeepseekV4Attention, DeepseekV4HyperConnection, DeepseekV4HyperHead)):
             module.init_weights(init_std)
-        elif isinstance(module, DeepseekV4MoE):
-            module.init_weights(init_std, module.tokens_per_expert.device)
         elif isinstance(module, DeepseekV4RotaryEmbedding):
             module.init_buffers_post_meta()
+        elif isinstance(module, DeepseekV4HashRouter):
+            module.init_tid2eid()
+
+    def fp32_modules(self) -> list[nn.Module]:
+        # vLLM computes the hyper-connections and the final hyper-head in FP32.
+        return [
+            module for module in self.modules() if isinstance(module, (DeepseekV4HyperConnection, DeepseekV4HyperHead))
+        ]
 
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
@@ -135,16 +137,6 @@ class DeepseekV4PreTrainedModel(PreTrainedModelPrimeRL):
     @classmethod
     def conversion_chain(cls, config):
         return conversion_chain(config)
-
-    def convert_to_prime(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Convert a HuggingFace state dict to PrimeRL format in-place.
-
-        Dequantizes the real checkpoint's fp8/MXFP4 weights to `bfloat16` first, on the raw
-        on-disk key names: a no-op for any snapshot that doesn't carry `.scale` siblings
-        (e.g. the plain-`bfloat16` mini test checkpoint).
-        """
-        dequantize_state_dict_(state_dict)
-        return super().convert_to_prime(state_dict)
 
     def init_buffers_post_meta(self) -> None:
         # `to_empty()` leaves every buffer uninitialized and this runs before `dcp_load`, so a
@@ -176,7 +168,6 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
         )
         self.norm = RMSNorm(RMSNormConfig(hidden_size=config.hidden_size, eps=config.rms_norm_eps))
         self.hc_head = DeepseekV4HyperHead(config)
-        self.gradient_checkpointing = False
 
         self.post_init()
 
@@ -189,7 +180,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
         *,
         seq_lens: torch.LongTensor,
         seq_lens_are_pre_shard: bool = False,
-    ) -> MoeModelOutputWithPast:
+    ) -> TextModelOutput:
         """
         input_ids (`torch.LongTensor` of shape `(batch_size, sequence_length)`, *optional*):
             Token ids. Threaded down to every decoder layer, not just the embedding: the
@@ -254,12 +245,12 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
                 packed=packed,
             )
 
-        hidden_states = self.norm(self.hc_head(mhc_states))
-        return MoeModelOutputWithPast(last_hidden_state=hidden_states)
+        hidden_states = self.norm(self.hc_head.forward(mhc_states))
+        return TextModelOutput(last_hidden_state=hidden_states)
 
 
-class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel, GenerationMixin):
-    _tied_weights_keys = {"lm_head.weight": "model.embed_tokens.weight"}
+class DeepseekV4ForCausalLM(DeepseekV4PreTrainedModel):
+    supports_tied_word_embeddings = True
 
     def __init__(self, config: DeepseekV4Config):
         super().__init__(config)

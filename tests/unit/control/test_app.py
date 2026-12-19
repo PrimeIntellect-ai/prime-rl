@@ -1,12 +1,16 @@
+import asyncio
+from contextlib import aclosing
 from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from prime_rl.configs.orchestrator import OrchestratorConfig
+from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.app import create_app
 from prime_rl.control.controller import Controller, validate_update
-from prime_rl.utils.config import dump_resolved_config
+from prime_rl.control.server import require_admin_token
+from prime_rl.utils.admin_token import admin_token_digest
 
 
 @pytest.fixture
@@ -88,6 +92,289 @@ def test_checkpoints(tmp_path):
     client = TestClient(create_app(Controller(requires_step=False), ckpt_dir=tmp_path))
 
     assert client.get("/v1/checkpoints").json() == {
-        "checkpoints": [{"step": 2, "complete": False}, {"step": 10, "complete": True}]
+        "checkpoints": [
+            {"step": 2, "complete": False, "phase": "saving", "storage_url": None, "transfer": None},
+            {"step": 10, "complete": True, "phase": "on_disk", "storage_url": None, "transfer": None},
+        ]
     }
     assert TestClient(create_app(Controller(requires_step=False))).get("/v1/checkpoints").status_code == 404
+
+
+def test_checkpoints_with_remote(tmp_path):
+
+    import obstore
+    from obstore.store import LocalStore
+
+    controller = Controller(requires_step=False)
+
+    local = tmp_path / "local"
+    remote_dir = tmp_path / "remote"
+    local.mkdir()
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+
+    # Step 5: pruned from disk, committed in remote.
+    obstore.put(remote, "step_5/trainer/.metadata", b"ok")
+    # Step 10: on disk with local .metadata, actively uploading with live progress.
+    (local / "step_10" / "trainer").mkdir(parents=True)
+    (local / "step_10" / "trainer" / ".metadata").touch()
+    obstore.put(remote, "step_10/trainer/__0_0.distcp", b"partial")
+    controller.progress.report_transfer(
+        {
+            "step": 10,
+            "direction": "upload",
+            "bytes_transferred": 500,
+            "bytes_total": 1000,
+            "rate_bytes_per_sec": 250,
+            "eta_seconds": 2,
+        }
+    )
+
+    client = TestClient(
+        create_app(
+            controller,
+            ckpt_dir=local,
+            remote=remote,
+            remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
+        )
+    )
+
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            },
+            {
+                "step": 10,
+                "complete": False,
+                "phase": "uploading",
+                "storage_url": None,
+                "transfer": {
+                    "direction": "upload",
+                    "bytes_transferred": 500,
+                    "bytes_total": 1000,
+                    "rate_bytes_per_sec": 250,
+                    "eta_seconds": 2,
+                },
+            },
+        ]
+    }
+
+
+def test_checkpoints_with_remote_downloading_and_upload_commit_race(tmp_path):
+
+    import obstore
+    from obstore.store import LocalStore
+
+    controller = Controller(requires_step=False)
+
+    local = tmp_path / "local"
+    remote_dir = tmp_path / "remote"
+    local.mkdir()
+    remote_dir.mkdir()
+    remote = LocalStore(remote_dir)
+
+    # Step 5 is already committed in remote and is being pulled on resume.
+    obstore.put(remote, "step_5/trainer/.metadata", b"ok")
+    controller.progress.report_transfer(
+        {
+            "step": 5,
+            "direction": "download",
+            "bytes_transferred": 400,
+            "bytes_total": 1000,
+            "rate_bytes_per_sec": 200,
+            "eta_seconds": 3,
+        }
+    )
+
+    client = TestClient(
+        create_app(
+            controller,
+            ckpt_dir=local,
+            remote=remote,
+            remote_dir="s3://bucket/vol1/runs/r1/checkpoints",
+        )
+    )
+
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "downloading",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": {
+                    "direction": "download",
+                    "bytes_transferred": 400,
+                    "bytes_total": 1000,
+                    "rate_bytes_per_sec": 200,
+                    "eta_seconds": 3,
+                },
+            }
+        ]
+    }
+
+    # If .metadata is already committed before the uploader clears progress, report ready.
+    controller.progress.report_transfer(
+        {
+            "step": 5,
+            "direction": "upload",
+            "bytes_transferred": 1000,
+            "bytes_total": 1000,
+            "rate_bytes_per_sec": 500,
+            "eta_seconds": 0,
+        }
+    )
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            }
+        ]
+    }
+
+    controller.progress.report_transfer(None)
+    assert client.get("/v1/checkpoints").json() == {
+        "checkpoints": [
+            {
+                "step": 5,
+                "complete": True,
+                "phase": "ready",
+                "storage_url": "s3://bucket/vol1/runs/r1/checkpoints/step_5/",
+                "transfer": None,
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize("rel_path", ["src/prime_rl/trainer/rl/train.py", "src/prime_rl/trainer/train.py"])
+def test_trainer_starts_control_server_before_prefetch(rel_path):
+    import ast
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[3] / rel_path).read_text()
+    tree = ast.parse(source)
+    train_fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "train")
+
+    calls: dict[tuple[str, str], int] = {}
+    for node in ast.walk(train_fn):
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+        ):
+            key = (node.func.value.id, node.func.attr)
+            calls[key] = min(calls.get(key, node.lineno), node.lineno)
+
+    assert calls[("control_server", "start")] < calls[("ckpt_manager", "prefetch")]
+    assert calls[("control_server", "start")] < calls[("ckpt_manager", "load")]
+
+
+@pytest.mark.parametrize("variable", ["PRIME_RL_ADMIN_TOKEN", "PRIME_RL_ADMIN_TOKEN_SHA256"])
+def test_control_api_requires_the_admin_token(run, monkeypatch, variable):
+    monkeypatch.setenv(variable, "secret" if variable == "PRIME_RL_ADMIN_TOKEN" else admin_token_digest("secret"))
+    app = create_app(run.controller)
+    require_admin_token(app, "PRIME_RL_ADMIN_TOKEN")
+    client = TestClient(app)
+
+    for headers in ({}, {"X-Prime-Admin-Token": "wrong"}, {"Authorization": "Bearer secret"}):
+        assert client.get("/v1/config", headers=headers).status_code == 401
+        assert client.get("/v1/progress", headers=headers).status_code == 401
+        assert client.post("/v1/actions", headers=headers, json={"type": "pause"}).status_code == 401
+    assert client.get("/v1/config", headers={"X-Prime-Admin-Token": "secret"}).status_code == 200
+
+
+def test_progress_replays_latest_batch_and_eval_counts(run):
+    progress = run.controller.progress
+    progress.report("collecting", step=1, batch=(0, 128))
+    progress.report(
+        "collecting",
+        step=1,
+        batch=(2, 128),
+        evaluations=[("bench", 0, 108, 500)],
+        inflight_train=3,
+        inflight_eval=195,
+    )
+
+    async def read_first():
+        async with aclosing(progress.snapshots()) as stream:
+            return await anext(stream)
+
+    expected = {
+        "phase": "collecting",
+        "step": 1,
+        "train": {"current": 2, "total": 128, "inflight": 3},
+        "evalInflight": 195,
+        "evaluations": [{"name": "bench", "step": 0, "current": 108, "total": 500}],
+    }
+    assert asyncio.run(read_first()) == expected
+    assert asyncio.run(read_first()) == expected
+
+
+def test_transfer_and_training_updates_share_one_snapshot(run):
+    progress = run.controller.progress
+    transfer = {"step": 10, "direction": "upload", "bytes_transferred": 80, "bytes_total": 100}
+
+    async def read_frames():
+        async with aclosing(progress.snapshots()) as stream:
+            progress.report_transfer(transfer)
+            first = await anext(stream)
+            assert first["transfer"] == transfer
+            progress.report("training", step=11)
+            assert await anext(stream) == {"phase": "training", "step": 11, "transfer": transfer}
+            progress.report_transfer(None)
+            assert await anext(stream) == {"phase": "training", "step": 11}
+
+    asyncio.run(read_frames())
+
+
+def test_progress_wakes_subscribers_across_threads(run):
+    progress = run.controller.progress
+
+    async def read_frames():
+        async with aclosing(progress.snapshots()) as first, aclosing(progress.snapshots()) as second:
+            await anext(first)
+            await anext(second)
+            async with asyncio.timeout(1):
+                pending = asyncio.gather(anext(first), anext(second))
+                await asyncio.to_thread(progress.report, "training", step=2)
+                return await pending
+
+    assert asyncio.run(read_frames()) == [{"phase": "training", "step": 2}] * 2
+
+
+def test_slow_progress_reader_gets_latest_step(run):
+    progress = run.controller.progress
+
+    async def read_frames():
+        async with aclosing(progress.snapshots()) as stream:
+            await anext(stream)
+            for step in range(100):
+                progress.report("training", step=step)
+            return await anext(stream)
+
+    assert asyncio.run(read_frames()) == {"phase": "training", "step": 99}
+
+
+def test_disconnect_removes_progress_waiter(run):
+    progress = run.controller.progress
+
+    async def disconnect():
+        async with aclosing(progress.snapshots()) as stream:
+            await anext(stream)
+            pending = asyncio.create_task(anext(stream))
+            asyncio.get_running_loop().call_soon(pending.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(disconnect())
+    # A disconnected viewer must never be notified on its closed event loop.
+    progress.report("training", step=1)

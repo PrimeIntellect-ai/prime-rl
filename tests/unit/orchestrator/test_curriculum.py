@@ -7,15 +7,26 @@ from types import SimpleNamespace
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.configs.orchestrator import (
+from prime_rl.configs.blocks.algorithm import (
+    DebugAlgoConfig,
+    FrozenModelConfig,
+    GRPOAlgoConfig,
+    OPDAlgoConfig,
+    SFTAlgoConfig,
+)
+from prime_rl.configs.components.orchestrator.curriculum import (
     AdvRangeGateConfig,
     CurriculumConfig,
     DifficultyPoolConfig,
     DifficultyPoolSamplerConfig,
+    StandardSamplerConfig,
 )
+from prime_rl.env.heads import EpisodeHead, episode_head
+from prime_rl.orchestrator.algo import build_algorithm
 from prime_rl.orchestrator.curriculum import (
     AdvRangeGate,
     Curriculum,
+    DifficultyPoolSampler,
     StandardSampler,
 )
 from prime_rl.orchestrator.train_source import TrainSource
@@ -38,21 +49,22 @@ def make_rollout(
     *,
     env_name: str = "test",
     reward: float = 0.0,
-    advantages: list[float] | None = None,
-) -> list[vf.Episode]:
+    advantage: float | None = None,
+    sampled: bool = True,
+) -> list[EpisodeHead]:
+    """One rollout as the orchestrator receives it, credited with ``advantage``."""
     nodes = (
         [
             vf.MessageNode(
                 message=vf.AssistantMessage(content="answer"),
-                token_ids=list(range(len(advantages))),
-                mask=[True] * len(advantages),
-                logprobs=[0.0] * len(advantages),
-                advantages=advantages,
+                token_ids=[0],
+                mask=[True],
+                logprobs=[0.0],
                 sampled=True,
             )
         ]
-        if advantages is not None
-        else [vf.MessageNode(message=vf.AssistantMessage(content="answer"), sampled=True)]
+        if advantage is not None
+        else [vf.MessageNode(message=vf.AssistantMessage(content="answer"), sampled=sampled)]
     )
     trace = vf.Trace(
         task=vf.TraceTask(
@@ -73,7 +85,10 @@ def make_rollout(
         traces=[trace],
         ok=True,
     )
-    return [episode]
+    head = episode_head(episode)
+    if advantage is not None:
+        head.traces[0].info["advantage"] = advantage
+    return [head]
 
 
 def test_default_curriculum_resumes_finite_and_infinite_tasksets() -> None:
@@ -123,10 +138,9 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     source = TrainSource([env])
 
     sampled = source.next_task(step=1).task
-    empty = make_rollout(sampled, reward=1.0)
-    empty[0].traces[0].nodes[0].sampled = False
-    group = make_rollout(sampled, reward=0.25, advantages=[0.0])
-    failed = make_rollout(sampled, reward=1.0, advantages=[1.0])
+    empty = make_rollout(sampled, reward=1.0, sampled=False)
+    group = make_rollout(sampled, reward=0.25, advantage=0.0)
+    failed = make_rollout(sampled, reward=1.0, advantage=1.0)
     failed[0].ok = False
     assert source.on_result(group + failed + empty) is False
     assert source.metrics() == {
@@ -153,7 +167,7 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     assert source.metrics()["curriculum/test/admission_rate"] == 0.0
     assert source.curricula["test"].sampler.task_rewards == {sampled.key: 0.5}
 
-    assert source.on_result(make_rollout(sampled, reward=0.75, advantages=[1.0])) is True
+    assert source.on_result(make_rollout(sampled, reward=0.75, advantage=1.0)) is True
     assert source.metrics()["curriculum/test/admission_rate"] == 1.0
     assert source.curricula["test"].sampler.task_rewards == {sampled.key: 0.75}
 
@@ -175,7 +189,7 @@ def test_difficulty_pools_stack_with_advantage_gate_and_resume_sampling() -> Non
     rewards = {0: 0.1, 1: 0.5, 2: 0.9}
     decisions = []
     for index, task in enumerate(tasks):
-        group = make_rollout(task, reward=rewards[task.data.idx], advantages=[float(index > 0)])
+        group = make_rollout(task, reward=rewards[task.data.idx], advantage=float(index > 0))
         decisions.append(curriculum.on_result(group))
 
     assert decisions == [False, True, True]
@@ -196,15 +210,20 @@ def test_difficulty_pools_stack_with_advantage_gate_and_resume_sampling() -> Non
 def test_advantage_range_gate_generalizes_zero_advantage_rejection() -> None:
     task = make_task(0)
     zero_gate = AdvRangeGate(AdvRangeGateConfig())
-    assert zero_gate.admit(make_rollout(task, advantages=[0.0, 0.0])) is False
-    assert zero_gate.admit(make_rollout(task, advantages=[0.0, 0.2])) is True
+    assert zero_gate.admit(make_rollout(task, advantage=0.0) + make_rollout(task, advantage=0.0)) is False
+    assert zero_gate.admit(make_rollout(task, advantage=0.0) + make_rollout(task, advantage=0.2)) is True
     assert zero_gate.admit(make_rollout(task)) is True
 
     tolerance_gate = AdvRangeGate(AdvRangeGateConfig(reject_min=-0.1, reject_max=0.1))
-    assert tolerance_gate.admit(make_rollout(task, advantages=[-0.05, 0.0, 0.05])) is False
+    assert (
+        tolerance_gate.admit(
+            make_rollout(task, advantage=-0.05) + make_rollout(task, advantage=0.0) + make_rollout(task, advantage=0.05)
+        )
+        is False
+    )
 
     positive_gate = AdvRangeGate(AdvRangeGateConfig(reject_min=0.5, reject_max=0.5))
-    assert positive_gate.admit(make_rollout(task, advantages=[0.5])) is False
+    assert positive_gate.admit(make_rollout(task, advantage=0.5)) is False
 
 
 def keys(tasks: list[vf.Task]) -> list[str]:
@@ -268,7 +287,8 @@ def test_standard_sampler_converts_a_legacy_cursor() -> None:
 
 def test_curriculum_resumes_a_legacy_checkpoint() -> None:
     tasks = [make_task(i) for i in range(3)]
-    curriculum = Curriculum(None, tasks)
+    standard_config = CurriculumConfig(sampler=StandardSamplerConfig())
+    curriculum = Curriculum(standard_config, tasks)
     curriculum.load_state_dict({"sampler": {"cursor": 4}, "gates": {}})
 
     assert next(curriculum.sampler).key == tasks[1].key
@@ -278,7 +298,8 @@ def test_curriculum_starts_a_changed_sampler_type_fresh() -> None:
     tasks = [make_task(i) for i in range(3)]
     pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
     pool_config = CurriculumConfig(sampler=DifficultyPoolSamplerConfig(pools=pools))
-    standard = Curriculum(None, tasks)
+    standard_config = CurriculumConfig(sampler=StandardSamplerConfig())
+    standard = Curriculum(standard_config, tasks)
     next(standard.sampler)
 
     pool = Curriculum(pool_config, tasks)
@@ -286,13 +307,13 @@ def test_curriculum_starts_a_changed_sampler_type_fresh() -> None:
     assert pool.state_dict() == Curriculum(pool_config, tasks).state_dict()
 
     pool.on_result(make_rollout(tasks[0], reward=0.5))
-    restored = Curriculum(None, tasks)
+    restored = Curriculum(standard_config, tasks)
     restored.load_state_dict(pool.state_dict())
-    assert restored.state_dict() == Curriculum(None, tasks).state_dict()
+    assert restored.state_dict() == Curriculum(standard_config, tasks).state_dict()
     # A checkpoint written before the sampler type was recorded.
     legacy = {key: value for key, value in pool.state_dict().items() if key != "sampler_type"}
     restored.load_state_dict(legacy)
-    assert restored.state_dict() == Curriculum(None, tasks).state_dict()
+    assert restored.state_dict() == Curriculum(standard_config, tasks).state_dict()
 
 
 def test_curriculum_matches_gates_by_name() -> None:
@@ -331,9 +352,30 @@ def test_difficulty_pool_sampler_drops_rewards_of_removed_tasks() -> None:
     assert restored.metrics()["sampler/pool/unseen"] == 1.0
 
 
-def make_env(name: str, tasks: list[vf.Task]) -> SimpleNamespace:
-    config = SimpleNamespace(ratio=1.0, group_size=1, curriculum=None)
-    return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=len(tasks), config=config)
+def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
+    class CountingTask(vf.Task):
+        key_reads = 0
+
+        @property
+        def key(self) -> str:
+            CountingTask.key_reads += 1
+            return super().key
+
+    tasks = [CountingTask(make_task(i).data) for i in range(3)]
+    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(), tasks)
+    key_reads = CountingTask.key_reads
+    for _ in range(5):
+        next(sampler)
+
+    # Task.key serializes and hashes the task data on every read.
+    assert CountingTask.key_reads == key_reads
+
+
+def make_env(name: str, tasks: list[vf.Task], *, curriculum=None, algorithm=None) -> SimpleNamespace:
+    if curriculum is None:
+        curriculum = CurriculumConfig(sampler=StandardSamplerConfig())
+    config = SimpleNamespace(ratio=1.0, group_size=1, curriculum=curriculum)
+    return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=len(tasks), config=config, algorithm=algorithm)
 
 
 def test_train_source_records_group_size_at_draw_time() -> None:
@@ -431,3 +473,73 @@ def test_train_source_loads_a_checkpoint_without_open_groups() -> None:
     restored.load_state_dict(state)
     assert not restored.reopened
     assert restored.next_task(step=2).task.key == tasks[1].key
+
+
+def test_default_difficulty_pool_never_resamples_easy_and_errors_when_exhausted() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    curriculum = Curriculum(None, tasks)
+    assert isinstance(curriculum.sampler, DifficultyPoolSampler)
+    assert curriculum.sampler.pools["hard"].weight == 1.0
+    assert curriculum.sampler.pools["normal"].weight == 1.0
+    assert curriculum.sampler.pools["easy"].weight == 0.0
+
+    curriculum.on_result(make_rollout(tasks[0], reward=0.0))
+    curriculum.on_result(make_rollout(tasks[1], reward=0.5))
+    curriculum.on_result(make_rollout(tasks[2], reward=1.0))
+
+    sampled = {next(curriculum.sampler).key for _ in range(30)}
+    assert tasks[2].key not in sampled
+    assert sampled <= {tasks[0].key, tasks[1].key}
+
+    curriculum.on_result(make_rollout(tasks[0], reward=1.0))
+    curriculum.on_result(make_rollout(tasks[1], reward=1.0))
+    with pytest.raises(RuntimeError, match="no tasks in a pool with positive weight"):
+        next(curriculum.sampler)
+
+
+def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    teacher = FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")
+    envs = [
+        SimpleNamespace(
+            name="grpo",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(GRPOAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="grpo_stream",
+            tasks=iter(tasks),
+            num_tasks=None,
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(GRPOAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="debug",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(DebugAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="opd",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(OPDAlgoConfig(teacher=teacher), None),
+        ),
+        SimpleNamespace(
+            name="sft",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            algorithm=build_algorithm(SFTAlgoConfig(teacher=teacher), None),
+        ),
+    ]
+    source = TrainSource(envs)
+    assert isinstance(source.curricula["grpo"].sampler, DifficultyPoolSampler)
+    assert isinstance(source.curricula["grpo_stream"].sampler, StandardSampler)
+    assert isinstance(source.curricula["debug"].sampler, StandardSampler)
+    assert isinstance(source.curricula["opd"].sampler, StandardSampler)
+    assert isinstance(source.curricula["sft"].sampler, StandardSampler)

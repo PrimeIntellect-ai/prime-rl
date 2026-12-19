@@ -19,7 +19,7 @@ import tilelang
 import torch
 from tilelang import language as T
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 
 
 @tilelang.jit(out_idx=[-1])
@@ -95,8 +95,6 @@ def postprocess(
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        # Avoid TileLang MLA backward NaNs: https://github.com/tile-ai/tilelang/issues/2199
-        tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: False,
     },
 )
 def bwd(
@@ -380,21 +378,43 @@ def cudnn_sparse_mla_backward(
         lse.view(B * S, H),
     )
     flat_indices = flat_kv_indices(indices, S_kv).view(B * S, topk)
+    # A -inf sink leaves the softmax unchanged.
+    no_sink = torch.full((H,), float("-inf"), dtype=torch.float32, device=q.device)
     if arch == "sm90":
-        from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import flash_attn_bwd_sm90
+        from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm90 import (
+            flash_attn_bwd_sm90,
+            flash_attn_bwd_sm90_workspace_size,
+        )
 
-        dq, dkv = flash_attn_bwd_sm90(*args, softmax_scale=sm_scale, topk_idxs=flat_indices)
+        workspace_bytes = flash_attn_bwd_sm90_workspace_size(B * S, B * S_kv, D_qk, H)
+        dq, dkv, _ = flash_attn_bwd_sm90(
+            *args,
+            no_sink,
+            flat_indices,
+            torch.empty_like(args[0]),
+            torch.empty_like(args[1]),
+            torch.empty_like(no_sink),
+            torch.empty(workspace_bytes, dtype=torch.uint8, device=q.device),
+            softmax_scale=sm_scale,
+        )
     else:
-        # A -inf sink leaves the softmax unchanged.
         from cudnn.deepseek_sparse_attention.sparse_attention_backward._interface_sm100 import (
             flash_attn_bwd_sm100,
             flash_attn_bwd_sm100_workspace_size,
         )
 
-        no_sink = torch.full((H,), float("-inf"), dtype=torch.float32, device=q.device)
         workspace_bytes = flash_attn_bwd_sm100_workspace_size(B * S, B * S_kv, D_qk, H)
         workspace = torch.empty(workspace_bytes, dtype=torch.uint8, device=q.device)
-        dq, dkv, _ = flash_attn_bwd_sm100(*args, no_sink, flat_indices, softmax_scale=sm_scale, workspace=workspace)
+        dq, dkv, _ = flash_attn_bwd_sm100(
+            *args,
+            no_sink,
+            flat_indices,
+            softmax_scale=sm_scale,
+            dq=torch.empty_like(args[0]),
+            dkv=torch.empty_like(args[1]),
+            workspace=workspace,
+            d_sink=torch.empty_like(no_sink),
+        )
     return dq.view_as(q), dkv.view_as(kv)
 
 

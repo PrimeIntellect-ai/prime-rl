@@ -20,16 +20,29 @@ from transformers.utils import (
 )
 
 from prime_rl.trainer.world import get_world
+from prime_rl.utils.distributed import all_gather_bytes
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
 
 
+def safetensors_paths(save_dir: Path) -> list[Path]:
+    """Return safetensors shard paths, respecting ``model.safetensors.index.json`` when present."""
+    index_path = save_dir / SAFE_WEIGHTS_INDEX_NAME
+    if not index_path.is_file():
+        return sorted(save_dir.glob("*.safetensors"))
+    listed = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
+    missing = [name for name in listed if not (save_dir / name).is_file()]
+    if missing:
+        raise RuntimeError(f"{index_path} lists missing safetensors files: {missing}")
+    return [save_dir / name for name in listed]
+
+
 def load_state_dict_keys(save_dir: Path) -> list[str]:
     """Load only the key names from safetensor files without reading tensor data."""
     keys: list[str] = []
-    for safetensor_path in save_dir.glob("*.safetensors"):
+    for safetensor_path in safetensors_paths(save_dir):
         with safe_open(safetensor_path, framework="pt", device="cpu") as f:
             keys.extend(f.keys())
     return keys
@@ -37,9 +50,8 @@ def load_state_dict_keys(save_dir: Path) -> list[str]:
 
 def load_state_dict(save_dir: Path) -> dict[str, Tensor]:
     """Load a state dict from a local directory with safetensor files."""
-    safetensors_paths = list(save_dir.glob("*.safetensors"))
     state_dict = {}
-    for safetensor_path in safetensors_paths:
+    for safetensor_path in safetensors_paths(save_dir):
         with safe_open(safetensor_path, framework="pt", device="cpu") as f:
             for key in f.keys():
                 state_dict[key] = f.get_tensor(key)
@@ -108,12 +120,7 @@ def convert_state_dict_to_hf(model: nn.Module, state_dict: dict[str, Tensor]) ->
         # PrimeRL custom model holding weights in prime format: apply the model's
         # declarative prime->HF conversion chain (renames, expert stack/unstack).
         return model.convert_to_hf(state_dict)
-    else:
-        # Plain transformers model: undo the key renames transformers applied when
-        # it loaded the HF checkpoint.
-        from transformers.core_model_loading import revert_weight_conversion
-
-        return revert_weight_conversion(model, state_dict)
+    return state_dict
 
 
 def resolve_fqn(model: nn.Module, key: str) -> str:
@@ -165,10 +172,7 @@ def partition_weights(state_dict: dict[str, Tensor], world_size: int, dtype: tor
 
 
 def resolve_wire_dtype(keep_in_fp32: Callable[[str], bool] | None, key: str, default: torch.dtype) -> torch.dtype:
-    """The dtype a tensor must travel to the inference engine in.
-
-    TODO: NIXL keeps its own inline copy of this rule; unify the handling.
-    """
+    """The dtype a tensor must travel to the inference engine in."""
     return torch.float32 if keep_in_fp32 is not None and keep_in_fp32(key) else default
 
 
@@ -196,8 +200,24 @@ def get_chunked_conversion_ops(model: nn.Module, state_dict: dict[str, Tensor]) 
     return {key: operations[fqn] for key, fqn in fqns.items() if fqn in operations}
 
 
-def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat16) -> dict[str, Tensor]:
-    """Gather distributed weights cooperatively, each rank keeping a slice on CPU.
+def drop_frozen_ngram_tables(model: nn.Module, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Leave frozen n-gram tables out: they never change, so inference keeps the copy it loaded."""
+    from prime_rl.trainer.models.layers.ngram import NGramTable
+
+    frozen = {
+        resolve_fqn(model, f"{name}.weight")
+        for name, module in model.named_modules()
+        if isinstance(module, NGramTable) and not module.weight.requires_grad
+    }
+    if not frozen:
+        return state_dict
+    return {key: value for key, value in state_dict.items() if resolve_fqn(model, key) not in frozen}
+
+
+def gather_weights_parallel(
+    model: nn.Module, state_dict: dict[str, Tensor], dtype: torch.dtype = torch.bfloat16
+) -> dict[str, Tensor]:
+    """Gather ``model``'s weights in ``state_dict`` cooperatively, each rank keeping a slice on CPU.
 
     Every rank participates in the per-tensor all-gathers (a ``full_tensor`` call is
     collective and materializes the full tensor on all ranks anyway), but instead of
@@ -214,13 +234,16 @@ def gather_weights_parallel(model: nn.Module, dtype: torch.dtype = torch.bfloat1
     """
     keep_in_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
     world = get_world()
-    owners = partition_weights(model.state_dict(), world.world_size, dtype)
+    state_dict = drop_frozen_ngram_tables(model, state_dict)
+    # A trainable n-gram table would be gathered whole on every rank; reject one that no chunked conversion splits.
+    get_chunked_conversion_ops(model, state_dict)
+    owners = partition_weights(state_dict, world.world_size, dtype)
     partial: dict[str, Tensor] = {}
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=FutureWarning, module="torch.distributed")
         warnings.filterwarnings("ignore", category=UserWarning, module="torch.distributed.*")
 
-        for key, value in model.state_dict().items():
+        for key, value in state_dict.items():
             if isinstance(value, DTensor):
                 # only gather after the downcast to dtype as it will be faster
                 target_dtype = resolve_wire_dtype(keep_in_fp32, key, dtype)
@@ -264,8 +287,8 @@ def save_state_dict_parallel(state_dict: dict[str, Tensor], save_dir: Path) -> N
         save_file(shard, save_dir / tmp_name, metadata={"format": "pt"})
         local_shards.append((tmp_name, {name: shard[name].nbytes for name in tensor_names}))
 
-    all_shards: list[list[tuple[str, dict[str, int]]] | None] = [None] * world.world_size
-    dist.all_gather_object(all_shards, local_shards)
+    encoded_shards = json.dumps(local_shards, separators=(",", ":")).encode()
+    all_shards = [json.loads(payload) for payload in all_gather_bytes(encoded_shards)]
     flat = [(rank, tmp_name, sizes) for rank, shards in enumerate(all_shards) for tmp_name, sizes in shards]
 
     num_shards = len(flat)

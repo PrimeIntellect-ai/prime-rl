@@ -25,7 +25,7 @@ import torch.distributed as dist
 from torch._utils import _get_available_device_type
 from torch.distributed.device_mesh import DeviceMesh, init_device_mesh
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.utils.logger import format_time, get_logger
 
 device_type = _get_available_device_type() or "cuda"
@@ -142,10 +142,10 @@ class ParallelDims:
             dp_cp_mesh_dim_names.append("cp")
             ep_mesh_dim_names.append("cp")
 
-        self._submeshes["dp"] = mesh[tuple(dp_mesh_dim_names)]._flatten(mesh_dim_name="dp")
+        self._submeshes["dp"] = _flatten_or_slice(mesh, dp_mesh_dim_names, "dp")
         self._submeshes["dp_shard_cp"] = mesh[tuple(dp_shard_cp_mesh_dim_names)]._flatten(mesh_dim_name="dp_shard_cp")
         self._submeshes["dp_cp"] = mesh[tuple(dp_cp_mesh_dim_names)]._flatten(mesh_dim_name="dp_cp")
-        self._submeshes["ep"] = mesh[tuple(ep_mesh_dim_names)]._flatten(mesh_dim_name="ep")
+        self._submeshes["ep"] = _flatten_or_slice(mesh, ep_mesh_dim_names, "ep")
 
         if self.dp_replicate_enabled:
             parent = mesh[tuple(["dp_replicate"] + dp_shard_cp_mesh_dim_names)]
@@ -194,11 +194,9 @@ class ParallelDims:
             dp_cp_mesh_dim_names.append("cp")
 
         if dp_mesh_dim_names != []:
-            self._submeshes["dp"] = mesh[tuple(dp_mesh_dim_names)]._flatten(mesh_dim_name="dp")
+            self._submeshes["dp"] = _flatten_or_slice(mesh, dp_mesh_dim_names, "dp")
         if dp_shard_cp_mesh_dim_names != []:
-            self._submeshes["dp_shard_cp"] = mesh[tuple(dp_shard_cp_mesh_dim_names)]._flatten(
-                mesh_dim_name="dp_shard_cp"
-            )
+            self._submeshes["dp_shard_cp"] = _flatten_or_slice(mesh, dp_shard_cp_mesh_dim_names, "dp_shard_cp")
         if dp_cp_mesh_dim_names != []:
             self._submeshes["dp_cp"] = mesh[tuple(dp_cp_mesh_dim_names)]._flatten(mesh_dim_name="dp_cp")
 
@@ -228,6 +226,13 @@ class ParallelDims:
         return mesh[name]
 
     @property
+    def data_parallel(self) -> tuple[int, int]:
+        """This rank's data-parallel rank and the data-parallel size. Ranks of different data-parallel ranks read
+        different micro-batches; the ranks of a context-parallel group read the same ones."""
+        mesh = self.get_mesh("dp")
+        return mesh.get_local_rank(), mesh.size()
+
+    @property
     def dp_enabled(self):
         return self.dp_replicate > 1 or self.dp_shard > 1
 
@@ -244,14 +249,6 @@ class ParallelDims:
         return self.cp > 1
 
     @property
-    def dp_cp_enabled(self):
-        return self.dp_enabled or self.cp_enabled
-
-    @property
-    def fsdp_enabled(self):
-        return self.dp_shard_enabled or self.cp_enabled
-
-    @property
     def pp_enabled(self):
         return self.pp > 1
 
@@ -264,15 +261,18 @@ class ParallelDims:
         return self.dp_replicate * self.dp_shard * self.cp
 
     @cached_property
-    def non_data_parallel_size(self):
-        return self.cp * self.pp
-
-    @cached_property
     def logger(self):
         return get_logger()
 
 
-def _num_experts(config: ModelConfig) -> int | None:
+def _flatten_or_slice(mesh: DeviceMesh, dim_names: list[str], name: str) -> DeviceMesh:
+    """The 1-D mesh over ``dim_names``, sliced for one dimension so it reuses that dimension's communicator."""
+    if len(dim_names) == 1:
+        return mesh[dim_names[0]]
+    return mesh[tuple(dim_names)]._flatten(mesh_dim_name=name)
+
+
+def _num_experts(config: TrainerModelConfig) -> int | None:
     """Return the routed expert count from the HuggingFace config, or None for non-MoE models."""
     from transformers import AutoConfig
 
@@ -293,7 +293,7 @@ def auto_ep(fsdp_island_size: int, num_experts: int, cp: int) -> int:
     )
 
 
-def resolve_ep(config: ModelConfig) -> None:
+def resolve_ep(config: TrainerModelConfig) -> None:
     """Resolve ``ep="auto"`` in-place to a concrete integer: ``auto_ep`` for MoE models, 1 otherwise."""
     if config.ep != "auto":
         return
@@ -323,7 +323,7 @@ def resolve_ep(config: ModelConfig) -> None:
         )
 
 
-def get_parallel_dims(config: ModelConfig) -> ParallelDims:
+def get_parallel_dims(config: TrainerModelConfig) -> ParallelDims:
     assert isinstance(config.ep, int), (
         f"config.ep must be resolved to an int before get_parallel_dims; got {config.ep!r}. "
         "Call resolve_ep(config) first."

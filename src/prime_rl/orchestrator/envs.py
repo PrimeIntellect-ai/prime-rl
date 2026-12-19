@@ -9,15 +9,17 @@ The orchestrator owns task selection and loads the dataset once. Requests carry
 ``task_data``; each worker validates it into the taskset's declared ``TaskData`` type
 and executes it through its own Verifiers env. Workers do not load the dataset.
 
-The pool returns one ``Episode`` per run request, whose traces we validate into
-``Trace[WireTaskData]`` — real ``vf.Trace``\\ s (never loose dicts) whose task
-keeps the env's task-specific fields as extras (``WireTaskData`` allows them).
+The pool returns the head of one ``Episode`` per run request (``prime_rl.env.heads``):
+its workers keep the episode itself and its training samples.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import time
+from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -25,18 +27,28 @@ from typing import Generic, TypeVar
 import verifiers.v1 as vf
 from renderers import RendererConfig
 
-from prime_rl.configs.algorithm import FrozenModelConfig
-from prime_rl.configs.orchestrator import EnvConfig, EvalSourceConfig, TrainSourceConfig
+from prime_rl.configs.blocks.algorithm import FrozenModelConfig
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
+from prime_rl.configs.components.orchestrator.sources import EnvConfig, EvalSourceConfig, TrainSourceConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.env import EnvClient
+from prime_rl.env.heads import EpisodeHead
+from prime_rl.env.types import RecordRequest, RestoreRef, TrainRequest
 from prime_rl.orchestrator.algo import Algorithm, build_algorithm
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.utils import trim_process_memory
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import env_address_file
 
 # Pool replicas start concurrently with the orchestrator. Health checks reach the
 # broker; a reply does not establish worker readiness.
 ENV_WORKER_POOL_STARTUP_TIMEOUT = 600.0
+
+SAVE_REPLY_SECONDS = 600.0
+"""Seconds a replica gets past the save timeout to write its restore files and reply.
+Restore files with top-k logprobs take minutes to write. A replica that misses this
+budget loses all its restore points, so the budget is generous. It delays a save
+only when a replica hangs."""
 
 
 async def wait_for_address(path: Path, timeout: float) -> str:
@@ -75,6 +87,13 @@ class Env:
         self._env_clients: list[EnvClient] = []
         self._in_flight: list[int] = []
         """Runs in flight per replica, to route each run to the least loaded one."""
+        self.orphan_snapshots: list[dict] = []
+        self.late_restores: list[RestoreRef] = []
+        self.save_skipped: Counter[str] = Counter()
+        """Why running rollouts took no restore point at the last ``save``, counted."""
+        """Restore points of replicas that answered a ``save`` after its timeout: nothing
+        resumes from them, so their owner deletes their snapshots and files."""
+        self._late_saves: set[asyncio.Task] = set()
 
     @property
     def name(self) -> str:
@@ -86,9 +105,7 @@ class Env:
             raise RuntimeError(f"Env {self.name} not started — call start() first.")
         return self._env_clients
 
-    async def start(self) -> None:
-        """Connect to the env worker pool's replicas and load the taskset client-side."""
-        t0 = time.perf_counter()
+    async def _connect(self) -> None:
         if self.address is not None:
             addresses = [self.address]
         else:
@@ -96,13 +113,15 @@ class Env:
                 *(wait_for_address(path, timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for path in self.address_files)
             )
         get_logger().debug(f"Connecting {self.name} to env worker pools {addresses}")
-        self._env_clients = [EnvClient(address=address) for address in addresses]
+        self._env_clients = [EnvClient(address=address, defer_live=True) for address in addresses]
         self._in_flight = [0] * len(addresses)
         # The pools may still be coming up (the launcher spawns them concurrently with
         # the orchestrator), so poll until they answer.
         await asyncio.gather(
             *(client.wait_for_pool_startup(timeout=ENV_WORKER_POOL_STARTUP_TIMEOUT) for client in self.env_clients)
         )
+
+    async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
         if taskset.bounded:
             # Materialize off the event loop — iterating may pull a dataset.
@@ -112,6 +131,15 @@ class Env:
         else:
             self.tasks = iter(taskset)
             self.num_tasks = None
+
+    async def _setup(self) -> None:
+        await self._connect()
+        await self._load_tasks()
+
+    async def start(self) -> None:
+        """Connect to the env worker pool's replicas and load the taskset client-side."""
+        t0 = time.perf_counter()
+        await self._setup()
         num_tasks = self.num_tasks if self.num_tasks is not None else "infinite"
         get_logger().info(f"Env {self.name} ready in {format_time(time.perf_counter() - t0)} (num_tasks={num_tasks})")
 
@@ -127,11 +155,20 @@ class Env:
         cache_salt: str | None,
         task_data: dict,
         on_delta: Callable[[dict], None] | None = None,
-    ) -> vf.WireEpisode:
-        """Run and return the native typed episode.
-        ``on_delta`` sees each delta of the env worker pool's stream — a turn or a phase
-        change of one of the episode's traces — as it lands. The run goes to the replica
-        with the fewest runs in flight."""
+        run: vf.RunInfo | None = None,
+        record: RecordRequest | None = None,
+        live: bool = True,
+        group_id: str | None = None,
+        restore: str | None = None,
+        request_id: str | None = None,
+    ) -> EpisodeHead:
+        """Run and return the head of the episode, holding its record when ``record`` asks
+        for it. ``on_delta`` sees each delta of the env worker pool's stream — a turn or a
+        phase change of one of the episode's traces, or only its progress without ``live`` —
+        as it lands. ``restore`` is the path of a restore file (``save``): the run continues
+        that rollout. ``request_id`` names the run in what ``save`` returns. The run goes to
+        the replica with the fewest runs in flight. A train run's worker keeps its training
+        samples."""
         if cache_salt is not None:
             sampling = sampling.model_copy(update={"cache_salt": cache_salt})
         replica = min(range(len(self.env_clients)), key=self._in_flight.__getitem__)
@@ -143,9 +180,71 @@ class Env:
                 model=model_name,
                 sampling=sampling,
                 on_delta=on_delta,
+                train=self.train_request(),
+                run=run,
+                record=record,
+                live=live,
+                env_name=self.name,
+                group_id=group_id,
+                restore=restore,
+                request_id=request_id,
             )
         finally:
             self._in_flight[replica] -= 1
+
+    def train_request(self) -> TrainRequest | None:
+        """What a train run's worker needs to keep its samples; None for eval."""
+        return None
+
+    async def save(self, directory: str, timeout: float) -> dict[str, RestoreRef]:
+        """Take a memory checkpoint of every rollout running on every replica, each
+        written as a restore file under ``directory``. Each rollout gets ``timeout``
+        seconds for its memory checkpoint; one that takes longer starts over. Returns
+        the restore points by the ``request_id`` of their run; the caller owns their
+        snapshots. A replica that fails contributes nothing, and neither does one that
+        does not reply within ``SAVE_REPLY_SECONDS`` after the timeout: what it returns
+        later lands in ``late_restores``."""
+        saves = [asyncio.create_task(client.save(directory, timeout)) for client in self.env_clients]
+        done, pending = await asyncio.wait(saves, timeout=timeout + SAVE_REPLY_SECONDS)
+        restores: dict[str, RestoreRef] = {}
+        self.save_skipped = Counter()
+        for save in done:
+            if save.exception() is not None:
+                get_logger().warning(f"Saving the running rollouts of {self.name} failed: {save.exception()!r}")
+            else:
+                self.orphan_snapshots.extend(save.result().orphans)
+                restores |= save.result().restores
+                self.save_skipped.update(save.result().skipped)
+        for save in pending:
+            self._late_saves.add(save)
+            save.add_done_callback(self._collect_late_save)
+        if pending:
+            get_logger().warning(
+                f"{len(pending)} of {len(saves)} replicas of {self.name} did not save their running rollouts "
+                f"within {timeout + SAVE_REPLY_SECONDS:.0f}s; those rollouts start over on resume"
+            )
+        return restores
+
+    async def release(self) -> None:
+        """Let the rollouts that ``save`` holds at their restore points go on. A replica
+        that does not answer releases its rollouts by itself after two minutes."""
+        results = await asyncio.gather(*(client.release() for client in self.env_clients), return_exceptions=True)
+        failed = [result for result in results if isinstance(result, BaseException)]
+        if failed:
+            get_logger().warning(
+                f"{len(failed)} of {len(results)} replicas of {self.name} did not release their saved rollouts: "
+                f"{failed[0]!r}"
+            )
+
+    def _collect_late_save(self, save: asyncio.Task) -> None:
+        self._late_saves.discard(save)
+        if not save.cancelled() and save.exception() is None:
+            self.orphan_snapshots.extend(save.result().orphans)
+            self.late_restores.extend(save.result().restores.values())
+
+    async def discard(self, snapshots: list[dict]) -> list[str]:
+        """Delete snapshots this run owns; returns the ids of the deleted."""
+        return await self.env_clients[0].discard(snapshots)
 
 
 class TrainEnv(Env):
@@ -174,6 +273,9 @@ class TrainEnv(Env):
         # Truncated policy sampling must ship the sampling masks the trainer replays.
         self.requires_sampling_masks = config.sampling.truncates_distribution() and self.uses_live_policy
         self.requires_sampler_logprobs = config.sampling.logprobs is not None and self.uses_live_policy
+
+    def train_request(self) -> TrainRequest:
+        return TrainRequest(algo=self.config.algo.model_dump(mode="json"))
 
     def build_sampling(self, config: TrainSourceConfig) -> vf.SamplingConfig:
         return vf.SamplingConfig(
@@ -214,11 +316,18 @@ class TrainEnv(Env):
 
 class EvalEnv(Env):
     config: EvalSourceConfig
+    defer_worker: bool = False
 
     def __init__(self, config: EvalSourceConfig, address: str | None, address_files: list[Path]):
         super().__init__(config, address, address_files)
         self.sampling = config.sampling
         self.examples: list[vf.Task] = []
+
+    async def _setup(self) -> None:
+        if self.defer_worker:
+            await self._load_tasks()
+            return
+        await super()._setup()
 
     async def start(self) -> None:
         await super().start()
@@ -229,6 +338,23 @@ class EvalEnv(Env):
 
 
 EnvT = TypeVar("EnvT", bound=Env)
+
+
+def with_peer_addresses(addresses: dict[tuple[str, str], str | None]) -> dict[tuple[str, str], str | None]:
+    """``addresses`` with the pools an external orchestrator runs: ``PRL_ENV_ADDRESSES``, a JSON
+    object of ``env_worker_pool_key`` to the address its pool listens on. A source's own
+    ``serve.address`` wins; a source with neither waits on its address file as before."""
+    raw = os.environ.get("PRL_ENV_ADDRESSES")
+    if not raw:
+        return addresses
+    peers = json.loads(raw)
+    keys = {env_worker_pool_key(split, name): (split, name) for split, name in addresses}
+    if unknown := sorted(set(peers) - set(keys)):
+        raise ValueError(f"PRL_ENV_ADDRESSES names no source of this run: {unknown}")
+    return {
+        key: address if address is not None else peers.get(env_worker_pool_key(*key))
+        for key, address in addresses.items()
+    }
 
 
 def replica_address_files(config_dir: Path, split: str, name: str, replicas: int | None) -> list[Path]:
@@ -305,8 +431,15 @@ class TrainEnvs(Envs[TrainEnv], Reconfigurable):
             self.get(config.resolved_name).reconfigure(config, update.step)
 
 
+PoolLauncher = Callable[[set[str]], None]
+
+
 class EvalEnvs(Envs[EvalEnv]):
     """Collection of evaluation environments."""
+
+    async def connect_loaded(self, needed: set[str]) -> None:
+        """Connect sources still owed work after a standalone resume."""
+        await asyncio.gather(*(env._connect() for env in self if env.name in needed))
 
     def __init__(
         self,
@@ -321,3 +454,10 @@ class EvalEnvs(Envs[EvalEnv]):
             files = replica_address_files(config_dir, "eval", name, replicas)
             env = EvalEnv(config, addresses[("eval", name)], files)
             self._envs[env.name] = env
+
+    async def start(self) -> None:
+        await super().start()
+        if self:
+            # The loader threads have released any unselected rows. Give
+            # their unused heap pages back before the first rollout.
+            await asyncio.to_thread(trim_process_memory)

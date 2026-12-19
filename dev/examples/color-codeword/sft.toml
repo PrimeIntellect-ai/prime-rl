@@ -1,0 +1,34 @@
+max_steps = 20
+
+[ckpt]
+
+[model]
+name = "Qwen/Qwen3.5-0.8B"
+optimization_dtype = "bfloat16"
+reduce_dtype = "bfloat16"
+
+[renderer]
+name = "auto"
+
+[model.vlm]
+freeze_vision_encoder = true
+
+[model.lora]
+rank = 16
+
+[model.ac]
+
+[data]
+batch_size = 1
+micro_batch_size = 1
+seq_len = 16384
+
+[[data.source]]
+name = "multimodal"
+dataset = "your-org/your-multimodal-dataset"
+
+[data.loss_mask]
+assistant = true # only assistant turns contribute to the loss; system/user/tool default to false
+
+[optim]
+lr = 1e-5

@@ -14,6 +14,7 @@ deltas here:
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ from renderers.client import (
     _parse_compact_logprobs,
     _parse_completion_logprobs,
     _parse_completion_top_logprobs,
+    _parse_replayed_support,
     parse_generate_response,
 )
 from vllm import SamplingParams
@@ -35,6 +37,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     GenerateTokensChoice,
     GenerateTokensResponse,
     PlaceholderRangeInfo,
+    RenderedGenerateResponse,
 )
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
 from vllm.logprobs import FlatLogprobs, Logprob
@@ -55,6 +58,25 @@ def _decode_routed_experts(encoded: dict) -> np.ndarray:
         pybase64.b64decode_as_bytearray(encoded["data"]),
         dtype=encoded["dtype"],
     ).reshape(encoded["shape"])
+
+
+def _serving(routed: bool, prompt_tokens_details: bool = False) -> PrimeRlServingTokens:
+    serving = object.__new__(PrimeRlServingTokens)
+    serving.engine_client = SimpleNamespace(
+        vllm_config=SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=routed))
+    )
+    serving.enable_prompt_tokens_details = prompt_tokens_details
+    serving.enable_log_outputs = False
+    serving.return_tokens_as_token_ids = False
+    serving.render_lock = asyncio.Lock()
+    return serving
+
+
+def _response_body(response) -> bytes:
+    if isinstance(response, RenderedGenerateResponse):
+        return b"".join(response.parts)
+    assert isinstance(response, GenerateTokensResponse)
+    return JSONResponse(content=response.model_dump()).body
 
 
 async def _empty_request_outputs():
@@ -115,7 +137,11 @@ def test_generate_response_post_process_preserves_prompt_metadata():
     payload = processed.model_dump(mode="json")
     assert payload["choices"][0]["routed_experts"] == compact_routed_experts
     assert payload["prompt_token_ids"] == [10, 11, 12, 13]
-    assert payload["mm_placeholders"] == {"image": [{"offset": 1, "length": 2}]}
+    placeholders = {
+        modality: [{key: value for key, value in item.items() if value is not None} for item in items]
+        for modality, items in payload["mm_placeholders"].items()
+    }
+    assert placeholders == {"image": [{"offset": 1, "length": 2}]}
     assert payload["usage"]["total_tokens"] == 7
 
 
@@ -133,6 +159,12 @@ async def test_replay_mask_rows_dropped_by_capacity_fail_the_request():
     with pytest.raises(ValueError, match="sampling_support_capacity"):
         async for _ in packed:
             pass
+
+
+def _rows_by_id(ids_per_row: list[list[int]], logprobs_per_row: list[list[float]]):
+    """Sort each row by token id, since rows are sets and only native heads come ranked by probability."""
+    rows = [sorted(zip(ids, logprobs)) for ids, logprobs in zip(ids_per_row, logprobs_per_row)]
+    return [[i for i, _ in row] for row in rows], [[p for _, p in row] for row in rows]
 
 
 def _gpu_capture(logq: dict[int, float], sampled_ids: list[int], replay: bool):
@@ -160,12 +192,7 @@ def _gpu_capture(logq: dict[int, float], sampled_ids: list[int], replay: bool):
 @pytest.mark.parametrize("replay", [False, True])
 @pytest.mark.parametrize("routed", [False, True])
 async def test_gpu_capture_matches_native_evidence_and_metadata(flat, replay, routed):
-    serving = object.__new__(PrimeRlServingTokens)
-    serving.engine_client = SimpleNamespace(
-        vllm_config=SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=routed))
-    )
-    serving.enable_prompt_tokens_details = True
-    serving.enable_log_outputs = False
+    serving = _serving(routed, prompt_tokens_details=True)
     sampled_ids = [2, 3] if replay else [2, 7]
     probabilities = {1: 0.6, 2: 0.2, 3: 0.2, 4: 0.0} if replay else {1: 0.6, 2: 0.25, 3: 0.1, 4: 0.04, 7: 0.01}
     with np.errstate(divide="ignore"):
@@ -227,15 +254,25 @@ async def test_gpu_capture_matches_native_evidence_and_metadata(flat, replay, ro
         request._response_mm_placeholders = {"image": [PlaceholderRangeInfo(offset=0, length=1)]}
         metadata = RequestResponseMetadata(request_id="test")
         response = await serving.serve_tokens_full_generator(request, generate_outputs(), "test", "test", metadata)
-        assert isinstance(response, GenerateTokensResponse)
         assert request.sampling_params is params
-        assert response.usage == metadata.final_usage_info
-        payload = parse_generate_response(JSONResponse(content=response.model_dump()).body)
+        payload = parse_generate_response(_response_body(response))
+        assert payload["usage"] == metadata.final_usage_info.model_dump()
         for choice in payload["choices"]:
             if captured:
                 assert choice["logprobs"] is None
                 assert isinstance(choice["compact_logprobs"]["data"], memoryview)
-                evidence.append(_parse_compact_logprobs(choice, sampled_ids, 2))
+                if replay:
+                    sampled, replayed = _parse_replayed_support(choice, sampled_ids)
+                    cuts = np.cumsum(replayed["counts"])[:-1]
+                    evidence.append(
+                        (
+                            sampled,
+                            [row.tolist() for row in np.split(replayed["ids"], cuts)],
+                            [row.tolist() for row in np.split(replayed["logprobs"], cuts)],
+                        )
+                    )
+                else:
+                    evidence.append(_parse_compact_logprobs(choice, sampled_ids, 2))
             else:
                 assert choice.get("compact_logprobs") is None
                 evidence.append(
@@ -244,11 +281,14 @@ async def test_gpu_capture_matches_native_evidence_and_metadata(flat, replay, ro
                         *_parse_completion_top_logprobs(choice, sampled_ids, 2),
                     )
                 )
-            choice.pop("logprobs")
-            choice.pop("compact_logprobs", None)
+            # Upstream renders flat logprobs without prime-rl's fields when it has none to add; null means absent.
+            for key in [
+                key for key, value in choice.items() if key in ("logprobs", "compact_logprobs") or value is None
+            ]:
+                choice.pop(key)
         payload.pop("created")
         responses.append(payload)
-    evidence = [(np.round(logprobs, 6).tolist(), *heads) for logprobs, *heads in evidence]
+    evidence = [(np.round(logprobs, 6).tolist(), *_rows_by_id(ids, values)) for logprobs, ids, values in evidence]
     assert all(item[0] == evidence[0][0] and item[1] == evidence[0][1] for item in evidence)
     np.testing.assert_allclose(np.array(evidence[-1][2]), np.array(evidence[0][2]), atol=1e-6)
     assert evidence[0][1] == ([[1, 2, 3]] * 2 if replay else [[1, 2]] * 2)
@@ -346,12 +386,7 @@ def test_verified_supports_follow_accepted_positions_across_chunks():
 async def test_flat_sampled_logprobs_are_packed():
     """The default RL path (flat logprobs, logprobs<=1): upstream reads ``logprobs`` before it
     consumes the outputs, so the override must turn them off up front."""
-    serving = object.__new__(PrimeRlServingTokens)
-    serving.engine_client = SimpleNamespace(
-        vllm_config=SimpleNamespace(aux_output_config=SimpleNamespace(enable_return_routed_experts=False))
-    )
-    serving.enable_prompt_tokens_details = False
-    serving.enable_log_outputs = False
+    serving = _serving(routed=False)
     logprobs = FlatLogprobs()
     for sampled, value in [(2, -0.25), (7, -20000.0)]:
         logprobs.append_fast([sampled], [value], iter(range(1)), [None])
@@ -378,6 +413,37 @@ async def test_flat_sampled_logprobs_are_packed():
     packed = choice["completion_logprobs"]
     values = np.frombuffer(pybase64.b64decode(packed["data"]), dtype=packed["dtype"])
     np.testing.assert_array_equal(values, np.array([-0.25, -9999.0], dtype=np.float32))
+
+
+@pytest.mark.asyncio
+async def test_flat_top_logprobs_keep_routed_experts():
+    """With top logprobs (logprobs >= 2) upstream renders flat logprobs straight to JSON bytes; the packed routed
+    experts must still reach the response."""
+    serving = _serving(routed=True)
+    logprobs = FlatLogprobs()
+    for sampled in (2, 7):
+        logprobs.append_fast([sampled, 1, 3], [-0.25, -1.0, -2.0], iter(range(3)), [None] * 3)
+    experts = np.array([[[1, 2]], [[3, 4]]], dtype=np.uint8)
+    output = RequestOutput(
+        "test",
+        None,
+        [10, 11],
+        None,
+        [CompletionOutput(0, "", [2, 7], None, logprobs, routed_experts=experts, finish_reason="length")],
+        True,
+    )
+
+    async def generate_outputs():
+        yield output
+
+    params = SamplingParams(logprobs=2, flat_logprobs=True)
+    request = GenerateRequest(model="test", token_ids=[10, 11], sampling_params=params, return_token_ids=True)
+    response = await serving.serve_tokens_full_generator(
+        request, generate_outputs(), "test", "test", RequestResponseMetadata(request_id="test")
+    )
+    [choice] = parse_generate_response(_response_body(response))["choices"]
+    np.testing.assert_array_equal(_decode_routed_experts(choice["routed_experts"]), experts)
+    assert len(choice["logprobs"]["content"]) == 2
 
 
 @pytest.mark.parametrize(

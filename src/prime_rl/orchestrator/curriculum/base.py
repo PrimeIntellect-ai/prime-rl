@@ -13,7 +13,8 @@ from prime_rl.orchestrator.curriculum.samplers import TaskSampler
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from prime_rl.configs.orchestrator import CurriculumConfig
+    from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
+    from prime_rl.env.heads import EpisodeHead
 
 
 class Curriculum:
@@ -24,7 +25,7 @@ class Curriculum:
         config: CurriculumConfig | None,
         tasks: Sequence[vf.Task] | Iterator[vf.Task],
     ) -> None:
-        from prime_rl.configs.orchestrator import (
+        from prime_rl.configs.components.orchestrator.curriculum import (
             AdvRangeGateConfig,
             CurriculumConfig,
             DifficultyPoolSamplerConfig,
@@ -33,14 +34,18 @@ class Curriculum:
         from prime_rl.orchestrator.curriculum.gates import AdvRangeGate
         from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler
 
-        config = CurriculumConfig() if config is None else config
-        self.sampler_type = config.sampler.type
-        if isinstance(config.sampler, StandardSamplerConfig):
+        if config is None:
+            config = CurriculumConfig()
+        sampler_config = config.sampler
+        if sampler_config is None:
+            sampler_config = DifficultyPoolSamplerConfig() if isinstance(tasks, Sequence) else StandardSamplerConfig()
+        self.sampler_type = sampler_config.type
+        if isinstance(sampler_config, StandardSamplerConfig):
             self.sampler: TaskSampler = StandardSampler(tasks)
-        elif isinstance(config.sampler, DifficultyPoolSamplerConfig):
-            self.sampler = DifficultyPoolSampler(config.sampler, tasks)
+        elif isinstance(sampler_config, DifficultyPoolSamplerConfig):
+            self.sampler = DifficultyPoolSampler(sampler_config, tasks)
         else:
-            raise TypeError(f"Unsupported task sampler config: {type(config.sampler).__name__}")
+            raise TypeError(f"Unsupported task sampler config: {type(sampler_config).__name__}")
 
         self.gates: dict[str, AdmissionGate] = {}
         for name, gate_config in config.gates.items():
@@ -50,7 +55,7 @@ class Curriculum:
                 raise TypeError(f"Unsupported admission gate config: {type(gate_config).__name__}")
             self.gates[name] = gate
 
-    def on_result(self, group: list[vf.Episode]) -> bool:
+    def on_result(self, group: list[EpisodeHead]) -> bool:
         """Observe every result and admit trainable groups that pass every gate."""
         if not group:
             raise ValueError("Cannot report an empty rollout group")

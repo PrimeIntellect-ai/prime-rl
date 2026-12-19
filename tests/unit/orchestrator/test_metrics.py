@@ -5,7 +5,15 @@ from types import SimpleNamespace
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.orchestrator.metrics import EvalEpisodes, MetricWindow, Stat, TrainEpisodes
+from prime_rl.orchestrator.credit import SHAPED_REWARD_KEY
+from prime_rl.orchestrator.metrics import (
+    EvalAccumulator,
+    EvalEpisodes,
+    MetricWindow,
+    RolloutWindow,
+    Stat,
+    TrainEpisodes,
+)
 from prime_rl.orchestrator.utils import compute_pass_metrics
 
 _ids = count()
@@ -35,6 +43,7 @@ def mk(
     trainable: bool = True,
     is_trainable: bool = True,
     is_admitted: bool = True,
+    shaped_reward: float | None = None,
     setup: float = 0.0,
     agent: float = 0.0,
     agent_model: float = 0.0,
@@ -62,7 +71,10 @@ def mk(
         stop_condition=stop_condition,
         metrics=metrics or {},
         agent=SimpleNamespace(trainable=trainable, name=agent_name),
-        nodes=[SimpleNamespace(advantages=[1.0] if is_trainable else [0.0], sampler_support=None)],
+        info={"advantage": 1.0 if is_trainable else 0.0}
+        | ({SHAPED_REWARD_KEY: shaped_reward} if shaped_reward is not None else {}),
+        nodes=[SimpleNamespace(advantages=None, sampler_support=None)],
+        branch_advantages={},
         calls=[],
         timing=SimpleNamespace(
             setup=SimpleNamespace(duration=setup),
@@ -295,6 +307,34 @@ def test_nested_timing():
     assert out["train/agg/all/agent/timing/agent/harness/mean"] == 0.5
 
 
+def test_shaped_reward_in_all_and_effective_views():
+    """Shaped reward aggregates like reward, per agent, over the rollouts that carry one."""
+    rollouts = [
+        mk(reward=1.0, shaped_reward=0.9, env_name="a"),
+        mk(reward=0.0, shaped_reward=-0.4, env_name="a"),
+        mk(reward=0.0, has_error=True, env_name="a"),  # never scored
+        mk(reward=1.0, shaped_reward=0.7, env_name="b", is_admitted=False),
+        mk(reward=1.0, agent_name="judge", trainable=False, env_name="b"),
+    ]
+    episodes = train_episodes(rollouts)
+    window = RolloutWindow()
+    for env_name, env_episodes in episodes.by_env().items():
+        window.observe(env_episodes, [], None, env_name=env_name, queued_trace_ids=set())
+    out = window.metrics.to_dict()
+    assert out["train/agg/all/agent/shaped_reward/mean"] == pytest.approx(0.4)
+    assert out["train/agg/all/agent/reward/mean"] == 0.5
+    assert out["train/a/all/agent/shaped_reward/mean"] == pytest.approx(0.25)
+    assert out["train/b/all/agent/shaped_reward/max"] == pytest.approx(0.7)
+    effective = episodes.effective
+    out = effective.metrics.to_wandb(prefix="train/agg", subset="effective")
+    assert out["train/agg/effective/agent/shaped_reward/mean"] == pytest.approx(0.25)
+    assert out["train/agg/effective/agent/shaped_reward/min"] == -0.4
+    assert out["train/agg/effective/agent/shaped_reward/max"] == 0.9
+    out = effective.by_env()["a"].metrics.to_wandb(prefix="train/a", subset="effective")
+    assert out["train/a/effective/agent/shaped_reward/p90"] == pytest.approx(0.77)
+    assert not any("judge/shaped_reward" in key for key in train_wandb(rollouts))
+
+
 def test_train_only_metrics_absent_from_eval():
     rollouts = [
         mk(is_trainable=True, is_admitted=False),
@@ -339,3 +379,64 @@ def test_compute_pass_metrics_matches_closed_form():
     assert out["pass@2"] == 1.0 - math.comb(2, 2) / math.comb(4, 2)
     assert out["pass^2"] == math.comb(2, 2) / math.comb(4, 2)
     assert set(out) == {"pass@1", "pass@2", "pass@4", "pass^1", "pass^2", "pass^4"}
+
+
+def test_eval_accumulator_matches_eval_episodes():
+    import prime_runs as pr
+    from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
+
+    from prime_rl.orchestrator.metrics import dispatch_failure_metrics
+    from prime_rl.orchestrator.types import DispatchFailure
+
+    episodes = [
+        mk(reward=1.0, group_id="g0", metrics={"acc": 1.0}, rewards={"correct": vf.Reward(score=1.0)}),
+        mk(reward=0.0, group_id="g0", is_truncated=True, stop_condition="length", metrics={"acc": 0.0}),
+        mk(reward=0.0, group_id="g1", has_error=True, error_type="TimeoutError", is_timeout=True),
+        mk(reward=1.0, group_id="g1", dropped="task_defect"),
+        combine(
+            mk(reward=1.0, group_id="g2", agent_name="solver"),
+            mk(reward=0.0, group_id="g2", agent_name="judge", trainable=False),
+        ),
+    ]
+    for ep in episodes:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+
+    failures = [
+        DispatchFailure(
+            kind="eval",
+            env_name="x",
+            group_id="gf",
+            step=0,
+            policy_version=1,
+            task_type="Task",
+            task_key="k",
+            task_hash="h",
+            error=vf.Error(type="RuntimeError", message="boom"),
+        )
+    ]
+
+    acc = EvalAccumulator("x", group_size=2)
+    for ep in episodes:
+        acc.add_episode(ep)
+    for failure in failures:
+        acc.add_failure(failure)
+    acc.add_cancellation(1)
+
+    ref = EvalEpisodes(episodes, group_size=2)
+    ref_eff = ref.effective
+    total = len(episodes) + len(failures) + 1
+    expected = (
+        ref.metrics.to_wandb(prefix="eval/x", subset="all")
+        | ref_eff.metrics.to_wandb(prefix="eval/x", subset="effective")
+        | dispatch_failure_metrics(failures, prefix="eval/x/all", total_attempts=total)
+        | {"eval/x/all/cancelled/count": 1.0, "eval/x/all/cancelled/mean": 1 / total}
+    )
+
+    got = acc.to_wandb()
+    assert set(got) == set(expected)
+    for key, value in expected.items():
+        assert got[key] == pytest.approx(value)
+
+    assert acc.prime_summary() == pr.metrics.from_episodes(episodes)
+    assert acc.policy_versions == {1, 2}
+    assert acc.effective_trace_ids == [record.trace.id for record in ref_eff.records]

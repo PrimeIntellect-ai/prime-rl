@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from prime_rl import monitors
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.monitors.prime import PrimeMonitor
 
 
@@ -50,8 +50,9 @@ def clear_monitors():
 def _sft_config(overrides: dict | None = None) -> SFTConfig:
     config = {
         "model": {"name": "PrimeIntellect/Qwen3-0.6B"},
-        "data": {"type": "fake", "batch_size": 8, "seq_len": 64},
+        "data": {"fake": {}, "batch_size": 8, "seq_len": 64},
         "max_steps": 10,
+        "monitors": {"prime": {}},
     }
     if overrides:
         config.update(overrides)
@@ -150,13 +151,16 @@ def test_online_evals_share_the_launchers_run(sdk_runs, tmp_path):
     """The sft launcher registers the run and makes its id the run identity; the trainer
     and the online-eval process attach to it and only flush. The launcher finishes the
     run once both exited."""
-    from prime_rl.entrypoints.launcher import build_online_eval_config
     from prime_rl.monitors.prime import launch_run
 
     config = _sft_config(
-        {"eval": {"interval": 50, "source": [{"name": "rev", "env": {"taskset": {"id": "harbor"}}}]}, "inference": {}}
+        {
+            "eval": {"interval": 50, "source": [{"name": "rev", "env": {"taskset": {"id": "harbor"}}}]},
+            "inference": {},
+            "deployment": {"num_infer_gpus": 1},
+        }
     )
-    eval_config = build_online_eval_config(config)
+    eval_config = config.online_eval_config()
     # Same run dir: dashboard visibility for the eval artifacts.
     assert eval_config.output_dir == config.run_dir
 
@@ -195,12 +199,12 @@ def test_slurm_run_owner_fails_the_run_with_its_step(sdk_runs, tmp_path, monkeyp
     its id to the step, and finishes the run when the step succeeds or fails it when the
     step fails."""
     from prime_rl.entrypoints import run_owner
-    from prime_rl.entrypoints.launcher import write_config
+    from prime_rl.utils.pathing import write_config
 
     monkeypatch.setenv("RUN_ID", "")
     monkeypatch.setattr(run_owner.signal, "signal", lambda *args: None)
     path = tmp_path / "sft.json"
-    write_config(_sft_config(), path)
+    write_config(path, _sft_config())
     monkeypatch.setattr(run_owner.sys, "argv", ["prime", "sft", str(path), *command])
 
     if code:
@@ -226,6 +230,17 @@ def test_launch_registers_no_run_it_does_not_own(sdk_runs, monkeypatch, env):
     with launch_run(config, config.monitors.prime):
         pass
     assert sdk_runs == [] and os.environ["PRL_RUN_ID"] == "local-uuid"
+
+
+def test_a_platform_launch_turns_the_monitor_on(sdk_runs, tmp_path, monkeypatch, clear_monitors):
+    """A platform launch builds its components' configs with the monitor off; they still
+    log to the run it created."""
+    monkeypatch.setenv("RUN_ID", "hosted-1")
+
+    asyncio.run(monitors.setup(prime=None, output_dir=tmp_path, run_config=_sft_config({"monitors": {}})))
+
+    monitor = monitors.get(PrimeMonitor)
+    assert monitor is not None and monitor.run.attached and monitor.run.id == "hosted-1"
 
 
 def test_platform_record_lock_keeps_a_stable_inode(tmp_path):
