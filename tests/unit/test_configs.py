@@ -539,6 +539,12 @@ def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
             GRPOAlgoConfig.model_validate({"length_penalty": {"type": "cost", **bad}})
 
 
+@pytest.mark.parametrize("penalty_type", ["linear", "linear-subagent"])
+def test_grpo_signed_rewards_reject_mean_scaled_length_penalties(penalty_type):
+    with pytest.raises(ValidationError, match="signed rewards require"):
+        GRPOAlgoConfig.model_validate({"reward_mode": "signed", "length_penalty": {"type": penalty_type}})
+
+
 def test_toml_discriminated_union_override_switch_variant(tmp_path):
     """Providing an explicit 'type' overrides the default variant."""
     write_toml(tmp_path / "cfg.toml", {"variant": {"type": "b", "beta": 0.5}})

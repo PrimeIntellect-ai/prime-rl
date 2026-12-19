@@ -277,6 +277,15 @@ def test_cost_penalty_charges_each_rollout_its_own_cost():
     assert _grpo(all_failed, length_penalty=cfg) == pytest.approx([0.0, 0.0])
 
 
+def test_grpo_signed_rewards_apply_cost_penalty():
+    group = [_make_episode(-0.2, 10), _make_episode(-0.2, 40)]
+    cfg = CostLengthPenaltyConfig(weight=5e-3, num_output_tokens_weight=1.0, num_input_tokens_weight=0.0)
+    algo = GRPOAlgorithm(GRPOAlgoConfig(reward_mode="signed", length_penalty=cfg), clients=None)
+    heads = _score(algo, group)
+    assert _shaped(heads) == pytest.approx([-0.25, -0.40])
+    assert [_scalar(head) for head in heads] == pytest.approx([0.075, -0.075])
+
+
 @pytest.mark.parametrize(
     "stop,skip_stop_conditions,exempt",
     [

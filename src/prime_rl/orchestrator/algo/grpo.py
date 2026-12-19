@@ -61,9 +61,14 @@ class GRPOAlgorithm(Algorithm):
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
+        self.reward_mode = config.reward_mode
         self.length_penalty = config.length_penalty
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
+
+    @property
+    def skip_solved_all_and_none(self) -> bool:
+        return self.reward_mode == "unit_interval"
 
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
@@ -74,8 +79,9 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
-            # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
+        if length_penalty is None or (
+            self.skip_solved_all_and_none and (is_solved_none(traces) or is_solved_all(traces))
+        ):
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
