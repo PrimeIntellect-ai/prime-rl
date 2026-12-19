@@ -582,6 +582,9 @@ class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
 
         patch_flashinfer_dp_ep_autotune()
         patch_agrs_allreduce_combine()
+        from .ops.hopper_v2 import install_hopper_v2_opts
+
+        install_hopper_v2_opts()
         self.model = model_cls(text_config, quant_config, f"{prefix}model")
         for layer in self.model.layers:
             if not layer.is_local:
