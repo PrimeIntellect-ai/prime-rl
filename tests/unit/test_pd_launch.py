@@ -1,3 +1,4 @@
+import os
 import signal
 import sys
 import threading
@@ -543,6 +544,31 @@ def test_mooncake_numa_planning_and_hca_helpers(monkeypatch, tmp_path: Path):
         (50053, "mlx5_4,mlx5_5,mlx5_6,mlx5_7", gib4 // 2, 1),
     ]
     assert store_dev_8gpu == ",".join(all_8)
+
+
+def test_pd_engine_gives_nixl_only_active_fabric_ports(monkeypatch, tmp_path: Path):
+    from prime_rl.components.engine import apply_nixl_rdma_ports
+    from prime_rl.utils import rdma
+
+    for name, link_layer, state in [
+        ("mlx5_0", "InfiniBand", "4: ACTIVE"),
+        ("mlx5_1", "InfiniBand", "4: ACTIVE"),
+        ("mlx5_5", "Ethernet", "1: DOWN"),
+        ("mlx5_bond_0", "Ethernet", "4: ACTIVE"),
+    ]:
+        port = tmp_path / name / "ports" / "1"
+        port.mkdir(parents=True)
+        (port / "link_layer").write_text(link_layer)
+        (port / "state").write_text(state)
+    monkeypatch.setattr(rdma, "SYSFS_INFINIBAND", tmp_path)
+
+    monkeypatch.setenv("UCX_NET_DEVICES", "mlx5_1:1")
+    apply_nixl_rdma_ports()
+    assert os.environ["UCX_NET_DEVICES"] == "mlx5_1:1"
+
+    monkeypatch.delenv("UCX_NET_DEVICES")
+    apply_nixl_rdma_ports()
+    assert os.environ["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
 
 
 def test_slurm_mooncake_uses_component_entrypoints(tmp_path: Path):

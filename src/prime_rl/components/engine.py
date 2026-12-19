@@ -8,6 +8,7 @@ from prime_rl.utils.config import cli
 from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import setup_logger
 from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, DEFAULT_INFERENCE_ENV_VARS, companion, set_proc_title
+from prime_rl.utils.rdma import fabric_rdma_ports
 
 
 def apply_multi_node_dp_env(config: EngineConfig) -> None:
@@ -31,6 +32,16 @@ def apply_multi_node_dp_env(config: EngineConfig) -> None:
         config.vllm.data_parallel_address = head
 
 
+def apply_nixl_rdma_ports() -> None:
+    """Give NIXL's UCX the node's active RDMA ports, unless the launcher chose them. By default UCX opens every
+    device, and one it cannot open (an Ethernet bond, a port that is down) fails NIXL's backend."""
+    if os.environ.get("UCX_NET_DEVICES"):
+        return
+    ports = [port for port, _ in fabric_rdma_ports()]
+    if ports:
+        os.environ["UCX_NET_DEVICES"] = ",".join(ports)
+
+
 def setup_engine_process(config: EngineConfig) -> None:
     """Prepare this process to serve an engine. Call it before vLLM is imported and before a router starts."""
     from prime_rl.inference.server import setup_vllm_env
@@ -41,6 +52,8 @@ def setup_engine_process(config: EngineConfig) -> None:
     # existing os.environ loses.
     os.environ.update({**DEFAULT_COMMON_ENV_VARS, **DEFAULT_INFERENCE_ENV_VARS, **config.env_vars})
     setup_vllm_env(config)
+    if config.pd_kv_transfer is not None:
+        apply_nixl_rdma_ports()
 
     # The router and the engine hold a socket per in-flight request; a 1024 soft limit runs out at ~500.
     _, hard_nofile = resource.getrlimit(resource.RLIMIT_NOFILE)
