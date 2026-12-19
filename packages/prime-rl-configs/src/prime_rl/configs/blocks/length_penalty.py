@@ -13,7 +13,7 @@ class LinearLengthPenaltyConfig(BaseConfig):
     type: Literal["linear"] = "linear"
 
     num_output_tokens_weight: float = Field(0.25, ge=0, allow_inf_nan=False)
-    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the group's mean reward — before the GRPO baseline subtraction. 0 disables the term."""
+    """Scale on the output-token term. Each reward is reduced by ``num_output_tokens_weight * pass_rate * (rollout num_output_tokens / group's max num_output_tokens)`` — where ``pass_rate`` is the fraction of the group's rollouts that passed (``Trace.passed``) — before the GRPO baseline subtraction. 0 disables the term."""
 
     num_input_tokens_weight: float = Field(0.1, ge=0, allow_inf_nan=False)
     """Scale on the input-token term — tokens the model conditioned on but did not generate (``num_total_tokens - num_output_tokens``: prompts, tool responses), as a fraction of the group's max input tokens. 0 disables the term."""
@@ -39,8 +39,8 @@ class CostLengthPenaltyConfig(BaseConfig):
     ``R = S - lambda_e * C`` of Cognition's SWE-2, where ``weight`` is lambda_e for the source's reasoning
     effort, set to the slope of the base model's reward-vs-cost Pareto curve at that effort so that moving
     along the curve leaves the objective unchanged to first order. It neither scales with the group's pass
-    rate nor depends on the rest of the group, and it reaches failed rollouts too, except on solved-all (every rollout has reward >= 1) and solved-none (no positive reward)
-    groups, which are never trained on or charged. A rollout whose stop condition
+    rate nor depends on the rest of the group, and it reaches failed rollouts too, except in solved-none groups (no rollout passed, ``Trace.passed``),
+    which are not charged. A rollout whose stop condition
     is in ``skip_stop_conditions`` is not charged either."""
 
     type: Literal["cost"] = "cost"

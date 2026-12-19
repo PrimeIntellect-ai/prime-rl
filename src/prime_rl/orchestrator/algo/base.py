@@ -39,16 +39,9 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 yield episode, trace
 
 
-def is_solved_all(traces: Iterable[TraceHead]) -> bool:
-    """Whether every trace in the group solved the task (``reward >= 1``)."""
-    items = list(traces)
-    return bool(items) and all(trace.reward >= 1.0 for trace in items)
-
-
-def is_solved_none(traces: Iterable[TraceHead]) -> bool:
-    """Whether no trace in the group achieved a positive reward (``reward <= 0``)."""
-    items = list(traces)
-    return bool(items) and all(trace.reward <= 0.0 for trace in items)
+def has_uniform_reward(traces: Iterable[TraceHead]) -> bool:
+    """Whether every trace in the group has the same reward, so the group carries no signal."""
+    return len({trace.reward for trace in traces}) == 1
 
 
 class Algorithm:
@@ -61,15 +54,14 @@ class Algorithm:
     - :meth:`score_group`: cohort-relative credit on the orchestrator, one advantage per trace.
     """
 
+    skip_uniform_reward = False
+    """Whether groups whose traces all have the same reward are excluded from training: true for
+    algorithms whose credit is relative to the group, where such a group earns no advantage."""
+
     def __init__(self, config: AlgoConfig, clients: InferenceClient):
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
-
-    @property
-    def skip_solved_all_and_none(self) -> bool:
-        """Whether solved-all and solved-none groups are excluded from training."""
-        return self.action_loss_type == "rl"
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""
