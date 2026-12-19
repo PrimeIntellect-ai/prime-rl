@@ -530,3 +530,36 @@ def test_score_centering_replay_matches_exact_supported_gradient(constant_advant
     assert (metrics["score_centering/replayed"] == 1).all()
     if constant_advantage:
         torch.testing.assert_close(actual_grad, torch.zeros_like(logits), atol=1e-7, rtol=0)
+
+
+def test_segment_logsumexp_and_icepop_score_centering_handle_neginf_entries():
+    from prime_rl.trainer.rl.loss import _segment_logsumexp
+
+    vals = torch.tensor([float("-inf"), 1.0, 2.0], requires_grad=True)
+    out = _segment_logsumexp(vals, torch.tensor([0, 1, 1]), num_rows=2)
+    assert out[0].item() == float("-inf")
+    out[1].backward()
+    assert vals.grad is not None
+    assert not torch.isnan(vals.grad).any()
+    assert vals.grad[0].item() == 0.0
+
+    head = torch.tensor([float("-inf"), -0.5, -1.0], requires_grad=True)
+    logp = torch.tensor([-0.5, -1.0], requires_grad=True)
+    q_logp = torch.tensor([-0.5, -1.0])
+    inputs = LossInputs(
+        trainer_logprobs=logp,
+        inference_logprobs=q_logp,
+        ref_logprobs=None,
+        advantages=torch.tensor([1.0, -0.5]),
+        loss_mask=torch.ones(2, dtype=torch.bool),
+        loss_weights=torch.ones(2),
+        trainer_support_logprobs=head,
+        sampler_support_logprobs=torch.tensor([float("-inf"), -0.5, -1.0]),
+        support_rows=torch.tensor([0, 0, 1]),
+        support_replayed=torch.ones(2, dtype=torch.bool),
+    )
+    cfg = IcePopLossConfig(ratio_low=0.5, ratio_high=2.0, score_centering=True, score_centering_topk=2)
+    res = IcePopLoss(cfg).loss(inputs)
+    assert torch.isfinite(res.loss)
+    res.loss.backward()
+    assert head.grad is not None and torch.isfinite(head.grad).all()
