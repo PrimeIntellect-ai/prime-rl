@@ -579,8 +579,7 @@ CASES = [
         mismatch_kl=1e-5,
         # Prompts shorter than index_topk otherwise take a dense prefill on Hopper, away from the sparse MLA kernel
         engine=dict(attention_config={"sparse_mla_force_mqa": True}),
-        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model, and to FlashInfer's "
-        "TRTLLM MoE kernel, which differs from the trainer where swiglu_limit clamps",
+        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model",
     ),
     Case(
         "qwen3_8_flash_next",
@@ -729,10 +728,9 @@ def without_sm100_bug(name: str, suffix: str, engine: dict) -> Case:
 
 
 BF16_KV = {"kv_cache_dtype": "bfloat16"}
-CUTLASS_MOE = {"kernel_config": {"moe_backend": "flashinfer_cutlass"}}
 CASES += [
     without_sm100_bug("glm_moe_dsa", "bf16_kv", BF16_KV),
-    without_sm100_bug("glm5_next", "bf16_kv-cutlass_moe", BF16_KV | CUTLASS_MOE),
+    without_sm100_bug("glm5_next", "bf16_kv", BF16_KV),
 ]
 
 
