@@ -52,10 +52,11 @@ EXPECTED_PARSERS: list[tuple[str, str | None, str | None]] = [
     ("poolside/Laguna-S-2.1-FP8", "poolside_v1", "poolside_v1"),
     ("poolside/Laguna-XS-2.1", "poolside_v1", "poolside_v1"),
     ("poolside/Laguna-M.1", "poolside_v1", "poolside_v1"),
-    # INTELLECT-3
+    # INTELLECT
     ("PrimeIntellect/INTELLECT-3", "qwen3_coder", "deepseek_r1"),
     ("PrimeIntellect/INTELLECT-3-FP8", "qwen3_coder", "deepseek_r1"),
     ("PrimeIntellect/INTELLECT-3.1", "qwen3_coder", "deepseek_r1"),
+    ("PrimeIntellect/INTELLECT-4", "intellect4", None),
     # NemotronH
     ("nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16", "qwen3_coder", "nemotron_v3"),
     ("nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16", "qwen3_coder", "nemotron_v3"),
@@ -147,6 +148,12 @@ def test_to_namespace_resolves_parsers():
     assert ns.reasoning_parser == "deepseek_r1"
     assert ns.enable_auto_tool_choice is True
     assert ns.enable_ep_weight_filter is True
+
+    ns = EngineConfig(vllm={"model": "PrimeIntellect/INTELLECT-4"}).to_namespace()
+    assert ns.tokenizer_mode == ns.tool_call_parser == "intellect4"
+    assert ns.tool_parser_plugin == "prime_rl.inference.vllm.intellect4"
+    assert ns.enable_auto_tool_choice is True
+    assert not hasattr(ns, "reasoning_parser")
 
 
 def test_to_namespace_none_strips_parser_attrs_from_namespace():
