@@ -7,7 +7,7 @@
 [slurm]
 
 [vllm]
-model = "PrimeIntellect/INTELLECT-4"
+model = "PrimeIntellect/INTELLECT-4-bf16"
 served_model_name = ["INTELLECT-4"]
 dtype = "bfloat16"
 max_model_len = 262144

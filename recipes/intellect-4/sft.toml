@@ -7,7 +7,7 @@
 [slurm]
 
 [model]
-name = "PrimeIntellect/INTELLECT-4"
+name = "PrimeIntellect/INTELLECT-4-bf16"
 fused_lm_head_token_chunk_size = 2048
 
 [optim]

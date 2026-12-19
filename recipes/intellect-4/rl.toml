@@ -9,7 +9,7 @@ seq_len = 262144
 [slurm]
 
 [model]
-name = "PrimeIntellect/INTELLECT-4"
+name = "PrimeIntellect/INTELLECT-4-bf16"
 
 [trainer]
 matmul_precision = "highest"
