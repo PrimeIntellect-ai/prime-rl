@@ -111,6 +111,9 @@ class _PackedOutputs:
     async def __aiter__(self):
         async for request_output in self._generator:
             for output in request_output.outputs:
+                # Failed decodes may lack a mask. Let vLLM surface the original generation error.
+                if output.finish_reason == "error":
+                    continue
                 fields = self.fields.setdefault(output.index, {})
                 if output.routed_experts is not None:
                     # vLLM's capturer picks uint8 or uint16 from the model's expert count. Rows begin at the
