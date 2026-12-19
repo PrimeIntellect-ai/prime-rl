@@ -80,6 +80,7 @@ def apply_shared_vllm_patches():
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_dspark_dp_compile_cache()
+    monkey_patch_dspark_draft_quantization_config()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
@@ -646,6 +647,29 @@ def monkey_patch_dspark_dp_compile_cache():
 
     _get_dspark_parallel_config._prime_rl_preserves_dp_cache_index = True
     utils._get_dspark_parallel_config = _get_dspark_parallel_config
+
+
+def monkey_patch_dspark_draft_quantization_config():
+    """Give a DeepSeek-V4 DSpark draft the target's online-quantization arguments, not only its method.
+
+    vLLM sets such a draft's `quantization` to the target's but leaves its `quantization_config` unset, so the
+    target's ignore list (e.g. MXFP8's `*.wo_a`, which V4's grouped o_proj needs in bf16) does not reach the draft:
+    its `wo_a` gets quantized and the o_proj kernel rejects it at the first forward.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    original = DSparkSpeculatorConfig.adapt_draft_model_config.__func__
+    if getattr(original, "_prime_rl_copies_quantization_config", False):
+        return
+
+    def adapt_draft_model_config(cls, spec) -> None:
+        original(cls, spec)
+        draft, target = spec.draft_model_config, spec.target_model_config
+        if draft.speculator_config_class is None and draft.quantization == target.quantization:
+            draft.quantization_config = target.quantization_config
+
+    adapt_draft_model_config._prime_rl_copies_quantization_config = True
+    DSparkSpeculatorConfig.adapt_draft_model_config = classmethod(adapt_draft_model_config)
 
 
 @dataclass
