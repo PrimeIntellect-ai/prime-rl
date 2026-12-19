@@ -14,6 +14,13 @@ from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
 
+_MAX_FLOAT32 = float(np.finfo(np.float32).max)
+
+
+def is_valid_training_reward(reward: float) -> bool:
+    """Group scoring converts rewards to float32 before computing the baseline."""
+    return abs(reward) <= _MAX_FLOAT32
+
 
 def has_sampled_tokens(trace: vf.Trace | TraceHead) -> bool:
     """Whether any node of the trace has trainable (model-sampled) tokens."""
@@ -33,6 +40,7 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 or trace.is_dropped
                 or not trace.agent.trainable
                 or trace.num_turns == 0
+                or not is_valid_training_reward(trace.reward)
             ):
                 continue
             if has_sampled_tokens(trace):
