@@ -234,6 +234,7 @@ def train(config: TrainerConfig):
     ckpt_manager = setup_ckpt_manager(
         config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
     )
+    ckpt_manager.finish_on_sigterm()
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
     controller = Controller(

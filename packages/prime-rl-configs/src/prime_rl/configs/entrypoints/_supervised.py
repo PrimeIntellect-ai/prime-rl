@@ -208,6 +208,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             ),
             env_worker_pool_owner=self.run_dir.as_posix(),
             model=self.model.name,
+            run_name=self.run.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
             resume=dump_resolved_config(self.resume) if self.resume else None,
@@ -250,7 +251,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         }
         ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         return {
-            key: env_worker_pool_config(source, self.log, self.run_dir, ports[key], owner=self.run_dir.as_posix())
+            key: env_worker_pool_config(
+                source, self.log, self.run_dir, ports[key], run_name=self.run.name, owner=self.run_dir.as_posix()
+            )
             for key, source in sources.items()
         }
 

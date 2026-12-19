@@ -82,9 +82,10 @@ def restored_head(episode: vf.Episode) -> EpisodeHead:
 
 
 class EvalRunner:
-    def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path) -> None:
+    def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path, run_name: str | None) -> None:
         self.config = config
         self.run_dir = run_dir
+        self.run_name = run_name
         self.defer_workers = isinstance(config, EvalConfig) and config.resume is not None
         intercept_vf_logging(logger="verifiers.v1", level=config.log.level)
 
@@ -115,7 +116,6 @@ class EvalRunner:
 
         # The launcher-set $PRL_RUN_ID is the run identity; standalone runs mint a local one.
         self.run_id = os.environ.get("PRL_RUN_ID") or uuid.uuid4().hex
-        self.run_name = os.environ.get("PRL_RUN_NAME")
 
         get_logger().info(f"Initializing inference pool (base_url={config.client.base_url}, model={config.model})")
         self.clients = InferenceClient(config.client, model_name=config.model)

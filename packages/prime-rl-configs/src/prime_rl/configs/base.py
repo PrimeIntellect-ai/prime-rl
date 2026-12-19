@@ -82,6 +82,10 @@ class ComponentConfig(BaseConfig):
     def admin_token_use(self) -> AdminTokenUse:
         return AdminTokenUse()
 
+    def stop_grace_s(self) -> int:
+        """Seconds the process may take to exit after SIGTERM, before a launcher kills it."""
+        return DEFAULT_STOP_GRACE_S
+
     def ports(self, placement: "Placement") -> list[LaunchPort]:
         """The ports the component listens on when it runs at ``placement``."""
         return []
@@ -116,6 +120,10 @@ class EntrypointConfig(BaseConfig):
 
     entrypoint: ClassVar[str]
     """The entrypoint's command (``rl``, ``sft``, ...)."""
+
+    launchable: ClassVar[bool] = True
+    """Whether a launcher can start the run from its launch files (``dump_launch``). False for an entrypoint whose
+    own process does the work, which no component of the launch files runs."""
 
     def components(self) -> dict[str, ComponentConfig]:
         """The config of every component process the entrypoint launches, keyed by the stem of the JSON file
@@ -178,6 +186,7 @@ LAUNCH_VERSION = 1
 bumps it."""
 
 LAUNCH_FILE = "launch.json"
+DEFAULT_STOP_GRACE_S = 60
 
 
 class LaunchComponent(Placement):
@@ -193,6 +202,9 @@ class LaunchComponent(Placement):
 
     kind: Literal["task", "service"]
     """``ComponentConfig.kind``."""
+
+    stop_grace_s: int = DEFAULT_STOP_GRACE_S
+    """``ComponentConfig.stop_grace_s``: seconds between SIGTERM and SIGKILL when the launcher stops it."""
 
     admin_token: AdminTokenUse = AdminTokenUse()
     """How the component uses the run's admin token. A launcher gives the raw token in ``PRL_ADMIN_TOKEN`` only to a
@@ -256,15 +268,17 @@ class Launch(BaseModel):
 def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
     """Every file a launcher needs to start the run of ``config``, by path.
 
-    - ``launch.json`` (``Launch``): how to start each component (see ``ComponentConfig.role``, ``command`` and
-      ``kind``), where (``Placement``), how it uses the admin token, what it listens on, and the init step to run
-      once before them.
+    - ``launch.json`` (``Launch``): how to start and stop each component (see ``ComponentConfig.role``, ``command``,
+      ``kind`` and ``stop_grace_s``), where (``Placement``), how it uses the admin token, what it listens on, and the
+      init step to run once before them.
     - ``<key>.json``: the config of each component of ``config.components()``.
     - ``<entrypoint>.json``: the resolved entrypoint config, which the init step reads.
 
     Pure: an external launcher calls it from the CPU-only configs distribution and ships the files as they are.
     """
     name = config.entrypoint
+    if not type(config).launchable:
+        raise ValueError(f"A launcher cannot start {name} from launch files: run `{name}` itself")
     components = config.components()
     placement = config.placement()
     launch = Launch(
@@ -275,6 +289,7 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
                 role=type(component).role,
                 command=type(component).command,
                 kind=type(component).kind,
+                stop_grace_s=component.stop_grace_s(),
                 admin_token=component.admin_token_use(),
                 ports=component.ports(placement[key]),
                 **placement[key].model_dump(),

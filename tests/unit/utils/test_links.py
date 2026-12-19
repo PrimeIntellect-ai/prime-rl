@@ -57,7 +57,7 @@ def test_a_launcher_with_a_relative_run_dir_sees_the_links_of_its_components(tmp
 def test_prime_monitor_without_credentials_fails_informatively(tmp_path, monkeypatch):
     monkeypatch.delenv("PRIME_API_KEY", raising=False)
     monkeypatch.delenv("PRIME_RUNS_MODE", raising=False)
-    monkeypatch.delenv("RUN_ID", raising=False)
+    monkeypatch.delenv("PRL_RUN_ID", raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(RuntimeError, match=r"prime login.*--no-monitors\.prime"):
         asyncio.run(PrimeMonitor(PrimeMonitorConfig()).init(config=None, output_dir=tmp_path))

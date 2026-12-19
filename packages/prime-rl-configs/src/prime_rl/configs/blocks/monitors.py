@@ -95,6 +95,10 @@ class PrimeMonitorConfig(BaseConfig):
     name: str | None = None
     """Run or evaluation name shown on Prime. Inherits ``run.name`` when unset."""
 
+    run_id: str | None = None
+    """An existing Prime run to log to instead of registering one (a platform that created the run sets it). The
+    launcher makes it ``$PRL_RUN_ID``, and leaves the run's status to the platform."""
+
 
 class MonitorsConfig(BaseConfig):
     """The metric monitors of a process. Each monitor that is not None is on."""

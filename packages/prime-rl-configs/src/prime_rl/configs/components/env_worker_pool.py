@@ -81,6 +81,9 @@ class EnvWorkerPoolConfig(ComponentConfig):
     command = ["env-worker-pool"]
     kind = "service"
 
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
     env: SerializeAsAny[vf.EnvConfig] = vf.SingleAgentEnvConfig()
     """The environment — which env, its seed taskset, each agent, its knobs. Narrowed to the selected env's config class by the env id, else the taskset id."""
 
@@ -146,6 +149,7 @@ def env_worker_pool_config(
     output_dir: Path,
     port: int,
     *,
+    run_name: str | None = None,
     owner: str | None = None,
     store_dir: Path | None = None,
 ) -> EnvWorkerPoolConfig:
@@ -164,6 +168,7 @@ def env_worker_pool_config(
             "eval_only": isinstance(source, EvalSourceConfig),
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),
+            "run_name": run_name,
             "store_dir": store_dir.as_posix() if store_dir is not None else None,
         }
     )

@@ -14,6 +14,10 @@ if TYPE_CHECKING:
     from jinja2 import Template
 
 
+AGENT_WAIT_MARGIN_S = 120
+"""Time on top of the longest stop grace for the other agents to see the stop and exit."""
+
+
 def load_slurm_template(slurm: SlurmConfig) -> "Template":
     """Load ``slurm.template_path``. Includes resolve next to the template first, then in the
     bundled templates, so a custom template can include the bundled launch helpers."""
@@ -39,17 +43,22 @@ def submit_sbatch(script_path: Path, log_message: str) -> None:
     logger.success(f"{result.stdout.strip()}\n\n{log_message}")
 
 
-def node_agent_template_vars(
-    bundle: Path, num_nodes: int, ckpt_dir: Path | None = None, grace_period: int = 0
-) -> dict[str, Any]:
-    """The variables of a multi-node template's init and run steps (``_node_agent.sh.j2``), for the launch files in
-    ``bundle`` on ``num_nodes`` nodes."""
+def node_agent_template_vars(bundle: Path, num_nodes: int) -> dict[str, Any]:
+    """The variables of a template's init step and node agents (``_node_agent.sh.j2`` on several nodes), for the
+    launch files in ``bundle`` on ``num_nodes`` nodes."""
     launch = Launch.read(bundle / LAUNCH_FILE)
     return {
         "init_command": shlex.join([*launch.init.command, "@", str(bundle / launch.init.config)]),
         "node_map": node_map(launch.components, num_nodes),
         "admin_token_var": launch.admin_token_vars[0] if launch.makes_admin_token else None,
         "admin_token_sent": launch.sends_admin_token,
-        "ckpt_dir": ckpt_dir,
-        "grace_period": grace_period,
+        "agent_wait_s": agent_wait_s(launch),
     }
+
+
+def agent_wait_s(launch: Launch) -> int:
+    """How long ``srun --wait`` lets the other node agents run once one has ended. An agent that ends on its own
+    stops its node and tells the others, which stop theirs within the longest stop grace. One that dies (an OOM
+    kill) tells no one: srun then ends the others."""
+    grace = max((component.stop_grace_s for component in launch.components.values()), default=0)
+    return int(grace) + AGENT_WAIT_MARGIN_S
