@@ -2,6 +2,7 @@ import ast
 import copy
 import importlib
 import json
+import os
 import re
 import sys
 import tomllib
@@ -3383,6 +3384,50 @@ def test_launch_lists_the_ports_that_peers_reach():
     assert ports["trainer"]["rendezvous"].nodes == "first"
     pools = {key: ports[key]["broker"].port for key in components if key.startswith("envs/")}
     assert pools and pools == components["orchestrator"].env_worker_pool_ports
+
+
+ATTEMPT_VARS = ("PRL_ATTEMPT_CONFIG_DIR", "PRL_ATTEMPT_LOG_DIR", "PRL_ATTEMPT_FILE", "PRL_LOG_FILE")
+
+
+@pytest.mark.parametrize("build", LAUNCHED.values(), ids=LAUNCHED.keys())
+def test_components_start_from_a_read_only_config_dir(build, tmp_path, monkeypatch):
+    """A Kubernetes operator mounts the launch files read-only, outside any run dir, and runs no init step. Each
+    component then parses its config and starts without an attempt, and writes nothing next to its config or to
+    its working dir."""
+    from prime_rl.configs.base import dump_launch
+    from prime_rl.utils.startup import start_component
+
+    config = build()
+    mount = tmp_path / "configmap"
+    mount.mkdir()
+    for name, content in dump_launch(config).items():
+        (mount / name).parent.mkdir(parents=True, exist_ok=True)
+        (mount / name).write_text(content)
+        (mount / name).chmod(0o444)
+    dirs = [mount, *(path for path in mount.rglob("*") if path.is_dir())]
+    for path in dirs:
+        path.chmod(0o555)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    for var in ATTEMPT_VARS:
+        monkeypatch.delenv(var, raising=False)
+    before = sorted(mount.rglob("*"))
+    environ = dict(os.environ)
+    try:
+        for key, component in config.components().items():
+            path = str(mount / f"{key}.json")
+            parsed = cli(type(component), args=["@", path])
+            os.environ["PRL_COMPONENT"] = key
+            start_component(key, parsed, argv=[*type(component).command, "@", path])
+            assert not any(var in os.environ for var in ATTEMPT_VARS), key
+    finally:
+        os.environ.clear()
+        os.environ.update(environ)
+        for path in dirs:
+            path.chmod(0o755)
+    assert sorted(mount.rglob("*")) == before
+    assert list(work.iterdir()) == []
 
 
 def test_launch_lists_the_metrics_ports_of_the_services():

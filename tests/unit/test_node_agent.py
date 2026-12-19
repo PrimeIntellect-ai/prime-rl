@@ -743,18 +743,28 @@ def test_a_process_outside_a_run_writes_no_log(tmp_path):
 
 def test_torchrun_meets_on_localhost_alone_and_on_the_first_trainer_node_otherwise(tmp_path, monkeypatch):
     args = ["@", "trainer.json"]
-    single = torchrun_command("m", args, [0, 8], Wiring(), 2, tmp_path, 900)
+    monkeypatch.setenv("PRL_ATTEMPT_CONFIG_DIR", str(tmp_path / "configs"))
+    monkeypatch.setenv("PRL_ATTEMPT_LOG_DIR", str(tmp_path / "logs"))
+    single = torchrun_command("m", args, [0, 8], Wiring(), 2, 900)
     assert "--nnodes=1" in single and "--nproc-per-node=2" in single
     assert next(arg for arg in single if arg.startswith("--rdzv-endpoint=")).startswith("--rdzv-endpoint=localhost:")
     assert single[-3:] == ["m", *args]
 
     monkeypatch.setenv("PRL_RUN_ID", "run-1")
     wiring = Wiring({"trainer": ["n2", "n3"]}, "trainer", 1)
-    multi = torchrun_command("m", args, [0, 8], wiring, 8, tmp_path, 900)
+    multi = torchrun_command("m", args, [0, 8], wiring, 8, 900)
     assert {"--nnodes=2", "--node-rank=1", "--rdzv-endpoint=n2:29500", "--rdzv-id=run-1"} <= set(multi)
     assert "--local-ranks-filter=0,8" in multi
     # torchrun kills the ranks before the launcher's grace for torchrun ends.
     assert "--shutdown-timeout=885" in single and "--shutdown-timeout=885" in multi
+    assert f"--log-dir={tmp_path / 'logs' / 'trainer' / 'torchrun'}" in single
+
+
+def test_torchrun_without_an_attempt_writes_no_log_dir_of_its_own(monkeypatch):
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    monkeypatch.delenv("PRL_ATTEMPT_LOG_DIR", raising=False)
+    command = torchrun_command("m", ["@", "trainer.json"], [0], Wiring(), 1, 900)
+    assert not any(arg.startswith("--log-dir") for arg in command)
 
 
 def test_an_agent_restores_the_sigterm_handler_of_its_launcher(tmp_path):
