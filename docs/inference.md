@@ -108,6 +108,8 @@ data_parallel_size = 4
 
 This configuration will run 2 independent vLLM replicas, each with `tensor_parallel_size=2` and `data_parallel_size=4`. Routing is handled by a single global router running on the first inference node, fronting the per-rank endpoints of all replicas — either `vllm-router` (default) or the upstream `llm-d` EPP+Envoy, selected via the `[inference.router]` block. You can read more about the supported routing options in the [router](#router) section.
 
+LoRA works in this shape. vLLM serves LoRA from one API server per engine. The launcher starts each local data parallel rank as its own engine with one API server, so every rank gets its own LoRA server. The orchestrator loads each new adapter on every engine through its admin URL, so all engines serve the same adapter version.
+
 ### Wide-EP
 
 For huge, 200B+ scale models, you might want to use multi-node expert parallelism to maximize the KV-cache space. This deployment shape is defined by setting `inference.deployment.type = "multi_node"` and `inference.vllm.enable_expert_parallel = true`.
