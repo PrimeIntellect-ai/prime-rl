@@ -1,8 +1,9 @@
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.blocks.activation_probe import ActivationProbeConfig, check_probe_names
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
@@ -79,6 +80,15 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
 
     weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
     """Transport used to broadcast updated weights from trainer to inference."""
+
+    activation_probe: list[ActivationProbeConfig] = []
+    """Probes to run on the hidden states of each trained sample, logged as ``activation_probe/...``. The ``rl``
+    entrypoint fills it from ``[[activation_probe]]``."""
+
+    @field_validator("activation_probe")
+    @classmethod
+    def check_activation_probe_names(cls, probes: list[ActivationProbeConfig]) -> list[ActivationProbeConfig]:
+        return check_probe_names(probes)
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory: checkpoints, weights, rollouts, and logs are written as subdirectories. The ``rl`` entrypoint sets it to its ``output_dir / run.name``. Standalone, it defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
