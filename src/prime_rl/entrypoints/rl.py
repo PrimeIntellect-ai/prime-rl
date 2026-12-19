@@ -3,7 +3,6 @@ import os
 import sys
 from pathlib import Path
 
-from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
@@ -170,7 +169,6 @@ def prepare_attempt(config: RLConfig) -> None:
 
 
 def rl(config: RLConfig):
-    require_mooncake_store(config.inference, slurm=config.slurm)
     ensure_run_id()
     check_run_dir(config, config.ckpt.output_dir if config.ckpt else None)
     get_logger().info("Starting RL run")
