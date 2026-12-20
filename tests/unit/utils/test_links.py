@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.configs.monitors import PrimeMonitorConfig, WandbMonitorConfig
+from prime_rl.configs.blocks.monitors import PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.monitors.prime import PrimeMonitor
 from prime_rl.monitors.wandb.monitor import WandbMonitor
 from prime_rl.utils.links import ATTEMPT_VAR, publish_link, register_links, wait_for_links

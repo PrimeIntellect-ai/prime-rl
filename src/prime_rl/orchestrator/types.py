@@ -121,6 +121,8 @@ class InflightEpisode:
     told: which phase each is in and how many turns it has committed."""
     calls: int = 0
     """Model calls the episode's traces streamed so far."""
+    stream_live: bool = True
+    """Whether a monitor requested live files for this rollout."""
 
 
 @dataclass
@@ -132,8 +134,11 @@ class OpenEpisode:
     restore: RestoreRef | None = None
     """The restore point the episode continues from; None starts it over."""
     owned: bool = True
-    """Whether this run deletes the restore point's snapshot. False for one taken over
+    """Whether this run deletes the restore point's snapshots. False for one taken over
     from another run's checkpoint (``resume.dir``), which that run still owns."""
+    foreign: frozenset[str] = frozenset()
+    """Ids of the restore point's snapshots that another run owns: a point taken in this
+    run can still continue a call from a snapshot of the checkpoint it resumed from."""
 
 
 @dataclass

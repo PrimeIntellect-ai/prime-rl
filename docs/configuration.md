@@ -272,7 +272,7 @@ Then inspect the resolved config:
 
 ```bash
 ls /tmp/reverse-dry/check/configs/latest/resolved/
-# rl.json  trainer.json  orchestrator.json  inference.json
+# rl.json  trainer.json  orchestrator.json  engine.json  router.json  envs/
 ```
 
 Each per-process JSON contains the final, validated configuration that the run

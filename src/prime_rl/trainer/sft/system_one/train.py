@@ -4,8 +4,9 @@ import torch
 from torch import Tensor, nn
 from transformers import PretrainedConfig, PreTrainedTokenizer
 
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.sft import SFTConfig, SFTDataConfig
+from prime_rl.configs.components.trainer.data import SFTDataConfig
+from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset
 from prime_rl.trainer.sft.system_one.data import PackedQuestion, SystemOneSource, get_strategy_cls
 from prime_rl.trainer.utils import TensorStats
@@ -55,7 +56,7 @@ def decision_loss(logits: Tensor, inputs: DecisionInputs, brier_weight: float) -
 class SystemOne:
     """Training on ``[data.system_one]`` records: the model's strategy, the datasets and the decision loss."""
 
-    def __init__(self, config: SFTConfig, tokenizer: PreTrainedTokenizer, model_config: PretrainedConfig):
+    def __init__(self, config: SFTTrainerConfig, tokenizer: PreTrainedTokenizer, model_config: PretrainedConfig):
         refusals = {
             "model.cp > 1": config.model.cp > 1,
             "[model.vlm]": config.model.vlm is not None,
@@ -106,8 +107,8 @@ class SystemOne:
 
 
 def setup_system_one(
-    config: SFTConfig | PretrainConfig, tokenizer: PreTrainedTokenizer, model_config: PretrainedConfig
+    config: SFTTrainerConfig | PretrainTrainerConfig, tokenizer: PreTrainedTokenizer, model_config: PretrainedConfig
 ) -> SystemOne | None:
-    if isinstance(config, SFTConfig) and config.data.system_one is not None:
+    if isinstance(config, SFTTrainerConfig) and config.data.system_one is not None:
         return SystemOne(config, tokenizer, model_config)
     return None

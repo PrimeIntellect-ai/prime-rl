@@ -7,6 +7,7 @@
 - **Targeted comments**: don't explain your work process or reference old code. Use targeted comments sparingly to clarify ambiguous logic.
 - **Context parallelism**: a module that needs CP state holds a `CPContext` (`models/base.py`) as `self.cp_context`, defaulting to `CPContext()`, which is the non-CP case; `PreTrainedModelPrimeRL` supplies that default. `setup_context_parallel` in `utils/cp.py` builds one `CPContext` and assigns it to every module that has the field, so each module holds the same frozen object.
 - **Compiled decoder layers**: each decoder layer is compiled on its own, and Dynamo guards on the `_base` (the tensor a view was created from) of each layer's input, so every layer's input must share the same base layout. A layer must not return a view of a differently shaped buffer (allocate custom-op outputs in their final shape), and layer 0's input must not be a view of a larger tensor. Make per-layer slices of a stacked tensor contiguous before passing them in (e.g. `routed_experts[:, :, layer_idx].contiguous()`): activation offloading copies saved tensors densely, so a strided view fails the compiled backward's stride check. Pass args named in `DYNAMIC_INT_ARGS` and `DYNAMIC_TENSOR_ARG_DIMS` (`trainer/model.py`) by keyword. With `TORCH_LOGS=recompiles`, each layer type of a new model should compile once.
+- **NCCL communicators**: every process group holds its own communicator, about 0.1 GiB per GPU idle and several GiB once used. Reuse a group with the same rank set (a one-dimension `_flatten` creates a new one unless it spans the world). Collectives on one communicator run one at a time and every rank must issue them in the same order, so two users of a shared group need a data dependency that fixes their order. Give a group its own communicator only when a latency-critical collective would otherwise queue behind large collectives running on another stream (FSDP all-gather prefetch, reduce-scatter, HSDP all-reduce).
 - **Zen of Python**: remember the Zen of Python when writing code.
 ```
 Beautiful is better than ugly.
@@ -62,6 +63,14 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 
 - **Conservative test additions**: don't add new tests unless the user explicitly asks for them or it's clearly necessary. Editing existing tests is fine, but adding new test files or test functions should be the exception, not the default.
 - **Test what matters**: only test code with clear, isolated logic — pure functions, abstract base classes, data transformations, well-defined algorithms. Don't test runtime-level code, framework glue, or anything that requires extensive mocking/patching just to get a test to pass. If you need to patch everything out to make it testable, it's probably not worth testing.
+
+## Kubernetes and external orchestrators
+
+`prime-rl` owns run config resolution and process launch; external orchestrators (such as `prime-factory-operator`) only materialize infrastructure.
+
+- Put role-specific vLLM flags, parallelism, kernel workarounds, role env vars, and router/transport settings in `prime-rl-configs` (`InferenceSection.engine_config(role=...)`, `components()`, `dump_components`), never only in SLURM templates.
+- Ship `[project.scripts]` entrypoints (like `router` and `engine`) for non-trivial role/service startup, reading mounted JSON configs plus minimal pod inputs (`POD_IP`, `JOB_COMPLETION_INDEX`, peer URLs).
+- Keep orchestrator helpers (like `resolve_client_roles`) compatible with both SLURM per-rank external LB and Kubernetes per-pod internal DP.
 
 ## Git
 

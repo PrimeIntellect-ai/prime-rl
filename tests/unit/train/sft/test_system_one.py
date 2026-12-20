@@ -9,8 +9,8 @@ from pydantic import ValidationError
 from torch import nn
 from transformers import PretrainedConfig
 
-from prime_rl.configs.sft import SFTConfig
-from prime_rl.configs.system_one import SystemOneColumnsConfig
+from prime_rl.configs.components.trainer.system_one import SystemOneColumnsConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.trainer.data import CatDataset, cat_collate
 from prime_rl.trainer.models.layers.lm_head import _patch_model_forward
 from prime_rl.trainer.sft.data import SFTDataset

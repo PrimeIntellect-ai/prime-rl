@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from transformers import PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.system_one import SystemOneColumnsConfig
+from prime_rl.configs.components.trainer.system_one import SystemOneColumnsConfig
 from prime_rl.trainer.data import Sample
 from prime_rl.trainer.sft.data import HFSource
 

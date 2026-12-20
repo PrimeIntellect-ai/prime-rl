@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import ActionLossType
+from prime_rl.configs.blocks.algorithm import ActionLossType
 from prime_rl.orchestrator.credit import ADVANTAGE_KEY, RL_WEIGHT_KEY, SHAPED_REWARD_KEY, advantage_values
 
 if TYPE_CHECKING:

@@ -27,7 +27,7 @@ import numpy as np
 import zmq
 import zmq.asyncio
 
-from prime_rl.configs.env_worker_pool import ScoringConfig
+from prime_rl.configs.components.env_worker_pool import ScoringConfig
 from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.types import BaseResponse, SampleToScore, ScoreRequest
 from prime_rl.transports.batch.types import SampleBody
@@ -64,7 +64,7 @@ class SampleServer:
     def algorithm(self, request: ScoreRequest) -> Algorithm:
         from pydantic import TypeAdapter
 
-        from prime_rl.configs.algorithm import AlgoConfig
+        from prime_rl.configs.blocks.algorithm import AlgoConfig
         from prime_rl.orchestrator.algo import build_algorithm
 
         key = json.dumps([request.train.algo, request.client.model_dump(mode="json"), request.model], sort_keys=True)

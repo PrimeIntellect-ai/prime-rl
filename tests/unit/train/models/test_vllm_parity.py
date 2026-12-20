@@ -9,10 +9,12 @@ prime-rl, so any difference becomes trainer/inference mismatch.
 - MoE cases first require that at least 85% of (token, MoE layer) pairs pick the same top-k experts, then compare
   logprobs with the trainer replaying vLLM's routing. A looped model routes once per layer visit, and replays by visit.
 - Tolerances are 2.4-3.5x the clean value measured on Hopper and SM120 (Hopper only where SM120 lacks the kernels),
-  and at least 0.02 and 1e-5.
+  and at least 0.02 and 1e-5. vLLM picks other kernels on SM100: the cases that miss these tolerances there name the
+  cause in `known_bug_sm100`.
 - Adding an arch is one `Case`: a tiny config with every layer kind of the arch and the architecture vLLM serves it as.
 """
 
+import dataclasses
 import gc
 import re
 from collections.abc import Callable, Iterator
@@ -31,13 +33,15 @@ from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
 from vllm.plugins import load_general_plugins
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.inference.vllm.models.inkling2.configs import Inkling2LoopMMConfig, Inkling2MMConfig
 from prime_rl.inference.vllm.worker.weight_transfer import get_weight_model, load_weights_checkpoint_layerwise
 from prime_rl.trainer.model import forward, get_model, resolve_auto_attn
 from prime_rl.trainer.models.afmoe import AfmoeConfig
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4HashRouter
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
+from prime_rl.trainer.models.dequantize import dequantize_weight
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.glm4_moe import Glm4MoeConfig
 from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
@@ -46,6 +50,7 @@ from prime_rl.trainer.models.gpt_oss import GptOssConfig
 from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
+from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerTextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig
@@ -59,6 +64,7 @@ pytestmark = [pytest.mark.gpu]
 
 TOKENIZER = "Qwen/Qwen3-0.6B"
 NUM_ROWS = 2
+IS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 MIN_ROUTE_AGREEMENT = 0.85
 """Share of (token, MoE layer) pairs whose top-k expert sets agree. Near-tie flips cost up to 6%."""
 
@@ -105,16 +111,22 @@ class Case:
     mismatch_kl: float
     """Mean per-token mismatch KL allowed (the trainer's `mismatch_kl` metric), at least 2x the largest measured."""
     model: dict = field(default_factory=dict)
-    """ModelConfig fields on top of the trainer defaults."""
+    """TrainerModelConfig fields on top of the trainer defaults."""
     engine: dict = field(default_factory=dict)
     """vLLM engine arguments on top of ENGINE_ARGS."""
     post_init: Callable[[torch.nn.Module], None] | None = None
     """Runs after `randomize`, for weights and buffers whose random values need a structure or scale."""
+    serve_format: Callable[[dict[str, torch.Tensor]], dict[str, torch.Tensor]] | None = None
+    """Rewrites the broadcast HF weights for weights vLLM loads only in its checkpoint's format."""
     min_route_agreement: float = MIN_ROUTE_AGREEMENT
     """Share of (token, MoE layer visit) pairs that must pick the same top-k experts."""
     tiny: bool = False
     known_bug: str | None = None
     """Why the case fails today. It runs as a strict xfail, so a fix shows up as a failure until this is removed."""
+    known_bug_sm100: str | None = None
+    """`known_bug` of a case that fails on SM100 only."""
+    sm100_only: bool = False
+    conversations_per_row: int = 2
 
 
 @torch.no_grad()
@@ -124,6 +136,36 @@ def hash_routing_table(model: torch.nn.Module) -> None:
         if isinstance(module, DeepseekV4HashRouter):
             vocab_size, top_k = module.tid2eid.shape
             module.tid2eid.copy_(torch.rand(vocab_size, module.num_experts, device="cuda").argsort(dim=-1)[:, :top_k])
+
+
+ENGRAM_QUANT_BLOCK = 32
+
+
+def quantize_engram_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """An engram table as the DeepSeek-V4.1 checkpoint stores it: fp8 e4m3 rows with a power-of-two (e8m0) scale per
+    block of 32 channels."""
+    blocks = table.float().unflatten(-1, (-1, ENGRAM_QUANT_BLOCK))
+    amax = blocks.abs().amax(dim=-1, keepdim=True).clamp_min(torch.finfo(torch.float32).tiny)
+    scale = torch.exp2(torch.ceil(torch.log2(amax / torch.finfo(torch.float8_e4m3fn).max)))
+    weight = (blocks / scale).to(torch.float8_e4m3fn).flatten(-2)
+    return weight, scale.squeeze(-1).to(torch.float8_e8m0fnu)
+
+
+@torch.no_grad()
+def fp8_engram_tables(model: torch.nn.Module) -> None:
+    """At std 0.02, DeepSeek-V4.1's engram rows barely move the output, so that rows looked up from the wrong hash
+    buckets would pass. Draw them at unit scale. vLLM serves the tables in fp8, so the trainer reads the same values,
+    dequantized as from the checkpoint."""
+    for module in model.modules():
+        if isinstance(module, NGramTable):
+            module.weight.normal_(0.0, 1.0)
+            module.weight.copy_(dequantize_weight(*quantize_engram_table(module.weight)))
+
+
+def serve_engram_tables_in_fp8(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    for key in [key for key in state_dict if key.endswith(".engram.embed.weight")]:
+        state_dict[key], state_dict[key.removesuffix(".weight") + ".scale"] = quantize_engram_table(state_dict[key])
+    return state_dict
 
 
 @torch.no_grad()
@@ -344,7 +386,6 @@ CASES = [
         ),
         max_abs=0.03,
         mismatch_kl=2e-5,
-        known_bug="vLLM 0.33 never loads Laguna's mlp.experts.e_score_correction_bias, so it routes without it",
     ),
     Case(
         "minimax_m2",
@@ -362,13 +403,13 @@ CASES = [
         ),
         max_abs=0.03,
         mismatch_kl=2e-5,
-        known_bug="vLLM 0.33's layerwise reload reads __name__ of MiniMax-M2's functools.partial QK-norm weight loaders",
     ),
     Case(
         "deepseek_v4",
         # One layer of each attention type: sliding, compressed sparse (with the indexer) and heavily compressed. Layer 0
-        # is hash-routed. Kernels fix head_dim 512 with a 64-wide RoPE part, 64 heads, and the compress rates 4 and
-        # 128. index_topk is below the compressed entries a row has, so the indexer selects.
+        # is hash-routed. Kernels fix head_dim 512 with a 64-wide RoPE part, 64 heads, the compress rates 4 and 128,
+        # and on SM100 a multiple of 64 for index_topk. The rows are long enough to have more compressed entries than
+        # index_topk, so the indexer selects.
         DeepseekV4Config(
             vocab_size=151936,
             hidden_size=256,
@@ -381,13 +422,13 @@ CASES = [
             q_lora_rank=128,
             o_groups=8,
             o_lora_rank=128,
-            max_position_embeddings=512,
+            max_position_embeddings=1024,
             sliding_window=64,
             layer_types=["sliding_attention", "compressed_sparse_attention", "heavily_compressed_attention"],
             compress_rates={"compressed_sparse_attention": 4, "heavily_compressed_attention": 128},
             index_n_heads=64,
             index_head_dim=128,
-            index_topk=16,
+            index_topk=64,
             n_routed_experts=8,
             num_experts_per_tok=2,
             n_shared_experts=1,
@@ -397,12 +438,65 @@ CASES = [
         max_abs=0.06,
         mismatch_kl=7e-5,
         post_init=hash_routing_table,
+        conversations_per_row=4,
+    ),
+    Case(
+        "deepseek_v41",
+        # One layer of each kind: sliding window, a ratio-2 KV and index source behind an engram, a ratio-2 consumer, a
+        # ratio-1 source that ranks candidate blocks, a second engram, and a ratio-1 index source scoring inside those
+        # candidates. Kernels fix head_dim 512 with a 64-wide RoPE part, 64 heads and the index head_dim 128, and the
+        # fp8 engram rows a multiple of 32 channels. index_topk is below the entries a row has, and the candidate
+        # blocks hold fewer entries than a row, so the indexers select and the candidate filter binds.
+        DeepseekV41Config(
+            text_config=DeepseekV41TextConfig(
+                vocab_size=151936,
+                hidden_size=256,
+                moe_intermediate_size=128,
+                num_hidden_layers=6,
+                num_attention_heads=64,
+                head_dim=512,
+                q_lora_rank=128,
+                o_lora_rank=128,
+                max_position_embeddings=512,
+                sliding_window=64,
+                compress_ratios=[0, 2, 2, 1, 1, 1],
+                kv_source_layer_ids=[1, 3],
+                index_source_layer_ids=[1, 3, 5],
+                candidate_source_layer_id=3,
+                # vLLM's sparse candidate scoring (on by default) needs at least 64 candidate entries.
+                candidate_topk_blocks=8,
+                candidate_block_size=8,
+                index_head_dim=128,
+                index_topk=16,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                engram_layer_ids=[1, 4],
+                engram_num_embeddings=[4062, 4152],
+                engram_max_ngram_size=3,
+                engram_vocab_size=1000,
+                engram_n_heads=2,
+                engram_head_dim=64,
+                engram_pad_token_id=151643,
+                # TOKENIZER's ids, normalized
+                engram_compressed_vocab_size=107457,
+            ),
+            architectures=["DeepseekV41ForCausalLM"],
+        ),
+        max_abs=0.08,
+        mismatch_kl=5e-5,
+        model={"freeze_engram_tables": True},
+        # The checkpoint's architecture is multimodal; without a tokenizer vLLM cannot build its image processor
+        engine={"language_model_only": True},
+        post_init=fp8_engram_tables,
+        serve_format=serve_engram_tables_in_fp8,
+        known_bug_sm100="the trainer does not model the NVFP4 KV cache vLLM serves V4.1 with on SM100",
     ),
     Case(
         "glm_moe_dsa",
         # GLM-5: sparse MLA with the lightning indexer, a dense layer, then MoE layers; layer 2 reuses layer 1's
-        # selection (IndexShare). Kernels fix kv_lora_rank 512 with a 64-wide RoPE part and 64 heads, and vLLM's sparse
-        # MLA a multiple of 128 for index_topk. It is below the row lengths, so the indexer selects for later tokens.
+        # selection (IndexShare). Kernels fix kv_lora_rank 512 with a 64-wide RoPE part and 64 heads, on SM100 a
+        # qk_nope_head_dim of 128 or 192, and vLLM's sparse MLA a multiple of 128 for index_topk. It is below the row
+        # lengths, so the indexer selects for later tokens.
         GlmMoeDsaConfig(
             vocab_size=151936,
             hidden_size=256,
@@ -415,7 +509,7 @@ CASES = [
             q_lora_rank=256,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            qk_nope_head_dim=64,
+            qk_nope_head_dim=128,
             v_head_dim=64,
             n_routed_experts=8,
             num_experts_per_tok=2,
@@ -437,6 +531,7 @@ CASES = [
         max_abs=0.03,
         mismatch_kl=1e-5,
         tiny=True,
+        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model",
     ),
     Case(
         "glm5_next",
@@ -484,6 +579,8 @@ CASES = [
         mismatch_kl=1e-5,
         # Prompts shorter than index_topk otherwise take a dense prefill on Hopper, away from the sparse MLA kernel
         engine=dict(attention_config={"sparse_mla_force_mqa": True}),
+        known_bug_sm100="vLLM defaults to an FP8 KV cache on SM100, which the trainer does not model, and to FlashInfer's "
+        "TRTLLM MoE kernel, which differs from the trainer where swiglu_limit clamps",
     ),
     Case(
         "qwen3_8_flash_next",
@@ -561,6 +658,8 @@ CASES = [
         ),
         max_abs=0.05,
         mismatch_kl=2e-5,
+        # vLLM's Inkling renderer, its default for this architecture, needs the tokenizer the test skips.
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
     ),
     Case(
@@ -591,6 +690,7 @@ CASES = [
         ),
         max_abs=0.15,
         mismatch_kl=1e-4,
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
         # A flipped route changes the input of every later visit, so agreement falls with depth: 0.87 over these
         # 16 layer visits, and 0.86 for a 16-layer model without a loop.
@@ -614,6 +714,28 @@ CASES = [
 ]
 
 
+def without_sm100_bug(name: str, suffix: str, engine: dict) -> Case:
+    """The case `name` on SM100 with engine arguments that take the cause of its `known_bug_sm100` out, so that its
+    other kernels stay tested there."""
+    case = next(case for case in CASES if case.name == name)
+    return dataclasses.replace(
+        case,
+        name=f"{name}-{suffix}",
+        engine={**case.engine, **engine},
+        tiny=False,
+        known_bug_sm100=None,
+        sm100_only=True,
+    )
+
+
+BF16_KV = {"kv_cache_dtype": "bfloat16"}
+CUTLASS_MOE = {"kernel_config": {"moe_backend": "flashinfer_cutlass"}}
+CASES += [
+    without_sm100_bug("glm_moe_dsa", "bf16_kv", BF16_KV),
+    without_sm100_bug("glm5_next", "bf16_kv-cutlass_moe", BF16_KV | CUTLASS_MOE),
+]
+
+
 @torch.no_grad()
 def randomize(model: torch.nn.Module) -> None:
     """Seeded random weights. Norm gains, biases and other vectors are drawn away from their usual 1 or 0, so that a
@@ -632,7 +754,7 @@ def randomize(model: torch.nn.Module) -> None:
 
 def build_trainer_model(model_dir: Path, case: Case) -> torch.nn.Module:
     """The trainer's model, unsharded on one GPU, with fp32 master weights."""
-    config = ModelConfig(name=model_dir.as_posix(), compile=None, ac=None, **case.model)
+    config = TrainerModelConfig(name=model_dir.as_posix(), compile=None, ac=None, **case.model)
     resolve_auto_attn(config)
     model = get_model(config, dtype=torch.float32)
     apply_model_fusions(model, config.fusions.enabled)
@@ -806,21 +928,28 @@ def vllm_logprobs(
 
 
 @pytest.fixture(scope="module")
-def rows() -> list[list[int]]:
-    """Two pairs of Reverse-Text-SFT conversations, 201 and 175 tokens: longer than the sliding windows, and long
-    enough for DeepSeek-V4's heavily compressed attention (128 tokens per entry)."""
+def conversations() -> list[list[int]]:
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
-    dataset = load_dataset("PrimeIntellect/Reverse-Text-SFT", split=f"train[:{2 * NUM_ROWS}]")
-    conversations = [
-        tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False) for row in dataset
-    ]
-    return [conversations[i] + conversations[i + 1] for i in range(0, len(conversations), 2)]
+    num_conversations = NUM_ROWS * max(case.conversations_per_row for case in CASES)
+    dataset = load_dataset("PrimeIntellect/Reverse-Text-SFT", split=f"train[:{num_conversations}]")
+    return [tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False) for row in dataset]
+
+
+@pytest.fixture
+def rows(case: Case, conversations: list[list[int]]) -> list[list[int]]:
+    """Rows of Reverse-Text-SFT conversations. Two conversations per row give 201 and 175 tokens: longer than the
+    sliding windows, and long enough for DeepSeek-V4's heavily compressed attention (128 tokens per entry)."""
+    size = case.conversations_per_row
+    return [sum(conversations[i * size : (i + 1) * size], []) for i in range(NUM_ROWS)]
 
 
 def case_param(case: Case):
     marks = [pytest.mark.tiny] if case.tiny else []
-    if case.known_bug is not None:
-        marks.append(pytest.mark.xfail(reason=case.known_bug, strict=True))
+    if case.sm100_only:
+        marks.append(pytest.mark.skipif(not IS_SM100, reason="runs the kernels vLLM picks on SM100"))
+    known_bug = case.known_bug or (case.known_bug_sm100 if IS_SM100 else None)
+    if known_bug is not None:
+        marks.append(pytest.mark.xfail(reason=known_bug, strict=True))
     return pytest.param(case, id=case.name, marks=marks)
 
 
@@ -836,8 +965,12 @@ def test_matches_vllm(
     monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
     monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
     case.config.save_pretrained(tmp_path)
+    # Beside the config, as in a published checkpoint: DeepSeek-V4.1's engram hash reads it from there on both sides
+    AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(tmp_path)
     model = build_trainer_model(tmp_path, case)
     state_dict = broadcast_state_dict(model)
+    if case.serve_format is not None:
+        state_dict = case.serve_format(state_dict)
     # FSDP computes in bf16 from the fp32 master weights, except in the model's fp32 modules
     fp32_params = {param for module in model.fp32_modules() for param in module.parameters()}
     for param in model.parameters():

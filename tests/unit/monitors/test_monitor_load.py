@@ -11,8 +11,8 @@ import statistics
 import threading
 import time
 
+import msgspec
 import numpy as np
-import orjson
 import pytest
 import verifiers.v1 as vf
 import wandb
@@ -25,7 +25,7 @@ from verifiers.v1.trace import ModelCall
 from verifiers.v1.types import AssistantMessage, Usage, UserMessage
 
 from prime_rl import monitors
-from prime_rl.configs.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
+from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.env.heads import EpisodeHead, EpisodeRecord, recorded_head
 from prime_rl.monitors.file.monitor import FileMonitor
 from prime_rl.monitors.file.traces import get_trace_stream
@@ -247,7 +247,7 @@ async def _file(tmp_path, monkeypatch):
             with open_chunk(stream, number) as chunk:
                 episodes += sum(1 for _ in chunk)
         rows = (get_file_monitor_dir(tmp_path) / "metrics.jsonl").read_bytes().splitlines()
-        return episodes, [orjson.loads(row)["step"] for row in rows]
+        return episodes, [msgspec.json.decode(row)["step"] for row in rows]
 
     return monitor, delivered
 

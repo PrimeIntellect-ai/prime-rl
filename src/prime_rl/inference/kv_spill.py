@@ -86,7 +86,7 @@ def unsupported(worker) -> str | None:
 
 def _make_state(worker, lead_s: float, wait_s: float) -> _State | None:
     from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.store.worker import MooncakeStoreWorker
+    from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import MooncakeStoreWorker
 
     if not has_kv_transfer_group():
         return None
@@ -126,7 +126,7 @@ def handle_keys(scheduler, request_id: str, block_hashes, num_tokens: int, group
     sliding = getattr(scheduler, "blocks_per_sw", None)
     keys = []
     for group, num_blocks in enumerate(group_lens):
-        block_size = config.transfer_groups[group].kv_cache_spec.block_size
+        block_size = config.transfer_groups[group].block_size
         # Content keys need the list to start at token 0: not clipped to a window.
         whole = (
             not (sliding and sliding[group])
@@ -424,10 +424,8 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
         if state:
             start_due_spills(self, state, time.perf_counter())
         original_reap(self, done_sending)
-        if state:
-            hold_back_while_spilling(state, done_sending)
 
-    def _handle_failed_transfer(self, req_id, handle, failed_req_ids=None, record_failed_transfer=True):
+    def _handle_failed_transfer(self, req_id, handle, failed_req_ids=None, record_failed_transfer=True, **kwargs):
         if handle is None and failed_req_ids is self._recv_failures:
             state = _state(self)
             if state is not None and req_id in state.fetches:
@@ -442,7 +440,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
                 # turn was spilled: try the store once before the request is recomputed.
                 if start_fetch(self, state, req_id, meta, 0.0):
                     return True
-        return original_failed(self, req_id, handle, failed_req_ids, record_failed_transfer)
+        return original_failed(self, req_id, handle, failed_req_ids, record_failed_transfer, **kwargs)
 
     def _read_blocks_for_req(self, req_id, meta):
         if fetch_in_flight(self, req_id):
@@ -453,11 +451,12 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
             # Fails (and then tries the store, see `_handle_failed_transfer`), or comes back here once the
             # handshake is done.
             return original_read(self, req_id, meta)
-        if self._bidirectional_kv_xfer_enabled and self._is_turn2_read_expired(meta):
+        if self._bidirectional_kv_xfer_enabled and self._is_remote_read_expired(meta):
             state = _state(self)
             if state is not None:
                 # Only a turn that returns right at its deadline can find its put still in flight; later the
-                # objects are either there or evicted, and waiting would only delay the recompute.
+                # objects are either there or evicted, and waiting would only delay the recompute. An expired
+                # read has both a deadline and a clock offset.
                 deadline = remote.blocks_expiry_time - self._engine_clock_offset[remote.engine_id]
                 wait_s = state.wait_s if time.perf_counter() < deadline + PUT_GRACE_S else 0.0
                 if start_fetch(self, state, req_id, meta, wait_s):
@@ -485,11 +484,16 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
                 # An aborted request is reported like any other: the scheduler keeps the blocks of a request
                 # waiting for remote KV until its load is reported, so the fetch never writes into freed blocks.
                 if fetch.result() and not failed:
-                    # No NIXL transfer outstanding: reported as received by the original below.
+                    # No NIXL transfer outstanding: reported as received by the original below, which fails a load
+                    # whose lease has lapsed. The lease covers decode's copy, not the store's.
+                    self._recving_metadata[req_id].remote.blocks_expiry_time = None
                     self._recving_transfers[req_id] = []
                 else:
                     self._handle_failed_transfer(req_id, None, self._recv_failures, record_failed_transfer=False)
-        return original_results(self)
+        results = original_results(self)
+        if state:
+            hold_back_while_spilling(state, results.finished_sending)
+        return results
 
     start_load_kv._prime_rl_spills_kv = True
     NixlPullConnectorScheduler.request_finished = request_finished

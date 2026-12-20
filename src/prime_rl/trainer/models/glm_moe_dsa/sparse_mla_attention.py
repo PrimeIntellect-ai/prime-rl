@@ -4,12 +4,13 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels import cudnn_flashmla_error
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.norms import LayerNorm, RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.rotary_emb import rotate_half
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.utils.cp import CPContext, gather_for_cp
 
 try:
@@ -48,7 +49,7 @@ def apply_rope_interleave_single(
     return (t * cos) + (rotate_half(t) * sin)
 
 
-class Indexer(nn.Module):
+class Indexer(SparseIndexer):
     def __init__(self, args: SparseMlaAttentionArgs):
         super().__init__()
         self.n_head = args.index_n_heads
