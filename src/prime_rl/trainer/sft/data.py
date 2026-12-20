@@ -50,11 +50,11 @@ class FakeSource:
 
     def sample(self, k: int) -> Sample:
         rng = np.random.default_rng([self.seed, k])
-        seq_len = int(rng.integers(1, self.seq_len)) if self.length == "variable" else self.seq_len
+        seq_len = int(rng.integers(1, self.seq_len + 1)) if self.length == "variable" else self.seq_len
         if self.input_ids == "random":
             input_ids = rng.integers(0, self.vocab_size, seq_len + 1, dtype=np.int64)
         else:
-            input_ids = np.full(seq_len + 1, k, dtype=np.int64)
+            input_ids = np.full(seq_len + 1, k % self.vocab_size, dtype=np.int64)
         return {
             "input_ids": input_ids[:-1],
             "target_ids": input_ids[1:],
