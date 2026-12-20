@@ -595,6 +595,11 @@ class TokenDataset(StatefulIterableDataset):
     def __iter__(self):
         self._setup_world_info()
         batch_size = self.sampler.batch_size
+        if batch_size < self.data_world_size:
+            raise ValueError(
+                f"data.batch_size ({batch_size}) must be at least the number of data workers "
+                f"({self.data_world_size}); reduce data.num_workers or increase data.batch_size"
+            )
         while True:
             step, after = self.sampler.plan(self.cursor)
             mine = range(self.data_rank, batch_size, self.data_world_size)

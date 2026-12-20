@@ -69,6 +69,19 @@ def write_source(folder: Path, lengths: list[int], first: int = 0) -> None:
     write_shard(folder / "01.ds", documents[len(documents) // 2 :])
 
 
+def test_token_dataset_rejects_empty_worker_partitions(tmp_path, monkeypatch):
+    write_source(tmp_path / "a", LENGTHS)
+    monkeypatch.setattr("prime_rl.trainer.data.get_worker_info", lambda: SimpleNamespace(id=1, num_workers=2))
+    dataset = setup_token_dataset(data_config(tmp_path, {"a": {}}, batch_size=1), dp_rank=0, dp_size=1)
+
+    def unexpected_plan(cursor):
+        pytest.fail("An empty worker partition must fail before repeatedly planning the same step")
+
+    monkeypatch.setattr(dataset.sampler, "plan", unexpected_plan)
+    with pytest.raises(ValueError, match="batch_size.*data workers"):
+        next(iter(dataset))
+
+
 def test_rows_keep_every_prediction_of_a_pass(tmp_path):
     """The source holds exactly 4 steps of tokens (and an empty file). Its rows are full, positions restart at every
     segment, and they score every prediction within a document exactly once; the other scored targets are document
