@@ -1,4 +1,5 @@
 import json
+import pickle
 from collections import Counter
 
 import numpy as np
@@ -10,7 +11,7 @@ from renderers.base import MultiModalData, PlaceholderRange, RenderedTrainingSam
 from transformers import AutoTokenizer
 
 import prime_rl.trainer.sft.data as sft_data
-from prime_rl.trainer.data import CatDataset
+from prime_rl.trainer.data import CatDataset, StatefulIterableDataset, cat_collate
 from prime_rl.trainer.sft.data import HFSource, SFTDataset, _drop_null_fields
 from prime_rl.trainer.utils import print_sample
 
@@ -428,16 +429,53 @@ def test_cat_dataset_packs_text_and_multimodal_samples_together():
 
     assert packed["input_ids"].tolist() == [1, 2, 3, 4, 0, 0]
     assert packed["loss_mask"].tolist() == [True, True, True, True, False, False]
-    assert packed["seq_lens"] == [1, 2, 3]
+    assert packed["seq_lens"] == [1, 2, 1, 2]  # the padding is a segment of its own
+    assert packed["sample_lens"] == [1, 2, 1]
     assert packed["mm_kwargs"] is not None
     assert packed["mm_token_type_ids"].tolist() == [0, 0, 1, 0, 0, 0]
     # A text pack pads with its own tokens.
     assert text_pack["input_ids"].tolist() == [5, 6, 7, 8, 9, 10, 11, 5, 6]
     assert text_pack["position_ids"].tolist() == [0, 1, 2, 3, 4, 5, 6, 0, 1]
     assert text_pack["loss_mask"].tolist() == [True] * 7 + [False] * 2
-    assert text_pack["seq_lens"] == [9]
+    assert text_pack["seq_lens"] == [7, 2]
+    assert text_pack["sample_lens"] == [7]
     assert text_pack["mm_kwargs"] is None
     assert text_pack["mm_token_type_ids"] is None
+
+
+def test_cat_dataset_records_each_sample():
+    two_segments = {**_sft_sample([1, 2, 3]), "position_ids": np.array([0, 1, 0]), "seq_lens": [2, 1]}
+    samples = [two_segments, _sft_sample([4, 5, 6]), _sft_sample(list(range(10, 17))), _sft_sample([7])]
+    rows = [cat_collate([row]) for row in CatDataset(samples, seq_len=5, pad_to_multiple_of=5)]
+
+    # the second sample does not fit the rest of the first row and starts the next one, whole
+    assert [row["sample_lens"].tolist() for row in rows] == [[3], [3], [5], [1]]
+    # only a sample longer than a row is cut, alone in an unpadded row
+    assert [row["seq_lens"].tolist() for row in rows] == [[2, 1, 2], [3, 2], [5], [1, 4]]
+
+
+class _ListDataset(StatefulIterableDataset):
+    def __init__(self, samples: list[dict]):
+        super().__init__()
+        self.samples = samples
+
+    def __iter__(self):
+        while self.step < len(self.samples):
+            self.step += 1
+            yield self.samples[self.step - 1]
+
+
+def test_cat_dataset_keeps_sample_data_in_pack_order_across_a_resume():
+    samples = [{**_sft_sample(ids), "sample_data": data} for ids, data in [([1, 2], "a"), ([3, 4, 5], "b"), ([6], "c")]]
+    dataset = CatDataset(_ListDataset(samples), seq_len=4, pad_to_multiple_of=1)
+    assert next(iter(dataset))["sample_data"] == ["a"]
+
+    resumed = CatDataset(_ListDataset(samples), seq_len=4, pad_to_multiple_of=1)
+    resumed.load_state_dict(pickle.loads(pickle.dumps(dataset.state_dict())))
+    batch = cat_collate(list(resumed))
+    assert batch["input_ids"].tolist() == [[3, 4, 5, 6]]
+    assert batch["sample_lens"].tolist() == [3, 1]
+    assert batch["sample_data"] == ["b", "c"]
 
 
 CUSTOM_RENDERER_SOURCE = """

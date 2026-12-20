@@ -1,7 +1,7 @@
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
 
@@ -193,7 +193,7 @@ class SFTColumnsConfig(BaseConfig):
     """Per-sample renderer arguments as ``renderer field = dataset column``, e.g. ``reasoning_effort = "effort"``. A row's non-null value overrides the ``[renderer]`` setting; rows and datasets without the column use it unchanged."""
 
 
-class HFDatasetSourceConfig(BaseSourceConfig):
+class HFSourceConfig(BaseSourceConfig):
     """One ``(dataset, subset, split)`` of a Hugging Face dataset."""
 
     dataset: str
@@ -207,6 +207,10 @@ class HFDatasetSourceConfig(BaseSourceConfig):
 
     split: str = "train"
     """Split of the dataset."""
+
+
+class HFDatasetSourceConfig(HFSourceConfig):
+    """One Hugging Face dataset of chat rows."""
 
     columns: SFTColumnsConfig | None = None
     """Columns of this source. Unset fields keep ``data.columns``."""
@@ -226,8 +230,28 @@ class FakeDataConfig(BaseConfig):
     """Token id generator: ``increasing`` for deterministic sequences, ``random`` for random ids."""
 
 
-class SFTDataConfig(BaseDataConfig):
+class HFDataConfig(BaseDataConfig):
+    """Sources of Hugging Face dataset rows, each drawn in a seeded order per pass."""
+
+    shuffle: bool = True
+    """Shuffle every source at the start of each of its passes."""
+
+    seed: int = 0
+    """Seed for the order of every source, re-shuffled per pass by adding the pass count, and for fake tokens."""
+
+    @model_validator(mode="after")
+    def validate_sources(self):
+        check_sources(self.source)
+        for source in self.source:
+            overrides = source.columns.model_dump(exclude_unset=True) if source.columns is not None else {}
+            source.columns = type(self.columns).model_validate({**self.columns.model_dump(), **overrides})
+        return self
+
+
+class SFTDataConfig(HFDataConfig):
     """Samples drawn from one or more sources into packed rows of ``seq_len`` tokens."""
+
+    type: Literal["sft"] = "sft"
 
     source: list[HFDatasetSourceConfig] = Field(
         default_factory=lambda: [HFDatasetSourceConfig(name="reverse-text", dataset="PrimeIntellect/Reverse-Text-SFT")],
@@ -238,11 +262,11 @@ class SFTDataConfig(BaseDataConfig):
     fake: FakeDataConfig | None = None
     """Train on synthetic token sequences instead of the sources. Needs no renderer."""
 
-    shuffle: bool = True
-    """Shuffle every source at the start of each of its passes."""
-
-    seed: int = 0
-    """Seed for the order of every source, re-shuffled per pass by adding the pass count, and for fake tokens."""
+    @field_validator("fake", mode="before")
+    @classmethod
+    def expand_bare_flag(cls, value: Any) -> Any:
+        # Inside the [data] union, the CLI passes a bare --data.fake / --no-data.fake on as a boolean
+        return ({} if value else None) if isinstance(value, bool) else value
 
     columns: SFTColumnsConfig = SFTColumnsConfig()
     """Columns of every source. A source's ``columns`` override single fields."""
@@ -250,24 +274,73 @@ class SFTDataConfig(BaseDataConfig):
     loss_mask: LossMaskConfig = LossMaskConfig()
     """Which message types contribute to the loss."""
 
-    @model_validator(mode="after")
-    def validate_sources(self):
-        check_sources(self.source)
-        for source in self.source:
-            overrides = source.columns.model_dump(exclude_unset=True) if source.columns is not None else {}
-            source.columns = SFTColumnsConfig.model_validate({**self.columns.model_dump(), **overrides})
-        return self
+
+class SystemOneColumnsConfig(BaseConfig):
+    """Dataset columns of a System One record. Set a field to read a column under another name."""
+
+    id: str = "id"
+    """Column with the record id for warnings and errors. Absent or null: ``<source name>/<split>/<row index>``."""
+
+    state: str = "state"
+    """Column with the state to decide on, as JSON text (a text state as a JSON string)."""
+
+    questions: str = "questions"
+    """Column with the System One questions as JSON text: question id -> ``{type, instructions, criteria}``."""
+
+    label: str = "label"
+    """Column with hard labels as JSON text: question id -> option. Any question may go without one."""
+
+    soft_label: str = "soft_label"
+    """Column with soft labels as JSON text: question id -> option id -> probability. Used over the hard label."""
+
+
+class SystemOneSourceConfig(HFSourceConfig):
+    """One Hugging Face dataset of System One records."""
+
+    columns: SystemOneColumnsConfig | None = None
+    """Columns of this source. Unset fields keep ``data.columns``."""
+
+
+class SystemOneDataConfig(HFDataConfig):
+    """System One records: a state and typed questions per row, with hard and/or soft labels."""
+
+    type: Literal["system_one"] = "system_one"
+
+    source: list[SystemOneSourceConfig] = Field(min_length=1)
+    """The sources to draw records from (``[[data.source]]``)."""
+
+    columns: SystemOneColumnsConfig = SystemOneColumnsConfig()
+    """Dataset columns of every source's records. A source's ``columns`` override single fields."""
+
+
+class SFTCrossEntropyLossConfig(BaseConfig):
+    """Token cross-entropy: the stock SFT loss."""
+
+    type: Literal["ce"] = "ce"
+
+
+class SFTDecisionLossConfig(BaseConfig):
+    """Soft cross-entropy plus ``brier_weight`` x Brier score per labelled question of System One data."""
+
+    type: Literal["decision"] = "decision"
+
+    brier_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Weight of the Brier score (the squared error between a question's distribution and its target)."""
+
+
+SFTLossConfig = Annotated[SFTCrossEntropyLossConfig | SFTDecisionLossConfig, Field(discriminator="type")]
+DataConfig = Annotated[SFTDataConfig | SystemOneDataConfig, Field(discriminator="type")]
 
 
 class SFTValConfig(BaseValConfig):
     """SFT validation: the loss on the rows of held-out sources."""
 
-    data: SFTDataConfig
+    data: DataConfig
     """The held-out sources to validate on. Fake data is not allowed."""
 
     @model_validator(mode="after")
     def validate_sources(self):
-        if self.data.fake is not None:
+        if self.data.type == "sft" and self.data.fake is not None:
             raise ValueError("val.data.fake: validation scores the rows of its sources, not fake data")
         return self
 

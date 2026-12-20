@@ -12,7 +12,7 @@ from torch import Tensor
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.components.trainer.data import LossMaskConfig, SFTColumnsConfig, SFTDataConfig
+from prime_rl.configs.components.trainer.data import DataConfig, LossMaskConfig, SFTColumnsConfig
 from prime_rl.trainer.data import (
     Sample,
     StatefulIterableDataset,
@@ -178,7 +178,50 @@ class RendererResolver:
         return renderer
 
 
-class HFSource:
+class HFRowSource:
+    """Rows of a HF dataset, each made a sample by the subclass's ``_process``, or skipped if it returns None."""
+
+    def __init__(self, dataset: Dataset, name: str = "train", shuffle: bool = True, seed: int = 0, max_examples=None):
+        self.logger = get_logger()
+        self.name = name
+        self.dataset = dataset
+        self.size = len(self.dataset)
+        self.shuffle = shuffle
+        self.seed = seed
+        if max_examples is not None:
+            self.size = min(self.size, max_examples)
+            self.dataset = self.dataset.take(max_examples)
+        self.order: np.ndarray | range = range(self.size)
+        self.order_pass: tuple[int, int, int] | None = None
+
+    def sample(self, k: int, *, stride: int | None = None) -> Sample | None:
+        """The ``k``-th sample, row ``k % size`` of pass ``k // size`` in its seeded order, or None if it is skipped."""
+        pass_, index = divmod(k, self.size)
+        step = stride or 1
+        position, offset = divmod(index, step)
+        key = pass_, offset, step
+        if key != self.order_pass:
+            # Use the same seeded permutation as Dataset.shuffle. Keep only the
+            # rows this worker draws, without materializing a Python list of all indices.
+            if self.shuffle:
+                dtype = np.uint32 if self.size <= 2**32 else np.uint64
+                self.order = np.random.default_rng(self.seed + pass_).permutation(self.size)[offset::step].astype(dtype)
+            else:
+                self.order = range(offset, self.size, step)
+            self.order_pass = key
+        row = int(self.order[position])
+        example = cast(dict, self.dataset[row])
+        example.setdefault("__index", row)
+        sample = self._process(example)
+        if sample is not None:
+            self.logger.debug(
+                f"Yield example {example.get('__index', '')} from {self.name} with {len(sample['input_ids'])} tokens "
+                f"({sample['loss_mask'].sum()} trainable tokens)"
+            )
+        return sample
+
+
+class HFSource(HFRowSource):
     """Rows of a HF dataset with prompt/completion or messages columns, rendered into samples. The ``k``-th sample is
     row ``k % size`` of pass ``k // size``, each pass in its own seeded order."""
 
@@ -195,10 +238,7 @@ class HFSource:
         multimodal: bool = False,
         columns: SFTColumnsConfig = SFTColumnsConfig(),
     ):
-        self.logger = get_logger()
-        self.name = name
-        self.dataset = dataset
-        self.size = len(self.dataset)
+        super().__init__(dataset, name=name, shuffle=shuffle, seed=seed, max_examples=max_examples)
         self.renderers = renderers
         self.columns = columns
         # Default names are optional: a dataset carries either messages or
@@ -208,16 +248,9 @@ class HFSource:
             column = getattr(columns, field)
             if column != field and column not in dataset.column_names:
                 raise ValueError(f"data.columns.{field} is {column!r}, but the dataset has only {dataset.column_names}")
-        self.shuffle = shuffle
-        self.seed = seed
         self.seq_len = seq_len
         self.loss_mask_config = loss_mask_config
         self.multimodal = multimodal
-        if max_examples is not None:
-            self.size = min(self.size, max_examples)
-            self.dataset = self.dataset.take(max_examples)
-        self.order: np.ndarray | range = range(self.size)
-        self.order_pass: tuple[int, int, int] | None = None
 
     def _process(self, example: dict) -> dict | None:
         def resolve_messages(example: dict) -> list[dict]:
@@ -350,32 +383,6 @@ class HFSource:
             "mm_token_type_ids": np.array(mm_token_type_ids, dtype=np.int64) if mm_token_type_ids is not None else None,
         }
 
-    def sample(self, k: int, *, stride: int | None = None) -> Sample | None:
-        """The ``k``-th sample, or None if the row has no trainable tokens within ``seq_len``."""
-        pass_, index = divmod(k, self.size)
-        step = stride or 1
-        position, offset = divmod(index, step)
-        key = pass_, offset, step
-        if key != self.order_pass:
-            # Use the same seeded permutation as Dataset.shuffle. Keep only the
-            # rows this worker draws, without materializing a Python list of all indices.
-            if self.shuffle:
-                dtype = np.uint32 if self.size <= 2**32 else np.uint64
-                self.order = np.random.default_rng(self.seed + pass_).permutation(self.size)[offset::step].astype(dtype)
-            else:
-                self.order = range(offset, self.size, step)
-            self.order_pass = key
-        row = int(self.order[position])
-        example = cast(dict, self.dataset[row])
-        example.setdefault("__index", row)
-        sample = self._process(example)
-        if sample is not None:
-            self.logger.debug(
-                f"Yield example {example.get('__index', '')} from {self.name} with {len(sample['input_ids'])} tokens "
-                f"({sample['loss_mask'].sum()} trainable tokens)"
-            )
-        return sample
-
 
 class SFTDataset(StatefulIterableDataset):
     """Samples drawn from one or more sources by weight.
@@ -389,7 +396,7 @@ class SFTDataset(StatefulIterableDataset):
 
     def __init__(
         self,
-        sources: list[HFSource | FakeSource],
+        sources: list[HFRowSource | FakeSource],
         weights: list[float] | None = None,
         max_epochs: int | None = None,
         dp_rank: int = 0,
@@ -535,6 +542,7 @@ class SFTDataset(StatefulIterableDataset):
 
     def __iter__(self):
         self._setup_world_info()
+        num_skipped = 0
         single = len(self.sources) == 1
         limit = None if self.max_epochs is None else self.max_epochs * self.num_rows
         while limit is None or self.step < limit:
@@ -562,18 +570,23 @@ class SFTDataset(StatefulIterableDataset):
                 continue
             source = self.sources[index]
             k = self.draws[index] - 1
-            if single and isinstance(source, HFSource):
+            if single and isinstance(source, HFRowSource):
                 sample = source.sample(k, stride=self.data_world_size)
             else:
                 sample = source.sample(k)
             if sample is None:
+                num_skipped += 1
+                # Across a reshuffle, two usable rows can be almost two passes apart
+                if num_skipped > 2 * self.num_rows:
+                    raise RuntimeError(f"Data rank {self.data_rank} skipped {num_skipped} rows in a row")
                 continue
+            num_skipped = 0
             self.num_samples[source.name] += 1
             self.num_tokens[source.name] += len(sample["input_ids"])
             yield sample
 
 
-def load_sft_dataset(config: SFTDataConfig) -> dict[str, Dataset]:
+def load_sft_dataset(config: DataConfig) -> dict[str, Dataset]:
     """Load the rows of every HF source, by source name. This is the expensive I/O step."""
     datasets = {}
     for source in config.source:
@@ -587,7 +600,7 @@ def load_sft_dataset(config: SFTDataConfig) -> dict[str, Dataset]:
 
 def setup_sft_dataset(
     tokenizer: PreTrainedTokenizer,
-    config: SFTDataConfig,
+    config: DataConfig,
     *,
     dp_rank: int,
     dp_size: int,
@@ -596,8 +609,9 @@ def setup_sft_dataset(
     renderer_config: RendererConfig | None = None,
     processor: Any | None = None,
     multimodal: bool = False,
+    strategy: Any | None = None,
 ) -> SFTDataset:
-    if config.fake is not None:
+    if config.type == "sft" and config.fake is not None:
         fake = FakeSource(
             tokenizer.vocab_size,
             config.seq_len,
@@ -606,12 +620,20 @@ def setup_sft_dataset(
             seed=config.seed,
         )
         return SFTDataset([fake], dp_rank=dp_rank, dp_size=dp_size)
-    if renderer_config is None:
+    if renderer_config is None and config.type == "sft":
         raise ValueError("SFT data requires a renderer config.")
     if raw_datasets is None:
         raw_datasets = load_sft_dataset(config)
     sources = []
     for source in config.source:
+        if config.type == "system_one":
+            from prime_rl.trainer.sft.system_one.data import SystemOneSource  # it imports this module
+
+            assert strategy is not None, "System One data requires the model's strategy"
+            kwargs = dict(name=source.name, split=source.split, columns=source.columns, seq_len=config.seq_len)
+            kwargs.update(shuffle=config.shuffle, seed=config.seed)
+            sources.append(SystemOneSource(raw_datasets[source.name], strategy, **kwargs))
+            continue
         source_renderer_config = renderer_config
         if source.renderer:
             if isinstance(renderer_config, AutoRendererConfig):

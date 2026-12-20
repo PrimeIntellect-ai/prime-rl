@@ -1,7 +1,11 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
+from torch import nn
 
+from prime_rl.trainer.model import forward
 from prime_rl.trainer.models.layers import lm_head as lm_head_module
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX, FusedOutputLinear, VanillaOutputLinear
 
@@ -139,3 +143,18 @@ def test_fused_lm_head_cross_entropy_kernel_matches_eager_math(monkeypatch, voca
     # In bf16 the weight gradient adds up chunk by chunk in bf16, where one rounding difference can grow to a few ulps
     grad_tolerance = {"atol": 1e-4, "rtol": 1.6e-2} if dtype == torch.bfloat16 else {}
     torch.testing.assert_close(fused[2:], eager[2:], **grad_tolerance)
+
+
+def test_forward_runs_a_function_on_the_hidden_states():
+    model, embed = nn.Module(), nn.Embedding(11, 4)
+    model.model, model.lm_head = nn.Module(), nn.Linear(4, 11, bias=False)
+    model.model.forward = lambda input_ids, **kwargs: SimpleNamespace(last_hidden_state=embed(input_ids))
+    input_ids, position_ids, seq_lens = torch.tensor([[1, 2, 3]]), torch.tensor([[0, 1, 2]]), torch.tensor([3])
+    with pytest.raises(AssertionError, match="inject_prime_lm_head"):
+        forward(model, input_ids, position_ids, seq_lens=seq_lens, hidden_states_fn=dict)
+
+    lm_head_module.inject_prime_lm_head(model, chunk_size=None)
+    out = forward(model, input_ids, position_ids, seq_lens=seq_lens, hidden_states_fn=lambda h: {"h": h})
+    torch.testing.assert_close(out["h"], embed(input_ids))
+    with pytest.raises(AssertionError, match="replaces the LM head"):
+        forward(model, input_ids, position_ids, seq_lens=seq_lens, labels=input_ids, hidden_states_fn=dict)

@@ -5,6 +5,7 @@ import math
 import time
 import asyncio
 from datetime import timedelta
+from functools import partial
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -58,10 +59,14 @@ from prime_rl.trainer.pretrain.data import (
     warn_if_no_document_separator,
 )
 from prime_rl.trainer.sft.data import SFTDataset, load_sft_dataset, setup_sft_dataset
+from prime_rl.trainer.sft.system_one.data import check_records
+from prime_rl.trainer.sft.system_one.loss import DECISION_METRICS, decision_loss, system_one_collate
+from prime_rl.trainer.sft.system_one.strategies import get_system_one_strategy_cls
 from prime_rl.trainer.val import Validation
 from prime_rl.trainer.utils import (
     GarbageCollection,
     MemoryProfiler,
+    TensorStats,
     broadcast_step_action,
     clip_grad_norm_,
     get_ckpt_disk_metrics,
@@ -196,12 +201,28 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     elif config.resume is not None and config.resume.dir is None and checkpoint_step is not None:
         ckpt_manager.prefetch(checkpoint_step)
 
+    # Look up the strategy, and have each rank check its share of every record, before any weights load
+    system_one = isinstance(config, SFTTrainerConfig) and config.data.type == "system_one"
+    strategy_cls = raw_datasets = val_raw_datasets = None
+    if system_one:
+        strategy_cls = get_system_one_strategy_cls(model_files.config)
+        raw_datasets = load_sft_dataset(config.data)
+        record_sources = [(raw_datasets, source) for source in config.data.source]
+        if config.val is not None:
+            val_raw_datasets = load_sft_dataset(config.val.data)
+            record_sources += [(val_raw_datasets, source) for source in config.val.data.source]
+        check_start = time.perf_counter()
+        for raw, source in record_sources:
+            check_records(raw[source.name], source.columns, world.rank, world.world_size, source.name, source.split)
+        logger.info(f"Checked the System One records in {format_time(time.perf_counter() - check_start)}")
+
     # Initialize the model
     controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
     from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
+    strategy = strategy_cls(tokenizer, model.config) if strategy_cls is not None else None
 
     if parallel_dims.cp_enabled:
         setup_context_parallel(model, config.model, parallel_dims)
@@ -283,14 +304,16 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             config.data,
             dp_rank=dp_rank,
             dp_size=dp_size,
+            raw_datasets=raw_datasets,
             renderer_config=config.renderer,
             processor=processor,
             multimodal=multimodal,
+            strategy=strategy,
         )
-    dataloader = setup_dataloader(dataset, config.data, config.model.cp)
+    collate_fn = system_one_collate if system_one else None
+    dataloader = setup_dataloader(dataset, config.data, config.model.cp, collate_fn)
 
-    val_raw_datasets = None
-    if config.val is not None and isinstance(config, SFTTrainerConfig):
+    if config.val is not None and isinstance(config, SFTTrainerConfig) and val_raw_datasets is None:
         logger.info(f"Loading validation dataset ({config.val.data})")
         val_raw_datasets = load_sft_dataset(config.val.data)
     validation = None
@@ -343,8 +366,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
 
-    def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
+    loss_stats = TensorStats() if system_one else None
+
+    def compute_loss(micro_batch: dict, stats: TensorStats | None = loss_stats) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass returning (loss_sum, token_count) over unmasked tokens, or labelled questions."""
         input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
         position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
         target_ids = micro_batch["target_ids"].to("cuda", non_blocking=True)
@@ -356,6 +381,20 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         mm_type_ids = micro_batch.get("mm_token_type_ids")
         if mm_type_ids is not None:
             mm_type_ids = mm_type_ids.to("cuda", non_blocking=True)
+
+        if system_one:
+            inputs = micro_batch["decision_loss_inputs"].to("cuda")
+            # Bound in a partial, so FSDP does not cast the float32 targets to bf16 as it does forward inputs
+            bound = dict(strategy=strategy, inputs=inputs, input_ids=input_ids, brier_weight=config.loss.brier_weight)
+            loss_fn = partial(decision_loss, model, **bound)
+            with maybe_activation_offloading(config.model.ac_offloading, model):
+                out = forward(model, input_ids, position_ids, seq_lens=seq_lens, hidden_states_fn=loss_fn)
+            # Leave a NaN micro-batch out of the metrics, as out of the loss
+            keep = ~torch.isnan(out["loss"].detach())
+            for name in DECISION_METRICS:
+                stats.add(name, out[name], mask=keep.expand(out[name].numel()))
+            # Filled on the device: copying a host int would sync
+            return out["loss"], torch.full((), inputs.num_labelled, dtype=torch.int64, device="cuda")
 
         seq_lens_are_pre_shard = False
 
@@ -392,7 +431,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         del out
         return loss_sum, token_count
 
-    def run_eval_loop(data_iter):
+    def run_eval_loop(data_iter, stats=None):
         """Validation forward loop. Returns token-weighted global mean loss."""
         total_loss_sum = torch.tensor(0.0, device="cuda")
         total_token_count = torch.tensor(0, dtype=torch.int64, device="cuda")
@@ -411,7 +450,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 dist.all_reduce(has_data, op=dist.ReduceOp.MIN)
                 if has_data.item() == 0:
                     break
-                loss_sum, token_count = compute_loss(micro_batch)
+                loss_sum, token_count = compute_loss(micro_batch, stats)
                 if not torch.isnan(loss_sum.detach()):
                     total_loss_sum += loss_sum.detach()
                     total_token_count += token_count
@@ -426,6 +465,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         return mean_loss, nan_count.item()
 
     def run_sft_validation(step: int) -> dict[str, float]:
+        stats = TensorStats() if system_one else None
         val_dataset = setup_sft_dataset(
             tokenizer,
             config.val.data,
@@ -436,15 +476,18 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             renderer_config=config.renderer,
             processor=processor,
             multimodal=multimodal,
+            strategy=strategy,
         )
-        val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
-        mean_loss, nan_count = run_eval_loop(val_dataloader)
+        val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp, collate_fn)
+        mean_loss, nan_count = run_eval_loop(val_dataloader, stats)
         if nan_count > 0:
             logger.warning(f"Validation at step {step}: {nan_count} batches had NaN loss")
         if mean_loss != mean_loss:
             logger.warning(f"Validation at step {step} had no valid tokens")
         else:
             logger.success(f"Validation | Step {step} | Loss {mean_loss:.4f}")
+        if system_one:  # Perplexity is exp(token cross-entropy); compute_stats all-reduces, and every rank gets here
+            return {"val/loss": mean_loss, **{f"val/{name}": value for name, value in stats.compute_stats().items()}}
         return {"val/loss": mean_loss, "val/perplexity": math.exp(min(mean_loss, 20))}
 
     def run_validation(step: int) -> None:
@@ -523,7 +566,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             micro_batches = (next(dataiter) for _ in range(grad_accum_steps))
         else:
             micro_batches = [next(dataiter) for _ in range(grad_accum_steps)]
-            local_token_count = sum(int(micro_batch["loss_mask"].sum()) for micro_batch in micro_batches)
+            local_token_count = sum(
+                micro_batch["decision_loss_inputs"].num_labelled if system_one else int(micro_batch["loss_mask"].sum())
+                for micro_batch in micro_batches
+            )
             global_step_token_count = torch.tensor(local_token_count, dtype=torch.int64, device="cuda")
             dist.all_reduce(global_step_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
             global_token_count_val = global_step_token_count.item() // cp_size
@@ -550,7 +596,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         # GPU time: the micro-batch loop only queues work.
         forward_backward_start, forward_backward_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
         forward_backward_start.record()
-        perf_counter = get_perf_counter(model)
+        perf_counter = get_perf_counter(model, lm_head=not system_one)
         step_stats = run_micro_batches(
             model,
             micro_batches,
@@ -567,6 +613,12 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             factor = parallel_dims.fsdp_gradient_divide_factor / tokens.clamp(min=1)
             scale_gradients_(None, model, torch.where(tokens > 0, factor, 1.0).float())
         forward_backward_end.record()
+
+        # Full offload creates every parameter's optimizer state up front, so resume needs no gradient there
+        if system_one and is_first_step and gradient_manager is None:
+            missing = [name for name, param in model.named_parameters() if param.requires_grad and param.grad is None]
+            if missing:
+                raise RuntimeError(f"No gradient for trainable {missing}: freeze what the readout never uses")
 
         # Run validation after forward-backward (so torch.compile sees training graph first) but before
         # optimizer step (so eval_on_start evaluates untrained weights)
@@ -723,6 +775,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             "loss/nan_count": result.nan_count,
             "step": progress.step,
         }
+        if system_one:  # Perplexity is exp(token cross-entropy); compute_stats all-reduces, and every rank gets here
+            del loss_log_metrics["loss/perplexity"]
+            loss_log_metrics.update({f"loss/{name}": value for name, value in loss_stats.compute_stats().items()})
         # Log tensor stats
         asyncio.run(monitors.log(loss_log_metrics, step=progress.step))
 

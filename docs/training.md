@@ -16,6 +16,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Dataset Format](#dataset-format)
   - [Launch](#launch-1)
   - [SFT-Specific Knobs](#sft-specific-knobs)
+  - [System One Data](#system-one-data)
   - [Important Metrics](#important-metrics-1)
 - [Pretraining](#pretraining)
 - [Checkpointing](#checkpointing)
@@ -259,7 +260,7 @@ For shuffled SFT, each worker builds the same seeded NumPy permutation as Huggin
 
 ### Dataset Format
 
-Two accepted layouts:
+Two accepted layouts for chat data (for decision models, see [System One Data](#system-one-data)):
 
 - **Prompt-completion**: a HF dataset with `prompt` and `completion` columns ([TRL format](https://huggingface.co/docs/trl/en/dataset_formats#prompt-completion)). The trainer masks out the prompt and computes loss only over the completion.
 - **Messages**: a HF dataset with a single `messages` column containing a list of chat turns. The trainer interprets the whole conversation as one sample, applies role-based loss masking, and trains over all assistant turns.
@@ -307,7 +308,7 @@ clear_thinking = true
 
 The same config selects the renderer for RL under `[orchestrator.renderer]`. The [`renderers` README](https://github.com/PrimeIntellect-ai/renderers#custom-renderers) shows the class behind this example.
 
-**Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, Qwen4, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8/Qwen4.
+**Renderer-backed tokenization.** Chat SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, Qwen4, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8/Qwen4.
 
 **VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, Qwen3.8 Flash Next (`qwen4_exp`), and Qwen4 MoE (`qwen4_moe`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
 
@@ -374,12 +375,118 @@ The shared script passes the trainer rank-0 hostname directly to the online-eval
 
 | Knob | What it controls |
 |---|---|
+| `data.type` | `"sft"` (chat rows, the default) or `"system_one"` (decision-model records; see [System One Data](#system-one-data)) |
 | `data.source` | The sources to draw samples from; see [Sources](#sources) |
 | `data.batch_size` | Tokens per trainer step (packed) |
 | `data.seq_len` | Per-sample sequence length |
 | `loss_mask.*` | Which roles contribute to loss (system / user / assistant / tool). |
+| `loss.type` | `"ce"` (token cross-entropy) or `"decision"`; defaults to `"decision"` with System One data, else `"ce"` |
 | `val.interval` | Run validation every N steps; `val.data` mirrors `data` |
 | `eval.interval` | Run online evals every N steps; see [Online Evals](#online-evals) |
+
+### System One Data
+
+`[data] type = "system_one"` trains a decision model, which answers typed questions about a state with a distribution over each question's options, read from its final hidden states instead of generated as text. Its strategy turns each record into tokens and reads each question's option logits, and the decision loss trains those on the record's labels. Sources, packing, resume and validation work as for chat data (see [Sources](#sources)), without `[data.fake]` or a source's `renderer`. `[val.data]` takes a missing `type` and `seq_len` from `[data]`, and its `seq_len` must equal `data.seq_len`.
+
+```toml
+[data]
+type = "system_one"
+seq_len = 4096  # a record whose rendering is longer is skipped, never truncated
+
+[[data.source]]
+name = "tickets"
+dataset = "my-org/tickets-system-one"
+
+[loss]              # optional: "decision" is the default with System One data
+brier_weight = 0.1  # weight of the Brier score added to the soft cross-entropy (default 0)
+```
+
+**Records.** A row is one record. `state`, `questions`, `label` and `soft_label` are string columns of JSON text (written with `json.dumps`, so a text state is a JSON string), and an optional `id` names the record in errors (default `<source>/<split>/<row index>`). Every record is parsed at startup, before any weights load, so a malformed one stops the run.
+
+```text
+state       "Checkout fails."
+questions   {"outage":  {"type": "noul",   "instructions": "Is a service down?", "criteria": {"true": "A service is down."}},
+             "team":    {"type": "choice", "instructions": "Who handles it?",    "criteria": {"technical": "Bugs", "billing": null}},
+             "urgency": {"type": "score",  "instructions": "How urgent?",        "criteria": ["Can wait", "This week", "Today"]}}
+label       {"outage": true, "urgency": 2}
+soft_label  {"team": {"technical": 0.75, "billing": 0.25}}
+```
+
+| `type` | `criteria` | Options, in order | Hard label |
+|---|---|---|---|
+| `noul` | optional descriptions of `true` and/or `false` | `false`, `true` | `true` or `false` |
+| `choice` | option id → description or null, 1 to 255 options | the option ids as given | an option id |
+| `score` | 2 to 10 distinct level descriptions, lowest first | `0` … `n-1` | a level |
+
+`instructions` is optional. A soft label gives every option a probability and is rescaled if it sums to 1 within 0.005 per option (at least 0.05). A question's target is its soft label, else its hard label one-hot; a question with neither is not trained, and a record with none is skipped.
+
+**Loss and metrics.** Soft cross-entropy plus `brier_weight` x Brier score per labelled question, in float32, computed inside the forward from the final hidden states in place of the LM head. `loss/mean` and `val/loss` are means per labelled question; `loss/{ce,brier,accuracy}/*` and `val/{ce,brier,accuracy}/*` are per-question stats, where `accuracy` is whether the top logit is a top option of the target. No perplexity is logged, and MFU leaves out the LM head.
+
+**Not supported:** `loss.type = "ce"`, a non-default `[renderer]` (the strategy owns any template), `model.cp > 1`, `[model.vlm]`, `[model.lora]` (a readout next to adapters is undefined and cannot be served) and `[eval]` (vLLM serves a decision model as a pooling model, which generates no text).
+
+**Writing a strategy.** Subclass `SystemOneStrategy` (`src/prime_rl/trainer/sft/system_one/data.py`) and register it in `SYSTEM_ONE_STRATEGIES` (`src/prime_rl/trainer/sft/system_one/strategies.py`) under the first architecture in the checkpoint's `config.json`. The trainer builds it once, as `MyStrategy(tokenizer, model.config)`.
+
+- `render_request(request, max_tokens)` returns a `RenderedRequest` (the tokens, attention segments `seq_lens`, each question's `read_spans` and optionally its option order), or `None` to skip the record. It never sees labels and must be deterministic.
+- `option_logits(model, hidden_states, input_ids, questions)` runs once per micro-batch inside the forward and returns every question's option logits, concatenated, 1-D. Under FSDP it calls the model's modules, not their weights, and the same ones on every micro-batch.
+- The model class freezes parameters the readout never uses: unless `model.offload = "full"`, the first step raises if a trainable parameter got no gradient.
+
+An example for a model class with a `decision_head` of 255 outputs, which freezes its untied LM head:
+
+```python
+class MyStrategy(SystemOneStrategy):
+    """One prompt per question; the decision head reads each prompt's last token."""
+
+    def render_request(self, request: SystemOneRequest, max_tokens: int) -> RenderedRequest | None:
+        input_ids, seq_lens, read_spans = [], [], []
+        for question in request.questions:
+            options = ", ".join(question.options)
+            prompt = f"State: {json.dumps(request.state)}\nQuestion: {question.instructions}\nOptions: {options}\nAnswer:"
+            ids = self.tokenizer.encode(prompt)
+            input_ids += ids
+            seq_lens.append(len(ids))  # one attention segment per prompt
+            read_spans.append([(len(input_ids) - 1, len(input_ids))])
+        return RenderedRequest(input_ids=input_ids, seq_lens=seq_lens, read_spans=read_spans)
+
+    def option_logits(
+        self, model: nn.Module, hidden_states: Tensor, input_ids: Tensor, questions: list[ReadQuestion]
+    ) -> Tensor:
+        head = model.decision_head
+        positions = torch.tensor([question.reads[0][0] for question in questions], device=hidden_states.device)
+        logits = head(hidden_states[positions].to(head.weight.dtype))  # once for the micro-batch
+        return torch.cat([row[: len(question.options)] for row, question in zip(logits, questions)])
+```
+
+**Scoring outside the trainer.** `model` is built by `setup_model` (`src/prime_rl/trainer/model.py`), as in the trainer:
+
+```python
+from prime_rl.trainer.model import forward
+from prime_rl.trainer.sft.system_one.data import render_sample
+from prime_rl.trainer.sft.system_one.loss import build_decision_loss_inputs, checked_option_logits
+from prime_rl.trainer.sft.system_one.record import parse_record
+from prime_rl.trainer.sft.system_one.strategies import get_system_one_strategy_cls
+
+strategy = get_system_one_strategy_cls(model.config)(tokenizer, model.config)
+source = data_config.source[0]  # the source the row is from
+request, _ = parse_record(row, source.columns, source.name, source.split)
+sample = render_sample(strategy, request, data_config.seq_len)  # None when skipped
+input_ids = torch.from_numpy(sample["input_ids"]).to(device)
+inputs = build_decision_loss_inputs([len(input_ids)], [sample["sample_data"]]).to(device)
+
+def read(hidden_states):
+    return {"logits": checked_option_logits(strategy, model, hidden_states[0], input_ids, inputs.questions)}
+
+with torch.no_grad():
+    logits = forward(
+        model,
+        input_ids[None],
+        torch.from_numpy(sample["position_ids"]).to(device)[None],
+        seq_lens=torch.tensor(sample["seq_lens"], device=device),
+        hidden_states_fn=read,
+    )["logits"]
+per_question = logits.split([len(question.options) for question in inputs.questions])
+```
+
+`per_question[i]` follows `inputs.questions[i].options`: the strategy's option order, which can differ from the record's own (`request.questions[i].options`).
 
 ### Important Metrics
 
@@ -389,6 +496,7 @@ Pulled from the console log and mirrored to W&B.
 
 - `loss/mean`, `loss/perplexity` — main signal. Should decrease through the run.
 - `val/loss`, `val/perplexity` — SFT validation metrics when `[val]` is set, logged every `val.interval` steps. Pretraining logs `val/<name>/loss@<seq_len>` and `val/<name>/bpb@<seq_len>` per validation set; see [Pretraining](#pretraining).
+- With the decision loss, see [System One Data](#system-one-data) for what `loss/*` and `val/*` hold.
 - `eval/{env}/...` — online eval metrics when `[eval]` is set, logged at each evaluated checkpoint step.
 - `progress/epoch`, `progress/num_samples`, `progress/num_tokens` — dataset progress.
 - `progress/<name>/{num_samples,epoch}` — SFT: a source's drawn samples over all ranks and its passes over its rows. With several sources, `progress/<name>/ratio_{samples,tokens}` is the realized mixture of rank 0's samples and tokens.

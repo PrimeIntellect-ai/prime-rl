@@ -1,5 +1,6 @@
 import importlib.metadata
 import importlib.util
+import inspect
 import os
 import re
 import sys
@@ -1202,7 +1203,8 @@ def forward(
     # True when seq_lens holds the full pre-CP-shard document boundaries
     # (kept global because documents can straddle the shard cut).
     seq_lens_are_pre_shard: bool = False,
-) -> PrimeLmOutput:
+    hidden_states_fn: Callable[[Tensor], dict[str, Tensor]] | None = None,
+) -> PrimeLmOutput | dict[str, Tensor]:
     kwargs = {
         "input_ids": input_ids,
         "position_ids": position_ids,
@@ -1221,5 +1223,11 @@ def forward(
 
     if routed_experts is not None:
         kwargs["routed_experts"] = routed_experts
+
+    if hidden_states_fn is not None:
+        assert labels is None and temperature is None and support is None, "hidden_states_fn replaces the LM head"
+        # A model's own forward may take **kwargs and drop hidden_states_fn
+        assert "hidden_states_fn" in inspect.signature(model.forward).parameters, "needs inject_prime_lm_head"
+        return model(**kwargs, hidden_states_fn=hidden_states_fn)
 
     return cast_float_and_contiguous(model(**kwargs))

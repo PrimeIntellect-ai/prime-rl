@@ -37,7 +37,12 @@ from prime_rl.configs.components.orchestrator.sources import (
 )
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
-from prime_rl.configs.components.trainer.data import PretrainDataConfig, SFTDataConfig
+from prime_rl.configs.components.trainer.data import (
+    PretrainDataConfig,
+    SFTDataConfig,
+    SFTDecisionLossConfig,
+    SystemOneDataConfig,
+)
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig, PretrainTrainerSection
 from prime_rl.configs.components.trainer.sft import SFTTrainerConfig, SFTTrainerSection
@@ -1702,6 +1707,68 @@ def test_sft_allows_unused_default_renderer_for_fake_data():
         }
     )
     assert config.renderer.name == "default"
+
+
+def test_sft_fake_data_from_a_bare_flag():
+    assert cli(SFTConfig, args=["--data.fake"]).data.fake is not None
+    assert SFTDataConfig.model_validate({"fake": False}).fake is None
+
+
+SYSTEM_ONE_SOURCE = {"name": "records", "dataset": "org/records"}
+SYSTEM_ONE_DATA = {"type": "system_one", "source": [SYSTEM_ONE_SOURCE], "seq_len": 4096}
+
+
+def test_system_one_config_roundtrip(tmp_path):
+    """`[val.data]` takes the type of `[data]`, and the resolved config, with `[renderer]` written out, parses."""
+    config = {"model": {"name": "org/model"}, "data": SYSTEM_ONE_DATA, "val": {"data": {"source": [SYSTEM_ONE_SOURCE]}}}
+    write_toml(tmp_path / "sft.toml", {**config, "loss": {"brier_weight": 0.1}})
+    config = cli(SFTConfig, args=["@", str(tmp_path / "sft.toml")])
+    assert config.val.data.type == "system_one" and config.loss == SFTDecisionLossConfig(brier_weight=0.1)
+    (tmp_path / "sft.json").write_text(json.dumps(dump_resolved_config(config)))
+    assert cli(SFTConfig, args=["@", str(tmp_path / "sft.json")]) == config
+
+
+def test_system_one_data_defaults_to_the_decision_loss():
+    assert SFTConfig.model_validate({"data": SYSTEM_ONE_DATA}).loss == SFTDecisionLossConfig()
+    chat = SFTConfig.model_validate({"loss": {}, "val": {"data": {"source": [{"name": "c", "dataset": "org/c"}]}}})
+    assert SFTConfig().loss.type == chat.loss.type == "ce" and chat.val.data.type == "sft"
+    for brier_weight in (-0.1, "inf", "nan"):
+        with pytest.raises(ValidationError, match="brier_weight"):
+            SFTConfig.model_validate({"data": SYSTEM_ONE_DATA, "loss": {"brier_weight": brier_weight}})
+
+
+@pytest.mark.parametrize(
+    "config, match",
+    [
+        ({"data": {}, "loss": {"type": "decision"}}, "needs data.type"),
+        ({"data": {"fake": {}}, "loss": {"type": "decision"}}, "needs data.type"),
+        ({"loss": {"type": "ce"}}, r'support loss.type = "ce"'),
+        ({"model": {"lora": {}}}, r"support \[model.lora\]"),
+        ({"eval": {"source": [{"env": {"taskset": {"id": "harbor"}}}]}}, r"support \[eval\]"),
+        ({"model": {"cp": 2}}, r"support model.cp > 1 yet"),
+        ({"model": {"vlm": {}}}, r"support \[model.vlm\] yet"),
+        ({"renderer": {"name": "default"}}, r"support \[renderer\]"),
+        ({"val": {"data": {"type": "sft"}}}, r'val.data.type \("sft"\) must equal data.type'),
+        ({"data": {}, "val": {"data": SYSTEM_ONE_DATA}}, r'val.data.type \("system_one"\) must equal'),
+        ({"val": {"data": {**SYSTEM_ONE_DATA, "seq_len": 128}}}, r"must equal data.seq_len \(4096\)"),
+    ],
+)
+def test_sft_config_refuses_what_system_one_data_does_not_support(config, match):
+    with pytest.raises(ValidationError, match=match):
+        SFTConfig.model_validate({"data": SYSTEM_ONE_DATA, **config})
+
+
+def test_system_one_sources_override_columns_and_refuse_chat_settings():
+    sources = [{**SYSTEM_ONE_SOURCE, "columns": {"label": "gold"}}, {"name": "more", "dataset": "org/more"}]
+    config = SystemOneDataConfig.model_validate({"columns": {"state": "input"}, "source": sources})
+    assert [(source.columns.state, source.columns.label) for source in config.source] == [
+        ("input", "gold"),
+        ("input", "label"),
+    ]
+    renderer = {"source": [{**SYSTEM_ONE_SOURCE, "renderer": {"reasoning_effort": "high"}}]}
+    for chat_only in ({"fake": {}}, renderer):
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            SystemOneDataConfig.model_validate({**SYSTEM_ONE_DATA, **chat_only})
 
 
 def test_sft_source_columns_override_data_columns():

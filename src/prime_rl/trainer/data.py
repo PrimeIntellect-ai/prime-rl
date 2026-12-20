@@ -1,7 +1,7 @@
 import io
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import numpy as np
 import torch
@@ -23,6 +23,8 @@ class Sample(TypedDict):
     seq_lens: list[int]
     mm_kwargs: dict[str, Tensor] | None
     mm_token_type_ids: Int[np.ndarray, "seq"] | None
+    sample_data: NotRequired[Any]
+    """Per-sample values a dataset attaches, collected per row. A sample with them is never cut."""
 
 
 class Batch(TypedDict):
@@ -31,8 +33,10 @@ class Batch(TypedDict):
     target_ids: Int[Tensor, "batch seq"]
     loss_mask: Bool[Tensor, "batch seq"]
     seq_lens: Int[Tensor, "packed"]
+    sample_lens: Int[Tensor, "samples"]
     mm_kwargs: dict[str, Tensor] | None
     mm_token_type_ids: Int[Tensor, "batch seq"] | None
+    sample_data: list[Any] | None
 
 
 class StatefulIterableDataset(Stateful, IterableDataset):
@@ -166,9 +170,16 @@ class CatDataset(StatefulIterableDataset):
                 packed_samples["mm_token_type_ids"] = None
                 seq_len = 0
 
+            sample_data = sample.get("sample_data")
+            if seq_len > 0 and (sample_data is None) == ("sample_data" in packed_samples):
+                raise ValueError("Cannot pack samples with and without sample_data")
+            if sample_data is not None:
+                assert sample_len <= self.seq_len, f"A sample with sample_data is longer than a row ({self.seq_len})"
+                packed_samples["sample_data"].append(sample_data)
             for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
                 packed_samples[key].append(sample[key])
             packed_samples["seq_lens"].extend(sample["seq_lens"])
+            packed_samples["sample_lens"].append(sample_len)
 
             sample_mm_kwargs = sample.get("mm_kwargs")
             sample_mm_type_ids = sample.get("mm_token_type_ids")
@@ -212,6 +223,8 @@ class CatDataset(StatefulIterableDataset):
         }
         result["seq_lens"] = []
         remaining = len(result["input_ids"])
+        # Only a sample alone in its row is cut
+        result["sample_lens"] = [min(sample_len, remaining) for sample_len in packed["sample_lens"]]
         for sample_len in packed["seq_lens"]:
             if remaining <= 0:
                 break
@@ -232,13 +245,15 @@ class CatDataset(StatefulIterableDataset):
             result["position_ids"] = np.concatenate([result["position_ids"], np.arange(pad_len)])
             result["loss_mask"] = np.concatenate([result["loss_mask"], np.zeros(pad_len, dtype=bool)])
             result["target_ids"] = np.concatenate([result["target_ids"], np.zeros(pad_len, dtype=np.int64)])
-            result["seq_lens"][-1] += pad_len
+            # Padding is its own segment, so the last sample does not attend to it
+            result["seq_lens"].append(pad_len)
         result["mm_kwargs"] = packed["mm_kwargs"]
         if packed["mm_token_type_ids"] is not None:
             type_ids = np.concatenate(packed["mm_token_type_ids"])[:seq_len]
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
         else:
             result["mm_token_type_ids"] = None
+        result["sample_data"] = packed.get("sample_data")
         return result
 
 
@@ -253,14 +268,16 @@ def cat_collate(samples: list[Sample]) -> Batch:
         "loss_mask": torch.from_numpy(sample["loss_mask"]).unsqueeze(0),
         "target_ids": torch.from_numpy(sample["target_ids"]).unsqueeze(0),
         "seq_lens": torch.tensor(sample["seq_lens"], dtype=torch.long),
+        "sample_lens": torch.tensor(sample["sample_lens"], dtype=torch.long),
         "mm_kwargs": dict(mm_kwargs) if mm_kwargs is not None else None,
         "mm_token_type_ids": torch.from_numpy(mm_token_type_ids).unsqueeze(0)
         if mm_token_type_ids is not None
         else None,
+        "sample_data": sample.get("sample_data"),
     }
 
 
-def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, cp: int) -> StatefulDataLoader:
+def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, cp: int, collate_fn=None):
     row_len = config.seq_len * config.micro_batch_size
     # Rows hold at most `row_len` tokens, so padding to a multiple of it pads every row to exactly `row_len`
     pad_to_multiple_of = row_len if config.pad_to_seq_len else cp
@@ -268,7 +285,7 @@ def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, c
     return StatefulDataLoader(
         packing_dataset,
         batch_size=1,
-        collate_fn=cat_collate,
+        collate_fn=collate_fn or cat_collate,
         num_workers=config.num_workers,
         pin_memory=True,
     )
