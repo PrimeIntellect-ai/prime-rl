@@ -69,3 +69,9 @@ def test_a_remote_checkpoint_step_serves_from_local_model_files_under_its_url(re
 def test_a_remote_checkpoint_step_rejects_lora(remote_step_url):
     with pytest.raises(ValueError, match="LoRA sends only the adapter"):
         setup_model_source(EngineConfig(vllm={"model": remote_step_url, "enable_lora": True}))
+
+
+def test_a_clef_flash_checkpoint_step_dir_is_refused(step_dir):
+    (step_dir / "joint_head_config.json").write_text("{}")
+    with pytest.raises(ValueError, match="Clef-Flash step directory"):
+        setup_model_source(EngineConfig(vllm={"model": str(step_dir)}))

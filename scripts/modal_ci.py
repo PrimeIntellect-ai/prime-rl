@@ -97,6 +97,7 @@ SUITES = {
                     "reverse_text_sft_lora",
                     "alphabet_sort",
                     "pretrain",
+                    "clef_flash_sft",
                 )
             ),
             # Kernels that only run on Blackwell, or run other code there than on Hopper. B200s cost more, so these groups

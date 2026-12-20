@@ -231,6 +231,8 @@ def train(config: TrainerConfig):
     if config.model.vlm is not None and processor is None:
         raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
+    if model_files.joint_head_config is not None:
+        raise ValueError(f"{config.model.name} is Clef-Flash, a pooling model, which trains with SFT only")
     ckpt_manager = setup_ckpt_manager(
         config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
     )

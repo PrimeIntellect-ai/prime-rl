@@ -35,6 +35,8 @@ def convert(
     checkpoint = open_checkpoint(ckpt_dir, trust_remote_code=trust_remote_code)
     if isinstance(checkpoint.model, DeepseekV41ForCausalLM):
         raise ValueError("FP8 export is not supported for DeepSeek-V4.1; use convert_dcp_to_bf16.py with --source")
+    if hasattr(checkpoint.model.config, "joint_head_config"):
+        raise ValueError("Clef-Flash exports to BF16 only: FP8 export would drop its joint schema head")
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights-FP8", overwrite)
     modules_to_not_convert: list[str] = []
 
