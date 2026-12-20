@@ -313,6 +313,13 @@ class EngineConfig(EngineSection, ComponentConfig):
                 continue
             setattr(namespace, key, value)
 
+        # INTELLECT-4 uses its own turn format even though vLLM detects DeepSeek V4 from the architecture.
+        if self.vllm.tool_call_parser == "intellect4":
+            if "tokenizer_mode" not in extra_fields:
+                namespace.tokenizer_mode = "intellect4"
+            if "tool_parser_plugin" not in extra_fields:
+                namespace.tool_parser_plugin = "prime_rl.inference.vllm.intellect4"
+
         # Auto tool choice is gated on a tool-call parser being resolved, unless
         # explicitly overridden.
         if "enable_auto_tool_choice" not in extra_fields:
