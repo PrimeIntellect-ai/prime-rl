@@ -11,7 +11,7 @@ jobs:
   group:
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       # The Modal workspace runs about 10 GPUs at once, so two groups at a time (at most 4 GPUs) leave room for Tiny
@@ -37,6 +37,9 @@ jobs:
           - {group: vllm-parity, name: Unit (GPU) / vLLM parity}
           - {group: dsv4-kernels, name: Unit (GPU) / DeepSeek-V4 kernels}
           - {group: dsv4, name: Unit (GPU) / DeepSeek-V4}
+          - {group: b200-vllm-parity, name: Unit (B200) / vLLM parity}
+          - {group: b200-kernels, name: Unit (B200) / Kernels}
+          - {group: b200-mxfp8, name: Unit (B200) / MXFP8 experts}
     env:
       MODAL_APP_NAME: prime-rl-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.group }}
     steps:

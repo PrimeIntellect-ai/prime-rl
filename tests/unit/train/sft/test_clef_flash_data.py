@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import pytest
 from datasets import Dataset
 
-from prime_rl.configs.sft import SFTDataConfig
+from prime_rl.configs.components.trainer.data import SFTDataConfig
 from prime_rl.trainer.sft.clef_flash import data as clef_data
 from prime_rl.trainer.sft.clef_flash.prompt import ClefFlashPrompt, parse_questions
 from prime_rl.trainer.sft.data import SFTDataset

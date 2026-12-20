@@ -9,7 +9,7 @@ from transformers import PreTrainedTokenizerFast
 from transformers.models.qwen3_5 import configuration_qwen3_5 as hf_configuration
 from transformers.models.qwen3_5 import modeling_qwen3_5 as hf_modeling
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer import model as trainer_model
 from prime_rl.trainer.model import get_model, load_dcp_from_hf
 from prime_rl.trainer.models.qwen3_5 import Qwen3_5Config
@@ -76,7 +76,7 @@ def write_release(directory: Path, config: Qwen3_5Config | None = None) -> None:
 
 
 def meta_model(directory: Path | str, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
-    return get_model(ModelConfig(name=str(directory), attn="flash_attention_2"), dtype)
+    return get_model(TrainerModelConfig(name=str(directory), attn="flash_attention_2"), dtype)
 
 
 def load_on_cpu(model: nn.Module, directory: Path | str, monkeypatch=None) -> None:
@@ -85,9 +85,8 @@ def load_on_cpu(model: nn.Module, directory: Path | str, monkeypatch=None) -> No
     patch(model, "to_empty", lambda device: nn.Module.to_empty(model, device="cpu"))
     if monkeypatch:
         monkeypatch.setattr("torch.distributed.barrier", lambda *args, **kwargs: None)
-        monkeypatch.setattr(trainer_model, "wait_for_master", lambda *args, **kwargs: None)
         monkeypatch.setattr(trainer_model, "get_dcp_group", lambda: None)
-    load_dcp_from_hf(model, ModelConfig(name=str(directory), attn="flash_attention_2"))
+    load_dcp_from_hf(model, TrainerModelConfig(name=str(directory), attn="flash_attention_2"))
 
 
 def class_name(name: str) -> str:

@@ -10,7 +10,7 @@ from torch.distributed.checkpoint import load as dcp_load
 from torch.distributed.checkpoint import save as dcp_save
 from torch.optim import Optimizer
 
-from prime_rl.configs.trainer import CheckpointConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, PinnedStager, Progress
 from prime_rl.trainer.optim.muon import Muon
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
@@ -166,7 +166,7 @@ def test_offloaded_async_save_writes_after_it_returned(tmp_path) -> None:
         model = make_model(0)
         optimizer = CPUOffloadOptimizer(torch.optim.AdamW(model.parameters(), lr=1e-2))
         run_steps(model, optimizer, num_steps=1, seed=1)
-        manager = CheckpointManager(tmp_path, CheckpointConfig(async_save=True), Mock(spec=ModelFiles))
+        manager = CheckpointManager(tmp_path, TrainerCheckpointConfig(async_save=True), Mock(spec=ModelFiles))
         manager.stager = PinnedStager()
         manager.write_group = dist.new_group(backend="gloo")
         manager.writer = ThreadPoolExecutor(max_workers=1)

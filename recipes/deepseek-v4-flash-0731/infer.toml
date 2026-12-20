@@ -1,0 +1,27 @@
+# DeepSeek-V4-Flash inference at 256k context. Model settings only: compose it with a compute
+# overlay from `gpu/infer/`:
+#
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/h200.toml
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/b200.toml
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/b300.toml
+#
+# The overlays quantize the bf16 weights online, as in RL: blockwise FP8 on H200, MXFP8 on B200 and B300.
+
+[slurm]
+
+[vllm]
+# The bf16 re-export that rl.toml trains.
+model = "PrimeIntellect/DeepSeek-V4-Flash-0731-bf16"
+served_model_name = ["deepseek-v4-flash"]
+dtype = "bfloat16"
+max_model_len = 262144
+# Required: DeepSeek V4 attention uses the fp8_ds_mla KV layout, which asserts against `auto`.
+kv_cache_dtype = "fp8"
+block_size = 256
+tokenizer_mode = "deepseek_v4"
+# Auto-detection only matches the `deepseek-ai/DeepSeek-V4` repo ids, not the bf16 re-export.
+tool_call_parser = "deepseek_v4"
+reasoning_parser = "deepseek_v4"
+
+[env_vars]
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"

@@ -499,13 +499,19 @@ class EpisodeCollection:
         self.admitted = admitted if admitted is not None else {episode.id for episode in self.episodes}
         self.cancelled = cancelled if cancelled is not None else set()
         self._predicate = predicate
+        self._records_cache: tuple[int, int, int, int, list[TraceRecord]] | None = None
 
     @property
     def records(self) -> list[TraceRecord]:
+        key = (len(self.episodes), len(self.sampled_trace_ids), len(self.admitted), len(self.cancelled))
+        cached = self._records_cache
+        if cached is not None and cached[:4] == key:
+            return cached[4]
         records = _records(self.episodes, self.sampled_trace_ids, self.admitted, self.cancelled)
-        if self._predicate is None:
-            return records
-        return [record for record in records if self._predicate(record)]
+        if self._predicate is not None:
+            records = [record for record in records if self._predicate(record)]
+        self._records_cache = (*key, records)
+        return records
 
     @property
     def selected_episodes(self) -> list[EpisodeHead]:
@@ -544,6 +550,7 @@ class EpisodeCollection:
         admitted: bool = True,
         cancelled: bool = False,
     ) -> None:
+        self._records_cache = None
         self.episodes.append(episode)
         self.sampled_trace_ids.update(sampled_trace_ids or set())
         if admitted:
@@ -559,6 +566,7 @@ class EpisodeCollection:
         admitted: bool = True,
         cancelled: bool = False,
     ) -> None:
+        self._records_cache = None
         self.episodes.extend(episodes)
         self.sampled_trace_ids.update(sampled_trace_ids or set())
         if admitted:

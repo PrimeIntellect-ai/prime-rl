@@ -3,7 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any, Literal
 
-from prime_rl.utils.config import BaseConfig
+from prime_rl.configs.base import BaseConfig
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:

@@ -66,6 +66,10 @@ def _deep_merge(old: Any, new: Any) -> Any:
     return new
 
 
+def _has_values(stream: Any) -> bool:
+    return stream is not None and len(stream) > 0
+
+
 def fold_trace_updates(trace: dict, updates: list[dict]) -> int:
     """Apply updates onto a raw trace record in write order, newest winning.
 
@@ -86,7 +90,8 @@ def fold_trace_updates(trace: dict, updates: list[dict]) -> int:
         info = update.get("info") or {}
         advantage = info.get("advantage")
         if isinstance(advantage, (int, float)) and not any(
-            branch.get("advantages") or branch.get("token_advantages") for branch in update.get("branches") or []
+            _has_values(branch.get("advantages")) or _has_values(branch.get("token_advantages"))
+            for branch in update.get("branches") or []
         ):
             credited = info.get("advantage_branches")
             node_indices = (
@@ -101,7 +106,7 @@ def fold_trace_updates(trace: dict, updates: list[dict]) -> int:
         credited_nodes: set[int] = set()
         for branch in sorted(update.get("branches") or [], key=lambda branch: branch.get("index", -1)):
             branch_index, stream = branch.get("index"), branch.get("token_advantages")
-            if not stream or not isinstance(branch_index, int) or not 0 <= branch_index < len(paths):
+            if not _has_values(stream) or not isinstance(branch_index, int) or not 0 <= branch_index < len(paths):
                 continue
             cursor = 0
             for node_index in paths[branch_index]:
@@ -110,7 +115,8 @@ def fold_trace_updates(trace: dict, updates: list[dict]) -> int:
                 if not sampled or node_index in credited_nodes:
                     continue
                 credited_nodes.add(node_index)
-                node["advantages"] = stream[cursor : cursor + sampled]
+                span = stream[cursor : cursor + sampled]
+                node["advantages"] = span.tolist() if hasattr(span, "tolist") else span
                 cursor += sampled
         for branch in update.get("branches") or []:
             branch_index = branch.get("index")
@@ -118,7 +124,7 @@ def fold_trace_updates(trace: dict, updates: list[dict]) -> int:
                 continue
             for field in STREAM_FIELDS:
                 stream = branch.get(field)
-                if not stream:
+                if not _has_values(stream):
                     continue
                 cursor = 0
                 for node_index in paths[branch_index]:

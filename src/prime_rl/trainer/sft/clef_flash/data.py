@@ -6,7 +6,7 @@ from typing import Any, cast
 import numpy as np
 from datasets import Dataset
 
-from prime_rl.configs.sft import SFTDataConfig
+from prime_rl.configs.components.trainer.data import SFTDataConfig
 from prime_rl.trainer.data import Sample
 from prime_rl.trainer.sft.clef_flash.prompt import ClefFlashPrompt, Question, StructuredDecisionError, parse_questions
 from prime_rl.utils.logger import get_logger
@@ -84,12 +84,12 @@ def check_records(dataset, rank: int, world_size: int, *, source: str, split: st
         raise ValueError(f"Clef records cannot have the columns {bad}: Clef-Flash training reads text alone")
     if missing := [column for column in ("state", "questions") if column not in names]:
         raise ValueError(f"Clef records need the columns {missing}, but the dataset has only {names}")
-    columns = [c for c in ("id", "state", "questions", "label", "soft_label", "__index") if c in names]
+    columns = [c for c in ("id", "state", "questions", "label", "soft_label") if c in names]
     rows = dataset.shard(world_size, rank, contiguous=False).select_columns(columns)
-    refused = 0
+    refused, indices = 0, iter(range(rank, len(dataset), world_size))  # The rows of a non-contiguous shard
     for batch in rows.iter(batch_size=32):
         for values in zip(*batch.values()):
-            record = parse_record(dict(zip(batch, values)), source, split)
+            record = parse_record(dict(zip(batch, values)) | {"__index": next(indices)}, source, split)
             try:
                 questions = parse_questions(record.questions, ClefFlashPrompt.limits())
             except StructuredDecisionError:
@@ -107,7 +107,7 @@ class ClefFlashSource:
         self.dataset, self.prompt, self.name, self.split, self.size = dataset, prompt, name, split, len(dataset)
         self.shuffle, self.seed, self.seq_len, self.logger = shuffle, seed, seq_len, get_logger()
         # The draw before the current run of skipped records, None until this instance's first draw
-        self.order, self.order_pass, self.last_usable = dataset, None, None
+        self.order, self.order_pass, self.last_usable = None, None, None
 
     def _process(self, row: dict, log: bool = True) -> Sample | None:
         record = parse_record(row, self.name, self.split)
@@ -147,9 +147,11 @@ class ClefFlashSource:
     def _sample(self, k: int, log: bool = True) -> Sample | None:
         pass_, index = divmod(k, self.size)
         if pass_ != self.order_pass:
-            self.order = self.dataset.shuffle(seed=self.seed + pass_) if self.shuffle else self.dataset
+            # The seeded permutation of Dataset.shuffle, as HFSource draws it
+            self.order = np.random.default_rng(self.seed + pass_).permutation(self.size) if self.shuffle else None
             self.order_pass = pass_
-        return self._process(cast(dict, self.order[index]), log)
+        row = index if self.order is None else int(self.order[index])
+        return self._process(cast(dict, self.dataset[row]) | {"__index": row}, log)
 
     def sample(self, k: int) -> Sample | None:
         """The ``k``-th sample, or None if its record is skipped. Raises once two passes' draws in a row are skipped."""

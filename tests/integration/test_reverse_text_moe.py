@@ -38,8 +38,6 @@ def rl_process(
         "@",
         "tests/integration/configs/reverse-text-moe/start.toml",
         "--clean",
-        "--trainer.model.conversion-dir",
-        (output_dir / RUN_NAME / "model-conversion").as_posix(),
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",

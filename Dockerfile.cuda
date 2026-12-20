@@ -142,10 +142,12 @@ RUN apt-get update && apt-get install -y \
 # module themselves; the EFA driver is expected to already be present on
 # the host. --skip-limit-conf: ulimits config doesn't apply inside a build.
 ARG EFA_INSTALLER_VERSION=1.47.0
+ARG EFA_INSTALLER_SHA256=2df4201e046833c7dc8160907bee7f52b76ff80ed147376a2d0ed8a0dd66b2db
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates tar gzip \
     && curl -fsSL "https://efa-installer.amazonaws.com/aws-efa-installer-${EFA_INSTALLER_VERSION}.tar.gz" \
         -o /tmp/aws-efa-installer.tar.gz \
+    && echo "${EFA_INSTALLER_SHA256}  /tmp/aws-efa-installer.tar.gz" | sha256sum -c - \
     && tar -xzf /tmp/aws-efa-installer.tar.gz -C /tmp \
     && cd /tmp/aws-efa-installer \
     && ./efa_installer.sh -y --skip-kmod --skip-limit-conf \
@@ -212,7 +214,6 @@ COPY src /app/src
 COPY packages /app/packages
 COPY deps /app/deps
 COPY dev /app/dev
-COPY examples /app/examples
 COPY recipes /app/recipes
 COPY scripts/docker-editable-pretend-versions.sh /app/scripts/docker-editable-pretend-versions.sh
 COPY scripts/docker_application.py /build/docker_application.py

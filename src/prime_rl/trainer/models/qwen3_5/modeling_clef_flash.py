@@ -12,7 +12,7 @@ from torch.distributed.checkpoint.state_dict import StateDictOptions, set_model_
 from torch.nn.utils import parametrize
 from transformers import PretrainedConfig
 
-from prime_rl.trainer.models.conversion_ops import MapValue, Rename
+from prime_rl.trainer.models.conversion_ops import MapValue, Rename, apply_hf_to_prime
 from prime_rl.trainer.models.qwen3_5.clef_joint_schema import (
     JOINT_HEAD_WEIGHTS,
     JointSchemaHead,
@@ -101,7 +101,7 @@ class ClefFlashForJointSchema(Qwen3_5ForCausalLM):
 
 def load_joint_head(model: nn.Module, directory: Path) -> None:
     head = {f"{HEAD}{name}": tensor for name, tensor in load_file(Path(directory) / JOINT_HEAD_WEIGHTS).items()}
-    model.convert_to_prime(head)
+    apply_hf_to_prime(head, model.conversion_chain(model.config))
     head = {name.removeprefix(HEAD): tensor for name, tensor in head.items()}
     expected = model.pooler.head.state_dict().keys()
     missing, unexpected = sorted(expected - head.keys()), sorted(head.keys() - expected)

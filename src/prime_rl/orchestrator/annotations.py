@@ -30,15 +30,19 @@ def stamp_arrival(episode: EpisodeHead, record: EpisodeRecord | None, kind: Kind
     return [make_update(trace.id, info={"kind": kind, **arrival}) for trace in episode.traces]
 
 
-async def log_arrival(episode: EpisodeHead, kind: Kind, step: int) -> None:
-    """Log an arrived episode's record, stamped with its arrival, then the arrival's updates
-    over it. The record goes first: under a trace sample, the file monitor annotates only the
-    traces it wrote. An episode no monitor keeps a record of has nothing to annotate."""
-    record = episode.take_record()
-    if record is None:
+async def log_arrival(episode: EpisodeHead | list[EpisodeHead], kind: Kind, step: int) -> None:
+    """Write ready records in arrival order, then their annotations. Under a trace
+    sample the file monitor annotates only the traces it already wrote."""
+    records, updates = [], []
+    episodes = episode if isinstance(episode, list) else (episode,)
+    for item in episodes:
+        if (record := item.take_record()) is not None:
+            records.append((item, record))
+            updates.extend(stamp_arrival(item, record, kind, step))
+    if not records:
         return
-    updates = stamp_arrival(episode, record, kind, step)
-    await monitors.log_records([(episode, record)], step, kind)
+    await monitors.log_records(records, step, kind)
+    del records
     await monitors.log_annotations(updates)
 
 
@@ -63,6 +67,6 @@ def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
                 info["advantage"] = advantage
                 info["advantage_branches"] = trace.trainable_branches
                 if (values := branch_token_advantages(trace)) is not None:
-                    branches = {branch: {"token_advantages": v.tolist()} for branch, v in values.items()}
+                    branches = {branch: {"token_advantages": v} for branch, v in values.items()}
             updates.append(make_update(trace.id, info=info, branches=branches))
     return updates

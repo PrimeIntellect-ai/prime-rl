@@ -5,11 +5,11 @@
 The image installs the third-party dependencies from uv.lock and every pyproject.toml, then the local packages
 (packages/ and the deps/ submodules) as editable installs. The source, tests and configs are added when a container
 starts, so a code change does not rebuild the image. Each group's compile caches (Triton, Inductor, vLLM, TileLang, C++
-extensions) persist in a Modal Volume, keyed by uv.lock, the GPU type and the suite, and so does its Hugging Face Hub
-cache (the models and datasets its tests download), keyed by the suite.
+extensions) persist in a Modal Volume, keyed by the locked compile stack (`COMPILE_STACK`), the GPU type and the suite,
+and so does its Hugging Face Hub cache (the models and datasets its tests download), keyed by the suite.
 
-A suite's group without paths runs every test with the suite's marker that no other group claims, so a new test
-always runs somewhere.
+A suite's group without paths runs every test with the suite's marker that no other group on its GPU type claims, so a
+new test always runs somewhere.
 """
 
 import asyncio
@@ -22,18 +22,20 @@ import sys
 import tarfile
 import tempfile
 import time
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 import modal
 
-# Modal may serve an H200 instead, the same architecture
-GPU = "H100"
 REPO = Path(__file__).resolve().parent.parent
 REMOTE_REPO = "/repo"
 CACHE = "/cache"
 OUTPUTS = "/tmp/outputs"
 IGNORE = ["**/.git", "**/.venv", "**/__pycache__", "**/*.pyc"]
+# The packages that write the compile caches. Each cache keys its entries by what it compiles and the compiler's
+# version, so other dependency bumps keep the caches warm: cold caches slow the full suite from ~10 min to over 45 min.
+COMPILE_STACK = ("torch", "triton", "vllm", "tilelang", "nvidia-cuda-nvcc")
 
 
 @dataclass(frozen=True)
@@ -41,8 +43,11 @@ class Group:
     name: str
     gpus: int
     paths: tuple[str, ...] = ()
+    """Test files or node ids"""
     timeout: int = 20
     """Minutes"""
+    gpu: str = "H100"
+    """Modal GPU type. Modal may serve an H200 for H100, the same architecture."""
 
 
 @dataclass(frozen=True)
@@ -53,7 +58,7 @@ class Suite:
     def pytest_args(self, group: Group) -> list[str]:
         if group.paths:
             return [*group.paths, "-m", self.marker]
-        claimed = [path for other in self.groups for path in other.paths]
+        claimed = [path for other in self.groups if other.gpu == group.gpu for path in other.paths]
         return ["tests/unit", "tests/integration", "-m", self.marker, *(f"--ignore={path}" for path in claimed)]
 
 
@@ -74,10 +79,10 @@ SUITES = {
         groups=(
             Group("dsv4-kernels", gpus=1, timeout=25, paths=("tests/unit/train/models/test_deepseek_v4_kernels.py",)),
             Group("dsv4", gpus=1, paths=("tests/unit/train/models/test_deepseek_v4.py",)),
-            Group("invariance", gpus=2, timeout=35, paths=("tests/unit/train/test_distributed_invariance.py",)),
+            Group("invariance", gpus=2, timeout=60, paths=("tests/unit/train/test_distributed_invariance.py",)),
             Group("offload", gpus=2, paths=("tests/unit/train/test_offload_checkpoint.py",)),
             Group("vllm-parity", gpus=1, paths=("tests/unit/train/models/test_vllm_parity.py",)),
-            Group("compile", gpus=2, timeout=60, paths=("tests/unit/train/test_compile.py",)),
+            Group("compile", gpus=2, timeout=80, paths=("tests/unit/train/test_compile.py",)),
             Group("rest", gpus=2, timeout=30),
             # Each integration test starts its own RL or SFT runs
             *(
@@ -94,6 +99,36 @@ SUITES = {
                     "pretrain",
                     "clef_flash_sft",
                 )
+            ),
+            # Kernels that only run on Blackwell, or run other code there than on Hopper. B200s cost more, so these groups
+            # list what they run and have no rest group.
+            Group(
+                "b200-vllm-parity",
+                gpus=1,
+                timeout=30,
+                gpu="B200",
+                paths=("tests/unit/train/models/test_vllm_parity.py",),
+            ),
+            Group(
+                "b200-kernels",
+                gpus=1,
+                timeout=25,
+                gpu="B200",
+                paths=(
+                    "tests/unit/train/models/test_deepseek_v4_kernels.py",
+                    "tests/unit/train/models/test_fp8_indexer.py",
+                    "tests/unit/train/models/test_fp8_utils.py",
+                    "tests/unit/train/models/test_deepseek_v41.py",
+                ),
+            ),
+            Group(
+                "b200-mxfp8",
+                gpus=2,
+                gpu="B200",
+                paths=(
+                    "tests/unit/train/test_compile.py::test_compiles_fullgraph[qwen3_moe-ep2-torch-mxfp8]",
+                    "tests/unit/train/test_compile.py::test_compiles_fullgraph[qwen3_moe-ep2-torch_mxfp8-mxfp8]",
+                ),
             ),
         ),
     ),
@@ -169,7 +204,7 @@ image = (
         " && rm src/prime_rl/_stub.py"
     )
 )
-for directory in ("src", "tests", "dev", "examples", "recipes", "tools"):
+for directory in ("src", "tests", "dev", "recipes", "tools"):
     image = image.add_local_dir(REPO / directory, f"{REMOTE_REPO}/{directory}", ignore=IGNORE)
 
 app = modal.App("prime-rl-ci", image=image)
@@ -199,7 +234,6 @@ def cached_files(root: Path) -> set[Path]:
 
 
 @app.function(
-    gpu=GPU,
     volumes={CACHE: cache},
     secrets=[modal.Secret.from_name("prime-rl-ci")],
     timeout=20 * 60,
@@ -207,16 +241,16 @@ def cached_files(root: Path) -> set[Path]:
     single_use_containers=True,
 )
 def run_group(
-    name: str, pytest_args: list[str], suite: str, lock_hash: str, ref_name: str
+    name: str, gpu: str, pytest_args: list[str], suite: str, stack_hash: str, ref_name: str
 ) -> tuple[int, bytes, float, float]:
     """Run one pytest group. Returns its exit code, a tarball of its logs, and its start time and duration."""
     started = time.time()
     compile_cache = Path("/root/.cache/compile")
     hub_cache = Path("/root/.cache/huggingface/hub")
     # A Volume reads small files slowly (50 ms to 0.5 s each, by region), so each cache moves as one tar file. Hub
-    # downloads are slow or fail in some regions, and the Hub cache depends on neither uv.lock nor the GPU.
+    # downloads are slow or fail in some regions, and the Hub cache depends on neither the compile stack nor the GPU.
     archives = {
-        compile_cache: Path(CACHE, f"{lock_hash}-{GPU}", suite, f"{name}.tar"),
+        compile_cache: Path(CACHE, f"{stack_hash}-{gpu}", suite, f"{name}.tar"),
         hub_cache: Path(CACHE, "huggingface", suite, f"{name}.tar"),
     }
     restored = {target: restore_cache(archive, target) for target, archive in archives.items()}
@@ -274,7 +308,9 @@ def run_group(
 @app.local_entrypoint()
 async def main(suite: str = "tiny", group: str = ""):
     """`group`: run only the suite's group of that name."""
-    lock_hash = hashlib.sha256((REPO / "uv.lock").read_bytes()).hexdigest()[:16]
+    lock = tomllib.loads((REPO / "uv.lock").read_text())
+    stack = sorted(f"{p['name']}=={p['version']}" for p in lock["package"] if p["name"] in COMPILE_STACK)
+    stack_hash = hashlib.sha256("\n".join(stack).encode()).hexdigest()[:16]
     ref_name = os.environ.get("GITHUB_REF_NAME", "local")
     artifacts_dir = REPO / "outputs" / "modal-ci"
     test_suite = SUITES[suite]
@@ -282,11 +318,11 @@ async def main(suite: str = "tiny", group: str = ""):
 
     async def run(group: Group) -> tuple[int, float, float]:
         fn = run_group.with_options(
-            gpu=f"{GPU}:{group.gpus}", cpu=8.0 * group.gpus, memory=65536 * group.gpus, timeout=group.timeout * 60
+            gpu=f"{group.gpu}:{group.gpus}", cpu=8.0 * group.gpus, memory=65536 * group.gpus, timeout=group.timeout * 60
         )
         spawned = time.time()
         exit_code, artifacts, started, duration = await fn.remote.aio(
-            group.name, test_suite.pytest_args(group), suite, lock_hash, ref_name
+            group.name, group.gpu, test_suite.pytest_args(group), suite, stack_hash, ref_name
         )
         if (artifacts_dir / group.name).exists():
             shutil.rmtree(artifacts_dir / group.name)
@@ -299,17 +335,17 @@ async def main(suite: str = "tiny", group: str = ""):
     wall = time.time() - start
 
     width = max(len(group.name) for group in groups) + 2
-    print(f"\n{'group':<{width}}{'gpus':>5}  {'result':<8}{'startup':>9}{'run':>8}")
+    print(f"\n{'group':<{width}}{'gpus':>7}  {'result':<8}{'startup':>9}{'run':>8}")
     failed = False
     for group, result in zip(groups, results):
         if isinstance(result, BaseException):
             failed = True
-            print(f"{group.name:<{width}}{group.gpus:>5}  error: {result!r}")
+            print(f"{group.name:<{width}}{f'{group.gpus}x{group.gpu}':>7}  error: {result!r}")
             continue
         exit_code, startup, duration = result
         failed |= exit_code != 0
         status = "passed" if exit_code == 0 else f"exit {exit_code}"
-        print(f"{group.name:<{width}}{group.gpus:>5}  {status:<8}{startup:>8.0f}s{duration:>7.0f}s")
-    print(f"Suite {suite} on {GPU}: {'failed' if failed else 'passed'} in {wall:.0f}s. Logs: {artifacts_dir}")
+        print(f"{group.name:<{width}}{f'{group.gpus}x{group.gpu}':>7}  {status:<8}{startup:>8.0f}s{duration:>7.0f}s")
+    print(f"Suite {suite}: {'failed' if failed else 'passed'} in {wall:.0f}s. Logs: {artifacts_dir}")
     if failed:
         sys.exit(1)

@@ -41,4 +41,4 @@ uv sync {{ sync_args }}
 # Pre-run command
 {{ pre_run_command }}
 {% endif %}
-uv run {{ entrypoint }} @ {{ config_path }}
+uv run {{ entrypoint }} @ {{ config_path }} --slurm None --no-dry-run --no-clean

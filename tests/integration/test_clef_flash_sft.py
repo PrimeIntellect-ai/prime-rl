@@ -8,7 +8,7 @@ from torch.distributed.checkpoint import HuggingFaceStorageReader
 from torch.distributed.checkpoint import load as dcp_load
 from transformers import AutoTokenizer
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import get_model, resolve_auto_attn
 from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import HEAD, load_joint_head
 from prime_rl.trainer.sft.clef_flash.prompt import ClefFlashPrompt, parse_questions
@@ -118,7 +118,7 @@ def test_vllm_serves_the_export_as_the_trainer_reads_it(first, run_process, outp
     served = run_process(command, env={"VLLM_NO_USAGE_STATS": "1"}, timeout=600)
     assert served.returncode == 0, f"vLLM failed ({served})"
 
-    config = ModelConfig(name=export.as_posix(), compile=None, ac=None)
+    config = TrainerModelConfig(name=export.as_posix(), compile=None, ac=None)
     resolve_auto_attn(config)
     model = get_model(config)
     model.to_empty(device="cuda")

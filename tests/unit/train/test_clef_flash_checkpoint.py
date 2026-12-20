@@ -11,7 +11,8 @@ from safetensors import safe_open
 from safetensors.torch import load_file
 from transformers import AutoProcessor
 
-from prime_rl.configs.trainer import ModelConfig, TrainerConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt import check_model_config, setup_model_files
 from prime_rl.trainer.models.qwen3_5.modeling_clef_flash import SCALARS, ClefFlashForJointSchema
 from prime_rl.trainer.rl import train as rl_train
@@ -21,7 +22,9 @@ from tests.unit.train.models.qwen3_5 import clef_flash_release as tiny
 def test_a_step_directory_holds_the_stock_config_and_the_joint_head_config_and_selects_clef_flash(tmp_path):
     release, step_dir, head_config = tmp_path / "release", tmp_path / "step_1", tiny.JOINT_HEAD_CONFIG
     tiny.write_release(release)
-    files = setup_model_files(ModelConfig(name=str(release)), tiny.tokenizer(), AutoProcessor.from_pretrained(release))
+    files = setup_model_files(
+        TrainerModelConfig(name=str(release)), tiny.tokenizer(), AutoProcessor.from_pretrained(release)
+    )
     assert files.joint_head_config == head_config
     assert files.config.architectures == tiny.STOCK and not hasattr(files.config, "joint_head_config")
     files.save(step_dir)
@@ -32,13 +35,14 @@ def test_a_step_directory_holds_the_stock_config_and_the_joint_head_config_and_s
     check_model_config(files.config, step_dir)
 
     # The step directory as the model name selects Clef-Flash again
-    assert setup_model_files(ModelConfig(name=str(step_dir)), tiny.tokenizer(), None).joint_head_config == head_config
+    step_files = setup_model_files(TrainerModelConfig(name=str(step_dir)), tiny.tokenizer(), None)
+    assert step_files.joint_head_config == head_config
     model = tiny.meta_model(step_dir)
     assert type(model) is ClefFlashForJointSchema and model.config.joint_head_config == head_config
 
     # A plain Qwen3.5 run writes no joint_head_config.json
     (release / "joint_head_config.json").unlink()
-    files = setup_model_files(ModelConfig(name=str(release)), tiny.tokenizer(), None)
+    files = setup_model_files(TrainerModelConfig(name=str(release)), tiny.tokenizer(), None)
     files.save(tmp_path / "step_2")
     assert files.joint_head_config is None and not (tmp_path / "step_2" / "joint_head_config.json").exists()
 
@@ -49,7 +53,7 @@ def test_rl_refuses_a_clef_flash_model(tmp_path, monkeypatch):
     monkeypatch.setattr(rl_train, "setup_torch_distributed", lambda *args, **kwargs: None)
     monkeypatch.setattr(rl_train, "setup_cpu_offload", lambda config: None)
     monkeypatch.setattr(rl_train.monitors, "setup", AsyncMock())
-    config = TrainerConfig(model=ModelConfig(name=str(tmp_path / "release")), output_dir=tmp_path / "run")
+    config = TrainerConfig(model=TrainerModelConfig(name=str(tmp_path / "release")), output_dir=tmp_path / "run")
     dist.init_process_group("gloo", store=dist.HashStore(), rank=0, world_size=1)
     try:
         with pytest.raises(ValueError, match="is Clef-Flash, a pooling model, which trains with SFT only"):

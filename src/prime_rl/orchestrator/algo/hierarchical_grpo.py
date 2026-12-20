@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import HierarchicalGRPOAlgoConfig
+from prime_rl.configs.blocks.algorithm import HierarchicalGRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage
 

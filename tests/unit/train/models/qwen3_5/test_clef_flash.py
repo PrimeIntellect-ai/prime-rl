@@ -14,7 +14,7 @@ from safetensors.torch import load_file, save_file
 from torch.distributed.tensor import DTensor, Shard
 
 import prime_rl.trainer.parallel_dims as parallel_dims_module
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import configure_trainable_parameters, freeze_vision_encoder, setup_fsdp
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers import fla_ops
@@ -212,7 +212,7 @@ def test_the_forward_equals_vllms_pooler_on_each_record_in_float32(model, vllm):
 
 
 def test_a_packed_row_equals_each_record_alone_and_one_backward_reaches_every_trainable_parameter(model, release):
-    freeze_vision_encoder(configure_trainable_parameters(model, ModelConfig(name=str(release))))
+    freeze_vision_encoder(configure_trainable_parameters(model, TrainerModelConfig(name=str(release))))
     records, embeddings = clef_records(), {}
     row = packed_row(records)
 
@@ -334,7 +334,7 @@ def fsdp_worker(rank: int, world: int, release: str, init_file: str, out_dir: st
     os.environ.update(RANK=str(rank), WORLD_SIZE=str(world), LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE=str(world))
     dist.init_process_group("gloo", init_method=f"file://{init_file}", rank=rank, world_size=world)
     parallel_dims_module.device_type = "cpu"  # the mesh is built on CUDA by default
-    config = ModelConfig(name=release, attn="flash_attention_2", ep=1, compile=None)
+    config = TrainerModelConfig(name=release, attn="flash_attention_2", ep=1, compile=None)
     # As setup_model builds and loads it, with the default fusions and the weights on the CPU
     model = tiny.meta_model(release, torch.float32)
     assert "qkv" in apply_model_fusions(model, config.fusions.enabled)
