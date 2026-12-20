@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from prime_rl.configs.sft import SystemOneColumnsConfig
+from prime_rl.configs.components.trainer.data import SystemOneColumnsConfig
 
 QuestionType = Literal["noul", "choice", "score"]
 

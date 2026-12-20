@@ -134,7 +134,8 @@ def load_weights_checkpoint_layerwise(
     preserve_tensor_attributes: bool = False,
 ) -> None:
     logger.info("Reloading checkpoint-format weights with vLLM layerwise processing")
-    device = next(model.parameters()).device
+    # Online quantization keeps its high-precision weights on the meta device until loading materializes them
+    device = next(param.device for param in model.parameters() if not param.is_meta)
     # Compiled draft forwards can retain tensor attributes such as fused KV projections.
     tensor_attributes = [
         (module, name, value)

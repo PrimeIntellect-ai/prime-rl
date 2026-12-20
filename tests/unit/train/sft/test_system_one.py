@@ -14,8 +14,8 @@ from torch import nn
 from transformers import PretrainedConfig
 
 import prime_rl.trainer.parallel_dims as parallel_dims_module
-from prime_rl.configs.sft import SystemOneColumnsConfig
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.data import SystemOneColumnsConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.data import CatDataset
 from prime_rl.trainer.model import forward, reshard_module, setup_fsdp
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
@@ -394,7 +394,7 @@ def fsdp_worker(rank: int, tied: bool, lm_head: bool, tmp_path) -> None:
     os.environ.update(RANK=str(rank), WORLD_SIZE="2", LOCAL_RANK=str(rank), LOCAL_WORLD_SIZE="2")
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rendezvous'}", rank=rank, world_size=2)
     parallel_dims_module.device_type = "cpu"  # the mesh is built on CUDA by default
-    model, config = heads_model(tied, lm_head), ModelConfig(name="heads", ep=1, compile=None)
+    model, config = heads_model(tied, lm_head), TrainerModelConfig(name="heads", ep=1, compile=None)
     setup_fsdp(model, config, get_parallel_dims(config))  # prime-rl's real FSDP setup
     strategy, steps = HeadsStrategy(lm_head), []
     # As in the trainer: a step's backward, then validation (a no-grad forward, then reshard_module before clipping),

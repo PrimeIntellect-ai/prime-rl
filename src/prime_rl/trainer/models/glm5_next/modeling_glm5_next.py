@@ -10,7 +10,7 @@ the checkpoint are not modelled.
 import torch
 from torch import Tensor, nn
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
 from prime_rl.trainer.models.deepseek_v4.hyperconnections import DeepseekV4HyperConnection
 from prime_rl.trainer.models.glm5_next.configuration_glm5_next import Glm5NextConfig, Glm5NextTextConfig

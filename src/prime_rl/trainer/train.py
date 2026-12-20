@@ -6,7 +6,6 @@ import time
 import asyncio
 from datetime import timedelta
 from functools import partial
-from pathlib import Path
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -14,12 +13,23 @@ from pathlib import Path
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
-from prime_rl.trainer.ckpt import Progress, ckpt_output_dir, setup_ckpt_manager, setup_model_files
-from prime_rl.utils.pathing import get_ckpt_dir, get_step_path, is_checkpoint_step_dir, resolve_latest_ckpt_step
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.sft import SFTConfig
-from prime_rl.configs.trainer import CheckpointConfig
-from prime_rl.transports.weights import prune_broadcasts_beyond, setup_weight_sender
+from prime_rl.trainer.ckpt import (
+    Progress,
+    prepare_init_checkpoint,
+    prepare_resumed_model_files,
+    setup_ckpt_manager,
+    setup_model_files,
+)
+from prime_rl.configs.blocks.ckpt import ckpt_output_dir
+from prime_rl.utils.pathing import (
+    get_ckpt_dir,
+    resolve_latest_ckpt_step,
+)
+from prime_rl.configs.components.trainer.pretrain import PretrainTrainerConfig
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.transports.weights.base import prune_broadcasts_beyond
+from prime_rl.transports.weights.sender import setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state
 from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
@@ -36,7 +46,6 @@ from prime_rl.trainer.model import (
     setup_tokenizer,
     setup_model,
     take_moe_routing_stats,
-    use_resumed_model_files,
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
@@ -46,7 +55,6 @@ from prime_rl.trainer.pretrain.data import (
     TokenDataset,
     check_ranks_see_same_data,
     detect_separator,
-    saved_data_state,
     setup_token_dataset,
     warn_if_no_document_separator,
 )
@@ -81,7 +89,7 @@ import torch.distributed as dist
 
 
 @clean_exit
-def train(config: SFTConfig | PretrainConfig):
+def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # Setup world and logger
     world = get_world()
     logger = setup_logger(
@@ -119,9 +127,6 @@ def train(config: SFTConfig | PretrainConfig):
             checkpoint_step = config.resume.step
             if checkpoint_step is None:
                 checkpoint_step = resolve_latest_ckpt_step(ckpt_dir)
-    if checkpoint_step is not None:
-        resume_step_dir = config.resume.dir or get_step_path(ckpt_dir, checkpoint_step)
-        use_resumed_model_files(config.model, config.tokenizer, resume_step_dir)
 
     # Set precision
     setup_moe_comm_env(config.model)
@@ -130,6 +135,12 @@ def train(config: SFTConfig | PretrainConfig):
         enable_gloo=config.model.offload == "full",
     )
     setup_cpu_offload(config.model)
+    # Retain the configured model identifier before resume/init redirects config.model.name to local model files.
+    source_model_name = config.model.name
+    checkpoint_step, _, remote_steps = prepare_resumed_model_files(
+        config.model, config.tokenizer, ckpt_dir, config.resume, config.ckpt, checkpoint_step
+    )
+    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer, resuming=checkpoint_step is not None)
     # Configurable to support ROCm/AMD GPUs where reduced precision
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
@@ -162,10 +173,36 @@ def train(config: SFTConfig | PretrainConfig):
     # Set up checkpoint manager
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     model_files = setup_model_files(config.model, tokenizer, processor)
-    ckpt_manager = setup_ckpt_manager(config.run_dir, config.ckpt, model_files, resume=config.resume)
+    ckpt_manager = setup_ckpt_manager(
+        config.run_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+    )
+
+    # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
+    controller = Controller(
+        requires_step=False, progress=ckpt_manager.live_progress, released_uploads=ckpt_manager.released_uploads
+    )
+    control_server = ControlServer(
+        controller,
+        config.control if world.is_master else None,
+        ckpt_manager.ckpt_dir,
+        remote=ckpt_manager.remote,
+        remote_dir=config.ckpt.remote.dir if config.ckpt and config.ckpt.remote else None,
+    )
+    control_server.start()
+
+    # Register a remote-only checkpoint for streaming directly from object storage during load.
+    external_local_path = (
+        config.resume.local_dir / "trainer"
+        if config.resume is not None and config.resume.local_dir is not None
+        else None
+    )
+    if config.resume is not None and (resume_url := config.resume.remote_url) is not None:
+        ckpt_manager.prefetch_remote_dir(resume_url)
+    elif config.resume is not None and config.resume.dir is None and checkpoint_step is not None:
+        ckpt_manager.prefetch(checkpoint_step)
 
     # Look up the strategy, and have each rank check its share of every record, before any weights load
-    system_one = isinstance(config, SFTConfig) and config.data.type == "system_one"
+    system_one = isinstance(config, SFTTrainerConfig) and config.data.type == "system_one"
     strategy_cls = raw_datasets = val_raw_datasets = None
     if system_one:
         strategy_cls = get_system_one_strategy_cls(model_files.config)
@@ -180,8 +217,9 @@ def train(config: SFTConfig | PretrainConfig):
         logger.info(f"Checked the System One records in {format_time(time.perf_counter() - check_start)}")
 
     # Initialize the model
+    controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
-    from_checkpoint = config.model.init.type == "pretrained" and is_checkpoint_step_dir(config.model.name)
+    from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     strategy = strategy_cls(tokenizer, model.config) if strategy_cls is not None else None
@@ -193,6 +231,7 @@ def train(config: SFTConfig | PretrainConfig):
         get_lora_state().reset_adapter_parameters()
 
     # Set up the optimizer
+    controller.progress.report("initializing_optimizer")
     logger.info(f"Initializing optimizer ({config.optim})")
     optimizer, gradient_manager = setup_optimizer(
         config.optim,
@@ -211,7 +250,7 @@ def train(config: SFTConfig | PretrainConfig):
     logger.info(f"Initializing data ({config.data})")
     multimodal = config.model.vlm is not None
     dp_rank, dp_size = parallel_dims.data_parallel
-    if isinstance(config, PretrainConfig):
+    if isinstance(config, PretrainTrainerConfig):
         rows = dp_size * config.data.num_workers * config.data.micro_batch_size
         assert config.data.batch_size % rows == 0, (
             f"batch_size ({config.data.batch_size}) must be divisible by data-parallel size x num_workers x "
@@ -221,10 +260,11 @@ def train(config: SFTConfig | PretrainConfig):
         # A resume sizes the subsets from the checkpoint's data state.
         resume = None
         if checkpoint_step is not None and not (config.ckpt and config.ckpt.skip_dataloader):
-            path = config.resume.dir / "trainer" if config.resume.dir else ckpt_manager.get_ckpt_path(checkpoint_step)
             # Without the files, loading the checkpoint fails with its own error.
-            if (path / "dataloader" / "rank_0.pt").exists():
-                resume = (saved_data_state(path / "dataloader"), checkpoint_step)
+            if (
+                data_state := ckpt_manager.load_saved_data_state(checkpoint_step, path=external_local_path)
+            ) is not None:
+                resume = (data_state, checkpoint_step)
 
         def setup_dataset() -> TokenDataset:
             return setup_token_dataset(
@@ -273,32 +313,32 @@ def train(config: SFTConfig | PretrainConfig):
     collate_fn = system_one_collate if system_one else None
     dataloader = setup_dataloader(dataset, config.data, config.model.cp, collate_fn)
 
-    if config.val is not None and isinstance(config, SFTConfig) and val_raw_datasets is None:
+    if config.val is not None and isinstance(config, SFTTrainerConfig) and val_raw_datasets is None:
         logger.info(f"Loading validation dataset ({config.val.data})")
         val_raw_datasets = load_sft_dataset(config.val.data)
     validation = None
-    if config.val is not None and isinstance(config, PretrainConfig):
+    if config.val is not None and isinstance(config, PretrainTrainerConfig):
         validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir)
 
     # Optionally, resume training from a checkpoint
     progress = Progress()
 
     if checkpoint_step is not None:
-        resume_dir = config.resume.dir if config.resume else None
-        skip = config.ckpt or CheckpointConfig()
+        skip = config.ckpt or TrainerCheckpointConfig()
+        controller.progress.report("restoring_checkpoint", step=checkpoint_step)
         ckpt_manager.load(
             checkpoint_step,
             model,
             [optimizer],
             progress,
             dataloader=dataloader if not skip.skip_dataloader else None,
-            path=resume_dir / "trainer" if resume_dir is not None else None,
+            path=external_local_path,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
         if isinstance(dataset, SFTDataset) and not skip.skip_dataloader:
-            path = resume_dir / "trainer" if resume_dir is not None else ckpt_manager.get_ckpt_path(checkpoint_step)
-            view = dataset.saved_view(dataloader, path / "dataloader", world.rank, world.world_size)
+            read_rank_state = ckpt_manager.dataloader_state_reader(checkpoint_step, path=external_local_path)
+            view = dataset.saved_view(dataloader, None, world.rank, world.world_size, read_rank_state=read_rank_state)
             views = [json.loads(saved) for saved in all_gather_bytes(json.dumps(view).encode())]
             if (start := dataset.start_together(dataloader, views)) is not None:
                 draw, skipped = start
@@ -311,7 +351,7 @@ def train(config: SFTConfig | PretrainConfig):
             f"total_samples={progress.total_samples}, dataset_state={get_dataset_state(dataloader)})"
         )
     elif from_checkpoint:
-        ckpt_manager.load_weights(Path(config.model.name) / "trainer", model, [optimizer])
+        ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
         logger.info("Starting from scratch")
 
@@ -481,9 +521,8 @@ def train(config: SFTConfig | PretrainConfig):
         weight_sender = setup_weight_sender(
             config.run_dir,
             config.weight_broadcast,
-            parallel_dims,
             config.model.lora,
-            model_name=config.model.name,
+            model_name=source_model_name,
         )
         # Startup broadcast of the incoming policy: fails fast on a broken
         # transport and lets the evals process re-trigger at the resume step
@@ -491,6 +530,7 @@ def train(config: SFTConfig | PretrainConfig):
         startup_version = checkpoint_step or 0
         if world.is_master:
             prune_broadcasts_beyond(config.run_dir, startup_version)
+        controller.progress.report("broadcasting_weights", step=progress.step)
         logger.info(f"Broadcasting startup policy weights (v{startup_version}) for online evals")
         weight_sender.broadcast(model, startup_version)
 
@@ -501,15 +541,13 @@ def train(config: SFTConfig | PretrainConfig):
         logger.info(f"Tracing to {config.trace_path}")
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
     max_peak_memory = 0.0
-    controller = Controller(requires_step=False)
-    control_server = ControlServer(controller, config.control if world.is_master else None, ckpt_manager.ckpt_dir)
-    control_server.start()
     while True:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
         if gc_handler is not None:
             gc_handler.run(progress.step)
         is_last_step = config.max_steps is not None and progress.step >= config.max_steps
+        controller.progress.report("training", step=progress.step)
         step_action = broadcast_step_action(controller, progress.step) if config.control is not None else None
         paused = step_action == "pause"
         is_last_step = is_last_step or paused
@@ -592,9 +630,10 @@ def train(config: SFTConfig | PretrainConfig):
             reshard_module(model)
 
         grad_norm: torch.Tensor | None = None
+        group_grad_norms: dict[str, torch.Tensor] = {}
         if config.optim.max_norm is not None:
             logger.debug(f"Clipping gradients with max norm {config.optim.max_norm}")
-            grad_norm = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
+            grad_norm, group_grad_norms = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
         logger.debug("Optimizer step")
@@ -605,7 +644,12 @@ def train(config: SFTConfig | PretrainConfig):
         current_lr = optimizer.param_groups[0]["lr"]
         scheduler.step()
 
-        step_stats, norms = to_host(step_stats, {"grad_norm": grad_norm} if grad_norm is not None else {})
+        norms = (
+            {"grad_norm": grad_norm, **{f"grad_norm/{group}": norm for group, norm in group_grad_norms.items()}}
+            if grad_norm is not None
+            else {}
+        )
+        step_stats, norms = to_host(step_stats, norms)
         result = step_result(step_stats, parallel_dims)
         loss = result.loss_sum / step_stats["loss_tokens"].item() if step_stats["loss_tokens"] > 0 else 0.0
         grad_norm_value = norms["grad_norm"].item() if norms else None
@@ -624,12 +668,13 @@ def train(config: SFTConfig | PretrainConfig):
         save_ckpt_time = 0
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
+            controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
             if step_action == "checkpoint":
-                # The action commits once the checkpoint is on storage
-                ckpt_manager.wait()
+                # The action commits once the checkpoint is on storage, including the remote.
+                ckpt_manager.flush()
                 controller.mark_saved(progress.step)
             save_ckpt_time += time.perf_counter() - save_ckpt_start_time
 
@@ -654,7 +699,7 @@ def train(config: SFTConfig | PretrainConfig):
         mfu_6dn = perf_counter.get_step_mfu(
             perf_counter.flop_counter.flops_per_token_6dn * result.num_tokens, step_time
         )
-        peak_memory, non_torch_memory = get_peak_memory_across_ranks()
+        peak_memory, non_torch_memory, peak_allocated_memory = get_peak_memory_across_ranks()
         max_peak_memory = max(max_peak_memory, peak_memory)
 
         # Log step metrics
@@ -705,6 +750,7 @@ def train(config: SFTConfig | PretrainConfig):
             "perf/throughput_per_gpu": throughput / world.world_size,
             "perf/peak_memory": peak_memory,
             "perf/non_torch_memory": non_torch_memory,
+            "perf/peak_allocated_memory": peak_allocated_memory,
             "perf/mfu": mfu,
             "perf/mfu_6dn": mfu_6dn,
             "step": progress.step,
@@ -718,6 +764,9 @@ def train(config: SFTConfig | PretrainConfig):
         }
         if grad_norm_value is not None:
             optim_metrics["optim/grad_norm"] = grad_norm_value
+        optim_metrics.update(
+            {f"optim/{key}": value.item() for key, value in norms.items() if key.startswith("grad_norm/")}
+        )
         asyncio.run(monitors.log(optim_metrics, step=progress.step))
 
         loss_log_metrics = {
@@ -770,13 +819,15 @@ def train(config: SFTConfig | PretrainConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
+        controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
         ckpt_manager.wait()
-        if step_action is not None:
-            controller.mark_saved(progress.step)
         if not paused:
             ckpt_manager.maybe_clean()
+        ckpt_manager.close()
+        if step_action is not None:
+            controller.mark_saved(progress.step)
 
     # Broadcast the final weights so the evals process can run its forced final epoch. A paused
     # run has no final epoch.
@@ -792,5 +843,6 @@ def train(config: SFTConfig | PretrainConfig):
     asyncio.run(monitors.finalize(paused=paused))
     if paused and world.is_master:
         # The run's owner reads the committed pause from the control API, then stops the run.
+        controller.progress.report("paused", step=progress.step)
         logger.info("Paused, serving the control API until the run is stopped")
         control_server.wait()

@@ -4,9 +4,10 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.gpt_oss import GptOssConfig
-from prime_rl.trainer.models.gpt_oss import GptOssForCausalLM as PrimeRLGptOssForCausalLM
 from prime_rl.trainer.models.gpt_oss.attention import GptOssAttention, substitute_gpt_oss_ulysses_attention
+from prime_rl.trainer.models.gpt_oss.modeling_gpt_oss import GptOssForCausalLM as PrimeRLGptOssForCausalLM
 
 
 def _config() -> GptOssConfig:
@@ -39,10 +40,28 @@ def test_gpt_oss_checkpoint_conversion_roundtrip():
     assert model.is_hf_state_dict(hf_state_dict)
     assert not model.is_prime_state_dict(hf_state_dict)
 
-    roundtrip = model.convert_to_prime(hf_state_dict)
+    roundtrip = apply_hf_to_prime(hf_state_dict, model.conversion_chain(model.config))
     assert roundtrip.keys() == expected_prime.keys()
     for name, tensor in roundtrip.items():
         torch.testing.assert_close(tensor, expected_prime[name])
+
+
+def test_gpt_oss_hf_gate_up_alternates_gate_and_up_columns():
+    with torch.device("meta"):
+        model = PrimeRLGptOssForCausalLM(_config())
+
+    prime_state_dict = {name: torch.randn(tensor.shape) for name, tensor in model.state_dict().items()}
+    prefix = "model.layers.0.mlp.experts"
+    gate, up = prime_state_dict[f"{prefix}.gate_proj"].clone(), prime_state_dict[f"{prefix}.up_proj"].clone()
+    gate_bias, up_bias = (prime_state_dict[f"{prefix}.{name}"].clone() for name in ("gate_proj_bias", "up_proj_bias"))
+    hf_state_dict = model.convert_to_hf(prime_state_dict)
+
+    gate_up, gate_up_bias = hf_state_dict[f"{prefix}.gate_up_proj"], hf_state_dict[f"{prefix}.gate_up_proj_bias"]
+    assert gate_up.shape == (*gate.shape[:-2], gate.shape[-1], 2 * gate.shape[-2])
+    torch.testing.assert_close(gate_up[..., ::2], gate.transpose(-2, -1), rtol=0, atol=0)
+    torch.testing.assert_close(gate_up[..., 1::2], up.transpose(-2, -1), rtol=0, atol=0)
+    torch.testing.assert_close(gate_up_bias[..., ::2], gate_bias, rtol=0, atol=0)
+    torch.testing.assert_close(gate_up_bias[..., 1::2], up_bias, rtol=0, atol=0)
 
 
 @pytest.mark.gpu

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.configs.orchestrator import ConcurrencyConfig
+from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.orchestrator import concurrency
 from prime_rl.orchestrator.concurrency import (
     DWELL_SECONDS,
@@ -335,10 +335,9 @@ def test_call_context_is_the_history_it_extends():
     assert context(trace, usage(500, 0)) == 0  # chain restarts
 
 
-def test_train_admission_holds_permits_and_feeds_a_bottlenecked_trainer():
-    unbatched, rate = [0], [None]
-    dispatcher = Dispatcher(
-        train_envs=None,
+def make_dispatcher(*, train_envs=None, **kwargs):
+    return Dispatcher(
+        train_envs=train_envs,
         eval_envs=None,
         train_source=None,
         eval_source=None,
@@ -350,10 +349,30 @@ def test_train_admission_holds_permits_and_feeds_a_bottlenecked_trainer():
         dispatch_per_minute=None,
         run_id="run",
         run_name=None,
+        **kwargs,
+    )
+
+
+def test_dedicated_eval_can_fill_the_live_cap_in_the_first_window():
+    dispatcher = make_dispatcher()
+    dispatcher.set_limit(128)
+    assert dispatcher.admission_budget() == 128
+    dispatcher.current_inflight = dispatcher.admissions_in_window = 64
+    assert dispatcher.admission_budget() == 64
+    dispatcher.set_limit(32)
+    assert dispatcher.admission_budget() <= 0
+    assert dispatcher.current_inflight == 64
+
+
+def test_train_admission_holds_permits_and_feeds_a_bottlenecked_trainer():
+    unbatched, rate = [0], [None]
+    dispatcher = make_dispatcher(
+        train_envs=[SimpleNamespace(config=SimpleNamespace(group_size=4))],
         unconsumed_train_rollouts=lambda: unbatched[0],
         batch_size=lambda: 8,
         trainer_rate=lambda: rate[0],
     )
+    assert dispatcher.admission_budget() == 4
     dispatcher.current_inflight = 10
     dispatcher.inflight = {object(): SimpleNamespace(kind="train") for _ in range(10)}
     # Up to one batch waiting frees its permits: the trainer finds its next batch ready
@@ -429,3 +448,86 @@ def test_rollouts_that_never_ship_do_not_feed_the_trainer():
     shipped = lambda: setattr(capacity, "rollouts_shipped", (ctl.finished or 0) // 2)
     run(ctl, pool, lambda inflight: 10 * inflight, polls=600, each=shipped)
     assert min(pool.limits) >= 100
+
+
+def bounded_controller(min_inflight: int, max_inflight: int, start: int) -> tuple[ConcurrencyController, Pool]:
+    ctl = ConcurrencyController(
+        ConcurrencyConfig(initial_inflight=start, min_inflight=min_inflight, max_inflight=max_inflight),
+        fallback_cost=1,
+    )
+    pool = Pool(start)
+    ctl.bind(
+        set_limit=pool.limits.append,
+        get_inflight=lambda: pool.inflight,
+        on_overload=pool.cancelled.append,
+        get_train_finished=lambda: pool.finished,
+        trainer=None,
+    )
+    return ctl, pool
+
+
+def test_steps_down_into_the_floor_turn_around_and_step_up():
+    # The fast climb ended at the floor and handed over stepping down (as after a startup queue trim); throughput
+    # grows in proportion to the pool, so the steps must leave the floor rather than re-judge it against itself
+    ctl, pool = bounded_controller(min_inflight=100, max_inflight=1000, start=100)
+    ctl.climbing = False
+    ctl.restart_steps(direction=-1)
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600)
+    assert ctl.max_inflight > 100 and all(limit >= 100 for limit in pool.limits)
+
+
+def test_steps_up_into_the_ceiling_turn_around_and_step_down():
+    # At the ceiling with the knee well below it: the steps must come down rather than re-judge the ceiling
+    ctl, pool = bounded_controller(min_inflight=10, max_inflight=200, start=200)
+    ctl.climbing = False
+    ctl.restart_steps(direction=1)
+    run(ctl, pool, lambda inflight: 10 * min(inflight, 50), polls=600)
+    assert ctl.max_inflight < 200
+
+
+def test_steps_off_the_floor_without_holding_a_dwell_first():
+    # Pointed down at the floor, the step turns up straight from the measured reference level: a hold there would
+    # re-measure the level just measured
+    ctl, pool = bounded_controller(min_inflight=100, max_inflight=1000, start=100)
+    ctl.climbing = False
+    ctl.restart_steps(direction=-1)
+    while ctl.base is None:
+        run(ctl, pool, lambda inflight: 10 * inflight, polls=1)
+    assert ctl.level.cap > 100
+
+
+def test_small_caps_step_up_by_at_least_one_unit():
+    # 5 * STEP_MIN truncates to 5: the step up is not a bound of the band
+    ctl, pool = bounded_controller(min_inflight=2, max_inflight=50, start=5)
+    ctl.climbing = False
+    ctl.step = STEP_MIN
+    ctl.restart_steps()
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600)
+    assert ctl.max_inflight > 5 and min(pool.limits) >= 5
+
+
+def test_ceiling_that_pays_holds_instead_of_probing_down():
+    # Throughput grows in proportion up to the ceiling: once a step down measured that the units pay, it stays there
+    ctl, pool = bounded_controller(min_inflight=10, max_inflight=200, start=200)
+    ctl.climbing = False
+    caps: list[int] = []
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=1200, each=lambda: caps.append(ctl.max_inflight))
+    assert min(caps[len(caps) // 2 :]) == 200
+
+
+def test_trainer_no_longer_fed_after_a_fed_hold_steps_up_not_below_the_starving_cap():
+    # Fed at 100, but the cap that starved the trainer (95) allows no cut: the controller holds. The trainer then
+    # speeds up and is no longer fed, so the next step goes up, never below 95
+    ctl, pool = bounded_controller(min_inflight=10, max_inflight=1000, start=100)
+    ctl.climbing = False
+    ctl.floor = 95
+    surplus = [1.2]
+    ctl.surplus = lambda window: surplus[0]
+    ctl.restart_steps()
+
+    def unfed_after_the_hold():
+        if ctl.base is not None and ctl.level is not ctl.base and ctl.level.cap == ctl.base.cap:
+            surplus[0] = 0.9
+
+    run(ctl, pool, lambda inflight: 10 * inflight, polls=600, each=unfed_after_the_hold)
+    assert surplus[0] == 0.9 and min(pool.limits) >= 95 and ctl.max_inflight > 100

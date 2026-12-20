@@ -520,7 +520,7 @@ def custom_renderer_config(tmp_path):
 
 
 def test_source_renderer_kwargs_apply_to_that_source_only(custom_renderer_config):
-    from prime_rl.configs.sft import SFTDataConfig
+    from prime_rl.configs.components.trainer.data import SFTDataConfig
 
     config = SFTDataConfig(
         source=[
@@ -586,7 +586,7 @@ def test_renderer_resolver_rejects_renderer_columns_without_the_field():
 
 
 def test_sft_dataset_reads_mapped_message_columns(dummy_renderer):
-    from prime_rl.configs.sft import SFTColumnsConfig
+    from prime_rl.configs.components.trainer.data import SFTColumnsConfig
 
     dataset = Dataset.from_list([{"conversation": [{"role": "assistant", "content": "a0"}]}])
 
@@ -603,7 +603,7 @@ def test_sft_dataset_reads_mapped_message_columns(dummy_renderer):
 
 
 def test_sft_dataset_passes_tools_through_from_the_mapped_column(dummy_renderer):
-    from prime_rl.configs.sft import SFTColumnsConfig
+    from prime_rl.configs.components.trainer.data import SFTColumnsConfig
 
     tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
     dataset = Dataset.from_list(
@@ -630,7 +630,7 @@ def test_sft_dataset_passes_tools_through_from_the_mapped_column(dummy_renderer)
 @pytest.mark.parametrize("column", ["message_loss_mask", "selection"])
 @pytest.mark.parametrize("mask", [None, [True, True, True, True], [0, 0, 0, 1], [0, 1, 0, 0], [0, 0, 0, 0]])
 def test_sft_message_selection(model, layout, column, mask):
-    from prime_rl.configs.sft import SFTColumnsConfig
+    from prime_rl.configs.components.trainer.data import SFTColumnsConfig
 
     tokenizer = AutoTokenizer.from_pretrained(model)
     renderer = create_renderer(tokenizer)
@@ -674,3 +674,16 @@ def test_sft_rejects_invalid_message_selection(dummy_renderer, mask):
     dataset = HFSource(Dataset.from_list([row]), lambda _: dummy_renderer)
     with pytest.raises(ValueError, match="message_loss_mask"):
         dataset._process(row)
+
+
+def test_strided_shuffle_matches_hf_across_passes(monkeypatch):
+    dataset = Dataset.from_dict({"ident": list(range(37))})
+    source = HFSource(dataset, None, seed=41)
+    seen = []
+    monkeypatch.setattr(source, "_process", lambda row: seen.append((row["ident"], row["__index"])))
+    for k in range(5, 37 * 4, 9):
+        source.sample(k, stride=9)
+        epoch, offset = divmod(k, 37)
+        expected = dataset.shuffle(seed=41 + epoch)[offset]["ident"]
+        assert seen[-1] == (expected, expected)
+        assert source.order.nbytes <= 5 * 4

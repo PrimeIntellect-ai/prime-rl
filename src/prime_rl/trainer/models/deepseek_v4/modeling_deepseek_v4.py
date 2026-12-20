@@ -16,7 +16,6 @@ from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
 from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Attention, PackedContext
 from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.converting_deepseek_v4 import conversion_chain
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_state_dict_
 from prime_rl.trainer.models.deepseek_v4.hyperconnections import (
     DeepseekV4HyperConnection,
     DeepseekV4HyperHead,
@@ -59,11 +58,13 @@ class DeepseekV4DecoderLayer(nn.Module):
         *,
         packed: PackedContext,
     ) -> torch.Tensor:
-        post, comb, collapsed = self.attn_hc(mhc_states)
+        # The hyper-connections are FP32 modules (see `DeepseekV4PreTrainedModel.fp32_modules`): called through
+        # `forward`, so that their FSDP hooks stay out of the compiled layer.
+        post, comb, collapsed = self.attn_hc.forward(mhc_states)
         attn_output, _ = self.self_attn(self.input_layernorm(collapsed), packed=packed)
         mhc_states = self.attn_hc.update_states(post, comb, attn_output, mhc_states)
 
-        post, comb, collapsed = self.ffn_hc(mhc_states)
+        post, comb, collapsed = self.ffn_hc.forward(mhc_states)
         mlp_output = self.mlp(
             self.post_attention_layernorm(collapsed), input_ids=input_ids, routed_experts=routed_experts
         )
@@ -106,6 +107,12 @@ class DeepseekV4PreTrainedModel(PreTrainedModelPrimeRL):
         elif isinstance(module, DeepseekV4HashRouter):
             module.init_tid2eid()
 
+    def fp32_modules(self) -> list[nn.Module]:
+        # vLLM computes the hyper-connections and the final hyper-head in FP32.
+        return [
+            module for module in self.modules() if isinstance(module, (DeepseekV4HyperConnection, DeepseekV4HyperHead))
+        ]
+
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
         return any(module_name in name for module_name in KEEP_IN_FP32_MODULES)
@@ -130,16 +137,6 @@ class DeepseekV4PreTrainedModel(PreTrainedModelPrimeRL):
     @classmethod
     def conversion_chain(cls, config):
         return conversion_chain(config)
-
-    def convert_to_prime(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Convert a HuggingFace state dict to PrimeRL format in-place.
-
-        Dequantizes the real checkpoint's fp8/MXFP4 weights to `bfloat16` first, on the raw
-        on-disk key names: a no-op for any snapshot that doesn't carry `.scale` siblings
-        (e.g. the plain-`bfloat16` mini test checkpoint).
-        """
-        dequantize_state_dict_(state_dict)
-        return super().convert_to_prime(state_dict)
 
     def init_buffers_post_meta(self) -> None:
         # `to_empty()` leaves every buffer uninitialized and this runs before `dcp_load`, so a
@@ -248,7 +245,7 @@ class DeepseekV4Model(DeepseekV4PreTrainedModel):
                 packed=packed,
             )
 
-        hidden_states = self.norm(self.hc_head(mhc_states))
+        hidden_states = self.norm(self.hc_head.forward(mhc_states))
         return TextModelOutput(last_hidden_state=hidden_states)
 
 

@@ -117,7 +117,7 @@ def check_dashboard_smoke(output_dir: Path, run_name: str) -> None:
             run_type = fields.get("TYPE")
             assert run_type in ("RL", "SFT", "EVAL"), f"overview type field did not render: {fields!r}"
             if run_type == "EVAL":
-                assert fields.get("EPISODES", "").isdigit(), f"overview episodes field did not render: {fields!r}"
+                assert fields.get("EPISODES") == page.evaluate("state.metrics.evalCount.toLocaleString()"), fields
                 cards = page.locator(".stat-card").count()
                 assert cards >= 5, f"expected >=5 stat cards, got {cards}"
             else:

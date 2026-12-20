@@ -38,15 +38,15 @@ SLURM launches write generated scripts and coordination files under `<run_dir>/l
 Launches inference server, orchestrator, and trainer as subprocesses.
 
 ```bash
-uv run rl @ examples/basic/reverse-text/rl.toml
-uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                                # write scripts, don't run
+uv run rl @ dev/examples/reverse-text/rl.toml
+uv run rl @ dev/examples/reverse-text/rl.toml --dry-run                                # write scripts, don't run
 ```
 
-- Config: `RLConfig` (`packages/prime-rl-configs/src/prime_rl/configs/rl.py`)
+- Config: `RLConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/rl.py`)
 - Entrypoint: `src/prime_rl/entrypoints/rl.py`
 - SLURM: single- and multi-node
 - Multi-node SLURM stops after `.trainer.done` for trainer-only fake-data runs. Runs with inference stop after both `.trainer.done` and `.orchestrator.done`.
-- NIXL on SLURM: install NIXL and ModelExpress with the provided scripts. The job starts ModelExpress and Redis unless `slurm.launch_modelexpress = false`.
+- ModelExpress on SLURM: the job starts ModelExpress and Valkey from the environment unless `slurm.launch_modelexpress = false`.
 - Environment packages: before launching a config with a non-core verifier env id,
   verify the package imports under `uv run` (for example
   `uv run python -c "import importlib.util; print(importlib.util.find_spec('r2e_gym'))"`).
@@ -62,19 +62,19 @@ uv run rl @ examples/basic/reverse-text/rl.toml --dry-run                       
 Launches torchrun internally — never call torchrun directly.
 
 ```bash
-uv run sft @ examples/basic/reverse-text/sft.toml
-uv run sft @ examples/basic/reverse-text/sft.toml --slurm
-uv run sft @ examples/basic/reverse-text/sft.toml --dry-run
+uv run sft @ dev/examples/reverse-text/sft.toml
+uv run sft @ dev/examples/reverse-text/sft.toml --slurm
+uv run sft @ dev/examples/reverse-text/sft.toml --dry-run
 ```
 
-- Config: `SFTConfig` (`packages/prime-rl-configs/src/prime_rl/configs/sft.py`)
+- Config: `SFTConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/sft.py`)
 - Entrypoint: `src/prime_rl/entrypoints/sft.py`
 - SLURM: single- and multi-node
 - Multi-node online evals use one SLURM job with `num_train_nodes + num_infer_nodes` nodes. The generated `launcher/sft.sbatch` assigns inference nodes first, then trainer nodes.
 
 ## `inference` — vLLM server
 
-OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly. It starts a `vllm-router` on `server.port` (default 8000, the client-facing URL) fronting the engine on `backend_port` (default 8100); admin endpoints must target the engine port directly. The default `sticky_least_loaded` policy keeps each rollout on one replica while assigning new sessions to the least-loaded replica; RL and SFT online eval automatically release completed sessions.
+OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly. It starts a `vllm-router` on `server.port` (default 8000, the client-facing URL) fronting the engine on `backend_port` (default `server.port + 100`, i.e. 8100); admin endpoints must target the engine port directly. The default `sticky_least_loaded` policy keeps each rollout on one replica while assigning new sessions to the least-loaded replica; RL and SFT online eval automatically release completed sessions.
 
 ```bash
 uv run inference --vllm.model Qwen/Qwen3-0.6B
@@ -91,13 +91,13 @@ curl http://localhost:8000/v1/chat/completions \
   -d '{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 50}'
 ```
 
-- Config: `InferenceConfig` (`packages/prime-rl-configs/src/prime_rl/configs/inference.py`)
+- Config: `InferenceConfig` (`packages/prime-rl-configs/src/prime_rl/configs/entrypoints/inference.py`)
 - Entrypoint: `src/prime_rl/entrypoints/inference.py`
 - SLURM: single-node, multi-node, and disaggregated deployments
 
 ## Exporting checkpoints
 
-Trainer checkpoints are DCP-sharded (`<run_dir>/checkpoints/step_{n}/trainer`). Convert to HF safetensors with `uv run python tools/convert_dcp_to_bf16.py <run_dir>/checkpoints/step_{n}` (writes `<ckpt_dir>/weights`, serveable via `uv run inference --vllm.model <dir>`; model config auto-read from the run’s `configs/latest/resolved/trainer.json`/`sft.json`/`pretrain.json`; one CPU process with `--workers N` for layer concurrency; full fine-tunes only, LoRA rejected). Quantize a bf16 HF dir to blockwise FP8 with `tools/convert_bf16_to_fp8.py <dir>` (vLLM-native format), or straight from a checkpoint with `tools/convert_dcp_to_fp8.py <ckpt_dir>` (CPU streaming with `--workers N`, writes only `<ckpt_dir>/weights-FP8`, no bf16 on disk; `--device cuda` enables GPU quantization, default `cpu`); dequantize fp8-only releases with `tools/convert_fp8_to_bf16.py <dir>`. Caveat: on SM120 GPUs (RTX PRO 6000) vLLM 0.26 picks `CutlassFp8BlockScaledMMKernel` for blockwise-fp8 checkpoints and it silently degrades outputs — serve with `VLLM_DISABLED_KERNELS=CutlassFp8BlockScaledMMKernel,MarlinFP8ScaledMMLinearKernel` to fall back to the Triton kernel.
+Trainer checkpoints are DCP-sharded (`<run_dir>/checkpoints/step_{n}/trainer`). Convert to HF safetensors with `uv run python tools/convert_dcp_to_bf16.py <run_dir>/checkpoints/step_{n}` (writes `<ckpt_dir>/weights`, serveable via `uv run inference --vllm.model <dir>`; model config auto-read from the run’s `configs/latest/resolved/trainer.json`/`sft.json`/`pretrain.json`; pass `--trust-remote-code` to either export tool for a run that trusts remote code; one CPU process with `--workers N` for layer concurrency; full fine-tunes only, LoRA rejected). Quantize a bf16 HF dir to blockwise FP8 with `tools/convert_bf16_to_fp8.py <dir>` (vLLM-native format), or straight from a checkpoint with `tools/convert_dcp_to_fp8.py <ckpt_dir>` (CPU streaming with `--workers N`, writes only `<ckpt_dir>/weights-FP8`, no bf16 on disk; `--device cuda` enables GPU quantization, default `cpu`); dequantize fp8-only releases with `tools/convert_fp8_to_bf16.py <dir>`. Caveat: on SM120 GPUs (RTX PRO 6000) vLLM 0.26 picks `CutlassFp8BlockScaledMMKernel` for blockwise-fp8 checkpoints and it silently degrades outputs — serve with `VLLM_DISABLED_KERNELS=CutlassFp8BlockScaledMMKernel,MarlinFP8ScaledMMLinearKernel` to fall back to the Triton kernel.
 
 ## Summary
 
@@ -113,8 +113,8 @@ Standalone evals (`uv run eval`) are covered by the `eval` skill.
 
 - `src/prime_rl/entrypoints/` — `rl`, `sft`, `inference` (+ `trainer`, `orchestrator` for direct launches)
 - `packages/prime-rl-configs/src/prime_rl/configs/` — all config classes
-- `configs/debug/` — minimal debug configs
-- `examples/` — full example configs (e.g. `reverse-text/`)
+- `dev/` — debug configs and small environment runs (e.g. `examples/reverse-text/`)
+- `recipes/` — frontier-model configs, one folder per model
 
 ## Dashboard
 

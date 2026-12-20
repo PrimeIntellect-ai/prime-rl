@@ -8,7 +8,7 @@ from torch import Tensor, nn
 from transformers import PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.sft import SystemOneColumnsConfig
+from prime_rl.configs.components.trainer.data import SystemOneColumnsConfig
 from prime_rl.trainer.data import Sample
 from prime_rl.trainer.sft.data import HFRowSource
 from prime_rl.trainer.sft.system_one.record import QuestionType, SystemOneRequest, parse_record
@@ -157,10 +157,11 @@ def check_columns(dataset: Dataset, columns: SystemOneColumnsConfig) -> None:
 def check_records(dataset, columns, rank=0, world_size=1, source=None, split=None) -> None:
     """Parse every ``world_size``-th row from ``rank`` once, so that a malformed record stops the run at startup."""
     check_columns(dataset, columns)
-    names = [n for n in dict.fromkeys([*columns.model_dump().values(), "__index"]) if n in dataset.column_names]
+    names = [n for n in dict.fromkeys(columns.model_dump().values()) if n in dataset.column_names]
+    indices = iter(range(rank, len(dataset), world_size))  # The rows of a non-contiguous shard
     for batch in dataset.select_columns(names).shard(world_size, rank, contiguous=False).iter(batch_size=1024):
         for values in zip(*batch.values()):
-            parse_record(dict(zip(batch, values)), columns, source, split)
+            parse_record(dict(zip(batch, values)) | {"__index": next(indices)}, columns, source, split)
 
 
 class SystemOneSource(HFRowSource):

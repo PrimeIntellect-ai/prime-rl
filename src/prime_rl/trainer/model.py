@@ -2,11 +2,11 @@ import importlib.metadata
 import importlib.util
 import inspect
 import os
-import shutil
+import re
 import sys
 import time
 import types
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import cast
 
@@ -14,7 +14,6 @@ from typing import cast
 # modules with implementations that have incompatible CUDA requirements.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
-import fla.utils
 import torch
 import torch._dynamo
 import torch.distributed as dist
@@ -31,14 +30,14 @@ from torch.distributed.tensor import DTensor, Shard
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig, PretrainedConfig
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import (
     MODULE_TARGET_SEPARATOR,
     ActivationCheckpointConfig,
     CompileConfig,
     FP8Config,
-    ModelConfig,
     MXFP8Config,
-    TokenizerConfig,
+    TrainerModelConfig,
 )
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
@@ -55,40 +54,37 @@ from prime_rl.trainer.models import (
     get_custom_vlm_cls,
     supports_custom_impl,
 )
-from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Indexer
 from prime_rl.trainer.models.fusions import (
     apply_model_fusions,
     get_fsdp_shard_placement_fn,
+    get_model_packed_parameters,
     write_back_loaded_packed_parameters,
 )
-from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
-from prime_rl.trainer.models.layers.fp8_linear import replace_linear_with_fp8_blockwise_linear
+from prime_rl.trainer.models.layers.fp8_linear import (
+    Float8BlockwiseLinear,
+    all_gather_linear_weight_in_fp8,
+    replace_linear_with_fp8_blockwise_linear,
+)
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
-from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
+from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
-from prime_rl.trainer.world import get_world, wait_for_master
+from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
-from prime_rl.utils.pathing import has_step_dir_name, is_checkpoint_step_dir
-from prime_rl.utils.weights import (
-    load_state_dict,
-    load_state_dict_keys,
-    save_state_dict,
-)
+from prime_rl.utils.pathing import is_checkpoint_step_dir
+from prime_rl.utils.weights import load_state_dict_keys
 
 DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
 }
-
-# The one-time HF <-> PrimeRL conversion runs on the master alone and can take hours for large models.
-CONVERSION_TIMEOUT_S = 4 * 3600
 
 # We increase the torch.compile recompile limit and cache size as we found this
 # necessary for training INTELLECT-3 with Muon.
@@ -158,13 +154,25 @@ def freeze_sparse_indexer(model: nn.Module) -> None:
     num_frozen = 0
 
     for module in model.modules():
-        if isinstance(module, (Indexer, DeepseekV4Indexer, SparseAttentionIndexer)):
+        if isinstance(module, SparseIndexer):
             for param in module.parameters():
                 param.requires_grad = False
                 num_frozen += 1
 
     if num_frozen > 0:
         logger.info(f"Froze {num_frozen} sparse indexer parameters")
+
+
+def freeze_engram_tables(model: nn.Module) -> None:
+    """Freeze the n-gram tables (DeepSeek-V4.1's engram tables), keeping their consumers trainable.
+
+    A frozen table needs no fp32 master, so it is kept in bf16, the dtype its rows are looked up in.
+    """
+    tables = [module for module in model.modules() if isinstance(module, NGramTable)]
+    for table in tables:
+        table.weight = nn.Parameter(table.weight.to(torch.bfloat16), requires_grad=False)
+    if tables:
+        get_logger().info(f"Froze {len(tables)} n-gram tables")
 
 
 def apply_force_balanced_routing(model: nn.Module) -> None:
@@ -332,7 +340,7 @@ def get_expert_load_stats(tokens_per_expert: Tensor, group: dist.ProcessGroup) -
     return {name: value.item() for name, value in compute_expert_load_stats(tokens_per_expert).items()}
 
 
-def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
+def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Module:
     logger = get_logger()
     logger.debug(
         f"Loading model config (name={config.name}, attn={config.attn}, trust_remote_code={config.trust_remote_code})"
@@ -357,6 +365,10 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
     if model_config.model_type == "deepseek_v4":
         model_config.kv_precision = config.dsv4_kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
+    if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
+        text_config = model_config.get_text_config()
+        text_config.kv_precision = config.dsv4_kv_precision
+        text_config.dsa_backend = config.dsa_backend
     # Auto-enable IndexShare from the model's own indexer schedule (e.g. GLM-5.2). The model
     # reads `indexer_types` directly: shared layers reuse cached indices and carry no indexer weights.
     indexer_types = getattr(model_config, "indexer_types", None)
@@ -417,9 +429,14 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
         )
 
     # Queried here so a misconfigured job dies at setup rather than at the first forward.
+    model_cls = custom_vlm_cls or get_custom_causal_lm_cls(model_config)
+    if model_cls.requires_frozen_engram_tables and not config.freeze_engram_tables:
+        raise ValueError(
+            f"{model_config.model_type!r} trains only with frozen n-gram tables: set model.freeze_engram_tables = true. "
+            "Its weight transfer has no chunked conversion for a trainable table, and vLLM serves the tables in fp8."
+        )
     if config.cp > 1:
-        cp_model_cls = custom_vlm_cls or get_custom_causal_lm_cls(model_config)
-        cp_blocker = cp_model_cls.cp_blocker(model_config, config.cp)
+        cp_blocker = model_cls.cp_blocker(model_config, config.cp)
         if cp_blocker is not None:
             raise ValueError(f"{model_config.model_type!r} cannot train with context parallelism: {cp_blocker}")
 
@@ -445,18 +462,15 @@ def get_model(config: ModelConfig, dtype: torch.dtype = torch.bfloat16) -> nn.Mo
     return model
 
 
-def use_resumed_model_files(model: ModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
+def use_resumed_model_files(model: TrainerModelConfig, tokenizer: TokenizerConfig, step_dir: Path) -> None:
     """A run started from a checkpoint step directory resumes with the config.json and tokenizer of the step directory
-    it resumes, which holds copies (``ModelFiles``), so the source may be gone by then. The source is recognized by its
-    name, since it may no longer exist."""
-    if not has_step_dir_name(model.name) or not (step_dir / "config.json").exists():
-        return
+    it resumes, which holds copies (``ModelFiles``), so the source may be gone by then."""
     if tokenizer.name == model.name:
         tokenizer.name = str(step_dir)
     model.name = str(step_dir)
 
 
-def check_ckpt_dir(config: ModelConfig) -> None:
+def check_ckpt_dir(config: TrainerModelConfig) -> None:
     """A checkpoint step directory supplies the architecture with its config.json."""
     if is_checkpoint_step_dir(config.name) and not (Path(config.name) / "config.json").exists():
         raise FileNotFoundError(
@@ -488,24 +502,46 @@ def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedToken
     return tokenizer
 
 
+def even_expert_shard_dim(local_shape: Sequence[int], shard_size: int, packing_dim: int | None) -> int | None:
+    """The last dimension of an expert parameter that splits evenly over ``shard_size`` ranks when its local experts
+    (dim 0) do not, never a fused parameter's packing dimension.
+
+    FSDP shards dim 0 in ``torch.chunk`` sizes, so e.g. 32 local experts over 6 ranks shard 6/6/6/6/6/2 and five of
+    the six ranks hold 12.5% more than an even share of the CPU offload's host RAM.
+    """
+    if local_shape[0] % shard_size == 0:
+        return None
+    for dim in reversed(range(1, len(local_shape))):
+        if dim != packing_dim and local_shape[dim] % shard_size == 0:
+            return dim
+    return None
+
+
 def _expert_shard_placement_fn(
     experts: nn.Module,
     expert_mesh_info: FSDPMeshInfo,
     shard_placement_fn: Callable[[nn.Parameter], Shard | None],
+    packing_dims: dict[int, int] | None,
 ) -> Callable[[nn.Parameter], ShardPlacementResult | Shard | None]:
-    """Shards the expert parameters over the EP-complement mesh and everything else over the block's mesh."""
+    """Shards the expert parameters over the EP-complement mesh and everything else over the block's mesh. With
+    ``packing_dims`` (each packed parameter's packing dim, by id), uneven local experts shard on an even dim."""
     expert_params = set(experts.parameters())
 
     def placement_fn(parameter: nn.Parameter) -> ShardPlacementResult | Shard | None:
         placement = shard_placement_fn(parameter)
         if parameter in expert_params:
+            if placement is None and packing_dims is not None:
+                dim = even_expert_shard_dim(
+                    parameter.to_local().shape, expert_mesh_info.shard_mesh_size, packing_dims.get(id(parameter))
+                )
+                placement = None if dim is None else Shard(dim)
             return ShardPlacementResult(placement=placement, mesh_info=expert_mesh_info)
         return placement
 
     return placement_fn
 
 
-def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims):
+def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims):
     mp_policy = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=DTYPE_MAP[config.reduce_dtype])
     offload_policy: OffloadPolicy = OffloadPolicy()
 
@@ -545,7 +581,13 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
         fully_shard(vision_encoder, mesh=hsdp_mesh, **fsdp_config)
         get_logger().info(f"Applied FSDP to vision encoder (frozen={config.vlm.freeze_vision_encoder})")
 
+    ignored_params = set()
     for table in [module for module in model.modules() if isinstance(module, NGramTable)]:
+        if config.freeze_engram_tables:
+            # A frozen table has no gradient to reduce, and FSDP would copy its whole local shard every step. Keyed on
+            # the flag, not `requires_grad`: LoRA also freezes the tables, which then keep FSDP's bf16 cast.
+            ignored_params.add(table.weight)
+            continue
         if isinstance(table.weight, DTensor):
             table_mesh = (
                 parallel_dims.world_mesh["dp_replicate", "dp_shard_mod_head"]
@@ -586,6 +628,13 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
         language_model.register_forward_pre_hook(unshard_fp32_modules)
         language_model.register_forward_hook(reshard_fp32_modules)
 
+    # Only full offload keeps the expert masters and Muon state in host RAM, where an uneven share caps the fit; other
+    # modes keep FSDP's dim-0 layout, which on-GPU Muon orthogonalizes in place and HF loading reads by row windows.
+    packing_dims = (
+        {id(info.parameter): info.spec.dim for info in get_model_packed_parameters(model)}
+        if config.offload == "full"
+        else None
+    )
     for transformer_block in transformer_layers:
         block_mlp = getattr(transformer_block, "mlp", None)
         block_fsdp_config = fsdp_config
@@ -595,7 +644,7 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
             block_fsdp_config = {
                 **fsdp_config,
                 "shard_placement_fn": _expert_shard_placement_fn(
-                    block_mlp.experts, expert_mesh_info, shard_placement_fn
+                    block_mlp.experts, expert_mesh_info, shard_placement_fn, packing_dims
                 ),
             }
 
@@ -642,8 +691,14 @@ def setup_fsdp(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDim
         offload_policy=offload_policy,
         reshard_after_forward=config.reshard_after_forward,
         shard_placement_fn=shard_placement_fn,
+        ignored_params=ignored_params or None,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
+    if config.bf16_grad_transport:
+        from prime_rl.trainer.distributed.bf16_grad_transport import use_bf16_grad_transport
+
+        groups = use_bf16_grad_transport(model, ranks_per_node=get_world().local_world_size)
+        get_logger().info(f"FSDP reduce-scatters {len(groups)} parameter groups with BF16 gradient transport")
 
     if not parallel_dims.ep_enabled:
         return
@@ -729,7 +784,7 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
         )
 
 
-def load_dcp_from_hf(model: nn.Module, config: ModelConfig):
+def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
     device = "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
@@ -746,76 +801,47 @@ def load_dcp_from_hf(model: nn.Module, config: ModelConfig):
         )
         snapshot_path = Path(config.name)
 
-    # Dynamically convert between different weight formats if needed.
-    # All ranks read just the key names (cheap) to determine the path independently.
-    # Only master loads the full state dict when conversion is actually needed.
-    source_path = snapshot_path
-    convert_dir = config.conversion_dir or source_path
-    snapshot_keys = dict.fromkeys(load_state_dict_keys(source_path))
-    model_keys = dict.fromkeys(model.state_dict().keys())
-
-    if source_path.name == "prime" and not (source_path / ".prime-v1").is_file():
-        raise RuntimeError(f"PrimeRL conversion cache {source_path} is missing the required .prime-v1 marker")
-
-    snapshot_is_hf = model.is_hf_state_dict(snapshot_keys)
-    snapshot_is_prime = model.is_prime_state_dict(snapshot_keys)
-
-    if snapshot_is_hf and not snapshot_is_prime and model.is_prime_state_dict(model_keys):
-        logger.warning(
-            "Found HF weight format in snapshot state dict and PrimeRL weight format in model state dict. Trying to auto-convert..."
-        )
-        snapshot_path = convert_dir / "prime"
-        if not (snapshot_path / ".prime-v1").is_file() and get_world().is_master:
-            # The marker is written last, so a cache without it is left over from an interrupted conversion
-            if snapshot_path.exists():
-                logger.warning(f"Removing incomplete PrimeRL conversion cache {snapshot_path} and converting again")
-                shutil.rmtree(snapshot_path)
-            logger.debug(
-                f"Converting snapshot state dict to PrimeRL format and saving to {snapshot_path} on master rank. This is a one-time operation."
-            )
-            snapshot_state_dict = load_state_dict(source_path)
-            model.convert_to_prime(snapshot_state_dict)
-            save_state_dict(snapshot_state_dict, snapshot_path)
-            (snapshot_path / ".prime-v1").touch()
-            del snapshot_state_dict
-
-    elif snapshot_is_prime and not snapshot_is_hf and model.is_hf_state_dict(model_keys):
-        logger.warning(
-            "Found PrimeRL weight format in snapshot state dict and HF weight format in model state dict. Trying to auto-convert..."
-        )
-        snapshot_path = convert_dir / "hf"
-        if not snapshot_path.exists() and get_world().is_master:
-            logger.debug(
-                f"Converting snapshot state dict to HF format and saving to {snapshot_path} on master rank. This is a one-time operation."
-            )
-            snapshot_state_dict = load_state_dict(source_path)
-            model.convert_to_hf(snapshot_state_dict)
-            save_state_dict(snapshot_state_dict, snapshot_path)
-            del snapshot_state_dict
-
-    # All ranks wait for master rank to finish conversion
-    wait_for_master(f"model_conversion:{config.name}", timeout=CONVERSION_TIMEOUT_S)
-    if snapshot_path.name == "prime" and not (snapshot_path / ".prime-v1").is_file():
-        raise RuntimeError(f"PrimeRL conversion cache {snapshot_path} is missing the required .prime-v1 marker")
-
-    logger.info(f"Loading weights using HF DCP from {snapshot_path}")
-    load_dcp_start_time = time.perf_counter()
-    state_dict = model.state_dict()
-    state_dict = strip_lora_from_state_dict(state_dict)
+    if config.conversion_dir is not None:
+        logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
+    model_state_dict = model.state_dict()
+    to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
+    state_dict = strip_lora_from_state_dict(model_state_dict)
     if model.config.tie_word_embeddings:
         # Tied checkpoints ship no lm_head weight: the head loads through the input embedding it shares.
         assert model.lm_head.weight is model.get_input_embeddings().weight, (
             f"{type(model).__name__} sets tie_word_embeddings but its lm_head does not share the input embedding weight"
         )
         state_dict.pop("lm_head.weight")
-    dcp_load(
-        state_dict,
-        storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
-        process_group=get_dcp_group(),
-    )
+
+    load_start_time = time.perf_counter()
+    if to_prime is None:
+        logger.info(f"Loading weights using HF DCP from {snapshot_path}")
+        dcp_load(
+            state_dict,
+            storage_reader=HuggingFaceStorageReader(path=snapshot_path.as_posix()),
+            process_group=get_dcp_group(),
+        )
+    else:
+        logger.info(
+            f"Loading weights from {snapshot_path}, converting them to the {'PrimeRL' if to_prime else 'HF'} format"
+        )
+        load_converted_state_dict(model, state_dict, snapshot_path, to_prime)
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier(group=get_dcp_group())
     write_back_loaded_packed_parameters(model, state_dict)
 
-    logger.debug(f"Loaded weights using HF DCP in {format_time(time.perf_counter() - load_dcp_start_time)}")
+    logger.debug(f"Loaded weights in {format_time(time.perf_counter() - load_start_time)}")
+
+
+def snapshot_converts_to_prime(model: nn.Module, snapshot_keys: dict, model_keys: dict) -> bool | None:
+    """Whether the snapshot converts HF -> PrimeRL (True) or PrimeRL -> HF (False), or None when it loads as is."""
+    snapshot_is_hf = model.is_hf_state_dict(snapshot_keys)
+    snapshot_is_prime = model.is_prime_state_dict(snapshot_keys)
+    if snapshot_is_hf and not snapshot_is_prime and model.is_prime_state_dict(model_keys):
+        return True
+    if snapshot_is_prime and not snapshot_is_hf and model.is_hf_state_dict(model_keys):
+        return False
+    return None
 
 
 def reshard_module(model: nn.Module):
@@ -825,8 +851,9 @@ def reshard_module(model: nn.Module):
 
 
 def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
-    # FLA's metadata cache must not skip operations during checkpoint replay.
-    fla.utils.FLA_DISABLE_TENSOR_CACHE = True
+    # FLA's metadata cache must not skip operations during checkpoint replay. A model that uses FLA has imported it.
+    if (fla_utils := sys.modules.get("fla.utils")) is not None:
+        fla_utils.FLA_DISABLE_TENSOR_CACHE = True
     language_model = get_language_model(model)
     matched_module_targets: set[str] = set()
     wrap_block = get_activation_checkpoint_wrapper(ac_config, matched_module_targets)
@@ -884,6 +911,13 @@ DYNAMIC_TENSOR_ARG_DIMS = (
     ("position_embeddings", 1),
     # Qwen3.8: per-layer n-gram embedding, (batch, seq, ngram_dim).
     ("ngram_embedding", 1),
+    # DeepSeek V4.1: the collapse gate (batch, seq, hc_mult), the engram rows (batch, seq, engram_dim), and the shared
+    # attention state's compressed entries (1, 1, entries, head_dim) and index keys (entries, index_head_dim), whose
+    # entry count follows the row length.
+    ("pre_mix", 1),
+    ("engram_rows", 1),
+    ("compressed_kv", 2),
+    ("index_k", 0),
     # GLM5-next: PoolLayout tensors, one entry per pool slot or per local query, so they follow the row length too.
     ("pool_start_tokens", 0),
     ("query_tokens", 0),
@@ -954,7 +988,7 @@ def apply_compile(model: nn.Module, compile_config: CompileConfig):
     )
 
 
-def apply_quantization(model: nn.Module, config: ModelConfig) -> None:
+def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
     """Swap dense linear modules to the configured low-precision path.
 
     Routed-expert compute is configured independently by ``model.moe.compute``.
@@ -980,7 +1014,7 @@ def apply_quantization(model: nn.Module, config: ModelConfig) -> None:
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
 
 
-def configure_trainable_parameters(model: nn.Module, config: ModelConfig) -> nn.Module | None:
+def configure_trainable_parameters(model: nn.Module, config: TrainerModelConfig) -> nn.Module | None:
     """Apply LoRA and identify any vision encoder that must remain frozen."""
     frozen_vision_encoder = None
     if config.vlm is not None and config.vlm.freeze_vision_encoder:
@@ -1012,27 +1046,7 @@ def _is_flash_attn_3_available() -> bool:
     return True
 
 
-def _validate_flash_attn_4_installed() -> None:
-    """Validate that flash-attn-cute is installed and not overwritten by flash-attn.
-
-    Both flash-attn and flash-attn-cute ship a `flash_attn.cute` sub-package.
-    When both extras are installed, the older stub from flash-attn can shadow the
-    real implementation.  We detect this by checking the line count of the interface
-    module (the real one is >1000 lines).
-    """
-    import flash_attn.cute.interface as fa4_interface
-
-    with open(fa4_interface.__file__, "r") as f:
-        num_lines = sum(1 for _ in f)
-
-    if num_lines < 1000:
-        raise ValueError(
-            "flash-attn-cute has probably been overwritten by flash-attn, "
-            "run `scripts/fix-flash-attn-cute.sh` to fix this behaviour."
-        )
-
-
-def resolve_auto_attn(config: ModelConfig) -> None:
+def resolve_auto_attn(config: TrainerModelConfig) -> None:
     """Resolve ``attn='auto'`` to a concrete flash attention implementation based on GPU architecture.
 
     FA4 on datacenter Blackwell (SM10x/SM11x, e.g. B200, B300), FA3 on Hopper (SM90), FA2
@@ -1053,8 +1067,31 @@ def resolve_auto_attn(config: ModelConfig) -> None:
     config.attn = resolved
 
 
+def apply_fp8_linear_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
+    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.quantized_all_gather``
+    is set. Call before ``fully_shard``."""
+    quant = config.quantization
+    if not (isinstance(quant, FP8Config) and quant.quantized_all_gather):
+        return
+    shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
+    skipped = []
+    for name, module in model.named_modules():
+        # Fused projections leave their source linears in place with no weight
+        if type(module) is not Float8BlockwiseLinear or module.weight is None:
+            continue
+        if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
+            continue
+        if not all_gather_linear_weight_in_fp8(module, shard_size):
+            skipped.append(name)
+    if skipped:
+        get_logger().warning(
+            f"{len(skipped)} FP8 linears keep the bf16 all-gather (their rows are not whole 128-row blocks over "
+            f"{shard_size} FSDP ranks): {', '.join(skipped[:10])}{', ...' if len(skipped) > 10 else ''}"
+        )
+
+
 def setup_model(
-    config: ModelConfig,
+    config: TrainerModelConfig,
     parallel_dims: ParallelDims,
     loading_from_checkpoint_later: bool = False,
 ) -> nn.Module:
@@ -1064,9 +1101,6 @@ def setup_model(
         raise ValueError(
             "Flash attention 3 is only supported if the flash_attn_3 package is installed. Install with `uv pip install 'flash-attn-3 @ git+https://github.com/Dao-AILab/flash-attention.git@main#subdirectory=hopper' --no-build-isolation`"
         )
-
-    if config.attn == "flash_attention_4":
-        _validate_flash_attn_4_installed()
 
     logger = get_logger()
 
@@ -1092,6 +1126,9 @@ def setup_model(
     if config.freeze_moe_router:
         freeze_moe_router(model)
 
+    if config.freeze_engram_tables:
+        freeze_engram_tables(model)
+
     # A sparse-attention indexer runs its forward under torch.no_grad(), so it is never
     # trainable. Freeze it so optimizer state stays symmetric across checkpoint save/resume.
     # No-op for models without a sparse indexer.
@@ -1115,6 +1152,10 @@ def setup_model(
     for module in get_fp32_modules(model):
         module.to(torch.float32)
 
+    apply_fp8_linear_all_gather(model, config, parallel_dims)
+    # Quantized all-gather masters (the FP8 linears' and experts'), checked after fully_shard
+    num_wrapped = num_masters(model)
+
     # the right order is AC -> Compile -> FSDP
     if config.ac is not None:
         if config.ac.token_chunk_size is not None and parallel_dims.ep not in (1, parallel_dims.cp):
@@ -1128,6 +1169,7 @@ def setup_model(
         apply_compile(model, config.compile)
 
     setup_fsdp(model, config, parallel_dims)
+    state_dict_holds_masters(model, num_wrapped)
 
     if loading_from_checkpoint_later:
         logger.warning(
