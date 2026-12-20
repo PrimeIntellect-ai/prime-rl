@@ -335,8 +335,11 @@ def get_step_path(path: Path, step: int) -> Path:
 
 def get_all_ckpt_steps(ckpt_dir: Path) -> list[int]:
     """Gets all checkpoint steps from the checkpoint directory, sorted in ascending order."""
-    step_dirs = list(ckpt_dir.glob("step_*"))
-    return sorted([int(step_dir.name.split("_")[-1]) for step_dir in step_dirs])
+    return sorted(
+        int(path.name.removeprefix("step_"))
+        for path in ckpt_dir.glob("step_*")
+        if path.is_dir() and re.fullmatch(r"step_[0-9]+", path.name)
+    )
 
 
 def kept_ckpt_steps(steps: list[int], keep_last: int | None, keep_interval: int | None) -> set[int]:
