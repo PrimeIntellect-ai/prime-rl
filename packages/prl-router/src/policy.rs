@@ -10,7 +10,7 @@
 //! which sub-agents of a recursive harness route by.
 
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,8 @@ pub struct Worker {
     pub dp_rank: Option<HeaderValue>,
     /// Requests routed to this worker that have not finished.
     pub inflight: AtomicU32,
+    /// Requests routed to this worker.
+    pub processed: AtomicU64,
 }
 
 struct Session {
@@ -61,6 +63,7 @@ impl Pool {
                     base: url.trim_end_matches('/').to_string(),
                     dp_rank: (dp_size > 1).then(|| HeaderValue::from(rank)),
                     inflight: AtomicU32::new(0),
+                    processed: AtomicU64::new(0),
                 });
             }
         }
@@ -126,9 +129,9 @@ impl Pool {
             }
         };
         drop(state);
-        self.workers[worker]
-            .inflight
-            .fetch_add(1, Ordering::Relaxed);
+        let picked = &self.workers[worker];
+        picked.inflight.fetch_add(1, Ordering::Relaxed);
+        picked.processed.fetch_add(1, Ordering::Relaxed);
         Lease {
             pool: Arc::clone(self),
             worker,

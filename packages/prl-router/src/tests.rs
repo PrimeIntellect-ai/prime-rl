@@ -67,7 +67,7 @@ async fn start_router(args: &[&str]) -> String {
     let router = Arc::new(Router::new(&args).unwrap());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(serve(router, listener));
+    tokio::spawn(serve(router, listener, false));
     url
 }
 
@@ -393,6 +393,74 @@ async fn a_stream_the_engine_breaks_off_fails_for_the_client() {
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first, "one");
     assert!(body.frame().await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn metrics_count_inference_requests_errors_and_load_per_worker() {
+    let healthy = mock_engine(|_, _| ok(json!({"ok": true}))).await;
+    let failing = mock_engine(|_, _| (500, json!({}), Duration::ZERO)).await;
+    let args = Args::parse_from(["prl-router", "--worker-urls", &healthy.url, &failing.url]);
+    let router = Arc::new(Router::new(&args).unwrap());
+    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prometheus = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", api.local_addr().unwrap());
+    let metrics_url = format!("http://{}/metrics", prometheus.local_addr().unwrap());
+    tokio::spawn(serve(Arc::clone(&router), api, false));
+    tokio::spawn(serve(router, prometheus, true));
+
+    // Without a session, ties go round-robin: one request to each engine.
+    for _ in 0..2 {
+        call(
+            Method::POST,
+            &format!("{url}/v1/chat/completions"),
+            &[],
+            json!({}),
+        )
+        .await;
+    }
+    call(Method::POST, &format!("{url}/admin/pause"), &[], json!({})).await;
+    call(
+        Method::POST,
+        &format!("{url}/finish_session?session_id=s"),
+        &[],
+        json!({}),
+    )
+    .await;
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build_http();
+    let response = client.get(metrics_url.parse().unwrap()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    for line in [
+        r#"vllm_router_requests_total{route="/v1/chat/completions"} 2"#.to_owned(),
+        r#"vllm_router_requests_total{route="other"} 0"#.to_owned(),
+        r#"vllm_router_request_errors_total{route="/v1/chat/completions",status="500"} 1"#
+            .to_owned(),
+        r#"vllm_router_generate_duration_seconds_count{route="/v1/chat/completions"} 2"#.to_owned(),
+        r#"vllm_router_generate_duration_seconds_bucket{route="/v1/chat/completions",le="+Inf"} 2"#
+            .to_owned(),
+        format!(
+            r#"vllm_router_processed_requests_total{{worker="{}",role="worker"}} 1"#,
+            healthy.url
+        ),
+        format!(
+            r#"vllm_router_processed_requests_total{{worker="{}",role="worker"}} 1"#,
+            failing.url
+        ),
+        format!(
+            r#"vllm_router_running_requests{{worker="{}",role="worker"}} 0"#,
+            healthy.url
+        ),
+        "vllm_router_active_workers 2".to_owned(),
+    ] {
+        assert!(
+            text.lines().any(|l| l == line),
+            "missing {line:?} in:\n{text}"
+        );
+    }
+    assert!(!text.contains("bidirectional"));
 }
 
 #[test]

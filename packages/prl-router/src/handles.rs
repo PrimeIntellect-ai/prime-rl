@@ -108,18 +108,30 @@ impl Handles {
 
     pub fn stats(&self) -> Value {
         let c = &self.counts;
-        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        let turns: serde_json::Map<String, Value> = self
+            .turns()
+            .into_iter()
+            .map(|(source, n)| (source.to_owned(), n.into()))
+            .collect();
         json!({
             "live": self.len(),
-            "turns": {
-                "decode_blocks": get(&c.used),
-                "none": get(&c.none),
-                "expired": get(&c.expired),
-                "prefix_mismatch": get(&c.mismatch),
-            },
-            "kept": get(&c.kept),
-            "not_kept": get(&c.not_kept),
+            "turns": turns,
+            "kept": c.kept.load(Ordering::Relaxed),
+            "not_kept": c.not_kept.load(Ordering::Relaxed),
         })
+    }
+
+    /// Turns by where their prefill got the session's previous KV: `decode_blocks` read it back
+    /// from decode, the others found no handle, an expired one, or one their prompt does not extend.
+    pub fn turns(&self) -> [(&'static str, u64); 4] {
+        let c = &self.counts;
+        let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        [
+            ("decode_blocks", get(&c.used)),
+            ("none", get(&c.none)),
+            ("expired", get(&c.expired)),
+            ("prefix_mismatch", get(&c.mismatch)),
+        ]
     }
 
     /// Remove the session's handle and return its prefill `kv_transfer_params` if it is

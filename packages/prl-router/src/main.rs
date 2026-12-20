@@ -5,6 +5,7 @@
 
 mod body;
 mod handles;
+mod metrics;
 mod pd;
 mod policy;
 mod upstream;
@@ -30,6 +31,7 @@ use tokio::net::TcpListener;
 
 use body::{ReqBody, RespBody};
 use handles::Handles;
+use metrics::Metrics;
 use policy::{Lease, Pool};
 use upstream::Upstream;
 
@@ -94,6 +96,9 @@ struct Args {
     /// prefill. Must be shorter than decode's `decoder_kv_blocks_ttl`. Unset disables it.
     #[arg(long)]
     pd_bidirectional_ttl_secs: Option<u64>,
+    /// Port of the Prometheus endpoint (`GET /metrics`) on `--host`. Unset disables it.
+    #[arg(long)]
+    prometheus_port: Option<u16>,
 }
 
 /// One engine process, as admin requests address it.
@@ -119,6 +124,7 @@ struct Router {
     /// Decode KV handles per session, with bidirectional KV transfer.
     handles: Option<Arc<Handles>>,
     next_request_id: AtomicU64,
+    metrics: Metrics,
 }
 
 type Resp = Response<RespBody>;
@@ -237,11 +243,14 @@ impl Router {
                 .filter(|_| disaggregated)
                 .map(|ttl| Arc::new(Handles::new(Duration::from_secs(ttl), MAX_HANDLES))),
             next_request_id: AtomicU64::new(0),
+            metrics: Metrics::default(),
         })
     }
 
     async fn handle(self: Arc<Self>, req: Request<Incoming>) -> Result<Resp, Infallible> {
+        let start = Instant::now();
         let path = req.uri().path();
+        let route = metrics::route(req.method(), path);
         let response = if let Some(target) = path.strip_prefix("/admin/") {
             let target = format!(
                 "/{target}{}",
@@ -268,7 +277,23 @@ impl Router {
                 }
             }
         };
+        if let Some(route) = route {
+            self.metrics
+                .record(route, response.status(), start.elapsed());
+        }
         Ok(response)
+    }
+
+    fn metrics_response(&self) -> Resp {
+        let mut response = text(
+            StatusCode::OK,
+            self.metrics.render(&self.pools, self.handles.as_deref()),
+        );
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4"),
+        );
+        response
     }
 
     fn upstream_request(
@@ -953,7 +978,20 @@ fn main() {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
-        tokio::spawn(serve(router, listener));
+        if let Some(port) = args.prometheus_port {
+            let addr = SocketAddr::new(addr.ip(), port);
+            match listen(addr) {
+                Ok(listener) => {
+                    eprintln!("prl-router serves Prometheus metrics on {addr}/metrics");
+                    tokio::spawn(serve(Arc::clone(&router), listener, true));
+                }
+                Err(e) => {
+                    eprintln!("prl-router: binding {addr}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        tokio::spawn(serve(router, listener, false));
         let mut term =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {
@@ -984,7 +1022,8 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
     socket.listen(4096)
 }
 
-async fn serve(router: Arc<Router>, listener: TcpListener) {
+/// Accept connections on `listener`: inference and admin requests, or with `metrics_only` the Prometheus endpoint.
+async fn serve(router: Arc<Router>, listener: TcpListener, metrics_only: bool) {
     let mut last_error: Option<Instant> = None;
     loop {
         let (stream, _) = match listener.accept().await {
@@ -1002,7 +1041,16 @@ async fn serve(router: Arc<Router>, listener: TcpListener) {
         let _ = stream.set_nodelay(true);
         let router = Arc::clone(&router);
         tokio::spawn(async move {
-            let service = service_fn(move |req| Arc::clone(&router).handle(req));
+            let service = service_fn(move |req| {
+                let router = Arc::clone(&router);
+                async move {
+                    if metrics_only {
+                        Ok(router.metrics_response())
+                    } else {
+                        router.handle(req).await
+                    }
+                }
+            });
             let _ = http1::Builder::new()
                 .max_buf_size(MAX_BUF_SIZE)
                 .serve_connection(TokioIo::new(stream), service)
