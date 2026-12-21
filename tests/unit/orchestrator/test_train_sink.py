@@ -19,6 +19,7 @@ from prime_rl.configs.blocks.algorithm import (
     RAEAlgoConfig,
     SFTAlgoConfig,
 )
+from prime_rl.configs.blocks.length_penalty import LinearLengthPenaltyConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
@@ -29,6 +30,7 @@ from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
+from prime_rl.orchestrator.credit import trace_advantage
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
@@ -529,6 +531,45 @@ def test_sink_skips_solved_all_and_none_for_rl_except_debug(algorithm, expected_
             assert len(observed) == 1
             assert bool(s.pending_batch) is expected_queued
             assert ("g1" in closed) is (not expected_queued)
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("reward", "skip_solved_all", "skip_solved_none", "reason"),
+    [
+        (1.0, True, True, "solved all"),
+        (0.0, True, True, "solved none"),
+        # A kept solved-all group is ranked by the length penalty, so it trains.
+        (1.0, False, True, None),
+        (0.0, False, True, "solved none"),
+        (1.0, True, False, "solved all"),
+        # A kept solved-none group is scored, but its zero advantages leave nothing to train.
+        (0.0, True, False, "zero advantage"),
+        (1.0, False, False, None),
+        (0.0, False, False, "zero advantage"),
+    ],
+)
+def test_sink_skips_solved_groups_only_when_configured(reward, skip_solved_all, skip_solved_none, reason):
+    penalty = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+    config = GRPOAlgoConfig(length_penalty=penalty, skip_solved_all=skip_solved_all, skip_solved_none=skip_solved_none)
+    short, long = trace(reward=reward), trace(reward=reward)
+    long.calls[0].usage = Usage(prompt_tokens=2, completion_tokens=8)
+
+    async def run():
+        s = sink(algorithm=GRPOAlgorithm(config, None))
+        ep = episode([short, long])
+        try:
+            await s.add(ep)
+            assert dict(s.zero_output_units) == ({reason: 2} if reason else {})
+            if reason is None:
+                assert set(s.pending_batch) == {t.id for t in ep.traces}
+                assert trace_advantage(ep.traces[0]) > 0 > trace_advantage(ep.traces[1])
+            else:
+                assert not s.pending_batch
         finally:
             HOOK.discard(ep)
             wait_for_deletes()

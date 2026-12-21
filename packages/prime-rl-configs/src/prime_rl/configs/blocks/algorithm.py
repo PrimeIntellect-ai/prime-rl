@@ -157,7 +157,19 @@ class BaseAlgoConfig(BaseConfig):
         Called once per train env after algorithm inheritance resolves."""
 
 
-class GRPOAlgoConfig(BaseAlgoConfig):
+class RewardAlgoConfig(BaseAlgoConfig):
+    """Base for the algorithms that credit rollouts from their rewards: every ``rl`` algorithm
+    but ``debug``. A group whose trainable rollouts all solved the task, or none did, can be
+    dropped before scoring; the curriculum still observes it."""
+
+    skip_solved_all: bool = True
+    """Drop groups where every trainable rollout has ``reward >= 1``: they are never scored or trained on. False scores them like any other group, so a length penalty can still rank their rollouts."""
+
+    skip_solved_none: bool = True
+    """Drop groups where no trainable rollout has a positive reward (``reward <= 0``): they are never scored or trained on. False scores them like any other group."""
+
+
+class GRPOAlgoConfig(RewardAlgoConfig):
     """GRPO: scalar advantage = reward minus the per-group mean baseline,
     consumed by the ``rl`` loss component on the rollout's action tokens."""
 
@@ -166,7 +178,7 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. Solved-all and solved-none groups are never trained on or charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
+    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. A group where no rollout has a positive reward is never charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
 
     @field_validator("length_penalty", mode="before")
     @classmethod
@@ -200,7 +212,7 @@ class EchoAlgoConfig(GRPOAlgoConfig):
     """Optional user-supplied filter narrowing the role-selected tokens."""
 
 
-class MaxRLAlgoConfig(BaseAlgoConfig):
+class MaxRLAlgoConfig(RewardAlgoConfig):
     """MaxRL (arXiv:2602.02710): scalar advantage = (reward − group mean) /
     group mean, consumed by the ``rl`` loss component. Normalizing by the
     mean instead of GRPO's standard deviation makes the policy gradient
@@ -215,7 +227,7 @@ class MaxRLAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
 
-class RAEAlgoConfig(BaseAlgoConfig):
+class RAEAlgoConfig(RewardAlgoConfig):
     """RAE — role-conditioned advantage estimation (SPIRAL,
     https://arxiv.org/abs/2506.24119): scalar advantage = reward minus a
     per-agent EMA baseline of that agent's own rewards, consumed by the ``rl``
@@ -237,7 +249,7 @@ class RAEAlgoConfig(BaseAlgoConfig):
     memory — a restart re-warms them over ~1/(1 − decay) traces per agent."""
 
 
-class HierarchicalGRPOAlgoConfig(BaseAlgoConfig):
+class HierarchicalGRPOAlgoConfig(RewardAlgoConfig):
     """GRPO for proposer-solver envs.
 
     Agents in ``episode_agents`` are compared with same-role attempts on the

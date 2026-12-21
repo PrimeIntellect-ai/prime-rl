@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
+from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig, RewardAlgoConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 
 if TYPE_CHECKING:
@@ -63,13 +63,11 @@ class Algorithm:
 
     def __init__(self, config: AlgoConfig, clients: InferenceClient):
         self.action_loss_type = config.action_loss_type
+        self.learns_from_rewards = isinstance(config, RewardAlgoConfig)
+        self.skip_solved_all = isinstance(config, RewardAlgoConfig) and config.skip_solved_all
+        self.skip_solved_none = isinstance(config, RewardAlgoConfig) and config.skip_solved_none
         self.clients = clients
         self.connected: InferenceClient | None = None
-
-    @property
-    def skip_solved_all_and_none(self) -> bool:
-        """Whether solved-all and solved-none groups are excluded from training."""
-        return self.action_loss_type == "rl"
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""
