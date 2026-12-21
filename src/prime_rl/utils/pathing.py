@@ -75,6 +75,16 @@ def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
     return resolved_config_dir, attempt_log_dir
 
 
+def config_attempt(path: Path) -> tuple[Path, Path] | None:
+    """The config and log dir of the attempt that holds the config at ``path``, when it is in a run's
+    ``configs/<attempt>/resolved``. A ``latest`` attempt resolves to the one it points at now."""
+    for resolved in path.absolute().parents:
+        if resolved.name == "resolved" and resolved.parent.parent.name == "configs":
+            attempt = resolved.parent.resolve()
+            return attempt / "resolved", get_log_dir(attempt.parent.parent) / attempt.name
+    return None
+
+
 def launcher_attempt_env(config_dir: Path, log_dir: Path) -> dict[str, str]:
     """Env that pins a launcher's child processes to its attempt (see ``prepare_attempt_dirs``)."""
     return {"PRL_ATTEMPT_CONFIG_DIR": str(config_dir), "PRL_ATTEMPT_LOG_DIR": str(log_dir)}
@@ -85,11 +95,20 @@ def shorten(name: str, max_len: int) -> str:
     return name if len(name) <= max_len else name[: max_len - 3] + "..."
 
 
+def component_log_path(log_dir: Path, key: str, node_rank: int, num_nodes: int) -> Path:
+    """The log of node ``node_rank`` of the component ``key`` in an attempt's ``log_dir``: ``<key>.log``, or
+    ``<key>/node_<rank>.log`` for a component on several nodes (``<key>.log`` then links to node 0)."""
+    if num_nodes == 1:
+        return log_dir / f"{key}.log"
+    return log_dir / key / f"node_{node_rank}.log"
+
+
 def format_log_message(
     log_dir: Path,
     trainer: bool = False,
     orchestrator: bool = False,
     eval: bool = False,
+    online_eval: bool = False,
     inference: bool = False,
     job_log: bool = False,
     env_names: dict[str, list[str]] | None = None,
@@ -115,10 +134,12 @@ def format_log_message(
         log_lines.append(f"{i1}{'Orchestrator:':<{col}}tail -F {log_dir}/orchestrator.log")
     if eval:
         log_lines.append(f"{i1}{'Eval:':<{col}}tail -F {log_dir}/eval.log")
+    if online_eval:
+        log_lines.append(f"{i1}{'Online eval:':<{col}}tail -F {log_dir}/online-eval.log")
     if inference:
-        log_lines.append(f"{i1}{'Inference:':<{col}}tail -F {log_dir}/inference.log")
+        log_lines.append(f"{i1}{'Engine:':<{col}}tail -F {log_dir}/engine*.log")
         if num_infer_nodes > 1:
-            log_lines.append(f"{i2}{'All nodes:':<{col - 1}}tail -F {log_dir}/inference/node_*.log")
+            log_lines.append(f"{i2}{'All nodes:':<{col - 1}}tail -F {log_dir}/engine*/node_*.log")
     # Env worker pools, by split (``envs/<split>/<name>.log``); one split lists its envs
     # directly, several list them under the split.
     splits = {split: names for split, names in (env_names or {}).items() if names}

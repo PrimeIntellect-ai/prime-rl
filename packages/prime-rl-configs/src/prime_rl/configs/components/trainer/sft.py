@@ -2,9 +2,9 @@ from pydantic import model_validator
 from renderers import AutoRendererConfig, DefaultRendererConfig, RendererConfig
 from renderers.base import MODEL_RENDERER_MAP
 
-from prime_rl.configs.base import ComponentConfig
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, trainer_ports
 from prime_rl.configs.components.trainer.data import SFTDataConfig, SFTValConfig
 
 
@@ -55,6 +55,16 @@ class SFTTrainerSection(SupervisedTrainerSection):
 
 class SFTTrainerConfig(SFTTrainerSection, ComponentConfig):
     """Config of the SFT trainer process. The ``sft`` launcher builds it from the top-level trainer fields."""
+
+    role = "trainer"
+    command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.sft.train"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return trainer_ports(self.control, self.weight_broadcast, placement)
 
     weight_broadcast: WeightBroadcastConfig | None = None
     """Weight transport for online evals. None without online evals."""

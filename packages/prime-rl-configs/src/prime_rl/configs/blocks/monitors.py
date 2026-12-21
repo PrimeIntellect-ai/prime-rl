@@ -6,6 +6,20 @@ from pydantic import Field
 from prime_rl.configs.base import BaseConfig
 
 
+class WandbSharedRunConfig(BaseConfig):
+    """One W&B run that several processes of a training run write to, keyed by ``$PRL_RUN_ID``. Its entrypoint
+    sets it."""
+
+    label: str
+    """This process's label in the shared run."""
+
+    primary: str
+    """Label of the process that creates the run."""
+
+    finisher: str
+    """Label of the process that writes the run's final state: the one that lives longest."""
+
+
 class WandbMonitorConfig(BaseConfig):
     """Log metrics to Weights & Biases."""
 
@@ -26,6 +40,9 @@ class WandbMonitorConfig(BaseConfig):
 
     offline: bool = False
     """Run W&B in offline mode."""
+
+    shared: WandbSharedRunConfig | None = None
+    """Write to the W&B run shared by the run's processes. None gives the process a run of its own."""
 
 
 class FileMonitorStorageConfig(BaseConfig):
@@ -81,6 +98,13 @@ class PrimeMonitorConfig(BaseConfig):
 
 class MonitorsConfig(BaseConfig):
     """The metric monitors of a process. Each monitor that is not None is on."""
+
+    def share_wandb(self, label: str, primary: str, finisher: str | None = None) -> "MonitorsConfig":
+        """A copy whose W&B monitor, if on, writes to the run's shared W&B run as ``label``."""
+        if self.wandb is None:
+            return self
+        shared = WandbSharedRunConfig(label=label, primary=primary, finisher=finisher or primary)
+        return self.model_copy(update={"wandb": self.wandb.model_copy(update={"shared": shared})})
 
     wandb: WandbMonitorConfig | None = None
     """Log metrics to Weights & Biases. Enable with ``--monitors.wandb``."""

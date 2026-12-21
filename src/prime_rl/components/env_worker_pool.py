@@ -25,6 +25,7 @@ from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import set_save_root
+from prime_rl.utils.startup import start_component
 from prime_rl.utils.utils import clean_exit
 from prime_rl.utils.wiring import Wiring
 
@@ -204,7 +205,9 @@ def main():
     # a standalone pool is a run of its own.
     os.environ.setdefault("VF_RUN_ID", os.environ.get("PRL_RUN_ID") or uuid.uuid4().hex)
     check_mode("env-worker-pool")
-    run_pool(cli(EnvWorkerPoolConfig))
+    config = cli(EnvWorkerPoolConfig)
+    start_component("EnvWorkerPool", config)
+    run_pool(config)
 
 
 if __name__ == "__main__":
