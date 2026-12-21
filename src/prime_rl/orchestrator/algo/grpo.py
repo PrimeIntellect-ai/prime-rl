@@ -58,6 +58,21 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
     return output, input, subagent_output, subagent_input
 
 
+def turn_output_tokens(trace: vf.Trace) -> list[int]:
+    """Tokens each model call on the trace's trainable branches generated, each call once."""
+    seen: set[int] = set()
+    tokens = []
+    for branch in trace.branches:
+        if not branch.trainable:
+            continue
+        for call in branch.calls:
+            if id(call) in seen or call.usage is None:
+                continue
+            seen.add(id(call))
+            tokens.append(call.usage.completion_tokens)
+    return tokens
+
+
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
@@ -78,8 +93,9 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or not (rewards > 0).any():
-            # A group where every rollout failed has no success to keep, so it is not charged for length.
+        charge_failed = isinstance(length_penalty, BudgetLengthPenaltyConfig) and length_penalty.charge_failed_groups
+        if length_penalty is None or not ((rewards > 0).any() or charge_failed):
+            # A group where every rollout failed has no success to keep, so only `charge_failed_groups` charges it.
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
@@ -100,27 +116,30 @@ class GRPOAlgorithm(Algorithm):
             penalty = penalty.masked_fill(exempt, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
         elif isinstance(length_penalty, BudgetLengthPenaltyConfig):
-            # Each rollout pays a power of its share of the token budget, plus its rule breaks, inside one clip.
+            # Each rollout pays a power of its share of the token budget, plus its charges, inside one clip.
             tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
-            cost = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
-            if length_penalty.penalty_weight > 0:
-                breaks = torch.tensor(
-                    [
-                        sum(trace.metrics.get(name) or 0.0 for name in length_penalty.penalty_metrics)
-                        for trace in traces
-                    ],
-                    dtype=torch.float64,
-                )
-                if length_penalty.max_penalty is not None:
-                    breaks = breaks.clamp(max=length_penalty.max_penalty)
-                cost = cost + length_penalty.penalty_weight * breaks
-            charged = torch.tensor(
-                [trace.stop_condition not in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
-            )
+            length = length_penalty.weight * (tokens / length_penalty.budget) ** length_penalty.alpha
             if length_penalty.apply_to == "solved":
-                charged &= rewards >= 1.0
-            penalty = cost.clamp(0, 1).masked_fill(~charged, 0.0)
-            shaped_rewards = rewards - penalty.to(rewards.dtype)
+                length = length.masked_fill(rewards < 1.0, 0.0)
+            breaks = torch.tensor(
+                [sum(trace.metrics.get(name) or 0.0 for name in length_penalty.penalty_metrics) for trace in traces],
+                dtype=torch.float64,
+            )
+            threshold = length_penalty.long_turn_tokens or float("inf")
+            long_turns = torch.tensor(
+                [sum(n >= threshold for n in trace.turn_output_tokens) for trace in traces], dtype=torch.float64
+            )
+            charges = length_penalty.penalty_weight * breaks + length_penalty.long_turn_weight * long_turns
+            if length_penalty.max_charge is not None:
+                charges = charges.clamp(max=length_penalty.max_charge)
+            shaped_rewards = rewards - (length + charges).clamp(0, 1).to(rewards.dtype)
+            if length_penalty.ungraded_reward is not None:
+                ungraded = torch.tensor([trace.scoring_skipped is not None for trace in traces], dtype=torch.bool)
+                shaped_rewards = shaped_rewards.masked_fill(ungraded, length_penalty.ungraded_reward)
+            exempt = torch.tensor(
+                [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
+            )
+            shaped_rewards = torch.where(exempt, rewards, shaped_rewards)
         else:
             subagent_weight = (
                 length_penalty.subagent_token_weight

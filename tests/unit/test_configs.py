@@ -510,6 +510,7 @@ def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
         {"budget": 1024, "alpha": 0},
         {"budget": 1024, "weight": -1},
         {"budget": 1024, "penalty_weight": 0.04},
+        {"budget": 1024, "long_turn_weight": 0.1},
         {"budget": 1024, "apply_to": "failed"},
     ):
         with pytest.raises(ValidationError):
