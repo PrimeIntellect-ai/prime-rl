@@ -74,8 +74,9 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
-            # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
+        if length_penalty is None or is_solved_none(traces) or (self.skip_solved_all and is_solved_all(traces)):
+            # A group where every rollout failed has no success to keep, so it is not charged for length,
+            # nor is a solved-all group the sink skips.
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.

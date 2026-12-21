@@ -414,10 +414,10 @@ class TrainSink(Reconfigurable):
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         skipped_outcome: str | None = None
-        if survivors and env.algorithm.skip_solved_all_and_none:
-            if is_solved_all(survivors):
+        if survivors:
+            if env.algorithm.skip_solved_all and is_solved_all(survivors):
                 skipped_outcome = "solved all"
-            elif is_solved_none(survivors):
+            elif env.algorithm.skip_solved_none and is_solved_none(survivors):
                 skipped_outcome = "solved none"
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)

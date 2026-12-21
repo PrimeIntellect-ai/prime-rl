@@ -49,7 +49,7 @@ class TrainSource(Reconfigurable):
             curriculum_config = env.config.curriculum
             if curriculum_config is None or curriculum_config.sampler is None:
                 use_pool = isinstance(tasks, Sequence) and getattr(
-                    getattr(env, "algorithm", None), "skip_solved_all_and_none", True
+                    getattr(env, "algorithm", None), "learns_from_rewards", True
                 )
                 default_sampler = DifficultyPoolSamplerConfig() if use_pool else StandardSamplerConfig()
                 curriculum_config = (

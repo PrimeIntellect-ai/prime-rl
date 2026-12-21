@@ -174,8 +174,14 @@ def _score(algo, group: list[vf.Episode]) -> list[EpisodeHead]:
     return heads
 
 
-def _grpo_heads(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[EpisodeHead]:
-    config = GRPOAlgoConfig(length_penalty=length_penalty, length_weighted_baseline=length_weighted_baseline)
+def _grpo_heads(
+    group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False, skip_solved_all=True
+) -> list[EpisodeHead]:
+    config = GRPOAlgoConfig(
+        length_penalty=length_penalty,
+        length_weighted_baseline=length_weighted_baseline,
+        skip_solved_all=skip_solved_all,
+    )
     return _score(GRPOAlgorithm(config, clients=None), group)
 
 
@@ -548,7 +554,7 @@ OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, nu
         (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
         # weight * output, whatever the rest of the group
         (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.0], [0.9, -0.4]),
-        # solved-none and solved-all groups are not charged
+        # solved-none groups and skipped solved-all groups are not charged
         (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.0, 0.0], [0.0, 0.0]),
         (CostLengthPenaltyConfig(weight=1e-2), [0.0, 0.0], [0.0, 0.0]),
         (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 1.0], [1.0, 1.0]),
@@ -561,6 +567,7 @@ def test_grpo_shaped_reward(length_penalty, rewards, expected):
     assert _shaped(heads) == pytest.approx(expected)
 
 
+@pytest.mark.parametrize("skip_solved_all", [True, False])
 @pytest.mark.parametrize("length_weighted_baseline", [False, True])
 @pytest.mark.parametrize(
     "length_penalty",
@@ -571,14 +578,16 @@ def test_grpo_shaped_reward(length_penalty, rewards, expected):
         CostLengthPenaltyConfig(weight=5e-3, num_input_tokens_weight=0.25),
     ],
 )
-def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_weighted_baseline):
+def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_weighted_baseline, skip_solved_all):
     """The logged shaped reward is the one trained on: every advantage is its shaped reward minus
     the group's (plain or token-weighted) mean shaped reward."""
     for rewards in ([1.0, 0.0, 0.5, 1.0], [1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 0.0, 0.0]):
         group = _make_group(rewards, completion_lengths=[10, 40, 25, 5], num_turns=[1, 3, 2, 1])
-        traces = [head.traces[0] for head in _grpo_heads(group, length_penalty, length_weighted_baseline)]
+        heads = _grpo_heads(group, length_penalty, length_weighted_baseline, skip_solved_all)
+        traces = [head.traces[0] for head in heads]
         shaped = np.array([trace_shaped_reward(trace) for trace in traces])
-        skipped = length_penalty is None or all(r <= 0.0 for r in rewards) or all(r >= 1.0 for r in rewards)
+        solved_all = all(r >= 1.0 for r in rewards)
+        skipped = length_penalty is None or all(r <= 0.0 for r in rewards) or (skip_solved_all and solved_all)
         if skipped:
             assert np.allclose(shaped, rewards)
         else:
