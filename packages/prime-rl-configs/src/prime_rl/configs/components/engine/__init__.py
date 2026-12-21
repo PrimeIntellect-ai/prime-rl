@@ -4,13 +4,17 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig, LaunchPort, Placement
+from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.engine.kv_cache import (
+    MOONCAKE_CLIENT_PORT,
+    MOONCAKE_MAX_CLIENTS,
     HiSparseConfig,
     KVCacheOffloadConfig,
+    MooncakeKVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
 from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
@@ -128,8 +132,35 @@ class EngineSection(BaseConfig):
         return [self.vllm.speculative_config] if self.vllm.speculative_config else []
 
 
+NIXL_SIDE_CHANNEL_BASE_PORT = 5600
+"""NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
+``k``."""
+
+
 class EngineConfig(EngineSection, ComponentConfig):
     """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
+
+    role = "engine"
+    command = ["engine"]
+    kind = "service"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        # A standalone server checks only a token that its operator supplies: a token the launcher made would lock
+        # out every client. A server that requires one fails to start without it.
+        return AdminTokenUse(checks=self.server.admin_token_var, optional=True)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
+        if self.pd_kv_transfer is not None:
+            ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
+        if self.server_per_rank and self.vllm.enable_expert_parallel and self.vllm.data_parallel_size > servers:
+            # The expert parallel group spans nodes; its first node runs the group's coordinator.
+            ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
+        if isinstance(self.kv_cache_offload, MooncakeKVCacheOffloadConfig):
+            # The node starts one client per NUMA node of its RDMA NICs, which only the node knows: list the most.
+            ports.append(LaunchPort(name="mooncake-client", port=MOONCAKE_CLIENT_PORT, count=MOONCAKE_MAX_CLIENTS))
+        return ports
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Transport the engine receives updated weights over. It selects the vLLM worker extension."""
@@ -138,11 +169,29 @@ class EngineConfig(EngineSection, ComponentConfig):
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
 
+    server_per_rank: bool = False
+    """Run one API server process per local data parallel rank, each on its own ``tensor_parallel_size`` GPUs and
+    on ``server.port + k``, behind the router. The process of each node starts its node's servers and finds the
+    other nodes of the engine in ``PRL_HOSTS``. False runs one API server process for all of the node's ranks."""
+
+    def endpoints(self, component: str, role: Literal["prefill", "decode"] | None = None) -> EngineEndpoints:
+        """The API servers that the engine ``component`` runs on each of its nodes."""
+        servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        return EngineEndpoints(
+            component=component, role=role, port=self.server.port, servers_per_node=servers, host=self.server.host
+        )
+
     @model_validator(mode="after")
     def auto_setup_layout(self):
         """The launchers size each engine's data parallelism; an engine config written by hand runs the sizes it
         gives."""
         set_engine_layout(self.vllm, engine_layout(self.vllm))
+        return self
+
+    @model_validator(mode="after")
+    def validate_server_per_rank(self):
+        if self.server_per_rank and self.vllm.data_parallel_size_local is None:
+            raise ValueError("server_per_rank needs vllm.data_parallel_size_local: the ranks, and servers, per node.")
         return self
 
     @model_validator(mode="after")
@@ -236,7 +285,7 @@ class EngineConfig(EngineSection, ComponentConfig):
             "speculative_config",
             "quantization_config",
             "moe_backend",
-            "data_parallel_start_rank",
+            "data_parallel_rank",
             "data_parallel_address",
         }
     )
@@ -257,6 +306,13 @@ class EngineConfig(EngineSection, ComponentConfig):
             if value is None and (key in self._OMIT_IF_NONE or key in extra_fields):
                 continue
             setattr(namespace, key, value)
+
+        # INTELLECT-4 uses its own turn format even though vLLM detects DeepSeek V4 from the architecture.
+        if self.vllm.tool_call_parser == "intellect4":
+            if "tokenizer_mode" not in extra_fields:
+                namespace.tokenizer_mode = "intellect4"
+            if "tool_parser_plugin" not in extra_fields:
+                namespace.tool_parser_plugin = "prime_rl.inference.vllm.intellect4"
 
         # Auto tool choice is gated on a tool-call parser being resolved, unless
         # explicitly overridden.

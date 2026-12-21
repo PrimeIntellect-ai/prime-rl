@@ -65,7 +65,7 @@ The single-node deployment is the default deployment shape. It runs the inferenc
 type = "single_node"
 ```
 
-The launcher starts the [router](#router) on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL. The orchestrator also sends its admin operations (weight updates, pause, resume) to the router, which fans them out to the engine.
+The launcher starts the [router](#router) on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL. The orchestrator also sends its admin operations (weight updates, pause, resume) to the router, which fans them out to the engine. The orchestrator derives the router URL at start from the run's hosts (`PRL_HOSTS`). A run with `[inference]` rejects a hand-set `orchestrator.model.client.base_url`; set it only for a server that the run does not start.
 
 This deployment shape runs the inference server on a single node, if configured with NVLink enabled, it allows you more freedom in terms of parallelism configurations.
 
@@ -296,7 +296,7 @@ Maximizing KV-Cache space is crucial to support high-concurrency workloads. You 
 The `type` field selects the backend:
 
 - `native` — vLLM's built-in offloading. CPU-only uses `OffloadingConnector`; CPU+disk uses `TieringOffloadingSpec` (a CPU primary tier with a filesystem secondary tier). Fully self-contained — no extra processes.
-- `mooncake` — a [Mooncake](https://github.com/kvcache-ai/Mooncake) **shared distributed store** (SLURM and Kubernetes). One `mooncake_master` + metadata server runs via `mooncake @ mooncake.json` (on the head inference node under SLURM, or as the `mooncake` pod on Kubernetes). Every inference node runs the shared `components/mooncake.py` client setup (`python -m prime_rl.components.mooncake_client @ engine[-role].json` once per node under SLURM, or inside `engine` per pod on Kubernetes), contributing its DRAM (and, with `disk`, SSD) segment to that *single* pool when `cpu.num_bytes > 0`. Because blocks are keyed by model + parallel rank + content hash (no instance id), a prefix cached by one node/replica is reusable by all of them over RDMA — pooling every node's CPU RAM into one KV cache. Use `native` for local/single-process runs (unless `MOONCAKE_MASTER_HOST` or `MOONCAKE_CONFIG_PATH` is set).
+- `mooncake` — a [Mooncake](https://github.com/kvcache-ai/Mooncake) **shared distributed store** (SLURM and Kubernetes). The run's `mooncake` component (`mooncake @ mooncake.json`) runs one `mooncake_master` + metadata server on the first engine node. Each `engine` process finds it in `PRL_HOSTS` (or `MOONCAKE_MASTER_HOST`) and runs its node's `mooncake_client`, contributing its DRAM (and, with `disk`, SSD) segment to that *single* pool when `cpu.num_bytes > 0`. Because blocks are keyed by model + parallel rank + content hash (no instance id), a prefix cached by one node/replica is reusable by all of them over RDMA — pooling every node's CPU RAM into one KV cache. Local runs start the store too, on this machine. An `engine` started on its own needs `MOONCAKE_MASTER_HOST` or `MOONCAKE_CONFIG_PATH`.
 
 ```toml
 # Native CPU offload (reserves 128GB of CPU KV cache for this instance)

@@ -3,8 +3,11 @@ import shutil
 import sys
 from pathlib import Path
 
+from prime_rl.configs.base import copy_validated
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.utils.config import cli
+from prime_rl.utils.startup import start_component
+from prime_rl.utils.wiring import Wiring
 
 ROUTER_BIN_VAR = "PRL_ROUTER_BIN"
 
@@ -58,8 +61,22 @@ def router_command(config: RouterConfig) -> list[str]:
     return cmd
 
 
+def wire_router(config: RouterConfig, wiring: Wiring) -> RouterConfig:
+    """``config`` with the URL of every API server of its ``engines``, unless it lists URLs itself. A router of a
+    run on several machines binds every interface, because its clients dial its host from ``PRL_HOSTS``."""
+    update = {} if wiring.is_local else {"host": "0.0.0.0"}
+    if not (config.worker_urls or config.prefill_urls or config.decode_urls):
+        urls: dict[str | None, list[str]] = {None: [], "prefill": [], "decode": []}
+        for engine in config.engines:
+            urls[engine.role] += engine.urls(wiring.nodes(engine.component))
+        update |= {"worker_urls": urls[None], "prefill_urls": urls["prefill"], "decode_urls": urls["decode"]}
+    return copy_validated(config, **update) if update else config
+
+
 def main() -> None:
     config = cli(RouterConfig)
+    start_component("Router", config)
+    config = wire_router(config, Wiring.from_env())
     cmd = router_command(config)
     sys.stdout.flush()
     os.execv(cmd[0], cmd)

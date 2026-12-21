@@ -296,11 +296,23 @@ class EnvClient:
         except TimeoutError:
             return False
 
-    async def wait_for_pool_startup(self, timeout: float = 120.0, interval: float = 1.0) -> None:
-        """Poll `health` until the broker answers or `timeout` elapses."""
+    async def wait_for_pool_startup(
+        self, timeout: float = 120.0, interval: float = 1.0, owner: str | None = None
+    ) -> None:
+        """Poll `health` until the broker answers or `timeout` elapses. With `owner`, fail when the pool that
+        answers was started by another run: two runs on one host gave their pools the same port."""
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if await self.health(timeout=min(interval, 2.0)):
+            try:
+                response = await self._request(HealthRequest(), HealthResponse, timeout=min(interval, 2.0))
+            except TimeoutError:
+                response = None
+            if response is not None and response.success:
+                if owner is not None and response.owner != owner:
+                    raise RuntimeError(
+                        f"The env worker pool at {self.address} belongs to the run {response.owner}, not to {owner}: "
+                        "another run on this host uses the port. Set env_worker_pool_port to free ports."
+                    )
                 return
             await asyncio.sleep(interval)
         raise TimeoutError(f"env worker pool at {self.address} did not become healthy in {timeout}s")

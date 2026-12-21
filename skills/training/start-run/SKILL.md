@@ -9,7 +9,7 @@ For "run this on model factory", use the [model-factory skill](../../model-facto
 
 The local entrypoints below run via `uv run <command>` and accept TOML configs via `@ path/to.toml` plus CLI overrides.
 
-SLURM launches write generated scripts and coordination files under `<run_dir>/launcher/`, with batch logs under `launcher/logs/`. Local launches do not create this directory. Every launch writes configs and `command.txt` under `configs/attempt_<n>/`. `configs/latest` points to the current attempt. The command uses shell-safe quoting.
+Every launch writes its launch files under `<run_dir>/launcher/`. SLURM launches also keep their generated script and coordination files there, with batch logs under `launcher/logs/`. Every launch writes configs and `command.txt` under `configs/attempt_<n>/`. `configs/latest` points to the current attempt. The command uses shell-safe quoting.
 
 ## Run directories
 

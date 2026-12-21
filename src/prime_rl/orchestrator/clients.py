@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 import httpx
 import verifiers.v1 as vf
@@ -32,9 +32,23 @@ from verifiers.v1.configs.client import (
     resolve_headers,
 )
 
+from prime_rl.configs.base import copy_validated
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
-from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, has_default_base_url
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints, reachable_host
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.wiring import Wiring
+
+ClientT = TypeVar("ClientT", bound=ClientConfig)
+
+
+def wire_inference_client(client: ClientT, inference: InferenceEndpoints | None, wiring: Wiring) -> ClientT:
+    """``client`` pointed at the router of the run's ``inference`` on the hosts of ``wiring``, if it keeps its
+    default ``base_url``."""
+    if inference is None or not has_default_base_url(client):
+        return client
+    router = reachable_host(wiring.host("router"), inference.router_host)
+    return copy_validated(client, base_url=f"http://{router}:{inference.router_port}/v1")
 
 
 class PrefillScorer:

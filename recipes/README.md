@@ -124,6 +124,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-small` |  | [✓](inkling-2-small/gpu/sft/h200.toml) |  |  |  | [✓](inkling-2-small/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `intellect-3.1` |  |  |  |  |  | [✓](intellect-3.1/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `intellect-4` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
 | `minimax-m2.5` |  | [✓](minimax-m2.5/gpu/sft/h200.toml) |  |  |  | [✓](minimax-m2.5/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `muse-glimmer-30b` | [✓](muse-glimmer-30b/gpu/sft/h100.toml) | [✓](muse-glimmer-30b/gpu/sft/h200.toml) |  |  | [✓](muse-glimmer-30b/gpu/rl/h100.toml) | [✓](muse-glimmer-30b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `nemotron-3.5-lightning` |  |  |  |  |  | [✓](nemotron-3.5-lightning/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -137,6 +138,10 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `qwen3.8-27b` | [✓](qwen3.8-27b/gpu/sft/h100.toml) | [✓](qwen3.8-27b/gpu/sft/h200.toml) |  |  | [✓](qwen3.8-27b/gpu/rl/h100.toml) | [✓](qwen3.8-27b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen3.8-flash-next` |  | [✓](qwen3.8-flash-next/gpu/sft/h200.toml) |  |  |  | [✓](qwen3.8-flash-next/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `qwen4-35b-a3b` | [✓](qwen4-35b-a3b/gpu/sft/h100.toml) | [✓](qwen4-35b-a3b/gpu/sft/h200.toml) |  |  | [✓](qwen4-35b-a3b/gpu/rl/h100.toml), [2 nodes](qwen4-35b-a3b/gpu/rl/h100_2nodes.toml) | [✓](qwen4-35b-a3b/gpu/rl/h200.toml) |  |  |  |  |  |  |
+
+[INTELLECT-4](intellect-4/) shares the DeepSeek V4 Flash GPU overlays. Its `intellect-4` renderer
+accepts `depth` values of `low`, `high`, `max` (default) or a positive number. For chat requests,
+set `chat_template_kwargs.depth`.
 
 GLM-5.3 and Qwen4-35B-A3B each have a second RL overlay as an exception to rule 5 until full offload
 runs Muon (#4834): GLM-5.3 has `gpu/rl/h200.toml` (16 trainer, 16 inference) and

@@ -132,6 +132,7 @@ members = [
     "senior-swe-bench",
     "simpleqa",
     "simpleqa-verified",
+    "spreadsheetbench2-verified",
     "swe-atlas-qna",
     "swe-atlas-rf",
     "swe-atlas-tw",
@@ -206,7 +207,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -221,7 +222,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -236,7 +237,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -407,7 +408,7 @@ dependencies = [
 requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.11" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [package.metadata.requires-dev]
@@ -425,7 +426,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -458,7 +459,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -672,7 +673,7 @@ dependencies = [
 requires-dist = [
     { name = "bfcl-eval", git = "https://github.com/mikasenghaas/gorilla.git?subdirectory=berkeley-function-call-leaderboard&rev=898763a" },
     { name = "soundfile", specifier = ">=0.13.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -755,7 +756,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "browsecomp-plus"
@@ -775,7 +776,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pystemmer" },
     { name = "tokenizers" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -812,7 +813,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -918,7 +919,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -980,7 +981,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -1047,7 +1048,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -1393,7 +1394,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "deepdive"
@@ -1407,7 +1408,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -1457,7 +1458,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.20" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -1502,7 +1503,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -1587,7 +1588,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -1637,7 +1638,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=4.0.0,<5" },
     { name = "mcp", specifier = ">=2,<3" },
     { name = "prime-sandboxes", specifier = ">=0.5.11" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2093,7 +2094,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2108,7 +2109,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev56" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2123,7 +2124,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=4.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2173,20 +2174,20 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.28" },
     { name = "liteparse", marker = "extra == 'prepare'", specifier = "==2.5.0" },
     { name = "pypdfium2", marker = "extra == 'prepare'", specifier = ">=4.30" },
-    { name = "verifiers", specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 provides-extras = ["prepare"]
 
 [[package]]
 name = "general-agent"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "deps/prime-envs/environments/tool_use/general_agent" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev56" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "genson"
@@ -2373,7 +2374,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2388,7 +2389,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2413,7 +2414,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "grpcio"
@@ -2538,12 +2539,12 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow", specifier = ">=10.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
 name = "hle-diamond"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "deps/prime-envs/environments/knowledge/hle_diamond" }
 dependencies = [
     { name = "datasets" },
@@ -2557,7 +2558,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=4" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "pillow", specifier = ">=12.3.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2724,7 +2725,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2786,12 +2787,12 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "orjson" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
 name = "i3-logic"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "deps/prime-envs/environments/reasoning/i3_logic" }
 dependencies = [
     { name = "datasets" },
@@ -2805,7 +2806,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "markdown", specifier = ">=3.5.1" },
     { name = "sympy", specifier = ">=1.12.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2820,7 +2821,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2835,7 +2836,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -2874,7 +2875,7 @@ requires-dist = [
     { name = "immutabledict" },
     { name = "langdetect" },
     { name = "nltk" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3117,14 +3118,14 @@ wheels = [
 
 [[package]]
 name = "jobbench"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "deps/prime-envs/environments/office/jobbench" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "joblib"
@@ -3235,7 +3236,7 @@ dependencies = [
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
     { name = "pyarrow", specifier = ">=15" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3308,7 +3309,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "langdetect"
@@ -3350,7 +3351,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "litellm"
@@ -3417,7 +3418,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3463,7 +3464,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=4.0.0" },
     { name = "pytrec-eval-terrier" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3492,7 +3493,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "longcot", git = "https://github.com/LongHorizonReasoning/longcot.git?rev=6a569ab" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3507,7 +3508,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "longcot", git = "https://github.com/LongHorizonReasoning/longcot.git?rev=6a569ab" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3522,7 +3523,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3600,7 +3601,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3627,7 +3628,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3642,7 +3643,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3695,7 +3696,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=4.0.0,<5" },
     { name = "mcp", specifier = ">=2,<3" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3732,7 +3733,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3821,7 +3822,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3836,7 +3837,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3853,7 +3854,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -3870,7 +3871,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4008,7 +4009,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "filelock" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4142,7 +4143,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "multi-swe-bench", url = "https://files.pythonhosted.org/packages/48/ad/6b7cda600a50392c790b14ee420b9a3bb318a982a298c05f2d1c066a434f/multi_swe_bench-1.1.2.tar.gz" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4257,7 +4258,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "nltk"
@@ -4312,7 +4313,7 @@ dependencies = [
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
     { name = "pyarrow", specifier = ">=15" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4652,7 +4653,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4686,7 +4687,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4701,7 +4702,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4718,7 +4719,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "python-dateutil" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4782,7 +4783,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4800,7 +4801,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -4969,7 +4970,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "orjson"
@@ -5057,7 +5058,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -5099,7 +5100,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "nltk", specifier = ">=3.8" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -5116,7 +5117,7 @@ wheels = [
 
 [[package]]
 name = "pi-automationbench"
-version = "1.1.2"
+version = "1.1.3"
 source = { editable = "deps/prime-envs/environments/tool_use/pi_automationbench" }
 dependencies = [
     { name = "automation-bench" },
@@ -5126,7 +5127,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "automation-bench", git = "https://github.com/xeophon/AutomationBench-PI.git?rev=9556666" },
-    { name = "verifiers", specifier = ">=0.4.2.dev58" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -5138,18 +5139,18 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "pi-officeqa-pro-v2"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "deps/prime-envs/environments/search/pi_officeqa_pro_v2" }
 dependencies = [
     { name = "verifiers" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "pi-programbench"
@@ -5160,7 +5161,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "pi-swe-sweep"
@@ -5171,7 +5172,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "pi-terminalbench2-1"
@@ -5182,7 +5183,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "pillow"
@@ -5212,7 +5213,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.1" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -5354,7 +5355,7 @@ dev = [
 
 [[package]]
 name = "prime-rl"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },
@@ -5605,7 +5606,7 @@ requires-dist = [
     { name = "torchdata", marker = "sys_platform == 'linux' and extra == 'train'", specifier = ">=0.11.0" },
     { name = "torchtitan", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/pytorch/torchtitan?rev=23e4dfc" },
     { name = "torchvision", marker = "sys_platform == 'linux' and extra == 'train'" },
-    { name = "transformers", specifier = "==5.20.2" },
+    { name = "transformers", specifier = "==5.22.2" },
     { name = "uvicorn", specifier = ">=0.30" },
     { name = "uvicorn", marker = "extra == 'dashboard'", specifier = ">=0.30" },
     { name = "uvloop", specifier = ">=0.21.0" },
@@ -5750,7 +5751,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "prometheus-client"
@@ -5798,7 +5799,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -5893,7 +5894,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -5931,7 +5932,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.30" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 provides-extras = ["server"]
 
@@ -5965,7 +5966,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6458,7 +6459,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6517,7 +6518,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pyarrow", specifier = ">=17" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6532,7 +6533,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6590,8 +6591,8 @@ requires-dist = [
     { name = "pillow", marker = "extra == 'multimodal'", specifier = ">=13.0.0" },
     { name = "prime-pydantic-config", specifier = ">=0.3.0.dev83" },
     { name = "tiktoken" },
-    { name = "transformers", marker = "extra == 'multimodal'", specifier = ">=4.50.0" },
-    { name = "transformers", marker = "extra == 'transformers'", specifier = ">=4.50.0" },
+    { name = "transformers", marker = "extra == 'multimodal'", specifier = ">=5.22.2" },
+    { name = "transformers", marker = "extra == 'transformers'", specifier = ">=5.22.2" },
 ]
 provides-extras = ["multimodal", "transformers"]
 
@@ -6604,7 +6605,7 @@ dev = [
     { name = "ruff" },
     { name = "torch", specifier = ">=2.11.0" },
     { name = "torchvision", specifier = ">=0.26.0" },
-    { name = "transformers", specifier = ">=4.50.0" },
+    { name = "transformers", specifier = ">=5.22.2" },
     { name = "ty", specifier = ">=0.0.1a29,<0.0.22" },
 ]
 
@@ -6789,7 +6790,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6829,7 +6830,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6857,7 +6858,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -6913,7 +6914,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "sentence-transformers"
@@ -7013,7 +7014,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7028,7 +7029,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7092,6 +7093,17 @@ sdist = { url = "https://files.pythonhosted.org/packages/01/7c/a64eedae0b7776cb9
 wheels = [
     { url = "https://files.pythonhosted.org/packages/2c/5c/4f68370847b561a389dd9a2d7eb3d19fd8cbb8acbae543a0c6b8d0d9700b/soupsieve-4.0.1-py3-none-any.whl", hash = "sha256:2e68cf7dd5a0f29d81f9d485275ccf294e6475f615e211895d91cb81f8614f04", size = 50688, upload-time = "2026-11-04T16:36:26.158Z" },
 ]
+
+[[package]]
+name = "spreadsheetbench2-verified"
+version = "0.2.0"
+source = { editable = "deps/prime-envs/environments/office/spreadsheetbench2_verified" }
+dependencies = [
+    { name = "verifiers", extra = ["harbor"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "sse-starlette"
@@ -7221,7 +7233,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "swe-atlas-qna"
@@ -7235,7 +7247,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "swe-atlas-grading", editable = "deps/prime-envs/packages/swe_atlas_grading" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7250,7 +7262,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "swe-atlas-grading", editable = "deps/prime-envs/packages/swe_atlas_grading" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7265,7 +7277,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "swe-atlas-grading", editable = "deps/prime-envs/packages/swe_atlas_grading" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7280,7 +7292,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7304,14 +7316,14 @@ wheels = [
 
 [[package]]
 name = "swe-sweep"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "deps/prime-envs/environments/swe/swe_sweep" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "swebench"
@@ -7347,7 +7359,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "swebench-pro"
@@ -7358,7 +7370,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "swebench-verified"
@@ -7369,7 +7381,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "swelego"
@@ -7383,7 +7395,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7398,7 +7410,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7422,7 +7434,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "swebench", specifier = ">=4.1.0,<5" },
     { name = "swesmith", git = "https://github.com/SWE-bench/SWE-smith.git?rev=9b74ac0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7508,7 +7520,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "dockerfile-parse", specifier = ">=2.0.1" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7520,7 +7532,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "terminal-bench-2-1"
@@ -7531,7 +7543,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "terminal-bench-4-1"
@@ -7545,19 +7557,19 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "dockerfile-parse", specifier = ">=2.0.1" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
 name = "terminal-bench-science"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "deps/prime-envs/environments/science/terminal_bench_science" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "terminal-lego"
@@ -7572,7 +7584,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7653,7 +7665,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.2" }]
 
 [[package]]
 name = "tokenizers"
@@ -7972,7 +7984,7 @@ dependencies = [
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34.0" },
     { name = "orjson", specifier = ">=3.10.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -7986,7 +7998,7 @@ wheels = [
 
 [[package]]
 name = "transformers"
-version = "5.20.2"
+version = "5.22.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
@@ -8000,9 +8012,9 @@ dependencies = [
     { name = "tqdm" },
     { name = "typer" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/8c/4e/3cd6f08cc84ee612d40f3cdb1649475e7c997f2d5cbd95ade8780708af62/transformers-5.20.2.tar.gz", hash = "sha256:080871e061546d720be57f5846fce426f46b44d61574907cc7404c2cba49d180", size = 10225379, upload-time = "2026-10-19T17:46:03.092Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/42/54/b040ac523bad74f303d032505e3464cf4794f9d51defc8981ec66001936e/transformers-5.22.2.tar.gz", hash = "sha256:55f57e5cbd7c0b500b7a706daa0ecd76567b56ca139e6e02ef0bba0437e3a763", size = 10383941, upload-time = "2026-11-06T15:42:57.587Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/96/b6/724faefed06913dd3e42e0476fe2c42448675c42f687a12bf810aa098005/transformers-5.20.2-py3-none-any.whl", hash = "sha256:7ae75dbc1fb3922aff1b6c97b9e5479d6cf26fd86a8866bfb71324190479f807", size = 12844921, upload-time = "2026-10-19T17:45:59.293Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/bb/cc0b27a3000ddcf4903d3a26983c8b4c9a36050bbaf05675f353e8bcb08c/transformers-5.22.2-py3-none-any.whl", hash = "sha256:829c2820aff91730b8ec45a4b8ff4be07f586a140b68a9073998b36fa35297dc", size = 13053178, upload-time = "2026-11-06T15:42:54.257Z" },
 ]
 
 [[package]]
@@ -8063,7 +8075,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -8201,7 +8213,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -8222,7 +8234,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "uvicorn"
@@ -8272,7 +8284,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "faker", specifier = ">=20.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -8328,7 +8340,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.3.0" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.1" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },
@@ -8382,7 +8394,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -8917,7 +8929,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.2" },
 ]
 
 [[package]]
@@ -8955,7 +8967,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.2" }]
 
 [[package]]
 name = "wordle"

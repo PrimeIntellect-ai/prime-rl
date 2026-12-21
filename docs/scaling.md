@@ -45,16 +45,18 @@ uv run rl @ rl.toml \
 
 The launcher allocates GPUs in order from `CUDA_VISIBLE_DEVICES` (or all visible GPUs): inference first, trainer next. To target a specific physical subset, pin `CUDA_VISIBLE_DEVICES` before launching.
 
-For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and a separate inference port, and track both in one dashboard:
+For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and its own ports, and track both in one dashboard:
 
 ```bash
-# shell 1, GPUs 0–1, default port 8000
+# shell 1, GPUs 0–1, default ports
 CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --run.name exp1
 
-# shell 2, GPUs 2–3, port 8001
+# shell 2, GPUs 2–3, its own inference, env worker pool, rollout and weight broadcast ports
 CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
   --inference.server.port 8001 \
-  --orchestrator.model.client.base-url http://localhost:8001/v1 \
+  --env-worker-pool-port 7500 \
+  --rollout-transport.port 5556 \
+  --weight-broadcast.type nccl --weight-broadcast.port 29502 \
   --run.name exp2
 
 # watch both side by side
@@ -264,7 +266,7 @@ The sync installs every extra and every environment package by default. Set `[sl
 
 Compile and JIT caches are node-local by default: the launcher sets `TRITON_CACHE_DIR=/tmp/triton-<uid>` for every component, and `VLLM_CACHE_ROOT=/tmp/.vllm-cache-<uid>` and `FLASHINFER_WORKSPACE_BASE=/tmp/.flashinfer-cache-<uid>` for inference. Ranks writing one cache on a shared filesystem can crash or hang. Override them in `[env_vars]` or a component's `env_vars`.
 
-FlashInfer autotune results are the exception. They are small per-rank JSON files, written atomically, and re-tuning them takes minutes on every engine boot. So each inference node keeps them on shared storage, by default in `<output_dir>/flashinfer-autotune/node_<k>`, where `k` is the node's index in the job. A restart reuses them wherever that node index lands. Each file has one writer: a rank of the engine on that node index. Set `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` to move the base, e.g. to share results across runs; the launcher still appends `node_<k>`. Below that, prime-rl keeps one directory per FlashInfer environment: library versions, GPU, and the venv's location. FlashInfer neither loads nor overwrites a file from another environment, so without that directory an older environment's files would block a new one for good.
+FlashInfer autotune results are the exception. They are small per-rank JSON files, written atomically, and re-tuning them takes minutes on every engine boot. So each engine node of a multi-node run keeps them on shared storage, by default in `<run_dir>/flashinfer-autotune/<engine>/node_<k>`, where `<engine>` is the engine component (`engine`, `engine-prefill` or `engine-decode`) and `k` is the node's index in it. A restart reuses them wherever that node index lands. Each file has one writer: a rank of the engine on that node index. Set `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` to move the base, e.g. to share results across runs; the engine still appends `<engine>/node_<k>`. Below that, prime-rl keeps one directory per FlashInfer environment: library versions, GPU, and the venv's location. FlashInfer neither loads nor overwrites a file from another environment, so without that directory an older environment's files would block a new one for good.
 
 ### Activation
 
@@ -282,10 +284,10 @@ Launch:
 
 ```bash
 uv run rl @ base_rl.toml @ my_slurm.toml             # submits via sbatch
-uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + resolved config, exits
+uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + launch files, exits
 ```
 
-Every SLURM entrypoint stores its generated scripts and coordination files under `<run_dir>/launcher/`. SLURM stdout and stderr go to `launcher/logs/`. Local launches do not create `launcher/`.
+Every launch writes its launch files (`launch.json` and the resolved configs) under `<run_dir>/launcher/`. SLURM launches also keep their generated script and coordination files there, with stdout and stderr in `launcher/logs/`.
 
 ### `[deployment]` Block
 

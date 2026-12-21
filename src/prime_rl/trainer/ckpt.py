@@ -6,6 +6,7 @@ import json
 import math
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -13,7 +14,9 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,8 @@ from torch.distributed.checkpoint.filesystem import DEFAULT_SUFFIX
 from torch.distributed.checkpoint.metadata import Metadata
 from torch.distributed.checkpoint.planner import SavePlan, SavePlanner, WriteItem
 from torch.distributed.checkpoint.state_dict import (
+    StateDictOptions,
+    _get_fqns,
     get_model_state_dict,
     get_state_dict,
     set_model_state_dict,
@@ -50,6 +55,14 @@ from prime_rl.trainer.ckpt_reader import StreamingObjectStoreReader
 from prime_rl.trainer.ckpt_sync import pull_model_files
 from prime_rl.trainer.data import load_dataloader_state, with_workers
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner, load_dcp_metadata
+from prime_rl.trainer.lora import (
+    ADAPTER_MANIFEST,
+    CheckpointAdapter,
+    check_adapter_base,
+    check_adapter_init,
+    has_lora_layers,
+    write_adapter_manifest,
+)
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import view_mapping
 from prime_rl.trainer.models.fusions import (
@@ -65,9 +78,7 @@ from prime_rl.trainer.sync_replies import SyncReplies
 from prime_rl.trainer.utils import DCP_TIMEOUT, empty_pinned, get_dcp_group, master_value, run_on_local_master
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.ckpt_store import (
-    TRAINER_METADATA_FILE as METADATA_FILE,
-)
-from prime_rl.utils.ckpt_store import (
+    ADAPTER_DIR,
     RemoteSteps,
     fetch_remote_model_files,
     list_remote_steps,
@@ -78,6 +89,9 @@ from prime_rl.utils.ckpt_store import (
     remove_stale_remote_orchestrator_step,
     resolve_latest_step,
     trainer_metadata_key,
+)
+from prime_rl.utils.ckpt_store import (
+    TRAINER_METADATA_FILE as METADATA_FILE,
 )
 from prime_rl.utils.distributed import broadcast_bytes
 from prime_rl.utils.logger import format_time, get_logger
@@ -532,6 +546,7 @@ class AppState(Stateful):
         optimizer_state: bool = True,
         masters_in_optimizer_state: bool = False,
         saved_keys: set[str] | None = None,
+        frozen_params: bool = True,
     ):
         self.model = model
         self.progress = progress
@@ -543,6 +558,8 @@ class AppState(Stateful):
         self.saved_keys = saved_keys
         """The keys of the checkpoint a load reads: its template leaves out the param group entries the checkpoint
         lacks."""
+        self.frozen_params = frozen_params
+        """False leaves the frozen parameters out: a LoRA run's base, in an adapter-only checkpoint."""
         self.optimizers = optimizers if optimizer_state else [o for o in optimizers if _keeps_weights(o)]
         self.weights_in_model_state: dict[str, str] = {}
         """The optimizer state entries that the last state dict holds as model weights, by parameter name."""
@@ -560,7 +577,12 @@ class AppState(Stateful):
     def _build_state_dict(self, cpu_optimizer_state: bool = False) -> dict[str, Any]:
         # Automatically manages FSDP FQN's, as well as sets the default state dict type to FSDP.SHARDED_STATE_DICT
         checkpoint_optimizers = self._get_checkpoint_optimizers()
-        model_state_dict, optimizer_state_dict = get_state_dict(self.model, checkpoint_optimizers)
+        model_state_dict, optimizer_state_dict = get_state_dict(
+            self.model, checkpoint_optimizers, options=self._state_dict_options()
+        )
+        if not self.frozen_params:
+            for key in _frozen_state_dict_keys(self.model):
+                del model_state_dict[key]
         if cpu_optimizer_state:
             optimizer_state_dict = _copy_cpu_state_split_on_sharded_dim_to_gpu(self.model, optimizer_state_dict)
         # Runtime fusions own one physical state tensor per fused parameter; the checkpoint
@@ -581,6 +603,10 @@ class AppState(Stateful):
             progress_state_dict = asdict(self.progress)
             state_dict["progress"] = progress_state_dict
         return state_dict
+
+    def _state_dict_options(self) -> StateDictOptions:
+        # An adapter-only state dict lacks the frozen parameters, so its load must not require them
+        return StateDictOptions(strict=self.frozen_params)
 
     def async_state_dict(self) -> dict[str, Any]:
         """The state dict for an async save. It reads CPU-offloaded optimizer state where it lives, without the GPU
@@ -615,7 +641,7 @@ class AppState(Stateful):
             optimizer_state_dict["state"].setdefault(fqn, {})[key] = state_dict["model"][fqn]
 
         if not self.optimizer_state:
-            set_model_state_dict(self.model, model_state_dict=state_dict["model"])
+            set_model_state_dict(self.model, model_state_dict=state_dict["model"], options=self._state_dict_options())
             write_back_loaded_packed_optimizer_state(self.model, checkpoint_optimizers, optimizer_state_dict)
         elif has_cpu_offload:
             # When CPU offload is on, the optimizer is already loaded by the time we
@@ -629,7 +655,7 @@ class AppState(Stateful):
             # detaching optim.state from the tensors we just populated. So we only
             # apply the model side here and flip the wrappers to initialized so
             # subsequent steps take the steady-state path.
-            set_model_state_dict(self.model, model_state_dict=state_dict["model"])
+            set_model_state_dict(self.model, model_state_dict=state_dict["model"], options=self._state_dict_options())
             # The template only aliases a packed parameter's state where the packing
             # dimension is unsharded, so the loaded logical entries are packed back in.
             write_back_loaded_packed_optimizer_state(self.model, checkpoint_optimizers, optimizer_state_dict)
@@ -666,6 +692,7 @@ class AppState(Stateful):
                 checkpoint_optimizers,
                 model_state_dict=state_dict["model"],
                 optim_state_dict=optimizer_state_dict,
+                options=self._state_dict_options(),
             )
 
         if self.progress is not None:
@@ -688,6 +715,18 @@ def _read_remote_bytes(remote: ObjectStore, key: str) -> bytes | None:
         return bytes(obstore.get(remote, key).bytes())
     except (FileNotFoundError, NotFoundError):
         return None
+
+
+def _read_local_bytes(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
+
+
+def _read_step_file(step_dir: str | Path, name: str) -> bytes | None:
+    """The file ``name`` of a checkpoint step directory, local or an object store URL, or None if it has none."""
+    if is_remote_url(step_dir):
+        parent_url, step = split_remote_step_url(str(step_dir))
+        return _read_remote_bytes(from_url(parent_url), f"step_{step}/{name}")
+    return _read_local_bytes(Path(step_dir) / name)
 
 
 MAX_BROADCAST_FILE_BYTES = 2 * 1024**3
@@ -733,9 +772,11 @@ class CheckpointManager:
         resume: ResumeConfig | None = None,
         *,
         remote_steps: RemoteSteps | None = None,
+        adapter: CheckpointAdapter | None = None,
     ):
         self.config = config
         self.model_files = model_files
+        self.adapter = adapter
         self.skip_optimizer = config.skip_optimizer
         self.ckpt_dir = get_ckpt_dir(output_dir)
         self.logger = get_logger()
@@ -746,6 +787,9 @@ class CheckpointManager:
         self.writer: ThreadPoolExecutor | None = None
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
+        self.busy = 0
+        """How many saves and waits are running; a stop signal waits for them."""
+        self.stop_signal: int | None = None
         # The master deletes past checkpoints in its own thread
         self.deleter: ThreadPoolExecutor | None = None
         # The deleter runs in order, so the last deletion's future covers all earlier ones
@@ -964,13 +1008,14 @@ class CheckpointManager:
         self.logger.debug(f"Saving training checkpoint to {path}")
         start_time = time.perf_counter()
 
-        app_state = AppState(model, optimizers, progress)
+        app_state = AppState(model, optimizers, progress, frozen_params=not self._adapter_only)
         # A copy, so a background write holds this step's position of the local dataloader
         dataloader_state = copy.deepcopy(dataloader.state_dict()) if dataloader is not None else None
         self._build_mapping(model)
+        write_adapter = self._adapter_writer(path, model, progress.step)
 
         if not self.config.async_save:
-            self._write_files(path, dataloader_state, get_dcp_group(), stale_remote)
+            self._write_files(path, dataloader_state, get_dcp_group(), stale_remote, write_adapter)
             dcp_save(
                 {"app": app_state},
                 storage_writer=CheckpointWriter(path),
@@ -979,7 +1024,22 @@ class CheckpointManager:
             )
             self.logger.debug(f"Saved training checkpoint in {format_time(time.perf_counter() - start_time)}")
             return None
-        return self._async_save(app_state, path, dataloader_state, stale_remote, start_time)
+        return self._async_save(app_state, path, dataloader_state, stale_remote, start_time, write_adapter)
+
+    def _adapter_writer(self, path: Path, model: nn.Module, step: int) -> Callable[[], None] | None:
+        """The master's write of a LoRA run's ``adapter/manifest.json`` into the step directory."""
+        if self.adapter is None or not self.world.is_master:
+            return None
+        return partial(write_adapter_manifest, path.parent / ADAPTER_DIR, model, self.adapter, step)
+
+    @property
+    def _adapter_only(self) -> bool:
+        return self.adapter is not None and self.adapter.adapter_only
+
+    @property
+    def _base_loaded(self) -> bool:
+        """Whether the trainer loaded a LoRA run's base from ``model.name`` before loading a checkpoint."""
+        return self.adapter is not None and self.adapter.base_from_model_name
 
     def _write_files(
         self,
@@ -987,10 +1047,12 @@ class CheckpointManager:
         dataloader_state: dict[str, Any] | None,
         group: torch.distributed.ProcessGroup,
         stale_remote: tuple[int, str | None] | None,
+        write_adapter: Callable[[], None] | None,
     ) -> None:
-        """Create the checkpoint directory and write the files next to the sharded state: the ``ModelFiles`` in the
-        step directory, ``mapping.json`` and this rank's dataloader state. They come before the sharded state, so they
-        are in place once ``.metadata`` appears. First the master removes ``stale_remote``'s step from the remote."""
+        """Create the checkpoint directory and write the files next to the sharded state: the ``ModelFiles`` and a
+        LoRA run's ``adapter/`` in the step directory, ``mapping.json`` and this rank's dataloader state. They come
+        before the sharded state, so they are in place once ``.metadata`` appears. First the master removes
+        ``stale_remote``'s step from the remote."""
         # Only the master works here; the rest wait at the barrier below, on `group`, so a slow remote delete holds
         # them there and not in a training collective. On a parallel FS (beegfs), concurrent mkdir from every rank
         # can re-raise FileExistsError (EEXIST + stale is_dir() metadata). DCP's own mkdir of `path` on every rank
@@ -1007,6 +1069,8 @@ class CheckpointManager:
             # `trainer/` first: a step directory without it counts as complete (`is_ckpt_step_complete`)
             (path / "dataloader" if dataloader_state is not None else path).mkdir(parents=True, exist_ok=True)
             self.model_files.save(path.parent)
+            if write_adapter is not None:
+                write_adapter()
             if self.mapping is not None:
                 (path / "mapping.json").write_text(json.dumps(self.mapping))
         torch.distributed.barrier(group=group)
@@ -1020,6 +1084,7 @@ class CheckpointManager:
         dataloader_state: dict[str, Any] | None,
         stale_remote: tuple[int, str | None] | None,
         start_time: float,
+        write_adapter: Callable[[], None] | None,
     ) -> tuple[Staging | None, Future]:
         """Copy the state into pinned host buffers and write them from a background thread. Returns the copy (None
         once it is done) and the write future.
@@ -1038,7 +1103,7 @@ class CheckpointManager:
             self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
             register_exit_callback(self.wait_before_exit)
         staging = self.stager.stage({"app": app_state.async_state_dict()})
-        write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote)
+        write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote, write_adapter)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
             staging.wait()
             staging = None
@@ -1054,8 +1119,9 @@ class CheckpointManager:
         path: Path,
         dataloader_state: dict[str, Any] | None,
         stale_remote: tuple[int, str | None] | None,
+        write_adapter: Callable[[], None] | None,
     ) -> None:
-        self._write_files(path, dataloader_state, self.write_group, stale_remote)
+        self._write_files(path, dataloader_state, self.write_group, stale_remote, write_adapter)
         # The default writer's copy-ahead loader syncs the thread's current stream, which is the default
         # stream training runs on, about once per tensor. The staged tensors are already in pinned host memory.
         writer = CheckpointWriter(path, per_thread_copy_ahead=0)
@@ -1072,6 +1138,9 @@ class CheckpointManager:
         if self.mapping_built:
             return
         self.mapping_built = True
+        if self._adapter_only:
+            self.logger.info("Not writing mapping.json: adapter-only checkpoints hold no base weights to map")
+            return
         if not isinstance(model, PreTrainedModelPrimeRL):
             self.logger.info("Not writing mapping.json: only PrimeRL models declare their HF conversion")
             return
@@ -1095,12 +1164,14 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
+        *,
+        base_loaded: bool = False,
     ):
-        """Load the trainer checkpoint from a given path (in-place)."""
+        """Load the trainer checkpoint from a given path (in-place). ``base_loaded`` as in ``_load_app_state``."""
         self.logger.debug(f"Loading training checkpoint from {path}")
         start_time = time.perf_counter()
 
-        _load_app_state(path, model, optimizers, progress, model_only=self.skip_optimizer)
+        _load_app_state(path, model, optimizers, progress, model_only=self.skip_optimizer, base_loaded=base_loaded)
 
         # Load the dataloader
         if dataloader is not None:
@@ -1145,8 +1216,11 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
+        *,
+        base_loaded: bool = False,
     ) -> None:
-        """Stream the trainer checkpoint directly from object storage into memory/GPUs (0 bytes written to disk)."""
+        """Stream the trainer checkpoint directly from object storage into memory/GPUs (0 bytes written to disk).
+        ``base_loaded`` as in ``_load_app_state``."""
         self.logger.info(f"Streaming training checkpoint from {remote_source.label}")
         start_time = time.perf_counter()
 
@@ -1171,6 +1245,7 @@ class CheckpointManager:
             optimizers,
             progress,
             model_only=self.skip_optimizer,
+            base_loaded=base_loaded,
             storage_reader=reader,
             metadata=metadata,
         )
@@ -1194,10 +1269,13 @@ class CheckpointManager:
             is_master=self.world.is_master,
         )
 
-    def load_weights(self, path: Path | str, model: nn.Module, optimizers: list[OptimizerLike]) -> None:
+    def load_weights(
+        self, path: Path | str, model: nn.Module, optimizers: list[OptimizerLike], *, base_loaded: bool = False
+    ) -> None:
         """Load only the model weights of the trainer checkpoint at ``path`` (in-place). An object store URL
         (``s3://.../step_<N>/trainer`` or ``s3://.../step_<N>``) streams each rank's model shards into memory, the
-        way a resume with ``skip_optimizer`` does, without writing to disk or reading the optimizer state."""
+        way a resume with ``skip_optimizer`` does, without writing to disk or reading the optimizer state.
+        ``base_loaded`` as in ``_load_app_state``."""
         start_time = time.perf_counter()
         if is_remote_url(path):
             step_url = str(path).rstrip("/").removesuffix("/trainer")
@@ -1213,14 +1291,21 @@ class CheckpointManager:
             metadata = load_dcp_metadata(metadata_bytes)
             reader = self._streaming_reader(remote_source, metadata)
             _load_app_state(
-                None, model, optimizers, progress=None, model_only=True, storage_reader=reader, metadata=metadata
+                None,
+                model,
+                optimizers,
+                progress=None,
+                model_only=True,
+                base_loaded=base_loaded,
+                storage_reader=reader,
+                metadata=metadata,
             )
         else:
             path = Path(path)
             if not path.exists():
                 raise FileNotFoundError(f"No trainer checkpoint at {path}")
             self.logger.info(f"Initializing weights from {path}")
-            _load_app_state(path, model, optimizers, progress=None, model_only=True)
+            _load_app_state(path, model, optimizers, progress=None, model_only=True, base_loaded=base_loaded)
         self.logger.debug(f"Loaded weights in {format_time(time.perf_counter() - start_time)}")
 
     def load(
@@ -1235,20 +1320,95 @@ class CheckpointManager:
         """Load the trainer checkpoint for a given step (in-place). ``path`` overrides
         where the checkpoint is read from (an external run's local ``step_<N>/trainer``)."""
         if (remote_source := self._resolve_remote_source(step, path)) is not None:
-            self.load_from_remote(remote_source, model, optimizers, progress, dataloader)
+            manifest_key = f"step_{remote_source.step}/{ADAPTER_DIR}/{ADAPTER_MANIFEST}"
+            base_loaded = self._check_resumed_base(
+                partial(_read_remote_bytes, remote_source.remote, manifest_key), remote_source.label
+            )
+            self.load_from_remote(remote_source, model, optimizers, progress, dataloader, base_loaded=base_loaded)
             source_label: Path | str = remote_source.label
         else:
             ckpt_path = path if path is not None else self.get_ckpt_path(step)
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
             check_model_config(self.model_files.config, ckpt_path.parent)
-            self.load_from_path(ckpt_path, model, optimizers, progress, dataloader)
+            manifest_path = ckpt_path.parent / ADAPTER_DIR / ADAPTER_MANIFEST
+            base_loaded = self._check_resumed_base(partial(_read_local_bytes, manifest_path), str(ckpt_path.parent))
+            self.load_from_path(ckpt_path, model, optimizers, progress, dataloader, base_loaded=base_loaded)
             source_label = ckpt_path
         if progress is not None and progress.step != step:
             raise RuntimeError(
                 f"The checkpoint at {source_label} finished step {progress.step}, not the resume step {step} (with "
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
+
+    def finish_on_sigterm(self) -> None:
+        """On SIGTERM, finish the checkpoint in flight (a save in progress or a background write) and its uploads to
+        ``ckpt.remote``, then exit with 143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it."""
+        signal.signal(signal.SIGTERM, self._on_stop_signal)
+
+    def _on_stop_signal(self, signum: int, frame: Any) -> None:
+        if self.busy:
+            # The save or wait that runs stops the process when it finishes
+            self.stop_signal = signum
+            return
+        self._stop(signum)
+
+    def _stop(self, signum: int) -> None:
+        if self.pending is not None:
+            self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
+        if self.sync is not None:
+            self.logger.warning("Stopping: finishing the checkpoint uploads first")
+        try:
+            self.close()
+        except Exception as error:
+            self.logger.error(f"Stopping without a finished checkpoint: {error}")
+        self.logger.warning(f"Stopping on signal {signum}")
+        raise SystemExit(128 + signum)
+
+    @contextmanager
+    def _finishing(self):
+        """Run a save or wait to its end, even when a stop signal arrives during it."""
+        self.busy += 1
+        try:
+            yield
+        finally:
+            self.busy -= 1
+        if not self.busy and self.stop_signal is not None:
+            signum, self.stop_signal = self.stop_signal, None
+            self._stop(signum)
+
+    def _check_resumed_base(self, read_manifest: Callable[[], bytes | None], label: str) -> bool:
+        """Whether a LoRA step resumes on the base loaded from ``model.name``, so the step's own copy of the base, if
+        it has one, is not read again. That needs the step's manifest, checked on the master against the loaded base.
+        A step without a manifest predates it and loads the base it holds."""
+        if not self._base_loaded:
+            return False
+
+        def check() -> bool:
+            raw = read_manifest()
+            if raw is None:
+                return False
+            check_adapter_base(json.loads(raw), self.adapter.base_model, label)
+            return True
+
+        return bool(master_value(check, error_context=f"checking the base model of {label}"))
+
+    def init_adapter(self, step_dir: str, model: nn.Module, optimizers: list[OptimizerLike]) -> None:
+        """Start the adapter from another LoRA run's checkpoint step (``model.lora.init_from``), local or remote,
+        after checking on the master that the step's manifest matches this run's base and LoRA settings."""
+
+        def check() -> None:
+            raw = _read_step_file(step_dir, f"{ADAPTER_DIR}/{ADAPTER_MANIFEST}")
+            if raw is None:
+                raise FileNotFoundError(
+                    f"{step_dir} has no {ADAPTER_DIR}/{ADAPTER_MANIFEST}, so its base and LoRA settings are unknown: "
+                    "only a step saved with the adapter manifest can start an adapter"
+                )
+            check_adapter_init(json.loads(raw), model, self.adapter, step_dir)
+
+        master_value(check, error_context=f"checking the adapter of {step_dir}")
+        self.logger.info(f"Initializing the adapter from {step_dir}")
+        self.load_weights(get_step_trainer_dir(step_dir), model, optimizers, base_loaded=True)
 
     def save(
         self,
@@ -1261,6 +1421,17 @@ class CheckpointManager:
         """Save the full checkpoint state for a specified step. With ``async_save``, this returns once the state is
         staged (without optimizer offload, once staging started) and the write finishes in the background: call
         ``wait_for_staging`` before the next optimizer step and ``wait`` before relying on the checkpoint."""
+        with self._finishing():
+            self._save(step, model, optimizers, progress, dataloader)
+
+    def _save(
+        self,
+        step: int,
+        model: nn.Module,
+        optimizers: list[OptimizerLike],
+        progress: Progress,
+        dataloader: StatefulDataLoader | None,
+    ) -> None:
         # One save in flight: the previous write must finish before its host buffers are reused
         self.wait()
         start_time = time.perf_counter()
@@ -1306,6 +1477,10 @@ class CheckpointManager:
         Raises if the write failed."""
         if self.pending is None:
             return
+        with self._finishing():
+            self._wait(timeout)
+
+    def _wait(self, timeout: float | None) -> None:
         pending = self.pending
         wait_start_time = time.perf_counter()
         try:
@@ -1331,7 +1506,7 @@ class CheckpointManager:
 
     def wait_before_exit(self) -> bool:
         """Let a pending async write finish before the process exits on a failure, so its step is kept on local disk.
-        Ctrl-C, SIGTERM and SIGKILL end every rank without reaching this wait. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
+        Ctrl-C and SIGKILL end every rank without reaching this wait; SIGTERM goes to ``finish_on_sigterm``. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
         failed or unfinished write is logged, not raised, so it does not replace the error the process exits with.
         Returns whether the write is still running, inside the write group's collectives."""
         if self.pending is None:
@@ -1594,6 +1769,7 @@ def setup_ckpt_manager(
     resume: ResumeConfig | None = None,
     *,
     remote_steps: RemoteSteps | None = None,
+    adapter: CheckpointAdapter | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
     ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
@@ -1603,6 +1779,7 @@ def setup_ckpt_manager(
         model_files,
         resume,
         remote_steps=remote_steps,
+        adapter=adapter,
     )
 
 
@@ -1614,6 +1791,18 @@ def _saved_masters_in_optimizer_state(saved_keys: set[str], optimizers: list[Opt
     return any(name.rsplit(".", 1)[-1] in keys for name in saved_keys)
 
 
+def _frozen_state_dict_keys(model: nn.Module) -> set[str]:
+    """The model state dict keys of the frozen parameters. A LoRA module's state dict hook drops the ``base_layer.``
+    of its base weights' names, which torch's ``ignore_frozen_params`` does not know: it looks the names up unchanged
+    and fails with a KeyError."""
+    return {
+        re.sub(r"(^|\.)base_layer\.", r"\1", fqn)
+        for name, param in model.named_parameters()
+        if not param.requires_grad
+        for fqn in _get_fqns(model, name)
+    }
+
+
 def _load_app_state(
     path: Path | None,
     model: nn.Module,
@@ -1621,17 +1810,27 @@ def _load_app_state(
     progress: Progress | None,
     *,
     model_only: bool,
+    base_loaded: bool,
     storage_reader: StorageReader | None = None,
     metadata: Metadata | None = None,
 ) -> None:
+    """Load a trainer checkpoint into ``model``, ``optimizers`` and ``progress``. ``base_loaded`` says that a LoRA
+    model holds the checkpoint's frozen base already, checked against its manifest: then only the rest is read, even
+    from a checkpoint that holds the base. Otherwise the base must come from the checkpoint."""
     if storage_reader is None:
         storage_reader = SafeFileSystemReader(path)
-    if model_only:
-        saved_keys = None
-    elif metadata is not None:
-        saved_keys = set(metadata.state_dict_metadata)
-    else:
-        saved_keys = set(storage_reader.read_metadata().state_dict_metadata)
+    if metadata is None:
+        metadata = storage_reader.read_metadata()
+    checkpoint_keys = set(metadata.state_dict_metadata)
+    frozen_keys = {f"{MODEL_STATE_PREFIX}{key}" for key in _frozen_state_dict_keys(model)}
+    lora = has_lora_layers(model)
+    if lora and not base_loaded and frozen_keys.isdisjoint(checkpoint_keys):
+        raise ValueError(
+            "The checkpoint holds only a LoRA adapter and no base: resuming from it needs model.name to be an HF "
+            "model, not a checkpoint step"
+        )
+    frozen_params = not (lora and base_loaded)
+    saved_keys = None if model_only else checkpoint_keys
     if saved_keys is not None:
         _check_param_group_count(saved_keys, optimizers)
     app_state = AppState(
@@ -1641,6 +1840,7 @@ def _load_app_state(
         optimizer_state=not model_only,
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
+        frozen_params=frozen_params,
     )
     dcp_load(
         state_dict={"app": app_state},

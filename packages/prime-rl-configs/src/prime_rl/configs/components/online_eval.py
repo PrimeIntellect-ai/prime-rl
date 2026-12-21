@@ -2,9 +2,10 @@ from pathlib import Path
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, HeartbeatConfig
@@ -44,10 +45,8 @@ class ServedEvalConfig(EvalSourcesConfig):
 
     @property
     def env_addresses(self) -> dict[tuple[str, str], str | None]:
-        """Where each eval source's env worker pool lives, keyed by ``("eval", resolved_name)``.
-        Same contract as ``OrchestratorConfig.env_addresses``: an explicit ``serve.address``
-        is an externally managed server; None means the launcher spawns the server and the
-        eval learns its address from the file it publishes."""
+        """The ``serve.address`` of each eval source, keyed by ``("eval", resolved_name)``: the address of an
+        externally managed pool, else None for a pool that the run starts."""
         return {("eval", source.resolved_name): source.serve.address for source in self.source}
 
 
@@ -66,6 +65,21 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     process watches the broadcasts directory, moves the inference server onto each broadcast,
     and runs the due sources against the updated weights. The launcher fills the fields below
     from the resolved SFT config."""
+
+    role = "online_eval"
+    command = ["python", "-m", "prime_rl.components.online_eval"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(
+            sends=self.client.admin_token_var, checks=self.control.admin_token_var if self.control else None
+        )
+
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return [] if self.control is None else [LaunchPort(name="control", port=self.control.port)]
 
     model: str | None = None
     """Name the inference server serves the model under. The name stays fixed across
@@ -103,6 +117,18 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``): the
     trainer's, so the process logs to the trainer's W&B and Prime runs."""
+
+    inference: InferenceEndpoints | None = None
+    """The run's router. When set, ``client`` keeps a default ``base_url`` only until the process starts: it then
+    points at the router, on its host in ``PRL_HOSTS``."""
+
+    env_worker_pool_ports: dict[str, int] = {}
+    """Port of each env worker pool the run starts, keyed ``envs/eval/<source name>``. Each pool's replicas run on
+    the hosts in ``PRL_HOSTS``."""
+
+    env_worker_pool_owner: str | None = None
+    """The run directory that the run's env worker pools name in their health answer. A pool that names another
+    run fails the start: another run's pool holds the port."""
 
     @model_validator(mode="after")
     def auto_setup_broadcasts_dir(self):
