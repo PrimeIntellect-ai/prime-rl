@@ -411,6 +411,36 @@ def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
     assert CountingTask.key_reads == key_reads
 
 
+def test_difficulty_pool_sampler_moves_tasks_between_pools_and_resumes_exactly() -> None:
+    tasks = [make_task(i) for i in range(4)]
+    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(seed=3), tasks)
+    # hard (weight 1), normal (weight 1), easy (weight 0), one unseen (weight 1).
+    sampler.observe(make_rollout(tasks[0], reward=0.1))
+    sampler.observe(make_rollout(tasks[1], reward=0.5))
+    sampler.observe(make_rollout(tasks[2], reward=0.9))
+    assert sampler.metrics() == {
+        "pool/unseen": 1.0,
+        "pool/hard": 1.0,
+        "pool/normal": 1.0,
+        "pool/easy": 1.0,
+    }
+
+    sampled = {next(sampler).key for _ in range(60)}
+    assert tasks[2].key not in sampled
+    assert sampled <= {tasks[0].key, tasks[1].key, tasks[3].key}
+
+    # Moving the easy task back to hard makes it drawable again, and a
+    # restored sampler continues the exact same draw sequence.
+    sampler.observe(make_rollout(tasks[2], reward=0.1))
+    assert sampler.metrics()["pool/hard"] == 2.0
+    assert sampler.metrics()["pool/easy"] == 0.0
+    state = sampler.state_dict()
+    expected = [next(sampler).key for _ in range(20)]
+    restored = DifficultyPoolSampler(DifficultyPoolSamplerConfig(seed=99), tasks)
+    restored.load_state_dict(state)
+    assert [next(restored).key for _ in range(20)] == expected
+
+
 def make_env(name: str, tasks: list[vf.Task], *, curriculum=None, algorithm=None) -> SimpleNamespace:
     if curriculum is None:
         curriculum = CurriculumConfig(sampler=StandardSamplerConfig())
