@@ -1315,3 +1315,67 @@ def test_unlinked_parent_compaction_resume_after_physical_forks():
     assert any(e.src == 2 and e.dst == 4 for e in g2.edges)  # F2 -> parent-resume
     # Critical path: q0(1.0) + max(F1(2.0)+F1_b(4.0), F2(3.0)) + p1(1.0) = 8.0s.
     assert evaluate_budget(g2, cfg).time == pytest.approx(8.0)
+
+
+def test_spawned_root_trailing_tool_and_background_leaf_isolation():
+    """1. A root call that spawns a subagent (or sends a cross-agent message) and then hangs on a
+    trailing tool until agent_end without a next turn still bills its trailing tool latency.
+    2. A fire-and-forget background subagent leaf ending on an unmodeled tool does NOT stretch
+    across later parent work to rollout-wide timing.agent.end (while still honoring explicit tool
+    latencies).
+    """
+    cfg = LengthPenaltyConfig(model=ModelPricingConfig(output_tokens_per_second=100.0))
+
+    # 1. Root p0 spawns child c0 [1.5, 5.0] AND runs a hung bash tool until agent_end=50.0.
+    b1 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u0 = b1.add_user(None)
+    p0 = b1.add_turn(
+        u0,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="sp1", name="spawn_agent", arguments="{}"),
+            ToolCall(id="b1", name="bash", arguments='{"cmd":"sleep 999"}'),
+        ],
+    )
+    cu = b1.add_user(None, "child")
+    b1.add_turn(cu, input_tokens=100, output_tokens=100, start=1.5, end=5.0, links=[(p0, "subagent_call")])
+    # p0(1.0) + trailing hung bash(49.0) = 50.0s (child path is only 1.0 + 0.5 + 1.0 = 2.5s).
+    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(50.0)
+
+    # 2. Fire-and-forget background subagent ends on unmodeled bash at t=3.0 while parent runs to 100.0.
+    b2 = _TraceBuilder(agent_start=0.0, agent_end=100.0)
+    u2 = b2.add_user(None)
+    q0 = b2.add_turn(
+        u2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="sp2", name="spawn_agent", arguments="{}")],
+    )
+    bg_u = b2.add_user(None, "bg")
+    b2.add_turn(
+        bg_u,
+        input_tokens=100,
+        output_tokens=100,
+        start=1.5,
+        end=3.0,
+        tool_calls=[ToolCall(id="bg_bash", name="bash", arguments='{"cmd":"echo done"}')],
+        links=[(q0, "subagent_call")],
+    )
+    q0_tr = b2.add_tool_result(q0, "sp2", "spawn_agent")
+    # Parent finishes at t=100.0 with no trailing tool; modeled parent time = 1.0 + 0.5 + 1.0 = 2.5s.
+    b2.add_turn(q0_tr, input_tokens=100, output_tokens=100, start=1.5, end=100.0)
+    # Background leaf must NOT add 97s of unmodeled trailing gap to agent_end=100.0!
+    assert evaluate_budget(extract_execution_graph(b2.build()), cfg).time == pytest.approx(2.5)
+
+    # With an explicit tool latency on bash (e.g. 4.0s), the background leaf DOES count 4.0s:
+    # q0(1.0) + spawn_gap(0.5) + bg(1.0) + explicit_bash(4.0) = 6.5s.
+    cfg_modeled_bash = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(latencies={"bash": 4.0}),
+    )
+    assert evaluate_budget(extract_execution_graph(b2.build()), cfg_modeled_bash).time == pytest.approx(6.5)
