@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable, List
 
 import torch
@@ -14,6 +15,7 @@ import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.components.trainer.model import LoRAConfig
+from prime_rl.trainer.models.fusions import write_back_loaded_packed_parameters
 from prime_rl.trainer.models.layers.lora import (
     LoRAGptOssGroupedExperts,
     LoRAGroupedExperts,
@@ -158,25 +160,39 @@ def lora_wrapper_class(model: nn.Module, base_module: nn.Module) -> type[LoRAMod
     return LoRAGroupedExperts
 
 
+def _adapter_class(adapter: dict[str, torch.Tensor]) -> type[LoRAModule]:
+    """The LoRA module class whose parameters ``adapter`` holds, by their names."""
+    if "lora_A" in adapter:
+        return LoRALinear
+    if "gate_up_lora_A" in adapter:
+        return LoRAGptOssGroupedExperts
+    return LoRAGroupedExperts
+
+
 @torch.no_grad()
 def merge_adapter(model: nn.Module, adapter: dict[str, torch.Tensor], scaling: float) -> None:
     """Merge a LoRA adapter into the weights of ``model``, in place. ``adapter`` holds the adapter parameters keyed as
-    in a checkpoint, e.g. ``model.layers.0.self_attn.q_proj.lora_A``. A module that ``model`` adapts with its own LoRA
-    takes the merge in its base layer."""
+    in a checkpoint, e.g. ``model.layers.0.self_attn.q_proj.lora_A``. The merge goes through the model's state dict,
+    whose entries name the weights as the checkpoint does, so it reaches the base layers of the model's own LoRA
+    modules and the runtime fusions (e.g. ``qkv``) alike."""
+    state_dict = model.state_dict()
     by_module: dict[str, dict[str, torch.Tensor]] = {}
     for key, tensor in adapter.items():
         prefix, _, name = key.rpartition(".")
         by_module.setdefault(prefix, {})[name] = tensor
-    modules = {resolve_fqn(model, name): module for name, module in model.named_modules() if name}
     for prefix, params in by_module.items():
-        if prefix not in modules:
+        weights = {
+            name: state_dict[f"{prefix}.{name}"]
+            for name in ("weight", "gate_proj", "up_proj", "down_proj")
+            if f"{prefix}.{name}" in state_dict
+        }
+        if not weights:
             raise ValueError(f"The adapter adapts {prefix}, which the model does not have")
-        module = modules[prefix]
-        base = module.base_layer if isinstance(module, LoRAModule) else module
-        device = next(base.parameters()).device
+        device = next(iter(weights.values())).device
         params = {name: tensor.to(device) for name, tensor in params.items()}
-        for name, merged in lora_wrapper_class(model, base).merge(base, params, scaling).items():
-            getattr(base, name).copy_(merged)
+        for name, merged in _adapter_class(params).merge(SimpleNamespace(**weights), params, scaling).items():
+            weights[name].copy_(merged)
+    write_back_loaded_packed_parameters(model, state_dict)
 
 
 def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
