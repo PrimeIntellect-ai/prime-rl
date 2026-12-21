@@ -539,6 +539,23 @@ def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
             GRPOAlgoConfig.model_validate({"length_penalty": {"type": "cost", **bad}})
 
 
+def test_group_share_caps_need_ordered_disjoint_bands(tmp_path):
+    caps = [
+        {"min_pass_rate": 0.0, "max_pass_rate": 0.0, "max_share": 0.1},
+        {"min_pass_rate": 1.0, "max_pass_rate": 1.0, "max_share": 0.1, "name": "solved"},
+    ]
+    write_toml(tmp_path / "caps.toml", {"group_share_caps": caps})
+    config = cli(OrchestratorSection, args=["@", str(tmp_path / "caps.toml")])
+    assert [cap.label for cap in config.group_share_caps] == ["0-0", "solved"]
+    for bad in (
+        [{**caps[0], "min_pass_rate": 0.5}],
+        [{**caps[0], "max_pass_rate": 0.5}, {**caps[1], "min_pass_rate": 0.5}],
+        [{**caps[0], "name": "solved"}, caps[1]],
+    ):
+        with pytest.raises(ValidationError):
+            OrchestratorSection(group_share_caps=bad)
+
+
 def test_toml_discriminated_union_override_switch_variant(tmp_path):
     """Providing an explicit 'type' overrides the default variant."""
     write_toml(tmp_path / "cfg.toml", {"variant": {"type": "b", "beta": 0.5}})

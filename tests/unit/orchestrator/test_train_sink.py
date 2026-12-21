@@ -20,6 +20,7 @@ from prime_rl.configs.blocks.algorithm import (
     SFTAlgoConfig,
 )
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.group_share_caps import GroupShareCap
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
@@ -29,11 +30,17 @@ from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
-from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
+from prime_rl.orchestrator.train_sink import (
+    QueuedSample,
+    TrainSink,
+    cap_group_shares,
+    queued_samples,
+    write_token_advantages,
+)
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
 from prime_rl.transports import payload
-from prime_rl.transports.batch.types import MicroBatchPlan, TrainingSample
+from prime_rl.transports.batch.types import MicroBatchPlan, SampleRef, TrainingSample
 from prime_rl.transports.payload import build_sample, sample_url, wait_for_deletes
 from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.logger import setup_logger
@@ -534,3 +541,48 @@ def test_sink_skips_solved_all_and_none_for_rl_except_debug(algorithm, expected_
             wait_for_deletes()
 
     asyncio.run(run())
+
+
+def queued(pass_rate, advantage, rl_weight=None, tokens=10):
+    ref = SampleRef(
+        url="u",
+        id="s",
+        num_tokens=tokens,
+        env_name="e",
+        trace_id="t",
+        branch_index=0,
+        temperature=1.0,
+        advantage=advantage,
+        rl_weight=rl_weight,
+    )
+    return QueuedSample(ref, {0: tokens}, {"rl": {0: tokens}}, zero_advantage=advantage == 0.0, pass_rate=pass_rate)
+
+
+def test_cap_group_shares_scales_advantages_down_to_the_cap():
+    # Each sample weighs 1: six groups solve none, one solves all, one some.
+    samples = [queued(0.0, -0.5, rl_weight=0.1) for _ in range(6)] + [
+        queued(1.0, 0.2, rl_weight=0.1),
+        queued(0.5, 0.5, rl_weight=0.1),
+    ]
+    caps = [
+        GroupShareCap(min_pass_rate=0, max_pass_rate=0, max_share=0.1),
+        GroupShareCap(min_pass_rate=1, max_pass_rate=1, max_share=0.2),
+    ]
+    shares, scales = cap_group_shares(samples, caps, None)
+    assert shares == pytest.approx({"0-0": 0.75, "1-1": 0.125})
+    assert scales == pytest.approx({"0-0": 0.1 / 0.75, "1-1": 1.0})
+    assert [s.ref.advantage for s in samples] == pytest.approx([-0.5 * 0.1 / 0.75] * 6 + [0.2, 0.5])
+
+
+def test_cap_group_shares_bands_are_inclusive_and_skip_zero_advantage():
+    hard = [queued(0.25, 1.0), queued(0.125, -1.0), queued(0.25, 0.0, tokens=30)]
+    samples = [*hard, queued(0.5, 0.5), queued(0.75, 0.3)]
+    caps = [
+        GroupShareCap(min_pass_rate=0, max_pass_rate=0.25, max_share=0.25, name="hard"),
+        GroupShareCap(min_pass_rate=0.75, max_pass_rate=1, max_share=0.5),
+    ]
+    shares, scales = cap_group_shares(samples, caps, None)
+    # The zero-advantage sample leaves the rl loss, so it weighs nothing: hard holds 20 of 40 tokens.
+    assert shares == pytest.approx({"hard": 0.5, "0.75-1": 0.25})
+    assert scales == pytest.approx({"hard": 0.5, "0.75-1": 1.0})
+    assert [s.ref.advantage for s in samples] == pytest.approx([0.5, -0.5, 0.0, 0.5, 0.3])

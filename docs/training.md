@@ -746,6 +746,7 @@ Only these fields are live; every other field is frozen:
 | Field | Effect |
 |---|---|
 | `batch_size`, `max_staleness`, `strict_staleness` | The next batch uses the new size, and queued samples are checked against the new staleness bound. With `strict_staleness`, the next weight update cancels the in-flight groups past the new bound. |
+| `group_share_caps` | The next batch is capped with the new bands. |
 | `concurrency.min_inflight`, `concurrency.max_inflight` | Moves the adaptive concurrency band. A lower limit cancels nothing; new rollouts wait until enough finish. A target set through the concurrency API stays in place. `concurrency.initial_inflight` only seeds the startup cap, so it may change (e.g. to stay below a lower `max_inflight`) without effect. |
 | `train.source[*].ratio` | Changes the env mix weights. |
 | `train.source[*].group_size` | Changes how many rollouts each new group of the source gets. Groups that already started keep the size they started with. `batch_size` must stay divisible by every source's group size, and `concurrency.max_inflight` must stay at least the largest. Set it per source: the group-level `train.group_size` is only a default for the sources and is frozen. |

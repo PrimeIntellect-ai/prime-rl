@@ -30,7 +30,7 @@ prime_rl/configs/
   entrypoints/     the configs that users write: rl, sft, pretrain, eval, inference (_supervised: shared by sft and pretrain)
   components/      the configs that one process reads
     trainer/       __init__: TrainerSection, TrainerConfig · sft · pretrain · base · model · moe · optim · loss · data · ckpt
-    orchestrator/  __init__: OrchestratorSection, OrchestratorConfig · sources · sampling · curriculum · ckpt
+    orchestrator/  __init__: OrchestratorSection, OrchestratorConfig · sources · sampling · curriculum · ckpt · group_share_caps
     engine/        __init__: EngineSection, EngineConfig · vllm · kv_cache · deployment
     router.py  env_worker_pool.py  online_eval.py  modelexpress_server.py
   blocks/          the blocks that several modules use: weight_broadcast, deployment, slurm, monitors, log, client,
