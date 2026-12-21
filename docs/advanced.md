@@ -241,6 +241,15 @@ LoRA is supported across SFT and RL. By default the trainer sends only the adapt
 
 With `merge_for_inference = true`, the trainer merges the adapter into the base weights at every broadcast and sends full weights, as for full fine-tuning: every transport works (NCCL by default), and inference serves a plain model under its own name, without LoRA. Each broadcast then moves the whole model instead of the adapter, and each trainer GPU holds a copy of its shards of the adapted weights while it runs. With ModelExpress, keep a copying `staging_mode` (`COPY_TO_HOST`, the default).
 
+To start the adapter from another LoRA run's checkpoint step, set `init_from` to the step directory, local or remote (`s3://bucket/.../step_<N>`). The base still loads from `model.name`. The trainer reads the step's `adapter/manifest.json` and refuses the step unless it was trained on the same base with the same `rank`, `alpha`, adapted modules and layout. It then loads the step's adapter weights; the optimizer, progress and data start fresh. The step must come from a run that writes `adapter/manifest.json` (see [Checkpointing](training.md#enabling-checkpoints)). A resume ignores `init_from` and loads the run's own adapter.
+
+```toml
+[model.lora]
+rank = 16
+alpha = 32
+init_from = "s3://bucket/runs/sft-lora/checkpoints/step_500"
+```
+
 ## Disaggregated Prefill/Decode Inference
 
 For large MoE serving, splitting prefill and decode onto separate vLLM groups can substantially improve throughput. Pick the prefill:decode ratio based on workload shape:
