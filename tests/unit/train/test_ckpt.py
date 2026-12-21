@@ -324,11 +324,6 @@ def test_lora_resume_refuses_another_base(tmp_path, process_group, base):
     run.close()
 
 
-def test_adapter_only_is_deprecated_and_ignored():
-    with pytest.warns(UserWarning, match="ckpt.adapter_only is deprecated and ignored"):
-        TrainerCheckpointConfig(adapter_only=True)
-
-
 def test_adapter_dtype_lists_mixed_dtypes_instead_of_failing():
     model = lora_model()
     assert adapter_dtype(model) == "float32"

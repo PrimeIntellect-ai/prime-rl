@@ -1,6 +1,4 @@
-import warnings
-
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig
@@ -28,19 +26,6 @@ class TrainerCheckpointSection(BaseConfig):
     the next save, so this costs pinned host memory about the size of the rank's checkpoint shard. Without
     optimizer offload the copy also overlaps the next step, until its optimizer step. A save first waits for the
     previous write to finish."""
-
-    # TODO(0.15.0): remove
-    adapter_only: bool = False
-    """Deprecated and ignored: LoRA checkpoints always leave out the frozen base."""
-
-    @model_validator(mode="after")
-    def adapter_only_is_ignored(self):
-        if self.adapter_only:
-            warnings.warn(
-                "ckpt.adapter_only is deprecated and ignored: LoRA checkpoints always leave out the frozen base",
-                stacklevel=1,
-            )
-        return self
 
 
 class TrainerCheckpointConfig(TrainerCheckpointSection, BaseCheckpointConfig):
