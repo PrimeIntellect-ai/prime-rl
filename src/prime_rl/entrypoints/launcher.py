@@ -256,8 +256,8 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
 
     # Partition GPUs (inference first, then the trainer) only when the launcher must split
     # them between processes; plain SFT leaves them to torchrun.
-    infer_gpu_ids: list[int] = []
-    trainer_gpu_ids: list[int] = []
+    infer_gpu_ids: list[int | str] = []
+    trainer_gpu_ids: list[int | str] = []
     if config.inference is not None:
         infer_gpu_ids, trainer_gpu_ids = partition_gpus(
             config.deployment.num_infer_gpus, config.deployment.num_train_gpus

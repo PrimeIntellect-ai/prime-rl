@@ -52,18 +52,20 @@ DEFAULT_INFERENCE_ENV_VARS: dict[str, str] = {
 }
 
 
-def get_physical_gpu_ids() -> list[int]:
-    """Return physical GPU IDs visible to the launcher."""
+def get_physical_gpu_ids() -> list[int | str]:
+    """Return visible GPU indices or UUIDs in their configured order."""
     raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     if raw_visible is None:
         import pynvml
 
         pynvml.nvmlInit()
         return list(range(pynvml.nvmlDeviceGetCount()))
-    return [int(token.strip()) for token in raw_visible.split(",") if token.strip()]
+    return [
+        token if token.startswith("GPU-") else int(token) for token in map(str.strip, raw_visible.split(",")) if token
+    ]
 
 
-def partition_gpus(num_infer: int, num_train: int) -> tuple[list[int], list[int]]:
+def partition_gpus(num_infer: int, num_train: int) -> tuple[list[int | str], list[int | str]]:
     """Split the launcher's physical GPUs into inference GPUs followed by trainer GPUs."""
     physical_gpu_ids = get_physical_gpu_ids()
     if num_infer + num_train > len(physical_gpu_ids):
