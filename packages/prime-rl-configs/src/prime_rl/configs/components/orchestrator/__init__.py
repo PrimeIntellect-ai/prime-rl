@@ -17,6 +17,7 @@ from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, Heartb
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
+from prime_rl.configs.components.orchestrator.group_share_caps import GroupShareCaps
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
 from prime_rl.utils.diff import Live
@@ -123,6 +124,13 @@ class OrchestratorSection(BaseConfig):
 
     constant_trainer_batch_size: bool = True
     """Require each batch to reach its effective sample target."""
+
+    group_share_caps: Annotated[GroupShareCaps, Live()] = []
+    """Caps on the share of each batch's rl weight held by the groups in a pass-rate band. Over its ``max_share``, a
+    band's advantages in the batch are scaled by ``max_share * W / W_band`` (``W`` the batch's rl weight, ``W_band``
+    the band's), so its gradient counts as that share of the batch. Only advantages shrink: the trainer still divides
+    by the unscaled weight, so the other groups keep theirs. Groups outside every band are not capped. Needs
+    advantages per trace, not per token."""
 
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""

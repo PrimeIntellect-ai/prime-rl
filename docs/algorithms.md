@@ -423,6 +423,22 @@ type = "grpo"
 loss_aggregation = "prompt"
 ```
 
+**Group share caps** (`orchestrator.group_share_caps`, live) cap the share of each batch's `rl` weight $W$ held by the groups in a pass-rate band, where a group's pass rate is the share of its rollouts with a positive reward. Over its `max_share` $c$, a band's advantages in that batch are scaled by $c W / W_b$, with $W_b$ the band's weight. Only those advantages shrink: the trainer still divides by the unscaled weight, so the other groups keep theirs. Bounds are inclusive, bands may not overlap, and groups outside every band are not capped. The caps need an advantage per trace, not per token. W&B logs each band's share before scaling (`batch/group_share/<name>`) and its scale (`batch/group_scale/<name>`); `name` defaults to `<min_pass_rate>-<max_pass_rate>`.
+
+```toml
+[[orchestrator.group_share_caps]]
+name = "hard"
+min_pass_rate = 0.0
+max_pass_rate = 0.25
+max_share = 0.2
+
+[[orchestrator.group_share_caps]]
+name = "easy"
+min_pass_rate = 0.75
+max_pass_rate = 1.0
+max_share = 0.2
+```
+
 ### Hierarchical GRPO
 
 GRPO gives each rollout its reward minus the average reward of comparable rollouts. In an ordinary single-agent group, every rollout answers the same task, so one group average is enough.

@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.group_share_caps import GroupShareCap
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, iter_trainable_traces
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
@@ -61,6 +62,8 @@ class QueuedSample:
     """Zero-advantage tokens are out of its rl component."""
     zero_advantage: bool = False
     """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
+    pass_rate: float | None = None
+    """Share of its group's rollouts with a positive reward, which places it in a ``group_share_caps`` band."""
 
     def is_fresh(self, version: int, min_version: int | None) -> bool:
         """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
@@ -80,6 +83,17 @@ class QueuedSample:
             if any(count and self.is_fresh(version, min_version) for version, count in counts.items()):
                 return True
         return False
+
+    def summed_rl_weight(self, min_version: int | None) -> float:
+        """The rl weight of its tokens that the trainer divides the batch's rl loss by: zero-advantage tokens and
+        tokens older than ``min_version`` are out."""
+        if self.zero_advantage:
+            return 0.0
+        if self.ref.rl_weight is None:
+            weight, counts = 1.0, self.loss.get("rl", {})
+        else:
+            weight, counts = self.ref.rl_weight, self.trainable
+        return weight * sum(count for version, count in counts.items() if self.is_fresh(version, min_version))
 
     def stale_tokens(self, min_version: int) -> int:
         """Trainable tokens older than ``min_version``."""
@@ -135,6 +149,32 @@ def queued_samples(
         zero = advantage == 0.0 if token_values is None else not token_values[int(index)].any()
         samples.append(QueuedSample(ref, _counts(summary["trainable"]), loss, zero_advantage=zero))
     return samples
+
+
+def cap_group_shares(
+    samples: list[QueuedSample], caps: list[GroupShareCap], min_version: int | None
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Scale the advantages of each pass-rate band whose share of the batch's rl weight is over its ``max_share``
+    down to that share (``group_share_caps``). Returns each band's share before scaling and its scale."""
+
+    def band(sample: QueuedSample) -> GroupShareCap | None:
+        if sample.pass_rate is None:
+            return None
+        return next((cap for cap in caps if cap.min_pass_rate <= sample.pass_rate <= cap.max_pass_rate), None)
+
+    banded = [(sample, sample.summed_rl_weight(min_version), band(sample)) for sample in samples]
+    total = sum(weight for _, weight, _ in banded)
+    shares = {
+        cap.label: sum(weight for _, weight, held in banded if held is cap) / total if total else 0.0 for cap in caps
+    }
+    scales = {cap.label: min(1.0, cap.max_share / shares[cap.label]) if shares[cap.label] else 1.0 for cap in caps}
+    for sample, weight, cap in banded:
+        if cap is None or not weight or scales[cap.label] == 1.0:
+            continue
+        if sample.ref.advantage is None:
+            raise ValueError("group_share_caps needs an advantage per trace, but a sample in a capped band has none")
+        sample.ref.advantage *= scales[cap.label]
+    return shares, scales
 
 
 def write_token_advantages(traces: Iterable[TraceHead]) -> list[TraceHead]:
@@ -446,6 +486,7 @@ class TrainSink(Reconfigurable):
             get_logger().warning(f"Dropped {len(lost)} traces whose env workers no longer keep their samples")
             self._release(url for trace in survivors if trace.id in lost for url in trace_payload_urls(trace))
         samples_by_trace: dict[str, list[QueuedSample]] = {}
+        pass_rate = sum(trace.reward > 0 for trace in survivors) / len(survivors)
         # The temperature the group sampled with, which a live update may have changed since.
         temperature = env.sampling_at(train_work(group[0]).step).temperature
         for episode, trace in iter_trainable_traces(group):
@@ -460,6 +501,7 @@ class TrainSink(Reconfigurable):
                 seq_len=self.config.seq_len,
             )
             for sample in samples:
+                sample.pass_rate = pass_rate
                 if env.requires_sampling_masks and "sampler_support_replayed" not in sample.ref.fields:
                     # Rollout logprobs are mask-renormalized; training without the masks
                     # silently biases every importance ratio.
@@ -623,6 +665,11 @@ class TrainSink(Reconfigurable):
         masked = sum(sample.stale_tokens(min_version) for sample in samples)
         kept = sum(sample.num_trainable for sample in samples) - masked
         self.rollout_window.metrics.rate("staleness/token/masked", {"": float(masked)}, kept + masked)
+        if self.config.group_share_caps:
+            shares, scales = cap_group_shares(samples, self.config.group_share_caps, min_version)
+            for label, share in shares.items():
+                self.rollout_window.metrics.rate(f"batch/group_share/{label}", {"": share}, 1)
+                self.rollout_window.metrics.rate(f"batch/group_scale/{label}", {"": scales[label]}, 1)
 
         shipped_ids = set(selected_by_trace)
         traces_by_episode: dict[str, list[TraceHead]] = defaultdict(list)
