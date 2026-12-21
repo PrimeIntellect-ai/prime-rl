@@ -3,7 +3,6 @@ import os
 import sys
 from pathlib import Path
 
-from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
@@ -160,7 +159,6 @@ def prepare_attempt(config: SupervisedConfig) -> None:
 
 
 def launch(config: SupervisedConfig):
-    require_mooncake_store(config.inference, slurm=config.slurm)
     ensure_run_id()
     check_run_dir(config, config.ckpt.output_dir if config.ckpt else None)
 
