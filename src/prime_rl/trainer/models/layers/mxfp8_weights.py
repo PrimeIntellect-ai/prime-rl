@@ -153,3 +153,40 @@ def all_gather_linear_weight_in_mxfp8(linear: nn.Module, num_shards: int) -> boo
         linear.weight, lambda t: MXFP8LinearMaster(t, linear.kernel_preference, linear.scale_calculation_mode)
     )
     return True
+
+
+class MegaMoeMXFP8Weight(_MXFP8Weight):
+    """An all-gathered Mega MoE expert weight, as `MegaMoeMXFP8ExpertWeights` builds it: gate/up ``[E, 2I, H]`` as l1
+    (rows) and l1_t (columns), or down ``[E, H, I]`` as l2 and l2_t. Each MN-major scale is held as its contiguous
+    ``[E, K / 128, MN]`` storage."""
+
+
+class MegaMoeMXFP8Master(QuantizedMaster):
+    """The master shard of a Mega MoE expert weight: gate/up ``[experts, 2I, H]`` or down ``[experts, H, I]``."""
+
+    def __init__(self, tensor: Tensor, gate_up: bool):
+        super().__init__(tensor)
+        self._gate_up = gate_up
+
+    def _state(self) -> tuple:
+        return (self._gate_up,)
+
+    @classmethod
+    def expert_master(cls, experts: nn.Module, name: str, num_shards: int):
+        if experts.gate_up_proj is None:
+            raise ValueError("model.moe.dispatch.quantized_all_gather needs the gate_up fusion")
+        # A one-rank mesh copies the weight: nothing to save, and both casts on every copy cost more than the kernels'
+        return (lambda t: cls(t, name == "gate_up_proj")) if num_shards > 1 else None
+
+    def cast(self, shard: Tensor) -> tuple[Tensor, ...]:
+        from prime_rl.trainer.models.layers.mega_moe import mxfp8_down_operands, mxfp8_gate_up_operands
+
+        if self._gate_up:
+            row, column = mxfp8_gate_up_operands(shard, transposed=True)
+        else:
+            row, column = mxfp8_down_operands(shard, forward=True, transposed=True)
+        # MN-major scales travel as their contiguous storage
+        return row[0], row[1].transpose(1, 2), column[0], column[1].transpose(1, 2)
+
+    def gathered(self, operands, dtype: torch.dtype) -> MegaMoeMXFP8Weight:
+        return MegaMoeMXFP8Weight(*operands, dtype)
