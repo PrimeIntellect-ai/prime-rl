@@ -298,7 +298,8 @@ Most SFT overlays reuse the trainer setups fitted for RL and are not tested as S
   8-node island, MXFP8) and are not tested as SFT.
 - `deepseek-v4.1-flash/gpu/sft/h200.toml`: 8 H200 nodes at 131k (cp 8, ep 8, Muon, optimizer
   offload, `reduce_dtype = "bfloat16"`, `max_inflight_activations = 1`), ~27–29 s/step
-  (60–82k tok/s, 126–127 GiB peak) on real variable-length traces.
+  (60–82k tok/s, 126–127 GiB peak) on real variable-length traces; validated end-to-end through
+  BF16 checkpoint export and vLLM eval (also scales cleanly to 10 nodes at `batch_size = 80`).
 - `glm-5.3/gpu/sft/h200.toml`: 8 H200 nodes at 128k.
 - `qwen3-235b-a22b/gpu/sft/b300.toml`: 4 B300 nodes at 16k, around 46% MFU on balanced routing (the
   [Max Trainer Throughput Recipe](../docs/scaling.md#max-trainer-throughput-recipe)).

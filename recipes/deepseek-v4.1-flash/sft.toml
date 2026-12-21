@@ -10,8 +10,8 @@
 # pass `--optim.lr` and a cosine scheduler for full runs (on our Muon sweep, `>= 3e-5` diverged and
 # `1e-5` bounced on validation, while `3e-6`–`5e-6` converged cleanly with zero NaNs).
 #
-# A checkpoint (fp32 master weights plus Muon/AdamW state) is ~8 TiB; set `[ckpt] keep_last = 1` and
-# point `ckpt.output_dir` at a volume that can hold it.
+# A checkpoint (fp32 master weights plus Muon/AdamW state) is ~8 TiB; lower `[ckpt].keep_last`
+# (the default below keeps 3, ~24 TiB) or point `ckpt.output_dir` at a volume sized for it.
 
 [model]
 name = "/path/to/DeepSeek-V4.1-Flash-bf16-prime"
