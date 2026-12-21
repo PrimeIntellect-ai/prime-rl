@@ -83,6 +83,8 @@ class StandardSampler(TaskSampler):
             for _ in range(self.cursor):
                 next(self.task_iterator)
             return
+        # TODO(0.17.0): read `state_dict["counts"]` only, and drop test_standard_sampler_converts_a_legacy_cursor.
+        # Checkpoints saved before the counts hold a cursor.
         if "counts" in state_dict:
             counts = state_dict["counts"]
         else:

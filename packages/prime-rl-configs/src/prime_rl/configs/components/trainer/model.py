@@ -220,6 +220,7 @@ class TrainerModelConfig(BaseModelConfig):
     vlm: VLMConfig | None = None
     """VLM configuration. Setting this enables vision-language model support."""
 
+    # TODO(0.19.0): remove, with the trainer's warning for it. It lets configs that still set it resolve.
     conversion_dir: Path | None = None
     """Ignored. Weights in the other format (HF or PrimeRL) convert in memory while loading, so nothing is written."""
 

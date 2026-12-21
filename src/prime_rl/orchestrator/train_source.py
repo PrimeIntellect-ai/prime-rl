@@ -124,6 +124,8 @@ class TrainSource(Reconfigurable):
         checkpoint starts fresh; state of an env that is no longer configured is dropped.
         Open groups re-run, except those of a removed env or task or a streaming taskset.
         Without ``reopen`` none re-runs: the caller continues them (``adopt_open_groups``)."""
+        # TODO(0.17.0): require "open_groups", with test_train_source_loads_a_checkpoint_without_open_groups. It
+        # reads checkpoints saved before open groups.
         required_fields = {"rng", "envs"}
         if not required_fields <= set(state_dict) <= required_fields | {"open_groups"}:
             raise ValueError(f"Unexpected train-source checkpoint fields: {sorted(state_dict)}")
@@ -158,6 +160,7 @@ class TrainSource(Reconfigurable):
             elif (task := self.curricula[env_name].sampler.find_task(task_key)) is None:
                 removed_task[env_name] += 1
             else:
+                # TODO(0.17.0): read group[2] only. Checkpoints saved before group sizes hold 2-tuples.
                 group_size = group[2] if len(group) == 3 else self.envs_by_name[env_name].config.group_size
                 self.reopened.append((env_name, task, group_size))
         for name, count in sorted(removed_env.items()):

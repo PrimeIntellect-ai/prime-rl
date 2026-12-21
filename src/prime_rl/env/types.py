@@ -120,8 +120,8 @@ class RestoreRef(BaseModel):
     path: str
     snapshots: list[dict]
 
-    # TODO: remove the two legacy readers once checkpoints from before `snapshots`
-    # (2026-12) are gone.
+    # TODO(0.18.0): remove the two legacy readers. They read the restore references of
+    # checkpoints saved before `snapshots` and `episode_id`.
     @model_validator(mode="before")
     @classmethod
     def _legacy_snapshot(cls, data: Any) -> Any:

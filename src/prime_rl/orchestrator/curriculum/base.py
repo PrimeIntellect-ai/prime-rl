@@ -94,7 +94,8 @@ class Curriculum:
         """Restore the sampler unless its type changed, and each gate by name. A new
         gate or a sampler of a new type starts fresh; state of a removed gate is dropped."""
         sampler_state = state_dict["sampler"]
-        # Checkpoints from before the sampler type was recorded only knew two samplers.
+        # TODO(0.17.0): read `state_dict["sampler_type"]`, and drop the legacy-checkpoint tests in
+        # test_curriculum.py. Checkpoints from before the sampler type was recorded only knew two samplers.
         saved_type = state_dict.get("sampler_type", "standard" if "cursor" in sampler_state else "difficulty_pool")
         if saved_type == self.sampler_type:
             self.sampler.load_state_dict(sampler_state)

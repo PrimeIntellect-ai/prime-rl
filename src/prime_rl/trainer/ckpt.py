@@ -313,6 +313,7 @@ def architecture_changes(saved: dict, current: dict, config: PretrainedConfig, p
 
 def check_model_config_dict(model_config: PretrainedConfig, saved: dict | None, source: Path | str) -> None:
     """Fail when ``saved`` was produced by another model architecture than ``model_config``."""
+    # TODO(0.17.0): require ``saved``, here and in its callers. It lets steps saved without a config.json resume.
     if saved is None:
         if get_world().is_master:
             get_logger().warning(
@@ -889,8 +890,9 @@ class CheckpointManager:
         """Get the path to write the trainer checkpoint for a given step."""
         return get_step_path(self.ckpt_dir, step) / "trainer"
 
+    # TODO(0.19.0): remove. It keeps callers working that blocked on disk-staged remote pulls.
     def finish_pull(self) -> None:
-        """Kept for callers that used to block on disk-staged remote pulls; remote checkpoints now stream on ``load``."""
+        """Does nothing: remote checkpoints stream on ``load``."""
 
     def _all_ranks_have_local_step(self, step: int) -> bool:
         """True only when every rank sees ``step_<step>/trainer/.metadata`` on disk, preventing split local/remote loads."""

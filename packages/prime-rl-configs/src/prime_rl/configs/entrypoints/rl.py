@@ -233,7 +233,8 @@ class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     num_infer_nodes: int | None = Field(None, ge=0)
     """Total inference nodes (or nodes per replica when deprecated ``num_infer_replicas`` is set). If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
-    # TODO: remove the num_infer_replicas backcompat shim in 0.14.0.
+    # TODO(0.19.0): remove num_infer_replicas, its uses in total_infer_nodes and the num_infer_nodes check, and its
+    # tests. It keeps configs resolving that set num_infer_nodes per replica.
     num_infer_replicas: int | None = Field(None, ge=1)
     """Deprecated legacy multiplier. When unset, ``num_infer_nodes`` is total inference nodes."""
 

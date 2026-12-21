@@ -736,6 +736,8 @@ def traces_file(run_dir: Path) -> Path | None:
     stream = get_trace_stream(run_dir)
     if _file_size(get_index_path(stream)) > 0:
         return stream
+    # TODO(0.14.0): remove the bare-file reader here and in every reader that takes a bare file, and the
+    # "traces.jsonl" run-dir marker. It shows runs from before chunked trace streams.
     bare = run_dir / "traces.jsonl"
     if bare.is_file() and bare.stat().st_size > 0:
         return bare
