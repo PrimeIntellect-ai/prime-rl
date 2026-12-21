@@ -195,6 +195,7 @@ class CheckpointSync:
             return
 
         model_files = [file for file in path.parent.iterdir() if file.is_file()]
+        model_files += list((path.parent / "additional_chat_templates").glob("*.jinja"))
         extra_files = [*model_files, *path.glob("mapping.json")]
         world_weight_files, world_other_files = _split_rank_files(path, self.world)
         metadata_file = path / METADATA_FILE

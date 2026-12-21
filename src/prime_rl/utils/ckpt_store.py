@@ -94,12 +94,14 @@ def is_model_file(name: str) -> bool:
 
 
 def download_model_files(remote: ObjectStore, prefix: str, dest_dir: Path) -> bool:
-    """Download the ``ModelFiles`` directly under ``prefix`` (one listing level, no ``trainer/`` or
+    """Download the ``ModelFiles`` and named ``additional_chat_templates/*.jinja`` under ``prefix`` (no ``trainer/`` or
     ``orchestrator/``) into ``dest_dir``. Every file is written atomically and ``config.json`` last, so processes
     sharing ``dest_dir`` never read a partial file. Returns whether ``config.json`` was downloaded."""
     prefix = prefix.strip("/")
     listing = obstore.list_with_delimiter(remote, prefix=prefix)
     keys = sorted(meta["path"] for meta in listing["objects"] if is_model_file(meta["path"].removeprefix(f"{prefix}/")))
+    templates = obstore.list_with_delimiter(remote, prefix=f"{prefix}/additional_chat_templates")
+    keys += sorted(meta["path"] for meta in templates["objects"] if meta["path"].endswith(".jinja"))
     config_key = f"{prefix}/config.json"
     for key in sorted(keys, key=lambda key: key == config_key):
         write_bytes_atomic(dest_dir / key.removeprefix(f"{prefix}/"), bytes(obstore.get(remote, key).bytes()))

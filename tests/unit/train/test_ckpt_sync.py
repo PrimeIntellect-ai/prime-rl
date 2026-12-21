@@ -66,6 +66,38 @@ def write_step(ckpt_dir: Path, step: int) -> None:
         file.write_bytes(data)
 
 
+def test_named_tokenizer_templates_survive_remote_checkpoint_roundtrip(tmp_path, remote):
+    from tokenizers import Tokenizer, models
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
+
+    from prime_rl.utils.ckpt_store import download_model_files
+
+    ckpt_dir = tmp_path / "run"
+    write_step(ckpt_dir, 7)
+    step_dir = get_step_path(ckpt_dir, 7)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")), unk_token="[UNK]"
+    )
+    tokenizer.chat_template = {"default": "DEFAULT", "tool_use": "TOOLS"}
+    tokenizer.save_pretrained(step_dir)
+    assert (step_dir / "additional_chat_templates/tool_use.jinja").read_text() == "TOOLS"
+    (step_dir / "tool_use.jinja").write_text("ROOT")
+    make_sync(remote, ckpt_dir).upload(7)
+    assert bytes(obstore.get(remote, "step_7/additional_chat_templates/tool_use.jinja").bytes()) == b"TOOLS"
+    assert bytes(obstore.get(remote, "step_7/tool_use.jinja").bytes()) == b"ROOT"
+
+    fetched = tmp_path / "fetched"
+    assert download_model_files(remote, "step_7", fetched)
+    assert (fetched / "tool_use.jinja").read_text() == "ROOT"
+    restored = AutoTokenizer.from_pretrained(fetched)
+    assert restored.chat_template == tokenizer.chat_template
+    messages = [{"role": "user", "content": "hello"}]
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
+    for kwargs, expected in [({}, "DEFAULT"), ({"tools": tools}, "TOOLS")]:
+        assert tokenizer.apply_chat_template(messages, tokenize=False, **kwargs) == expected
+        assert restored.apply_chat_template(messages, tokenize=False, **kwargs) == expected
+
+
 def test_checkpoint_store_allows_slow_parts_with_bounded_retries() -> None:
     store = _checkpoint_store("s3://bucket/run")
 
