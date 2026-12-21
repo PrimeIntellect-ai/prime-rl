@@ -149,17 +149,6 @@ def freeze_all_except_lora(model: nn.Module) -> None:
         param.requires_grad = "lora_A" in name or "lora_B" in name
 
 
-def lora_wrapper_class(model: nn.Module, base_module: nn.Module) -> type[LoRAModule]:
-    """The LoRA module class that adapts ``base_module``, a linear layer or grouped experts of ``model``."""
-    from prime_rl.trainer.models import PreTrainedModelPrimeRL
-
-    if isinstance(base_module, nn.Linear):
-        return LoRALinear
-    if isinstance(model, PreTrainedModelPrimeRL) and getattr(model.config, "model_type", None) == "gpt_oss":
-        return LoRAGptOssGroupedExperts
-    return LoRAGroupedExperts
-
-
 def _adapter_class(adapter: dict[str, torch.Tensor]) -> type[LoRAModule]:
     """The LoRA module class whose parameters ``adapter`` holds, by their names."""
     if "lora_A" in adapter:
@@ -212,6 +201,9 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
     lora_state = setup_lora_state()
     if isinstance(model, PreTrainedModelPrimeRL):
         lora_state.register_adapter_state_dict_converter(type(model).convert_adapter_to_hf)
+    uses_gpt_oss_moe_adapter = (
+        isinstance(model, PreTrainedModelPrimeRL) and getattr(model.config, "model_type", None) == "gpt_oss"
+    )
 
     from torch.distributed.fsdp import FSDPModule
 
@@ -232,7 +224,12 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
 
     for module_name in target_modules:
         base_module = model.get_submodule(module_name)
-        wrapper = lora_wrapper_class(model, base_module)
+        if isinstance(base_module, nn.Linear):
+            wrapper = LoRALinear
+        elif uses_gpt_oss_moe_adapter:
+            wrapper = LoRAGptOssGroupedExperts
+        else:
+            wrapper = LoRAGroupedExperts
         lora_module = wrapper(base_module, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
         lora_state.register_module(module_name, lora_module)
         model.set_submodule(module_name, lora_module)
