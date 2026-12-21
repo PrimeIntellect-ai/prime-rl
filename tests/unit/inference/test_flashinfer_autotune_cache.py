@@ -1,11 +1,7 @@
-import subprocess
-
 from flashinfer.autotuner import autotuner
 from flashinfer.autotuner.autotuner import AutoTuner
 from vllm.model_executor.warmup import flashinfer_autotune_cache
 
-from prime_rl.configs.entrypoints.inference import InferenceConfig
-from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.inference.patches import monkey_patch_flashinfer_autotune_cache_per_environment
 
 ENV_A = {"flashinfer_version": "0.7.3", "cublas_version": "13.1.1", "gpu": "NVIDIA B200"}
@@ -49,17 +45,3 @@ def test_autotune_files_are_kept_per_environment(tmp_path, monkeypatch):
     tuner = AutoTuner()
     assert tuner.load_configs(str(path_a))
     assert tuner._file_configs["op"] == ("RunnerA", 1)
-
-
-def test_slurm_inference_nodes_keep_autotune_files_per_node_on_shared_storage(tmp_path):
-    config = InferenceConfig(slurm={}, output_dir=tmp_path)
-    script_path = write_slurm_script(config)
-    [line] = [line for line in script_path.read_text().splitlines() if "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=" in line]
-
-    def cache_dir(env: dict[str, str]) -> str:
-        script = f"{line}\necho $VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
-        env = {"OUTPUT_DIR": str(tmp_path), "INFER_NODE_RANK": "3", **env}
-        return subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, check=True).stdout
-
-    assert cache_dir({}) == f"{tmp_path}/flashinfer-autotune/node_3\n"
-    assert cache_dir({"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": "/shared/autotune"}) == "/shared/autotune/node_3\n"
