@@ -14,7 +14,6 @@ from pydantic import BaseModel
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url
-from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.utils.logger import get_logger
 
 
@@ -281,6 +280,8 @@ def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tupl
 def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
     """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``. The pool
     publishes the OS-assigned port it binds to the address file next to its config."""
+    from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
+
     return [
         "env-worker-pool",
         "@",
@@ -558,6 +559,20 @@ def try_rmtree(path: Path) -> None:
         shutil.rmtree(path)
     except OSError as error:
         get_logger().warning(f"Failed to remove {path}: {error}, skipping cleanup")
+
+
+def marker_exists(marker: Path) -> bool:
+    """``marker.exists()`` that sees a marker the other host just created on a
+    shared NFS mount. NFS clients cache "not found" answers for the attribute
+    timeout (30 s by default); opening a directory forces the client to
+    revalidate it (close-to-open). The marker's directory may not exist yet,
+    so the one above it is opened too."""
+    for directory in (marker.parent.parent, marker.parent):
+        try:
+            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            pass
+    return marker.exists()
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:

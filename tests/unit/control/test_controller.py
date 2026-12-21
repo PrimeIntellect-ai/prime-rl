@@ -103,3 +103,21 @@ def test_get_unknown_action():
 
     with pytest.raises(ActionNotFoundError):
         controller.get("missing")
+
+
+@pytest.mark.parametrize("step", [None, 16], ids=["trainer", "orchestrator"])
+def test_retry_pause_returns_the_same_action(step):
+    submissions = []
+    controller = Controller(requires_step=step is not None, on_submit=lambda: submissions.append(True))
+
+    action = controller.submit("pause", step)
+    assert controller.submit("pause", step) is action
+    controller.update(16)
+    assert controller.submit("pause", step) is action
+    controller.mark_saved(16)
+    assert controller.get(action.id).state == "committed"
+    assert controller.submit("pause", step) is action
+    assert submissions == [True]
+    if step is not None:
+        with pytest.raises(ControlConflictError):
+            controller.submit("pause", 17)

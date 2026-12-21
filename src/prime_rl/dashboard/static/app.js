@@ -3,8 +3,8 @@
 
 const $ = (sel) => document.querySelector(sel);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
-const api = async (path) => {
-  const res = await fetch(path.replace(/^\//, ""));
+const api = async (path, json) => {
+  const res = await fetch(path.replace(/^\//, ""), json && {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(json)});
   if (!res.ok) throw new Error(`${path}: ${res.status} ${await res.text()}`);
   return res.json();
 };
@@ -136,7 +136,7 @@ const emptyState = (title, detail = "") =>
 /* ------------------------------------------------------------------- runs */
 
 async function loadRuns() {
-  const data = await api("/api/runs");
+  const data = await api("/api/runs?selected=" + encodeURIComponent(state.metrics.maxStep == null ? state.run || "" : ""));
   state.runs = data.runs;
   state.outputDir = data.output_dir;
   const sel = $("#run-select");
@@ -180,8 +180,9 @@ async function toggleCompare(name, on) {
     state.compare.data.delete(name);
   }
   renderCompareMenu();
-  await fetchCompares();
+  if (on) state.compare.data.set(name, {offset: 0, ...metricColumns()});
   renderMetricsBody();
+  await fetchMetrics();
 }
 
 /* eval runs have no steps: the step bar, mode toggles and smoothing make no
@@ -208,7 +209,7 @@ async function selectRun(name, deferTab = false) {
   syncDressedSelects();
   state.meta = state.runs.find((r) => r.name === name) ?? (await api(`/api/runs/${encodeURIComponent(name)}`));
   state.metrics = {
-    ...state.metrics,
+    ...state.metrics, version: null, columns: [], active: null, tiles: null,
     loaded: false, fetching: false, offset: 0, byKey: new Map(), charts: [], renderedKeys: -1,
     timeKeys: new Set(), windowKeys: new Set(), timeZero: null, maxStep: null,
     evalEtag: null, evalCount: 0, evalCost: null, evalSeries: null, allStrips: new Set(),
@@ -226,7 +227,7 @@ async function selectRun(name, deferTab = false) {
   state.traces = {
     ...state.traces,
     loaded: false, fetching: false, steps: [], step: null, episodes: [], envs: [], etag: null,
-    key: null, total: 0, bin: null, hist: null, live: [], liveEtag: null, liveAt: 0, landing: new Map(),
+    key: null, lastTranscript: null, total: 0, bin: null, hist: null, live: [], liveEtag: null, liveAt: 0, landing: new Map(),
   };
   state.report = {
     ...state.report,
@@ -239,6 +240,7 @@ async function selectRun(name, deferTab = false) {
   updateHash();
   if (state.meta?.type === "eval") fetchEvalSeries(); // populates the overview cost early
   if (!deferTab) await activateTab(state.tab, true);
+  if (state.run === name && currentStep() == null) loadRuns().catch(console.warn);
 }
 
 /* durations and counts read the way verifiers' format_time / format_count write
@@ -462,64 +464,34 @@ const INFERENCE_PANELS = [
   ["dispatcher/inflight/train", "dispatcher/inflight/eval", "concurrency/max_inflight"],
 ];
 
-const TRAINER_KEY_RE = /^(perf|optim|loss|entropy|system|mismatch_kl|kl_ent_ratio|is_masked|masked_|unmasked_|max_vio|routing_|ref_kl|val)[/_]?/;
-const ORCHESTRATOR_KEY_RE = /^(train|batch|staleness|curriculum|eval)\//;
-
-function rowProducer(row, meta) {
-  if (typeof row.producer === "string") return row.producer; // stamped by FileMonitor
-  // legacy files predate the producer stamp: infer from key namespaces
-  if (meta?.type === "sft") return "trainer";
-  for (const key of Object.keys(row)) {
-    if (TRAINER_KEY_RE.test(key)) return "trainer";
-    if (ORCHESTRATOR_KEY_RE.test(key)) return "orchestrator";
+const metricColumns = () => ({columns: [], byKey: new Map(), timeKeys: new Set(), windowKeys: new Set()});
+async function readColumns({run, store}, active) {
+  const pts = [...active].filter(p => p.run === run).sort((a, b) => a.cursor - b.cursor);
+  const data = await api(`/api/runs/${encodeURIComponent(run)}/columns?${new URLSearchParams({offset: store.offset, version: store.version ?? ""})}`, Object.fromEntries(pts.slice(0, 128).map(p => [p.slot, p.cursor])));
+  const reset = data.version !== store.version; if (reset) Object.assign(store, metricColumns(), {version: data.version});
+  for (const [slot, key, producer, axis] of data.columns) {
+    const col = store.columns[slot] ??= {slot, producer, run, key, cursor: 0}, first = store.byKey.get(key);
+    if (first !== col && !first?.producers?.includes(col)) first ? (first.producers ??= [first]).push(col) : store.byKey.set(key, col);
+    if (axis & 1) store.timeKeys.add(key); if (axis & 2) store.windowKeys.add(key);
   }
-  return Object.keys(row).some((k) => k.startsWith("progress/")) ? "orchestrator" : "trainer";
+  for (const [slot, [cursor, vals]] of Object.entries(data.pages)) {
+    const p = store.columns[slot]; if (!p.cursor) Object.assign(p, {x: [], y: []});
+    if (vals.every((x, i) => i % 2 || x > (i ? vals[i - 2] : p.x.at(-1) ?? -Infinity))) for (let i = 0; i < vals.length; i += 2) { p.x.push(vals[i]); p.y.push(vals[i + 1]); }
+    else { const m = new Map(p.x.map((x, i) => [x, p.y[i]])); for (let i = 0; i < vals.length; i += 2) m.set(vals[i], vals[i + 1]); p.x = [...m.keys()].sort((a, b) => a - b); p.y = p.x.map(x => m.get(x)); }
+    Object.assign(p, {cursor, size: p.x.length});
+  }
+  const more = data.offset < data.size && data.offset > store.offset || !reset && pts.some(p => p.cursor < data.offset);
+  Object.assign(store, {offset: data.offset, maxStep: data.step});
+  return {rebuild: reset || store.byKey.size > store.renderedKeys * 1.25, changed: data.columns.length, more, touched: Object.keys(data.pages).filter(id => data.pages[id][1].length).map(id => store.columns[id].key)};
 }
 
-/* store = {byKey, timeKeys, timeZero} — the primary run's is state.metrics,
-   compared runs get their own */
-function ingestInto(store, rows, meta) {
-  const touched = new Set();
-  for (const row of rows) {
-    // step=None rows are time-keyed (inference metrics): x = seconds since run start
-    const isWindow = typeof row["rollout/window"] === "number";
-    const isTime = row.step == null && !isWindow;
-    let x;
-    if (isTime) {
-      const t = row.time ?? row._timestamp;
-      if (typeof t !== "number") continue;
-      store.timeZero ??= meta?.started ?? t;
-      x = Math.max(0, t - store.timeZero);
-    } else {
-      if (typeof row.step !== "number") continue;
-      if (store.maxStep == null || row.step > store.maxStep) store.maxStep = row.step;
-      x = isWindow ? row["rollout/window"] : row.step;
-    }
-    const producer = isTime ? "infer" : rowProducer(row, meta);
-    for (const [key, value] of Object.entries(row)) {
-      if (key === "step" || key === "rollout/window" || key === "time" || key === "_timestamp" || key === "producer" || typeof value !== "number") continue;
-      let producers = store.byKey.get(key);
-      if (!producers) store.byKey.set(key, (producers = new Map()));
-      let series = producers.get(producer);
-      if (!series) producers.set(producer, (series = new Map()));
-      series.set(x, value);
-      touched.add(key);
-      if (isTime) store.timeKeys.add(key);
-      if (isWindow) store.windowKeys.add(key);
-    }
-  }
-  return touched;
-}
-
-/* the server caps each /metrics response, so a huge run streams in chunks: the
-   first charts paint immediately and a progress readout ticks up while the rest
-   loads, with the main thread yielding between chunks */
 async function fetchMetrics() {
   const m = state.metrics;
   if (m.fetching) return 0;
   m.fetching = true;
   try {
     if (state.meta?.type === "eval") await fetchEvalSeries();
+    if (!rowsChartHere()) return;
     if (state.metrics !== m) return 0;
     return await fetchMetricRows(m);
   } finally {
@@ -528,38 +500,15 @@ async function fetchMetrics() {
 }
 
 async function fetchMetricRows(m) {
-  let total = 0;
-  let showedProgress = false;
-  for (let first = true; ; first = false) {
-    const requestedOffset = m.offset;
-    const [data, compared] = await Promise.all([
-      api(`/api/runs/${encodeURIComponent(state.run)}/metrics?offset=${m.offset}`),
-      first ? fetchCompares() : false,
-    ]);
-    if (state.metrics !== m) return total; // the run changed mid-load
-    m.offset = data.offset;
-    total += data.rows.length;
-    let touched = null;
-    if (data.rows.length) {
-      touched = ingestInto(m, data.rows, state.meta);
-      renderOverview();
-    }
-    if ((data.rows.length || compared) && rowsChartHere()) {
-      if (m.byKey.size !== m.renderedKeys) renderMetricsBody();
-      else {
-        updateCharts(compared ? null : touched); // compares may touch any panel
-        updateTrainHead();
-      }
-    }
-    // A writer can leave one incomplete JSONL record at EOF. Wait for the
-    // next poll instead of repeatedly requesting the same partial record.
-    if (data.offset >= (data.size ?? data.offset) || data.offset === requestedOffset) break;
-    if (!rowsChartHere()) continue;
-    showedProgress = true;
-    $(chartView().status).textContent = `loading metrics · ${Math.round((data.offset / data.size) * 100)}%`;
-  }
-  if (showedProgress && metricsMode() === "overview") $(chartView().status).textContent = "";
-  return total;
+  do {
+    m.refresh = false; const active = new Set(m.tiles);
+    for (const c of m.charts) if (c.u) for (const s of c.series) active.add(s.points);
+    for (const p of m.active ?? []) if (!active.has(p)) Object.assign(p, {x: undefined, y: undefined, size: 0, cursor: 0});
+    const pages = await Promise.all(compareStores().map(store => readColumns(store, m.active = active)));
+    if (m !== state.metrics || !rowsChartHere()) return;
+    renderOverview(); m.dirty ||= pages.some(p => p.changed); m.refresh ||= pages.some(p => p.more);
+    if (pages.some(p => p.rebuild) || m.renderedKeys < 0 || (m.dirty && !m.refresh)) renderMetricsBody(); else { updateCharts(new Set(pages.flatMap(p => p.touched))); updateTrainHead(); }
+  } while (m.refresh);
 }
 
 /* an eval run's overview reads the episode series: the running distributions
@@ -1403,31 +1352,6 @@ $("#overview-body").addEventListener("click", (e) => {
   else openEpisode(+cell.dataset.line);
 });
 
-async function fetchCompares() {
-  const results = await Promise.all(
-    state.compare.runs.map(async (name) => {
-      let store = state.compare.data.get(name);
-      if (!store) {
-        store = { offset: 0, byKey: new Map(), timeKeys: new Set(), windowKeys: new Set(), timeZero: null, maxStep: null, meta: null };
-        state.compare.data.set(name, store);
-      }
-      try {
-        store.meta ??= await api(`/api/runs/${encodeURIComponent(name)}`);
-        const data = await api(`/api/runs/${encodeURIComponent(name)}/metrics?offset=${store.offset}`);
-        store.offset = data.offset;
-        if (data.rows.length) {
-          ingestInto(store, data.rows, store.meta);
-          return true;
-        }
-      } catch (err) {
-        console.warn(`compare fetch failed for ${name}`, err);
-      }
-      return false;
-    })
-  );
-  return results.some(Boolean);
-}
-
 function buildSections(meta) {
   // panel order: reward (effective, then all) -> turns/tokens/branches -> truncation/error
   const trainSection = (name, scope, env) => ({
@@ -1580,8 +1504,8 @@ function resolvePanel(panel) {
     }
     if (activeFilter) keys = keys.filter((k) => activeFilter.test(k));
     for (const key of keys)
-      for (const [producer, points] of store.byKey.get(key))
-        series.push({ key, producer, points, run, time: store.timeKeys.has(key), window: store.windowKeys.has(key) });
+      for (const points of store.byKey.get(key).producers ?? [store.byKey.get(key)])
+        series.push({ key, producer: points.producer, points, run, time: store.timeKeys.has(key), window: store.windowKeys.has(key) });
   }
   return series;
 }
@@ -1699,15 +1623,12 @@ function buildChartLayout(entry, timeAxis) {
 }
 
 function layoutData(layout) {
-  const stepSet = new Set();
-  for (const c of layout.cols) for (const step of c.s.points.keys()) stepSet.add(step);
-  const steps = [...stepSet].sort((a, b) => a - b);
-  const window = state.metrics.smooth;
-  const out = [steps];
-  for (const c of layout.cols) {
-    const raw = steps.map((st) => c.s.points.get(st) ?? null);
-    if (c.role === "ghost") out.push(window > 1 ? raw : raw.map(() => null));
-    else out.push(rollingMean(raw, window));
+  const cols = layout.cols.filter(c => c.role !== "ghost"), axes = cols.map(c => c.s.points.x ?? []);
+  const steps = axes.length === 1 ? axes[0] : [...new Set(axes.flat())].sort((a, b) => a - b), window = state.metrics.smooth, out = [steps];
+  for (const c of cols) {
+    let i = 0, {x = [], y = []} = c.s.points, raw = steps.length === x.length ? y : steps.map(s => x[i] === s ? y[i++] : null);
+    if (c.role === "main") out.push(window > 1 ? raw : Array(steps.length).fill(null));
+    out.push(rollingMean(raw, window));
   }
   return out;
 }
@@ -2001,7 +1922,7 @@ function renderPanelCard(grid, panel, lazy = false) {
     card.append(empty);
     return;
   }
-  if (lazy) {
+  if (lazy || state.metrics.charts.filter(c => c.u).length >= 5) {
     card.style.minHeight = `${chartHeight() + 40}px`;
     card.__entry = entry;
     lazyObserver.observe(card);
@@ -2038,9 +1959,7 @@ function updateChart(entry) {
   entry.u.setData(layoutData(entry.layout));
   const last = entry.series[0]?.points;
   if (last?.size) {
-    let maxX = -Infinity;
-    for (const x of last.keys()) if (x > maxX) maxX = x;
-    entry.card.querySelector(".chart-last").textContent = fmtNum(last.get(maxX));
+    entry.card.querySelector(".chart-last").textContent = fmtNum(last.y.at(-1));
   }
 }
 
@@ -2080,28 +1999,29 @@ function addSection(body, name, count, display = name) {
 /* one section per path prefix: the keys right under it are its panes, the deeper
    ones nest as sections of their own */
 function renderKeyTree(parent, name, keys, depth) {
-  const display = depth === 1 ? name : name.split("/").pop();
-  const { div, grid } = addSection(parent, name, keys.length, display);
+  const part = Object.assign(document.createElement("div"), { className: "metric-part", count: keys.length, keys: depth ? [] : keys, indent: Math.max(0, depth - 1) * 14 });
+  part.dataset.name = name; part.classList.toggle("closed", !activeFilter && state.metrics.collapsedSections.has(name));
+  lazyObserver.observe(parent.appendChild(part));
+  if (!depth) return;
   const children = new Map();
   for (const key of keys) {
     const segments = key.split("/");
     // a bare key (no path) is a pane of its own top-level section
-    if (segments.length <= depth + 1) renderPanelCard(grid, { metric: key }, true);
+    if (segments.length <= depth + 1) part.keys.push(key);
     else {
       const segment = segments[depth];
       if (!children.has(segment)) children.set(segment, []);
       children.get(segment).push(key);
     }
   }
-  if (grid.children.length) applyPaneOrder(grid);
-  else grid.remove();
-  for (const [segment, childKeys] of children) renderKeyTree(div, `${name}/${segment}`, childKeys, depth + 1);
+  if (!children.size) return;
+  const div = parent.appendChild(Object.assign(document.createElement("div"), {className: "metric-children"})); for (const [segment, childKeys] of children) renderKeyTree(div, `${name}/${segment}`, childKeys, depth + 1);
 }
 
 function renderMetricsBody() {
   const m = state.metrics;
   for (const entry of m.charts) entry.u?.destroy();
-  m.charts = [];
+  Object.assign(m, {charts: [], tiles: new Set(), dirty: false, refresh: m.refresh || state.tab === "overview"});
   if (!isChartTab()) {
     m.renderedKeys = -1; // nothing on screen: the next chart tab renders afresh
     return;
@@ -2114,16 +2034,21 @@ function renderMetricsBody() {
   for (const other of chartBodies()) other.innerHTML = ""; // the other tab's panes lost their charts above
   paneTips = [];
   lazyObserver?.disconnect();
-  lazyObserver = new IntersectionObserver(
-    (entries) => {
-      for (const en of entries)
-        if (en.isIntersecting) {
-          lazyObserver.unobserve(en.target);
-          mountChart(en.target.__entry);
-        }
-    },
-    { root: body, rootMargin: "400px" }
-  );
+  lazyObserver = new IntersectionObserver((entries, observer) => {
+    if (observer !== lazyObserver) return;
+    for (const {target: part, isIntersecting} of entries) {
+      const c = part.__entry; if (!part.isConnected) continue;
+      if (!c && !part.firstChild && isIntersecting) {
+        const name = part.dataset.name, {div, grid} = addSection(part, name, part.count, part.indent ? name.split("/").pop() : name);
+        div.open = !part.classList.contains("closed"); for (const key of part.keys) renderPanelCard(grid, {metric: key}, true);
+        part.keys.length ? applyPaneOrder(grid) : grid.remove();
+      } else if (!c && part.firstChild && !isIntersecting && (part !== body.firstElementChild || part.keys.length > 24)) {
+        for (const card of part.querySelectorAll(".chart-card")) { observer.unobserve(card); card.__entry?.u?.destroy(); } m.charts = m.charts.filter(x => !part.contains(x.card)); part.replaceChildren();
+      } else if (c && isIntersecting) mountChart(c);
+      else if (c?.u) { c.u.root.parentElement.remove(); c.u.destroy(); c.u = null; m.refresh ||= !m.charts.some(x => x.u); }
+    }
+    if ((m.refresh ||= entries.some(en => en.isIntersecting && en.target.__entry)) && !m.fetching && rowsChartHere()) fetchMetrics();
+  }, { root: body, rootMargin: "80px" });
   if (state.tab === "overview" && state.meta?.type === "eval") {
     renderEvalPane(body);
     body.scrollTop = scrollTop;
@@ -2156,6 +2081,7 @@ function renderMetricsBody() {
         else div.remove();
       } else applyPaneOrder(grid);
     }
+    if (!m.fetching && !m.charts.some(c => c.card.__entry)) queueMicrotask(fetchMetrics);
     if (activeFilter && !body.children.length)
       body.innerHTML = emptyState("no keys match", "no overview panels match the filter");
     body.scrollTop = scrollTop;
@@ -2182,28 +2108,20 @@ function renderMetricsBody() {
   if (m.allLayout === "flat") {
     // a bare key with no path is its own section
     const sections = [...bySegment(keys, (segments) => segments.slice(0, -1).join("/") || segments[0])].sort(([a], [b]) => a.localeCompare(b));
-    for (const [parent, group] of sections) {
-      const { div, grid } = addSection(body, parent, group.length);
-      for (const key of group) renderPanelCard(grid, { metric: key }, true);
-      if (!grid.children.length) div.remove();
-      else applyPaneOrder(grid);
-    }
-    return;
+    for (const [parent, group] of sections) renderKeyTree(body, parent, group, 0);
+  } else {
+    for (const [group, groupKeys] of bySegment(keys, (segments) => segments[0])) renderKeyTree(body, group, groupKeys, 1);
   }
-  for (const [group, groupKeys] of bySegment(keys, (segments) => segments[0])) renderKeyTree(body, group, groupKeys, 1);
+  resizeCharts();
 }
 
 /* the latest value of a key with the first logged one as the base to read its change from */
 function keyTrend(key) {
   const producers = state.metrics.byKey.get(key);
+  if (producers) state.metrics.tiles.add(producers);
   if (!producers?.size) return null;
-  const points = producers.values().next().value;
-  let minX = Infinity, maxX = -Infinity;
-  for (const x of points.keys()) {
-    if (x < minX) minX = x;
-    if (x > maxX) maxX = x;
-  }
-  return { key, x: maxX, v: points.get(maxX), baseX: minX, base: points.get(minX) };
+  const {x, y} = producers;
+  return { key, x: x.at(-1), v: y.at(-1), baseX: x[0], base: y[0] };
 }
 
 function keysMatching(regex) {
@@ -2229,7 +2147,7 @@ function trainProgressHtml() {
   const step = currentStep();
   const total = meta.max_steps;
   const shown = step != null && total ? Math.min(step, total) : step;
-  const done = Array.from({ length: shown ?? 0 }, (_, i) => ({ attrs: `data-step="${i + 1}" title="step ${i + 1} · click for its batch"` }));
+  const done = Math.floor(shown) > EP_CELL_CAP ? {length: Math.floor(shown)} : Array.from({ length: shown ?? 0 }, (_, i) => ({ attrs: `data-step="${i + 1}" title="step ${i + 1} · click for its batch"` }));
   return progressHtml(blockBarHtml(done, [], total), shown ?? 0, total);
 }
 
@@ -2286,7 +2204,7 @@ function trainTilesHtml() {
    latest values, so they are rebuilt on their own (their hover cards join paneTips) */
 function updateTrainHead() {
   const head = document.querySelector("#overview-body .ov-head");
-  if (head) head.innerHTML = trainProgressHtml() + trainTilesHtml();
+  if (head) { paneTips.length = head.tipStart ??= paneTips.length; head.innerHTML = trainProgressHtml() + trainTilesHtml(); }
 }
 
 /* a step cell on the overview opens the batch shipped at that step */
@@ -2303,7 +2221,7 @@ async function openStep(step) {
 async function initMetrics() {
   state.metrics.loaded = true;
   await fetchMetrics();
-  renderMetricsBody();
+  if (state.metrics.renderedKeys < 0) renderMetricsBody();
 }
 
 /* ----------------------------------------------------------------- config */
@@ -2321,7 +2239,7 @@ async function fetchConfigText(file) {
   );
   let text = data.content;
   try {
-    text = JSON.stringify(JSON.parse(text), null, 2);
+    if (file !== "resolved") text = JSON.stringify(JSON.parse(text), null, 2);
   } catch {
     /* show raw content if not valid JSON */
   }
@@ -2624,8 +2542,6 @@ function parseLines(text, file) {
       ownLevel: levelMatch ? levelMatch[1] : null,
       router: plain.includes("vllm_router_rs"),
       raw,
-      plain,
-      html: null,
       component: file.component,
       gseq: state.logs.gseq++,
       t: 0,
@@ -2801,7 +2717,7 @@ function paneLines(pane, minRank, filter) {
       if (engineOnly && line.router) continue;
       if (routerOnly && !line.router) continue;
       if (minRank && (LEVEL_RANK[line.level] ?? minRank) < minRank) continue;
-      if (filter && !filter.test(line.plain)) continue;
+      if (filter && !filter.test(line.raw.replace(ANSI_RE, ""))) continue;
       lines.push(line);
     }
   }
@@ -2833,13 +2749,17 @@ function renderLogPane(el) {
   const badge = el.dataset.comp === "__merged__"; // merge view: minimal component prefix
   // always follow: stick to the bottom unless the user scrolled up to read
   const pinned = !stream.childElementCount || stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 40;
-  stream.innerHTML = shown
+  const old = stream.shown ?? [], drop = old.indexOf(shown[0]); stream.shown = shown;
+  const keep = drop >= 0 && drop <= 512 && old.slice(drop).every((l, i) => shown[i] === l) ? old.length - drop : 0;
+  const rows = shown.slice(keep)
     .map(
       (line) =>
         `<div class="ll">${badge ? `<span class="lgb"><span class="lgb-badge">${esc(compName(line.component))}</span></span>` : ""}` +
-        `<span class="ltext">${(line.html ??= ansiToHtml(line.raw))}</span></div>`
-    )
-    .join("");
+        `<span class="ltext">${ansiToHtml(line.raw)}</span></div>`
+    );
+  if (!keep) stream.replaceChildren(); else for (let i = 0; i < drop; i++) { stream.firstElementChild.firstElementChild.remove(); if (!stream.firstElementChild.childElementCount) stream.firstElementChild.remove(); }
+  if (keep && stream.lastElementChild?.childElementCount + rows.length <= 48) stream.lastElementChild.insertAdjacentHTML("beforeend", rows.join(""));
+  else stream.insertAdjacentHTML("beforeend", Object.values(Object.groupBy(rows, (_, i) => Math.floor(i / 48))).map(b => `<div class="log-block">${b.join("")}</div>`).join(""));
   el.querySelector(".lp-count").textContent = `${fmtCompact(lines.length)} lines`;
   if (pinned) stream.scrollTop = stream.scrollHeight;
 }
@@ -3097,7 +3017,9 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
   try {
     data = await api(`/api/runs/${encodeURIComponent(state.run)}/episodes?${qs}`);
   } catch {
+    if (state.traces !== traces || key !== traceKey()) return;
     // no finished stream yet: the live rollouts (if any) are the whole table
+    traces.etag = null;
     traces.episodes = [];
     traces.total = 0;
     $("#trace-status").textContent = traceStatusText(0);
@@ -3105,7 +3027,7 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
     syncTraceChart();
     return;
   }
-  if (data.unchanged) return;
+  if (state.traces !== traces || key !== traceKey() || data.unchanged) return;
   // A live run answers every poll with a new first page. Rebuilding from it would
   // drop the pages a reader has scrolled through and send them back to the top, so
   // while they are scrolled only the count moves. The etag is deliberately left
@@ -3114,6 +3036,7 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
     $("#trace-status").textContent = traceStatusText(data.total);
     return;
   }
+  const indexChanged = traces.etag !== data.etag;
   traces.etag = data.etag;
   traces.key = key;
   traces.total = data.total;
@@ -3121,7 +3044,7 @@ async function loadEpisodes({ append = false, poll = false } = {}) {
   traces.envs = data.envs;
   if (fresh) traces.lines = data.lines;
   traces.episodes = fresh ? data.episodes : traces.episodes.concat(data.episodes);
-  syncFilterControls();
+  if (indexChanged) syncFilterControls();
   if (!data.total) {
     $("#trace-status").textContent = traceStatusText(0);
     renderEpisodeRows(fresh); // live rollouts, or the empty state
@@ -3262,9 +3185,8 @@ function histTipHtml(start, count, bin) {
   );
 }
 
-const fmtClock = (t, seconds = true) =>
-  new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", ...(seconds && { second: "2-digit" }) });
-const fmtDay = (t) => new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric" });
+const clocks = {}, fmtClock = (t, s = true) => (clocks[s] ??= new Intl.DateTimeFormat([], {hour: "2-digit", minute: "2-digit", ...(s && {second: "2-digit"})})).format(t * 1000);
+const fmtDay = (t) => (clocks.d ??= new Intl.DateTimeFormat([], {month: "short", day: "numeric"})).format(t * 1000);
 
 function fmtBin(seconds) {
   if (seconds < 60) return `${Math.round(seconds)}s`;
@@ -3362,7 +3284,6 @@ function renderEpisodeRows(reset = false) {
   const rows = traceRows();
   if (reset) {
     wrap.scrollTop = 0;
-    episodeRowH = 0;
   }
   if (!rows.length) {
     if (!state.filter.status.done) showTraceEmpty("no live rollouts", "rollouts show here while their env worker pools stream them");
@@ -3374,8 +3295,9 @@ function renderEpisodeRows(reset = false) {
     tbody.innerHTML = traceRowHtml(rows[0]);
     episodeRowH = tbody.firstElementChild?.offsetHeight || 28;
   }
-  const start = Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 20);
-  const end = Math.min(rows.length, start + Math.ceil(wrap.clientHeight / episodeRowH) + 40);
+  wrap.lastRender = wrap.scrollTop;
+  const start = Math.max(0, Math.floor(wrap.scrollTop / episodeRowH) - 4);
+  const end = Math.min(rows.length, start + Math.ceil(wrap.clientHeight / episodeRowH) + 8);
   const pad = (h) => (h > 0 ? `<tr class="vpad"><td colspan="11" style="height:${h}px"></td></tr>` : "");
   tbody.innerHTML = pad(start * episodeRowH) + rows.slice(start, end).map(traceRowHtml).join("") + pad((rows.length - end) * episodeRowH);
 }
@@ -3422,7 +3344,7 @@ async function loadLive({ render = true } = {}) {
     traces.liveAt = Date.now();
     if (landed && render && !traces.fetching) loadEpisodes({ poll: true });
   }
-  if (render) renderLiveRows(); // an unchanged set still ticks its elapsed times
+  if (render && (!data.unchanged || traces.live.length || traces.landing.size || currentLive)) renderLiveRows(); // an unchanged set still ticks its elapsed times
   return !data.unchanged;
 }
 
@@ -3491,7 +3413,7 @@ async function openLiveTrace(traceId, { refresh = false } = {}) {
   const requestVersion = ++episodeOpenVersion;
   let episode;
   try {
-    const qs = refresh && currentLiveEtag ? `?etag=${encodeURIComponent(currentLiveEtag)}` : "";
+    const qs = "?compact=true" + (refresh && currentLiveEtag ? `&etag=${encodeURIComponent(currentLiveEtag)}` : "");
     episode = await api(`/api/runs/${encodeURIComponent(state.run)}/live/${encodeURIComponent(traceId)}${qs}`);
   } catch {
     if (currentLive === traceId) $("#tm-live-label").textContent = "finished · now in the stream";
@@ -3523,9 +3445,7 @@ async function refreshTraces() {
     if (state.traces !== traces) return;
     await loadRollouts();
     if (state.traces !== traces) return;
-    await loadEpisodes({ poll: true });
-    if (state.traces !== traces) return;
-    await loadHistogram();
+    await Promise.all([loadEpisodes({ poll: true }), loadHistogram()]);
   } finally {
     traces.fetching = false;
   }
@@ -3706,7 +3626,11 @@ async function modalStep(delta) {
   }
 }
 
-function fetchEpisode(line, withTokens, withRendered = false) {
+async function fetchEpisode(line, withTokens, withRendered = false) {
+  if (!withTokens && !withRendered) {
+    const prev = state.traces.lastTranscript;
+    return (await api(`/api/runs/${encodeURIComponent(state.run)}/episodes/${line}/transcript?previous=${prev?._compact || ""}`)) ?? prev;
+  }
   const params = new URLSearchParams();
   if (withTokens) params.set("tokens", "true");
   if (withRendered) params.set("rendered", "true");
@@ -3731,11 +3655,9 @@ async function ensureTimeline() {
   currentTimeline = timeline;
 }
 
-/* token strings multiply the payload of a big episode, so they are fetched only
-   for token signals or the rendered-token view — the plain view ships the raw record */
-async function ensureTokens() {
+async function ensureTokens(menu = false) {
   if (!currentEpisode || currentLive) return; // token enrichments come from the stream
-  const wantsPieces = !!$("#token-signal").value;
+  const wantsPieces = menu || !!$("#token-signal").value;
   const wantsRendered = state.traces.viewMode === "rendered";
   if ((!wantsPieces || currentEpisode._hasTokens) && (!wantsRendered || currentEpisode._hasRendered)) return;
   const line = currentLine;
@@ -3787,6 +3709,7 @@ async function openEpisode(line, target = {}) {
   const withRendered = state.traces.viewMode === "rendered";
   const episode = await fetchEpisode(line, withTokens, withRendered);
   if (line !== currentLine || requestVersion !== episodeOpenVersion) return;
+  if (!withTokens && !withRendered && episode?.traces) state.traces.lastTranscript = episode;
   episode._hasTokens = withTokens;
   episode._hasRendered = withRendered;
   currentEpisode = episode;
@@ -3799,8 +3722,6 @@ async function openEpisode(line, target = {}) {
   if (traceView === "timeline" || traceView === "semantic") await ensureTimeline();
   if (line !== currentLine || requestVersion !== episodeOpenVersion) return;
   if (traceView === "semantic" && !timelineHasSemantic()) traceView = "transcript";
-  renderEpisode();
-  if (traceView === "replay") return;
   await ensureTokens();
   if (line === currentLine && requestVersion === episodeOpenVersion) renderEpisode();
 }
@@ -3814,6 +3735,9 @@ function closeDrawer() {
   $("#trace-modal").hidden = true;
   $("#drawer-backdrop").hidden = true;
   $("#tm-back").hidden = true;
+  entriesObserver?.disconnect(); entriesObserver = replay = null;
+  semanticNodeDetails.clear(); semanticScopeDetails.clear();
+  for (const id of ["tm-messages", "tm-timeline", "tm-meta", "sg-inspector-body", "tm-episode-errors"]) $(`#${id}`).replaceChildren();
   currentEpisode = null;
   currentTimeline = null;
   pendingTimelineNode = null;
@@ -3981,7 +3905,7 @@ function resolveSignal(trace, path, scales) {
   const select = $("#token-signal");
   let unavailable = 0;
   for (const option of select.options) {
-    const note = option.value ? signalNote(trace, path, option.value, scales) : null;
+    const note = option.value && !currentEpisode?._compact ? signalNote(trace, path, option.value, scales) : null;
     option.disabled = !!note;
     if (note) {
       option.dataset.reason = note[0];
@@ -4448,7 +4372,7 @@ function renderMessages(ep, trace, branches) {
     if (concatenated && node.parent != null && node.parent !== idx - 1) chips.push(`↳ branches from ${node.parent + 1}`);
     if (node.sampled) chips.push("sampled");
     const nodeCalls = callsByNode.get(idx) || [];
-    if (!nodeCalls.length && node.token_ids?.length) chips.push(`${node.token_ids.length} tok`);
+    if (!nodeCalls.length && (node.token_count ?? node.token_ids?.length)) chips.push(`${node.token_count ?? node.token_ids.length} tok`);
     const text = messageText(node.message);
     const contentMarks = marks.filter((h) => !h.field || h.field === "content");
     const contentMarked = contentMarks.some((h) => h.quote && findQuote(text, h.quote, h.prefix, h.suffix));
@@ -4508,9 +4432,9 @@ function renderMessages(ep, trace, branches) {
   const CHUNK = 30;
   const lastMark = Math.max(-1, ...[...hlByNode.keys()].map((n) => entryPath.indexOf(resultOwners.get(n) ?? n)));
   const targetPosition = pendingTimelineNode == null ? -1 : entryPath.indexOf(resultOwners.get(pendingTimelineNode) ?? pendingTimelineNode);
-  // a live trace re-renders as it grows, so it renders whole: chunks loaded by scrolling
-  // would be dropped by the next refresh
-  let rendered = currentLive ? entryPath.length : Math.min(entryPath.length, Math.max(CHUNK, lastMark + 3, targetPosition + 1));
+  const prev = currentLive && container.childElementCount && container.scrollTop + container.clientHeight < container.scrollHeight - 40 && container.querySelector("details.entry[data-node]");
+  let start = currentLive ? Math.max(0, Math.min(prev ? entryPath.indexOf(+prev.dataset.node) : entryPath.length, entryPath.length - 12)) : 0;
+  let rendered = currentLive ? entryPath.length : Math.min(entryPath.length, Math.max(signal ? 6 : 12, lastMark + 3, targetPosition + 1));
   const unlinkedCallsHtml = indexedCalls
     .filter(({ call }) => !Number.isInteger(call.node) || call.node < 0 || call.node >= (trace.nodes || []).length)
     .map((item) => {
@@ -4529,7 +4453,8 @@ function renderMessages(ep, trace, branches) {
   container.innerHTML =
     errorsHtml +
     (systemPosition === -1 ? toolsHtml : "") +
-    entryPath.slice(0, rendered).map(entryHtml).join("") +
+    (start ? '<div id="tm-more" class="chart-empty">scroll for earlier turns</div>' : "") +
+    entryPath.slice(start, rendered).map(entryHtml).join("") +
     (rendered < entryPath.length ? `<div id="tm-more" class="chart-empty">scroll for ${entryPath.length - rendered} more entries</div>` : "") +
     unlinkedCallsHtml;
   if (hl && !hl.scrolled) {
@@ -4544,10 +4469,15 @@ function renderMessages(ep, trace, branches) {
         first.scrollIntoView({ block: "start", behavior: "smooth" });
       });
   }
-  if (rendered < entryPath.length) {
+  if (start || rendered < entryPath.length) {
     const sentinel = container.querySelector("#tm-more");
     entriesObserver = new IntersectionObserver((hits) => {
-      if (!hits.some((h) => h.isIntersecting)) return;
+      if (!sentinel.isConnected || !hits.some((h) => h.isIntersecting)) return;
+      if (start) {
+        const next = Math.max(0, start - CHUNK), gap = container.scrollHeight - container.scrollTop;
+        sentinel.insertAdjacentHTML("afterend", entryPath.slice(next, start).map(entryHtml).join(""));
+        if (!(start = next)) sentinel.remove(); container.scrollTop = container.scrollHeight - gap; return;
+      }
       const next = entryPath.slice(rendered, rendered + CHUNK).map(entryHtml).join("");
       rendered += CHUNK;
       sentinel.insertAdjacentHTML("beforebegin", next);
@@ -5700,20 +5630,22 @@ function paintReplay(force = false) {
   const output = $("#replay-output");
   if (!output) return;
   const frame = Math.floor(replay.elapsed * 20);
-  if (!force && frame === replay.lastFrame) return;
+  const cursor = replay.cursor?.events === replay.events ? replay.cursor : null;
+  if (frame === replay.lastFrame && cursor?.playing === replay.playing && (!force || cursor.at === replay.elapsed)) return;
   replay.lastFrame = frame;
-  const previousScrollTop = output.scrollTop;
-  const pendingTools = new Map();
-  let html = "";
-  for (const event of replay.events) {
-    if (event.at > replay.elapsed) break;
-    html += replayNodeHtml(event, replay.elapsed, pendingTools);
+  const previousScrollTop = output.scrollTop, reusable = cursor?.count ?? 0;
+  let count = cursor?.at > replay.elapsed ? 0 : reusable, html = "", pendingTools = count ? cursor.tools : new Map();
+  for (let i = count; i < replay.events.length && replay.events[i].at <= replay.elapsed; i++) {
+    const event = replay.events[i], row = replayNodeHtml(event, replay.elapsed, pendingTools);
+    if (i === count && event.end <= replay.elapsed) count++; if (i >= Math.min(reusable, count)) html += row;
   }
+  replay.cursor = { events: replay.events, at: replay.elapsed, playing: replay.playing, count, tools: pendingTools };
+  while (output.childElementCount > Math.min(reusable, count)) output.lastElementChild.remove();
   if (pendingTools.size)
     html += [...pendingTools.values()]
       .map((command) => `<div class="replay-running"><span class="replay-spinner"></span>${esc(command)} running</div>`)
       .join("");
-  output.innerHTML = html || `<div class="replay-wait">waiting for the first recorded event…</div>`;
+  if (html) output.insertAdjacentHTML("beforeend", html); else if (!count) output.innerHTML = `<div class="replay-wait">waiting for the first recorded event…</div>`;
   const progress = $("#replay-progress");
   if (progress) progress.value = replay.duration ? String((replay.elapsed / replay.duration) * 1000) : "1000";
   const time = $("#replay-time");
@@ -5735,6 +5667,7 @@ function setReplayThinking(show) {
   replay.showThinking = show;
   const control = $("#replay-show-thinking");
   if (control) control.checked = show;
+  if (!replay.events.some(({ node }) => node.message?.reasoning_content != null || node.message?.reasoning != null)) return; replay.cursor = null;
   replay.lastFrame = -1;
   paintReplay(true);
 }
@@ -5804,7 +5737,7 @@ function renderReplay(trace, branches) {
     `<option value="2">2×</option><option value="4">4×</option><option value="8" selected>8×</option>` +
     `<option value="16">16×</option><option value="32">32×</option></select></div>` +
     `<div id="replay-output" class="replay-output-pane"></div></div>`;
-  paintReplay(true);
+  $("#replay-output").oncontentvisibilityautostatechange = () => replay?.followOutput && setReplayFollow(true);
   playReplay();
 }
 
@@ -5875,6 +5808,7 @@ function renderEpisode() {
   const timeline = traceView === "timeline";
   const semantic = traceView === "semantic";
   const replaying = traceView === "replay";
+  if (!replaying) replay = null;
   const graph = timeline || semantic;
   const evidence = currentEvidenceView != null;
   const semanticAvailable = timelineHasSemantic();
@@ -6142,14 +6076,7 @@ function citeChipHtml(id, ctx) {
    repeats inside the text, optional prefix/suffix (verbatim adjacent text) pick
    the right occurrence. */
 function findQuotes(text, quote, prefix = "", suffix = "") {
-  const map = [];
-  let normed = "";
-  for (let i = 0; i < text.length; i++) {
-    const ws = /\s/.test(text[i]);
-    if (ws && (!normed || normed.endsWith(" "))) continue;
-    normed += ws ? " " : text[i];
-    map.push(i);
-  }
+  const normed = text.replace(/\s\s+|[^\S ]/g, " ");
   const norm = (s) => String(s ?? "").replace(/\s+/g, " ").trim();
   const q = norm(quote);
   if (!q) return [];
@@ -6159,9 +6086,11 @@ function findQuotes(text, quote, prefix = "", suffix = "") {
   for (let at = normed.indexOf(q); at >= 0; at = normed.indexOf(q, at + 1)) {
     if (pre && !normed.slice(0, at).trimEnd().endsWith(pre)) continue;
     if (post && !normed.slice(at + q.length).trimStart().startsWith(post)) continue;
-    ranges.push([map[at], map[at + q.length - 1] + 1]);
+    ranges.push([at, at + q.length]);
   }
-  return ranges;
+  if (!ranges.length || normed.length === text.length) return ranges;
+  const map = new Uint32Array(normed.length); for (let i = 0, j = 0; i < text.length; i++) if (!/\s/.test(text[i]) || !/\s/.test(text[i - 1])) map[j++] = i;
+  return ranges.map(([lo, hi]) => [map[lo], map[hi - 1] + 1]);
 }
 
 const findQuote = (...args) => findQuotes(...args)[0] || null;
@@ -6231,7 +6160,7 @@ async function resolveCitation(c, cache) {
   if (!list.total) return { matched: false, reason: `episode ${c.episode} not found` };
   if (list.total > 1) return { matched: false, reason: `episode ${c.episode} is not unique` };
   const line = list.episodes[0].line;
-  const epKey = `${base}/${line}`;
+  const epKey = `${base}/${line}/transcript`;
   if (!cache.episodes.has(epKey))
     cache.episodes.set(
       epKey,
@@ -6531,6 +6460,10 @@ document.addEventListener("click", () => {
     const menu = wrap.querySelector(".dd-menu");
     if (wrap.classList.contains("dd-select")) rebuildSelectMenu(wrap);
     menu.hidden = !menu.hidden;
+    if (!menu.hidden && wrap.querySelector("#token-signal") && currentEpisode?._compact) {
+      menu.textContent = "loading token signals…";
+      ensureTokens(true).then(() => { const t = currentEpisode?.traces?.[currentTraceIdx]; if (t) resolveSignal(t, currentPath(t, traceBranches(t)), episodeSignalScales(t)); rebuildSelectMenu(wrap); }).catch(() => (menu.textContent = "failed to load signals · reopen to retry"));
+    }
     if (!menu.hidden && menu.id === "compare-menu") renderCompareMenu();
   }
 });
@@ -6668,8 +6601,7 @@ async function applyFilter({ reload = true } = {}) {
   if (state.tab === "overview" && state.metrics.loaded) renderMetricsBody();
   if (state.traces.loaded) {
     if (reload) {
-      await loadEpisodes();
-      await loadHistogram();
+      await Promise.all([loadEpisodes(), loadHistogram()]);
     } else {
       renderEpisodeRows(true);
       $("#trace-status").textContent = traceStatusText();
@@ -6734,14 +6666,12 @@ for (const [tab, view] of Object.entries(CHART_VIEWS)) {
       state.metrics.searches[tab] = $(view.search).value;
       renderMetricsBody();
       savePrefs();
-    }, 250)
+    }, 50)
   );
-  $(`#${tab}-collapse`)?.addEventListener("click", () =>
-    document.querySelectorAll(`${view.body} details.section`).forEach((s) => (s.open = false))
-  );
-  $(`#${tab}-expand`)?.addEventListener("click", () =>
-    document.querySelectorAll(`${view.body} details.section`).forEach((s) => (s.open = true))
-  );
+  for (const [action, closed] of [["collapse", true], ["expand", false]]) $(`#${tab}-${action}`)?.addEventListener("click", () => {
+    for (const part of document.querySelectorAll(`${view.body} .metric-part`)) { part.classList.toggle("closed", closed); if (part.firstChild) part.firstChild.open = !closed; if (!activeFilter) state.metrics.collapsedSections[closed ? "add" : "delete"](part.dataset.name); }
+    savePrefs();
+  });
   $(`#${tab}-smooth`).addEventListener("input", (e) => {
     state.metrics.smooth = +e.target.value;
     syncSmoothControls();
@@ -6757,10 +6687,9 @@ for (const body of chartBodies())
     "toggle",
     (e) => {
       const section = e.target;
-      if (!section.matches?.("details.section")) return;
-      if (section.open) resizeCharts();
-      // a search force-opens sections - don't let that overwrite the saved state
-      if (activeFilter) return;
+      if (!section.isConnected || !section.matches?.("details.section")) return;
+      section.parentElement.classList.toggle("closed", !section.open);
+      if (activeFilter || section.open !== state.metrics.collapsedSections.has(section.dataset.name)) return;
       if (section.open) state.metrics.collapsedSections.delete(section.dataset.name);
       else state.metrics.collapsedSections.add(section.dataset.name);
       savePrefs();
@@ -6809,7 +6738,6 @@ for (const body of chartBodies()) body.addEventListener("pointerdown", (e) => {
     window.removeEventListener("pointerup", up);
     document.body.classList.remove("resizing");
     document.body.style.cursor = "";
-    applyPaneSize();
     savePrefs();
   };
   window.addEventListener("pointermove", move);
@@ -6841,9 +6769,9 @@ $("#log-panes").addEventListener("click", (e) => {
   if (!btn) return;
   const comp = btn.closest(".log-pane").dataset.comp;
   state.logs.maximized = state.logs.maximized === comp ? null : comp;
-  renderLogPanes();
-  dressLogPaneSelects();
-  renderAllLogPanes();
+  $("#log-panes").classList.toggle("maxed", !!state.logs.maximized);
+  btn.closest(".log-pane").classList.toggle("maximized", !!state.logs.maximized);
+  [btn.title, btn.textContent] = state.logs.maximized ? ["restore", "⤡"] : ["maximize", "⤢"];
 });
 $("#log-comp-menu").addEventListener("change", async (e) => {
   const box = e.target.closest("[data-comp]");
@@ -6920,8 +6848,7 @@ async function setTraceMode(mode, inModal = false) {
   traces.mode = mode;
   traces.bin = null;
   clampStep();
-  await loadEpisodes();
-  if (mode === "stream") await loadHistogram();
+  await Promise.all([loadEpisodes(), loadHistogram()]);
   savePrefs();
   if (inModal) await reopenFirstEpisode();
 }
@@ -7018,7 +6945,7 @@ $("#episode-table-wrap").addEventListener(
   "scroll",
   rafThrottle(() => {
     const wrap = $("#episode-table-wrap");
-    if (state.traces.episodes?.length) renderEpisodeRows();
+    if (Math.abs(wrap.scrollTop - wrap.lastRender) >= episodeRowH * 3) renderEpisodeRows();
     if (wrap.scrollTop + wrap.clientHeight > wrap.scrollHeight - 400) loadMoreEpisodes();
   })
 );
@@ -7389,6 +7316,8 @@ $("#tm-meta").addEventListener("click", (e) => {
 });
 
 function resizeCharts() {
+  const width = $("#metrics-body").clientWidth - 10;
+  for (const p of document.querySelectorAll("#metrics-body .metric-part")) p.style.setProperty("--rows", Math.ceil(p.keys.length / Math.max(1, Math.floor((width - p.indent + 12) / (state.metrics.paneMin + 12)))));
   for (const body of chartBodies()) body.style.setProperty("--pane-h", `${chartHeight()}px`);
   drawSwarms();
   drawTiming();

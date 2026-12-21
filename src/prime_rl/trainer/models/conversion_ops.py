@@ -38,6 +38,7 @@ from typing import Callable
 
 import torch
 from torch import Tensor
+from torch.overrides import TorchFunctionMode
 
 StateDict = dict[str, Tensor]
 
@@ -152,8 +153,11 @@ class Drop(ConvOp):
     name: str
     is_prefix: bool = False
 
+    def matches(self, key: str) -> bool:
+        return key.startswith(self.name) if self.is_prefix else key == self.name
+
     def _drop(self, sd: StateDict) -> None:
-        for key in [k for k in sd if (k.startswith(self.name) if self.is_prefix else k == self.name)]:
+        for key in [k for k in sd if self.matches(k)]:
             del sd[key]
 
     def hf_to_prime(self, sd: StateDict) -> None:
@@ -161,6 +165,12 @@ class Drop(ConvOp):
 
     def prime_to_hf(self, sd: StateDict) -> None:
         self._drop(sd)
+
+
+@dataclass
+class Passthrough(Drop):
+    """A :class:`Drop` of HF keys the trainer never holds but inference still loads (e.g. a frozen vision tower):
+    the weight export copies them unchanged from the source checkpoint."""
 
 
 LAYER_INDEX = re.compile(r"layers\.(\d+)\.")
@@ -402,19 +412,65 @@ def routed_experts_op(
     return Conditional(key_present(gate_up), then=fused_then, else_=stacks)
 
 
-def view_mapping(ops: list[ConvOp], shapes: dict[str, torch.Size]) -> dict[str, dict] | None:
+class _RecordConcatenations(TorchFunctionMode):
+    """Record ``torch.cat`` calls on meta tensors so concat outputs survive conversion."""
+
+    def __init__(self) -> None:
+        self.concatenations: dict[int, tuple[Tensor, tuple[Tensor, ...], int, int]] = {}
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        if func is torch.cat and kwargs.get("out") is None:
+            parts = args[0] if args else kwargs["tensors"]
+            dim = args[1] if len(args) > 1 else kwargs.get("dim", 0)
+            self.concatenations[id(result)] = (result, tuple(parts), dim, result._version)
+        return result
+
+
+def _lora_shapes_match(base: torch.Size, lora_a: torch.Size, lora_b: torch.Size, lead: int) -> bool:
+    if len(base) - lead < 2 or len(lora_a) != len(base) or len(lora_b) != len(base):
+        return False
+    return (
+        lora_a[:-2] == base[:-2]
+        and lora_b[:-2] == base[:-2]
+        and lora_b[-2] == base[-2]
+        and lora_a[-1] == base[-1]
+        and lora_b[-1] == lora_a[-2]
+    )
+
+
+def view_mapping(
+    ops: list[ConvOp],
+    shapes: dict[str, torch.Size],
+    loras: dict[str, tuple[str, str, float]] | None = None,
+) -> dict[str, dict] | None:
     """Each HF tensor of the prime -> HF conversion of a state dict with these keys and shapes, as
-    ``{"from": prime_key, "index": [...]}``, meaning ``prime[from][*index]``. Found by playing the
-    real conversion on meta tensors. None when an HF tensor is not such a view (a concat, a value
-    transform)."""
-    prime = {key: torch.empty(shape, device="meta") for key, shape in shapes.items()}
+    ``{"from": prime_key, "index": [...]}`` views, ``{"base", "lora_a", "lora_b", "scale"}`` LoRA
+    merges, or ``{"concat": [...], "dim": int}`` concatenations. Found by playing the real
+    conversion on meta tensors. None when an HF tensor needs another transform."""
+    loras = loras or {}
+    adapter_keys: set[str] = set()
+    for base_key, (lora_a, lora_b, _) in loras.items():
+        if base_key not in shapes or lora_a not in shapes or lora_b not in shapes:
+            return None
+        adapter_keys.add(lora_a)
+        adapter_keys.add(lora_b)
+
+    base_shapes = {key: shape for key, shape in shapes.items() if key not in adapter_keys}
+    if any("lora_A" in key or "lora_B" in key or ".base_layer." in key for key in base_shapes):
+        return None
+
+    prime = {key: torch.empty(shape, device="meta") for key, shape in base_shapes.items()}
     tensor_id_to_key = {id(tensor): key for key, tensor in prime.items()}
-    views = {}
-    for name, tensor in apply_prime_to_hf(dict(prime), ops).items():
+    used_loras: set[str] = set()
+
+    def _entry(tensor: Tensor) -> dict | None:
         base = tensor if tensor._base is None else tensor._base
         lead = base.dim() - tensor.dim()
         if (
             id(base) not in tensor_id_to_key
+            or base._version != 0
             or lead < 0
             or tensor.shape != base.shape[lead:]
             or tensor.stride() != base.stride()[lead:]
@@ -424,5 +480,39 @@ def view_mapping(ops: list[ConvOp], shapes: dict[str, torch.Size]) -> dict[str, 
         for stride in base.stride()[:lead]:
             index.append(offset // stride)
             offset %= stride
-        views[name] = {"from": tensor_id_to_key[id(base)], "index": index}
+        source = tensor_id_to_key[id(base)]
+        view = {"from": source, "index": index}
+        if source not in loras:
+            return view
+        lora_a, lora_b, scale = loras[source]
+        if not _lora_shapes_match(shapes[source], shapes[lora_a], shapes[lora_b], lead):
+            return None
+        used_loras.add(source)
+        return {
+            "base": view,
+            "lora_a": {"from": lora_a, "index": index},
+            "lora_b": {"from": lora_b, "index": index},
+            "scale": scale,
+        }
+
+    with _RecordConcatenations() as recorder:
+        converted = apply_prime_to_hf(dict(prime), ops)
+
+    views = {}
+    for name, tensor in converted.items():
+        if id(tensor) in recorder.concatenations:
+            _, parts, dim, version = recorder.concatenations[id(tensor)]
+            if tensor._version != version or len(parts) < 2 or type(dim) is not int:
+                return None
+            part_entries = [_entry(part) for part in parts]
+            if any(part is None for part in part_entries):
+                return None
+            views[name] = {"concat": part_entries, "dim": dim}
+        else:
+            entry = _entry(tensor)
+            if entry is None:
+                return None
+            views[name] = entry
+    if used_loras != set(loras):
+        return None
     return views

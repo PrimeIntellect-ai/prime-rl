@@ -55,3 +55,7 @@ tool_call_parser = "inkling2"
 reasoning_parser = "inkling2"
 # The Inkling 2 framing tokens are special tokens; parsers need them in the text.
 override_generation_config = { skip_special_tokens = false }
+
+[ckpt]
+interval = 10
+keep_last = 3

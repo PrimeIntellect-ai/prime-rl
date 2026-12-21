@@ -39,3 +39,7 @@ enable_fp32_lm_head = true
 max_model_len = 131072
 tool_call_parser = "glm47"
 reasoning_parser = "glm45"
+
+[ckpt]
+interval = 10
+keep_last = 3

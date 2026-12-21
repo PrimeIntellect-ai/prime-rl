@@ -36,7 +36,7 @@ from prime_rl.orchestrator.ckpt import (
     write_open_work,
     write_state,
 )
-from prime_rl.orchestrator.dispatcher import Dispatcher
+from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -52,7 +52,8 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.transports import payload
-from prime_rl.transports.payload import PayloadHook, delete_payloads, wait_for_deletes
+from prime_rl.transports.payload import delete_payloads, wait_for_deletes
+from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils import pathing
 from prime_rl.utils.pathing import kept_ckpt_steps
 from tests.unit.orchestrator.test_train_sink import episode, trace, whole_episode
@@ -337,12 +338,68 @@ def dispatcher(env: FakeEnv) -> Dispatcher:
     d.current_inflight = 0
     d.admissions_in_window = 0
     d.inflight = {}
+    d._completed = deque()
+    d._wakeup = asyncio.Event()
     d.groups = {}
     d.resumed = deque()
     d.emitting = []
     d.live_events = []
+    d._live_write = None
     d.out_q = asyncio.Queue()
     return d
+
+
+def test_live_overflow_preserves_discards_and_order(monkeypatch):
+    monkeypatch.setattr("prime_rl.orchestrator.dispatcher.LIVE_EVENT_CAP", 4)
+    d = dispatcher(FakeEnv())
+    d.live_dropped = False
+    d._live_deltas = 0
+    for i in range(3):
+        d.queue_live({"delta": {"trace": str(i)}})
+    discard = {"delta": {"trace": "2", "discard": True}}
+    d.queue_live(discard)
+    d.queue_live({"delta": {"trace": "3"}})
+    d.live_events.append({"done": "3"})
+    assert not d.live_dropped
+    d.queue_live({"delta": {"trace": "4"}})
+    assert d.live_events == [discard, {"delta": {"trace": "3"}}, {"done": "3"}, {"delta": {"trace": "4"}}]
+
+
+def test_shutdown_waits_for_the_active_live_write_without_replaying_it(monkeypatch):
+    async def run():
+        d = dispatcher(FakeEnv())
+        d._live_deltas = 0
+        d.live_events = [{"done": "first"}]
+        started, release = asyncio.Event(), asyncio.Event()
+        writes = []
+
+        async def write(events):
+            started.set()
+            await release.wait()
+            writes.append(events)
+
+        monkeypatch.setattr("prime_rl.monitors.log_live", write)
+        flush = asyncio.create_task(d.flush_live())
+        await started.wait()
+        d.live_events.append({"done": "last"})
+        # Cancel twice so the first flush abandons its join; the follow-up flush
+        # must still wait for the shielded write before writing cleanup events.
+        flush.cancel()
+        await asyncio.sleep(0)
+        assert not flush.done()
+        flush.cancel()
+        await asyncio.gather(flush, return_exceptions=True)
+        assert flush.cancelled()
+
+        final = asyncio.create_task(d.flush_live())
+        await asyncio.sleep(0)
+        assert writes == []
+        assert not final.done()
+        release.set()
+        await final
+        assert writes == [[{"done": "first"}], [{"done": "last"}]]
+
+    asyncio.run(run())
 
 
 def group(*, to_schedule: int, emitted: int = 0, kind="train") -> GroupState:
@@ -390,6 +447,25 @@ def test_a_resumed_dispatcher_continues_the_inflight_episodes_first():
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_dropping_a_resumed_group_wakes_dispatcher_without_a_second_result():
+    async def run():
+        d = dispatcher(FakeEnv())
+        d.metrics = DispatcherMetrics()
+        resumed = group(to_schedule=2, emitted=2)
+        d.resume_open_work([resumed], [])
+        assert await d.try_schedule("train")
+        await asyncio.sleep(0)
+        assert not d._wakeup.is_set()
+
+        assert await d.drop_group(resumed.group_id, reason="stale") == 2
+        assert d._wakeup.is_set() and not d._completed
+        assert d.current_inflight == 0
+        (result,) = d.queued_results()
+        assert isinstance(result, GroupCancellation) and result.count == 2
 
     asyncio.run(run())
 
@@ -488,6 +564,8 @@ def test_results_on_their_way_into_a_full_queue_are_queued_results():
 def orchestrator() -> Orchestrator:
     o = Orchestrator.__new__(Orchestrator)
     o.step_loop = StepLoop()
+    o.controller = None
+    o._last_report = 0.0
     o.component_tasks = []
     o.sink_lock = asyncio.Lock()
     o.staged = deque()
@@ -500,7 +578,6 @@ def barrier_orchestrator(tmp_path, monkeypatch, events: list) -> Orchestrator:
     nothing: ``persist_open_work`` and ``finish_rollout_ckpt`` are the test's."""
     o = orchestrator()
     o.config = SimpleNamespace(ckpt=SimpleNamespace(rollouts=True, interval=1, rollouts_save_timeout=5), max_steps=None)
-    o.controller = None
     o.ckpt_task = None
     o.gc = object()
     o.control_steps = set()
@@ -591,6 +668,30 @@ def test_a_barrier_that_cannot_record_the_pipeline_fails_and_lets_the_rollouts_g
             await o.ckpt_task
 
     asyncio.run(run())
+
+
+def test_progress_throttles_counters_but_reports_phase_changes_immediately(monkeypatch):
+    from unittest.mock import Mock
+
+    o = orchestrator()
+    o.controller = Mock()
+    o.progress = SimpleNamespace(step=4)
+    o.dispatcher = SimpleNamespace(inflight_train_count=3, inflight_eval_count=0)
+    o.train_sink = SimpleNamespace(batch_progress=lambda: (5, 8))
+    o.eval_sink = None
+    o.step_loop.since = 1.0
+    clock = Mock(return_value=1.0)
+    monkeypatch.setattr(orchestrator_module, "time", SimpleNamespace(perf_counter=clock))
+
+    o._report_progress()
+    o._report_progress()
+    o.controller.progress.report.assert_called_once()
+
+    clock.return_value = 1.01
+    o.step_loop = StepLoop(phase=Phase.SHIPPING, since=clock.return_value, batch="batch")
+    o._report_progress()
+    assert o.controller.progress.report.call_count == 2
+    assert o.controller.progress.report.call_args.args == (Phase.SHIPPING,)
 
 
 def test_a_resumed_step_loop_ships_the_batch_then_the_saved_results_then_new_ones():

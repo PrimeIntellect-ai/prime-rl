@@ -7,10 +7,11 @@ import pickle
 import shutil
 import time
 from collections import defaultdict
+from collections.abc import Callable
 from datetime import timedelta
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -25,7 +26,7 @@ from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.control.controller import Controller
 from prime_rl.control.types import StepActionType
 from prime_rl.trainer.world import get_world
-from prime_rl.utils.distributed import all_gather_bytes
+from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir
 
@@ -303,6 +304,41 @@ def get_dcp_group() -> dist.ProcessGroup:
     ``dist_timeout_seconds``; on this group they wait up to ``DCP_TIMEOUT`` instead. Every rank must
     make its first call at the same point."""
     return dist.new_group(backend="gloo", timeout=DCP_TIMEOUT)
+
+
+def run_on_local_master(fn: Callable[..., None], *args: Any, error_context: str) -> None:
+    """Run ``fn(*args)`` on each node's local rank 0, and fail every rank if any of them raised."""
+    error: BaseException | None = None
+    if get_world().local_rank == 0:
+        try:
+            fn(*args)
+        except BaseException as err:
+            error = err
+    failed = torch.tensor([int(error is not None)], dtype=torch.int32)
+    dist.all_reduce(failed, op=dist.ReduceOp.MAX, group=get_dcp_group())
+    if error is not None:
+        raise error
+    if failed.item():
+        raise RuntimeError(f"A local rank 0 failed while {error_context}; see its logs")
+
+
+def master_value(fn: Callable[..., int | None], *args: Any, error_context: str) -> int | None:
+    """``fn(*args)`` (a bool, an int or None) on rank 0, sent to every rank as JSON over ``get_dcp_group()`` so that
+    every rank acts on rank 0's view of the files, failing every rank if rank 0 raised."""
+    payload: bytes | None = None
+    master_error: BaseException | None = None
+    if get_world().is_master:
+        try:
+            payload = json.dumps({"value": fn(*args)}).encode()
+        except BaseException as err:
+            master_error = err
+            payload = json.dumps({"error": f"{type(err).__name__}: {err}"}).encode()
+    reply = json.loads(broadcast_bytes(payload, group=get_dcp_group()))
+    if master_error is not None:
+        raise master_error
+    if "error" in reply:
+        raise RuntimeError(f"Rank 0 failed while {error_context}: {reply['error']}")
+    return reply["value"]
 
 
 def broadcast_step_action(controller: Controller, step: int) -> StepActionType | None:

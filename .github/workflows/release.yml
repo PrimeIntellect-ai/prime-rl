@@ -24,23 +24,21 @@ jobs:
     permissions:
       contents: write
     outputs:
-      created: ${{ steps.tag.outputs.created }}
+      created: ${{ steps.tag.outputs.created || 'false' }}
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
     steps:
       - name: Checkout main
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
-      - name: Detect version bump and create tag
-        id: tag
+      - name: Detect version bump
+        id: version
         env:
           BEFORE_SHA: ${{ github.event.before }}
-          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "created=false" >> "$GITHUB_OUTPUT"
-
           if [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
             echo "No valid base commit available; skipping auto-tag."
             exit 0
@@ -69,6 +67,15 @@ jobs:
             exit 0
           fi
 
+          echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Tag draft release
+        if: steps.version.outputs.version != ''
+        id: tag
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
           TAG="v${NEW_VERSION}"
 
           # A draft GitHub Release must already exist for this tag before we
@@ -107,7 +114,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "Release $TAG"
-          git push origin "$TAG"
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push origin "refs/tags/$TAG"
 
           echo "created=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -149,15 +156,17 @@ jobs:
     steps:
       - name: Checkout tagged release (dispatch)
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           ref: refs/tags/${{ inputs.tag }}
 
       - name: Checkout tagged release (push)
         if: github.event_name != 'workflow_dispatch'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Resolve release version
