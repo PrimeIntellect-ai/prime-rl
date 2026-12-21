@@ -72,6 +72,8 @@ class GRPOAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
+        if not traces:
+            return
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
         if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
@@ -120,6 +122,12 @@ class GRPOAlgorithm(Algorithm):
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
+        # Dropping one trace would leave its peers centered on the wrong group.
+        advantages = shaped_rewards.double() - baseline
+        if not (advantages.abs() <= torch.finfo(torch.float32).max).all():
+            for trace in traces:
+                trace.dropped = "grpo_advantage_overflow"
+            return
         for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
             assign_reward_advantage(trace, shaped_reward, baseline.item())
         num_tokens = sum(trace.trainable_tokens for trace in traces)
