@@ -621,7 +621,8 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
     # 3. Emit ONE unified Edge list covering all causal dependencies.
     edges: list[Edge] = []
-    has_outgoing = [False] * n
+    has_continuation = [False] * n
+    has_return = [False] * n
 
     # 3a. Native async tool_call_id edges (ToolMessage arriving on a later turn than emitter+1).
     async_excluded_by_src: dict[int, set[int]] = {}
@@ -644,7 +645,6 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                         tool_refs=[(src_idx, ti) for ti in tis],
                     )
                 )
-                has_outgoing[src_idx] = True
 
     # 3b. Subagent spawn & sequential/staged sibling-wave edges inside the same parent turn.
     spawned_by: dict[int, list[int]] = {}
@@ -671,10 +671,8 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                 inter_gap = _adjusted_gap(max(e_end for _, _, e_end in earlier), c_start, freezes)
                 for _, elast, _ in earlier:
                     edges.append(Edge(src=elast, dst=r, actual_gap_s=inter_gap))
-                    has_outgoing[elast] = True
             else:
                 edges.append(Edge(src=p, dst=r, actual_gap_s=_adjusted_gap(p_end, c_start, freezes)))
-                has_outgoing[p] = True
 
     # 3c. Same-agent transitions, background-job edges, and return / peer-message cross edges.
     matched_await_by_call: dict[int, set[int]] = {}
@@ -711,7 +709,6 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                             tool_refs=[(u, ti)],
                         )
                     )
-                    has_outgoing[launcher] = True
             if matched_awaits:
                 matched_await_by_call[u] = matched_awaits
 
@@ -739,7 +736,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                         tool_refs=blocking_refs,
                     )
                 )
-            has_outgoing[u] = True
+            has_continuation[u] = True
 
         # Return / agent_message cross edges.
         if return_parents[idx]:
@@ -751,17 +748,22 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             for r in sorted(return_parents[idx]):
                 if r < idx:
                     edges.append(Edge(src=r, dst=idx, actual_gap_s=ret_gap))
-                    has_outgoing[r] = True
+                    has_return[r] = True
 
         for p in sorted(other_cross_parents[idx]):
             if p < idx:
                 edges.append(Edge(src=p, dst=idx, actual_gap_s=0.0))
-                has_outgoing[p] = True
 
     # 3d. Trailing hung/timeout tool edges and terminal background-job awaits on leaves (dst=None).
+    chain_root_of: dict[int, int] = {}
+    for root, members in chain_by_root.items():
+        for member in members:
+            chain_root_of[member] = root
+
     agent_end = trace.timing.agent.end
     for idx, (_, call) in enumerate(selected):
-        if not has_outgoing[idx] and tools_per_call[idx]:
+        if not has_continuation[idx] and not has_return[idx] and tools_per_call[idx]:
+            is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
             leaf_awaits: set[int] = set()
             for ti, job_id, job_duration_s in await_specs[idx]:
                 launcher = job_launcher.get(job_id)
@@ -772,18 +774,48 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                         tools_per_call[idx][ti] = ev.model_copy(update={"latency_s": job_duration_s})
                     bg_gap = (
                         _adjusted_gap(selected[launcher][1].time.end, agent_end, freezes)
-                        if agent_end > selected[launcher][1].time.end > 0.0
+                        if is_root_agent and agent_end > selected[launcher][1].time.end > 0.0
                         else 0.0
                     )
                     edges.append(Edge(src=launcher, dst=None, actual_gap_s=bg_gap, tool_refs=[(idx, ti)]))
 
             excluded = async_excluded_by_src.get(idx, set()) | matched_await_by_call.get(idx, set()) | leaf_awaits
             blocking_refs = [(idx, ti) for ti in range(len(tools_per_call[idx])) if ti not in excluded]
-            if blocking_refs or not leaf_awaits:
-                trailing_gap = (
-                    _adjusted_gap(call.time.end, agent_end, freezes) if agent_end > call.time.end > 0.0 else 0.0
-                )
-                edges.append(Edge(src=idx, dst=None, actual_gap_s=trailing_gap, tool_refs=blocking_refs))
+            if blocking_refs:
+                if is_root_agent:
+                    max_child_end = max(
+                        (selected[k][1].time.end for r in spawned_by.get(idx, ()) for k in chain_by_root.get(r, [r])),
+                        default=0.0,
+                    )
+                    if idx in spawned_by and max_child_end > 0.0 and agent_end <= max_child_end + 1e-6:
+                        # Spawned child(ren) ran up to agent_end; honor explicit/modeled sibling tool latencies
+                        # without charging the child's wall-clock span as an unmodeled parent tool gap.
+                        edges.append(
+                            Edge(
+                                src=idx,
+                                dst=None,
+                                actual_gap_s=0.0,
+                                tool_refs=blocking_refs,
+                                explicit_tools_only=True,
+                            )
+                        )
+                    else:
+                        trailing_gap = (
+                            _adjusted_gap(call.time.end, agent_end, freezes) if agent_end > call.time.end > 0.0 else 0.0
+                        )
+                        edges.append(Edge(src=idx, dst=None, actual_gap_s=trailing_gap, tool_refs=blocking_refs))
+                else:
+                    # Non-root background/fire-and-forget subagent ending on a tool with no return edge:
+                    # do not stretch unmodeled tools across later parent work to rollout-wide agent_end.
+                    edges.append(
+                        Edge(
+                            src=idx,
+                            dst=None,
+                            actual_gap_s=0.0,
+                            tool_refs=blocking_refs,
+                            explicit_tools_only=True,
+                        )
+                    )
 
     call_nodes = [
         CallNode(
