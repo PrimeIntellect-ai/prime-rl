@@ -20,6 +20,8 @@ def apply_shared_vllm_patches():
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
     patch_qwen4_moe()
+    _patch_fi1s_cutedsl()
+    _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
@@ -1321,3 +1323,43 @@ def monkey_patch_flashinfer_allreduce_trtllm_fallback():
 
         all_reduce._prime_rl_trtllm_guard = True
         cls.all_reduce = all_reduce
+
+
+def _patch_fi1s_cutedsl() -> None:
+    """Allow FlashInfer CuteDSL SM90 MoE experts with the flashinfer_nvlink_one_sided all2all backend."""
+    try:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_sm90_moe import (
+            FlashInferCuteDSLSm90Experts,
+        )
+    except ImportError:
+        return
+
+    orig = FlashInferCuteDSLSm90Experts._supports_parallel_config
+
+    @staticmethod
+    def _supports_parallel_config(moe_parallel_config) -> bool:
+        return orig(moe_parallel_config) or moe_parallel_config.use_fi_nvl_one_sided_kernels
+
+    FlashInferCuteDSLSm90Experts._supports_parallel_config = _supports_parallel_config
+
+
+def _patch_qwen4_mtp_aux_output() -> None:
+    """Clear aux_output_config on Qwen4 MTP draft VllmConfig so MTP works with enable_return_routed_experts (R3)."""
+    try:
+        from vllm.config import AuxOutputConfig
+        from vllm.config.utils import replace as vllm_replace
+        import vllm.models.qwen4_exp.nvidia.mtp as q4_mtp
+    except ImportError:
+        return
+
+    orig = q4_mtp._make_draft_vllm_config
+    if getattr(orig, '_prime_rl_aux_patched', False):
+        return
+
+    def _patched(vllm_config, *args, **kwargs):
+        if getattr(vllm_config, 'aux_output_config', None) is not None and vllm_config.aux_output_config.enable_return_routed_experts:
+            vllm_config = vllm_replace(vllm_config, aux_output_config=AuxOutputConfig())
+        return orig(vllm_config, *args, **kwargs)
+
+    _patched._prime_rl_aux_patched = True
+    q4_mtp._make_draft_vllm_config = _patched
