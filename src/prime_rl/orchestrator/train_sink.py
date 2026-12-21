@@ -434,8 +434,8 @@ class TrainSink(Reconfigurable):
             skipped_outcome = skip_reason(
                 survivors,
                 skip_solved=env.algorithm.skip_solved_all_and_none,
-                min_pass_rate=env.config.min_pass_rate,
-                max_pass_rate=env.config.max_pass_rate,
+                min_pass_rate=env.config.curriculum.min_pass_rate,
+                max_pass_rate=env.config.curriculum.max_pass_rate,
             )
             for prefix in ("train/agg", f"train/{env_name}"):
                 for reason in SKIP_REASONS:

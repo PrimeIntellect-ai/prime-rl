@@ -99,39 +99,15 @@ class TrainSourceConfig(EnvConfig):
     train group's ``group_size`` for this env, so envs can use different sizes. A live
     change applies to groups drawn after it; open groups keep the size they started with."""
 
-    min_pass_rate: Annotated[float, Live()] = Field(0.0, ge=0, le=1)
-    """Inclusive lower bound of the pass-rate window. A group trains only if its pass rate
-    (the fraction of its trainable rollouts with ``reward >= 1``, the success definition of
-    the solved-all skip) satisfies ``min_pass_rate <= pass_rate <= max_pass_rate``; a group
-    outside the window is skipped like a solved-all or solved-none group: not scored, not
-    trained on, and not charged a length penalty. E.g. ``[0.2, 0.8]`` with 16 rollouts trains
-    groups with 4-12 passes. The default ``[0, 1]`` filters nothing beyond the solved-all and
-    solved-none skip of RL algorithms. The difficulty-pool sampler gives tasks outside the
-    window zero weight based on their latest trainable group. A live change applies to
-    future draws and groups finalized after it."""
-
-    max_pass_rate: Annotated[float, Live()] = Field(1.0, ge=0, le=1)
-    """Inclusive upper bound of the pass-rate window (see ``min_pass_rate``)."""
-
     algo: AlgoConfig = GRPOAlgoConfig()
     """Training algorithm for this env: sampling plus the per-token training signal
     (credit assignment and loss routing, fused — its ``type`` names the algorithm).
     Setting only some params keeps the group's algorithm; a different ``type`` is
     this env's own algorithm. Frozen except its live fields (the GRPO ``length_penalty``)."""
 
-    curriculum: CurriculumConfig | None = None
-    """User-authored task sampler and admission gates. None uses the default difficulty-pool
-    sampler on finite RL sources (excluding ``debug``), and the standard sampler on streaming
-    tasksets, ``debug``, and distillation algorithms (``opd``, ``opsd``, ``sft``)."""
-
-    @model_validator(mode="after")
-    def validate_pass_rate_window(self):
-        if self.min_pass_rate > self.max_pass_rate:
-            raise ValueError(
-                f"Train source '{self.resolved_name}' has min_pass_rate={self.min_pass_rate} "
-                f"> max_pass_rate={self.max_pass_rate}"
-            )
-        return self
+    curriculum: CurriculumConfig = CurriculumConfig()
+    """Task sampler, admission gates and pass-rate window for this env. Setting only some
+    fields keeps the group's curriculum for the rest."""
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -241,13 +217,8 @@ class TrainConfig(SourceGroupConfig):
     """Rollouts generated per example that every training source inherits unless it
     sets its own. ``batch_size`` must be divisible by every source's group size."""
 
-    min_pass_rate: float = Field(0.0, ge=0, le=1)
-    """Inclusive lower bound of the pass-rate window that every training source inherits
-    unless it sets its own (see the source's ``min_pass_rate``)."""
-
-    max_pass_rate: float = Field(1.0, ge=0, le=1)
-    """Inclusive upper bound of the pass-rate window that every training source inherits
-    unless it sets its own."""
+    curriculum: Annotated[CurriculumConfig, Frozen()] = CurriculumConfig()
+    """Curriculum that every training source inherits, field by field."""
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""

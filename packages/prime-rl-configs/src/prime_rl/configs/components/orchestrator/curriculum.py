@@ -3,6 +3,7 @@ from typing import Annotated, Literal, TypeAlias
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.utils.diff import Live
 
 
 class StandardSamplerConfig(BaseConfig):
@@ -22,7 +23,7 @@ class DifficultyPoolConfig(BaseConfig):
 
 
 class DifficultyPoolSamplerConfig(BaseConfig):
-    """Sample finite tasks whose latest trainable group falls within the source's pass-rate window."""
+    """Sample finite tasks whose latest trainable group falls within the curriculum's pass-rate window."""
 
     type: Literal["difficulty_pool"] = "difficulty_pool"
 
@@ -80,11 +81,33 @@ AdmissionGateConfig: TypeAlias = AdvRangeGateConfig
 
 
 class CurriculumConfig(BaseConfig):
-    """Task sampler and admission gates of a training source."""
+    """Task sampler, admission gates and pass-rate window of a training source."""
 
-    sampler: TaskSamplerConfig = Field(default_factory=DifficultyPoolSamplerConfig)
-    """Task selection policy. Uses difficulty pools with easy tasks excluded from resampling."""
+    sampler: TaskSamplerConfig | None = None
+    """Task selection policy. None uses the difficulty-pool sampler on finite RL sources
+    (excluding ``debug``), and the standard sampler on streaming tasksets, ``debug``, and
+    distillation algorithms (``opd``, ``opsd``, ``sft``)."""
 
     gates: dict[str, AdmissionGateConfig] = Field(default_factory=dict)
     """Named admission policies. Every gate observes every finalized group,
     and a group trains only when every gate admits it."""
+
+    min_pass_rate: Annotated[float, Live()] = Field(0.0, ge=0, le=1)
+    """Inclusive lower bound of the pass-rate window. A group trains only if its pass rate
+    (the fraction of its trainable rollouts with ``reward >= 1``, the success definition of
+    the solved-all skip) satisfies ``min_pass_rate <= pass_rate <= max_pass_rate``; a group
+    outside the window is skipped like a solved-all or solved-none group: not scored, not
+    trained on, and not charged a length penalty. E.g. ``[0.2, 0.8]`` with 16 rollouts trains
+    groups with 4-12 passes. The default ``[0, 1]`` filters nothing beyond the solved-all and
+    solved-none skip of RL algorithms. The difficulty-pool sampler gives tasks outside the
+    window zero weight based on their latest trainable group. A live change applies to
+    future draws and groups finalized after it."""
+
+    max_pass_rate: Annotated[float, Live()] = Field(1.0, ge=0, le=1)
+    """Inclusive upper bound of the pass-rate window (see ``min_pass_rate``)."""
+
+    @model_validator(mode="after")
+    def validate_pass_rate_window(self):
+        if self.min_pass_rate > self.max_pass_rate:
+            raise ValueError(f"min_pass_rate={self.min_pass_rate} > max_pass_rate={self.max_pass_rate}")
+        return self

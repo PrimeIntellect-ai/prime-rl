@@ -5,21 +5,19 @@ from __future__ import annotations
 import random
 import uuid
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 
-from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig, StandardSamplerConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.curriculum import Curriculum, DifficultyPoolSampler
+from prime_rl.orchestrator.curriculum import Curriculum
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.types import TaskRequest
 from prime_rl.orchestrator.utils import episode_env_name
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from prime_rl.configs.components.orchestrator.sources import TrainSourceConfig
     from prime_rl.env.heads import EpisodeHead
 
 
@@ -43,20 +41,13 @@ class TrainSource(Reconfigurable):
             if env.tasks is None:
                 raise RuntimeError(f"env {env.name} not started")
             tasks = env.tasks if env.num_tasks is None else list(env.tasks)
-            curriculum_config = env.config.curriculum
-            if curriculum_config is None:
-                use_pool = isinstance(tasks, Sequence) and getattr(
-                    getattr(env, "algorithm", None), "skip_solved_all_and_none", True
-                )
-                curriculum_config = (
-                    CurriculumConfig() if use_pool else CurriculumConfig(sampler=StandardSamplerConfig())
-                )
-            self.curricula[env.name] = Curriculum(curriculum_config, tasks)
+            pool_by_default = getattr(getattr(env, "algorithm", None), "skip_solved_all_and_none", True)
+            self.curricula[env.name] = Curriculum(env.config.curriculum, tasks, pool_by_default=pool_by_default)
 
         self.streaming = {env.name for env in self.envs if env.num_tasks is None}
         self.env_names = [env.name for env in self.envs]
         self.envs_by_name = {env.name: env for env in self.envs}
-        self._configure_sampling({env.name: env.config for env in self.envs})
+        self.weights = [float(env.config.ratio) for env in self.envs]
         self._admitted: dict[str, int] = defaultdict(int)
         self._rejected: dict[str, int] = defaultdict(int)
         # Group id -> (env name, task key, group size), in draw order. The size is fixed at
@@ -64,15 +55,11 @@ class TrainSource(Reconfigurable):
         self.open_groups: dict[str, tuple[str, str, int]] = {}
         self.reopened: deque[tuple[str, vf.Task, int]] = deque()
 
-    def _configure_sampling(self, sources: dict[str, TrainSourceConfig]) -> None:
+    def reconfigure(self, update: ConfigUpdate) -> None:
+        sources = {source.resolved_name: source for source in update.config.train.source}
         self.weights = [float(sources[name].ratio) for name in self.env_names]
         for name, curriculum in self.curricula.items():
-            if isinstance(curriculum.sampler, DifficultyPoolSampler):
-                source = sources[name]
-                curriculum.sampler.pass_rate_window = (source.min_pass_rate, source.max_pass_rate)
-
-    def reconfigure(self, update: ConfigUpdate) -> None:
-        self._configure_sampling({source.resolved_name: source for source in update.config.train.source})
+            curriculum.reconfigure(sources[name].curriculum)
 
     def next_task(self, *, step: int) -> TaskRequest:
         # A reopened group was already counted by its sampler, and its env is fixed.

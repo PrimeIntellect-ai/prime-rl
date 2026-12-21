@@ -127,8 +127,6 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     config = SimpleNamespace(
         ratio=1.0,
         group_size=1,
-        min_pass_rate=0.0,
-        max_pass_rate=1.0,
         curriculum=CurriculumConfig(
             sampler=DifficultyPoolSamplerConfig(pools=pools),
             gates={
@@ -183,9 +181,9 @@ def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate(custom_
         resolved_name="test",
         ratio=1.0,
         group_size=4,
-        min_pass_rate=0.25,
-        max_pass_rate=0.75,
-        curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig(pools=pools)),
+        curriculum=CurriculumConfig(
+            sampler=DifficultyPoolSamplerConfig(pools=pools), min_pass_rate=0.25, max_pass_rate=0.75
+        ),
     )
     env = SimpleNamespace(name="test", tasks=tasks, num_tasks=len(tasks), config=config)
     source = TrainSource([env])
@@ -204,7 +202,7 @@ def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate(custom_
     restored.on_result([make_rollout(tasks[2], reward=r, advantage=0.0)[0] for r in (1, 1, 1, 0)])
     assert {restored.next_task(step=2).task.key for _ in range(20)} == {tasks[1].key, tasks[2].key}
 
-    config.min_pass_rate, config.max_pass_rate = 0.0, 0.2
+    config.curriculum = config.curriculum.model_copy(update={"min_pass_rate": 0.0, "max_pass_rate": 0.2})
     update = SimpleNamespace(train=SimpleNamespace(source=[config]))
     restored.reconfigure(ConfigUpdate(revision=1, step=3, config=update, changes=()))
     assert {restored.next_task(step=3).task.key for _ in range(20)} == {tasks[0].key}
@@ -423,7 +421,7 @@ def test_train_source_records_group_size_at_draw_time() -> None:
     env.config.group_size = 2
     source = TrainSource([env])
     old = source.next_task(step=1)
-    env.config = SimpleNamespace(ratio=1.0, group_size=4, curriculum=None)
+    env.config = SimpleNamespace(ratio=1.0, group_size=4, curriculum=CurriculumConfig())
     new = source.next_task(step=2)
 
     assert (old.rollouts, new.rollouts) == (2, 4)
@@ -494,7 +492,10 @@ def test_train_source_drops_open_groups_it_cannot_reopen() -> None:
         "open_groups": [("a", tasks[0].key), ("removed", tasks[0].key), ("a", "gone"), ("stream", tasks[1].key)],
     }
     stream = SimpleNamespace(
-        name="stream", tasks=iter(tasks), num_tasks=None, config=SimpleNamespace(ratio=1.0, curriculum=None)
+        name="stream",
+        tasks=iter(tasks),
+        num_tasks=None,
+        config=SimpleNamespace(ratio=1.0, curriculum=CurriculumConfig()),
     )
     restored = TrainSource([make_env("a", tasks), stream])
     restored.load_state_dict(state)
@@ -517,7 +518,7 @@ def test_train_source_loads_a_checkpoint_without_open_groups() -> None:
 
 def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhausted() -> None:
     tasks = [make_task(i) for i in (0, 27, 28, 32)]
-    curriculum = Curriculum(None, tasks)
+    curriculum = Curriculum(CurriculumConfig(), tasks)
     assert isinstance(curriculum.sampler, DifficultyPoolSampler)
     assert curriculum.sampler.pools is None
 
@@ -525,7 +526,7 @@ def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhauste
         passed = task.data.idx
         curriculum.on_result([make_rollout(task, reward=float(i < passed), advantage=0.0)[0] for i in range(32)])
     assert {next(curriculum.sampler).data.idx for _ in range(30)} == {0, 27, 28}
-    curriculum.sampler.pass_rate_window = (0.0, 0.85)
+    curriculum.reconfigure(CurriculumConfig(max_pass_rate=0.85))
     assert {next(curriculum.sampler).data.idx for _ in range(30)} == {0, 27}
     assert curriculum.metrics() == {
         "sampler/pool/unseen": 0.0,
@@ -533,7 +534,7 @@ def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhauste
         "sampler/pool/filtered": 2.0,
     }
 
-    curriculum.sampler.pass_rate_window = (0.0, 1.0)
+    curriculum.reconfigure(CurriculumConfig())
     for task in tasks:
         curriculum.on_result([make_rollout(task, reward=1.0, advantage=0.0)[0] for _ in range(2)])
     with pytest.raises(RuntimeError, match="no tasks with positive weight"):
@@ -552,35 +553,37 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             name="grpo",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None, min_pass_rate=0.0, max_pass_rate=1.0),
+            config=SimpleNamespace(
+                ratio=1.0, group_size=2, curriculum=CurriculumConfig(gates={"zero_advantage": AdvRangeGateConfig()})
+            ),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="grpo_stream",
             tasks=iter(tasks),
             num_tasks=None,
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="debug",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(DebugAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="opd",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(OPDAlgoConfig(teacher=teacher), None),
         ),
         SimpleNamespace(
             name="sft",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=None),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(SFTAlgoConfig(teacher=teacher), None),
         ),
     ]

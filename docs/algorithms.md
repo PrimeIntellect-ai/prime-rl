@@ -377,13 +377,15 @@ This is intentionally simple — it does the right thing for most envs. Write a 
 
 RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
 
-Use `min_pass_rate` and `max_pass_rate` to filter training groups and control which tasks the difficulty pool draws again. Set defaults on `[orchestrator.train]` or override either bound per source. The pass rate is the fraction of trainable traces with `reward >= 1`. For example, if four traces survive and two pass, the rate is 0.5 regardless of the requested group size.
+Use `curriculum.min_pass_rate` and `curriculum.max_pass_rate` to filter training groups and control which tasks the difficulty pool draws again. Set defaults on `[orchestrator.train.curriculum]` or override either bound in a source's `curriculum`. The pass rate is the fraction of trainable traces with `reward >= 1`. For example, if four traces survive and two pass, the rate is 0.5 regardless of the requested group size.
 
 The bounds are inclusive and default to `[0, 1]`. All algorithms apply the window, including distillation and `debug`. The curriculum observes groups outside the window. The orchestrator skips scoring and length penalties for those groups and draws replacements to fill the batch.
 
 ```toml
 [orchestrator.train]
 group_size = 32
+
+[orchestrator.train.curriculum]
 max_pass_rate = 0.85  # Skip groups with 28 or more passes out of 32.
 ```
 
@@ -561,6 +563,8 @@ The orchestrator filters samples with no training signal. This includes samples 
 ## Curricula
 
 Each training source has a `Curriculum` composed from one `TaskSampler` and any number of named `AdmissionGate`s. The sampler chooses tasks and observes every finalized `list[vf.Episode]`; each gate inspects the same native episodes. The group trains only if every gate admits it. Rejected groups remain observable while the orchestrator samples again to fill the batch.
+
+Leave `curriculum.sampler` unset to keep the default sampler below. Setting only gates or the pass-rate window does not change the sampler.
 
 Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `metrics` methods are included in orchestrator checkpoints and logged under `curriculum/<env>/`.
 

@@ -7,6 +7,7 @@ from pydantic import ValidationError
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.orchestrator.algo.base import is_solved_all, is_solved_none, pass_rate
 from prime_rl.orchestrator.train_sink import skip_reason
+from prime_rl.utils.diff import diff_config
 
 REWARDS = (-1.0, 0.0, 0.5, 1.0, 1.5)
 
@@ -71,20 +72,23 @@ def source(**fields) -> dict:
 
 def test_window_defaults_to_everything():
     config = orchestrator({"source": [source()]})
-    assert (config.train.source[0].min_pass_rate, config.train.source[0].max_pass_rate) == (0.0, 1.0)
+    curriculum = config.train.source[0].curriculum
+    assert (curriculum.min_pass_rate, curriculum.max_pass_rate) == (0.0, 1.0)
 
 
 def test_sources_inherit_the_window_they_leave_unset():
     config = orchestrator(
         {
-            "min_pass_rate": 0.2,
-            "max_pass_rate": 0.8,
-            "source": [source(name="a"), source(name="b", max_pass_rate=0.9)],
+            "curriculum": {"min_pass_rate": 0.2, "max_pass_rate": 0.8},
+            "source": [
+                source(name="a"),
+                source(name="b", curriculum={"max_pass_rate": 0.9, "sampler": {"type": "standard"}}),
+            ],
         }
     )
-    a, b = config.train.source
-    assert (a.min_pass_rate, a.max_pass_rate) == (0.2, 0.8)
-    assert (b.min_pass_rate, b.max_pass_rate) == (0.2, 0.9)
+    a, b = (source.curriculum for source in config.train.source)
+    assert (a.min_pass_rate, a.max_pass_rate, a.sampler) == (0.2, 0.8, None)
+    assert (b.min_pass_rate, b.max_pass_rate, b.sampler.type) == (0.2, 0.9, "standard")
 
 
 @pytest.mark.parametrize(
@@ -97,11 +101,22 @@ def test_sources_inherit_the_window_they_leave_unset():
 )
 def test_window_bounds_are_validated(fields):
     with pytest.raises(ValidationError):
-        orchestrator({"source": [source(**fields)]})
+        orchestrator({"source": [source(curriculum=fields)]})
     with pytest.raises(ValidationError):
-        orchestrator({**fields, "source": [source()]})
+        orchestrator({"curriculum": fields, "source": [source()]})
 
 
 def test_window_may_be_a_single_point():
-    config = orchestrator({"source": [source(min_pass_rate=0.5, max_pass_rate=0.5)]})
-    assert config.train.source[0].min_pass_rate == config.train.source[0].max_pass_rate == 0.5
+    config = orchestrator({"source": [source(curriculum={"min_pass_rate": 0.5, "max_pass_rate": 0.5})]})
+    curriculum = config.train.source[0].curriculum
+    assert curriculum.min_pass_rate == curriculum.max_pass_rate == 0.5
+
+
+def test_only_the_window_of_a_source_curriculum_is_live():
+    old = orchestrator({"source": [source()]})
+    diff = diff_config(old, orchestrator({"source": [source(curriculum={"max_pass_rate": 0.85})]}))
+    assert diff.frozen == []
+    assert [change.path for change in diff.changes] == ["train.source[0].curriculum.max_pass_rate"]
+
+    diff = diff_config(old, orchestrator({"source": [source(curriculum={"sampler": {"type": "standard"}})]}))
+    assert diff.frozen == ["train.source[0].curriculum.sampler"]

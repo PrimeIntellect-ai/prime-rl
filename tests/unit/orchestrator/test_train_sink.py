@@ -20,6 +20,7 @@ from prime_rl.configs.blocks.algorithm import (
     SFTAlgoConfig,
 )
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
@@ -144,7 +145,10 @@ def sink(
         batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1, strict_staleness=strict
     )
     env = SimpleNamespace(
-        config=SimpleNamespace(group_size=1, min_pass_rate=pass_rate_window[0], max_pass_rate=pass_rate_window[1]),
+        config=SimpleNamespace(
+            group_size=1,
+            curriculum=CurriculumConfig(min_pass_rate=pass_rate_window[0], max_pass_rate=pass_rate_window[1]),
+        ),
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
