@@ -361,10 +361,12 @@ class EngineConfig(EngineSection, ComponentConfig):
         if self.enable_return_sampling_mask:
             namespace.return_sampling_mask = True
 
+        # With the Hub offline, vLLM would name the model by its cache path, which ModelExpress rejects.
         # The LoRA adapter is registered under the model name clients send, and vLLM rejects
         # an adapter named like a served base model, so serve the base under another name.
-        if self.vllm.enable_lora and "served_model_name" not in extra_fields:
-            namespace.served_model_name = [f"{self.vllm.model}-base"]
+        if "served_model_name" not in extra_fields:
+            model = self.vllm.model
+            namespace.served_model_name = [f"{model}-base" if self.vllm.enable_lora else model]
 
         kv_transfer_config = self.build_kv_transfer_config()
         if kv_transfer_config is not None:
