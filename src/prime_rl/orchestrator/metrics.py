@@ -893,7 +893,7 @@ def extract_security_event_counts(rollout_metrics: dict[str, float]) -> dict[str
     for key, value in rollout_metrics.items():
         if not key.startswith(prefix) or marker not in key:
             continue
-        kind = key.split(marker, 1)[1]
+        kind = key.rsplit(marker, 1)[1]
         if kind == "has_event/mean" or "/" in kind:
             continue
         count = int(value)

@@ -98,27 +98,30 @@ def test_check_security_events_aggregates_and_trips_circuit_breaker() -> None:
         "train/agg/all/agent/security/egress_blocked": 3.0,
         "train/agg/all/subagent/security/egress_blocked": 2.0,
         "train/agg/all/agent/security/aux_rate_limited": 1.0,
+        # Agent literally named "security" must still parse cleanly via rsplit.
+        "train/agg/all/security/security/models_rate_limited": 2.0,
         # Per-env duplicates must not be double-counted.
         "train/demo/all/agent/security/egress_blocked": 3.0,
     }
     assert extract_security_event_counts(rollout_metrics) == {
         "aux_rate_limited": 1,
         "egress_blocked": 5,
+        "models_rate_limited": 2,
     }
 
     # Within limit: warns but does not raise.
     counts = check_security_events(
         rollout_metrics,
-        OrchestratorSecurityConfig(max_security_events_per_step=6),
+        OrchestratorSecurityConfig(max_security_events_per_step=8),
         step=7,
     )
-    assert counts == {"aux_rate_limited": 1, "egress_blocked": 5}
+    assert counts == {"aux_rate_limited": 1, "egress_blocked": 5, "models_rate_limited": 2}
 
     # Over limit: trips circuit breaker.
     with pytest.raises(RuntimeError, match="Security circuit breaker tripped at step 7"):
         check_security_events(
             rollout_metrics,
-            OrchestratorSecurityConfig(max_security_events_per_step=5),
+            OrchestratorSecurityConfig(max_security_events_per_step=7),
             step=7,
         )
 
