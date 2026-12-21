@@ -350,8 +350,7 @@ def step_manifest(model: nn.Module, lora: LoRAConfig | None, model_name: str | N
         "kind": "full" if lora is None else "lora",
         "step": step,
         "run_id": os.environ.get("PRL_RUN_ID"),
-        "prime_rl_version": importlib.metadata.version("prime-rl"),
-        "prime_rl_commit": prime_rl_commit(),
+        "prl": {"version": importlib.metadata.version("prime-rl"), "commit": prime_rl_commit()},
     }
     if lora is not None:
         manifest["base"] = base_identity(portable_name(model_name))

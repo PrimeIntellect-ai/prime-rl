@@ -22,7 +22,6 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Enabling Checkpoints](#enabling-checkpoints)
   - [Resuming a Run](#resuming-a-run)
   - [Model Initialization](#model-initialization)
-    - [Chaining Full and LoRA Runs](#chaining-full-and-lora-runs)
   - [Pausing or Checkpointing a Live Run](#pausing-or-checkpointing-a-live-run)
   - [Updating the Config Live](#updating-the-config-live)
   - [Serving Checkpoints](#serving-checkpoints)
@@ -678,22 +677,6 @@ uv run sft @ sft.toml --model.name outputs/my-pretrain/checkpoints/step_5000 --r
 # RL from an SFT checkpoint
 uv run rl @ rl.toml --model.name outputs/my-sft/checkpoints/step_500 --orchestrator.renderer.name qwen3
 ```
-
-#### Chaining Full and LoRA Runs
-
-`model.name` can be a step of a full fine-tune or of a LoRA run, so full and LoRA runs chain in any order. The trainer follows the manifests (see [Checkpointing](#checkpointing)) from `model.name` down to the HF model or full step at the root, loads the root's weights, and merges the adapter of each LoRA step on the way into them. A full run then trains the merged weights. A LoRA run trains a new adapter on them, and its steps record `model.name` as their base.
-
-```bash
-# A full SFT, a LoRA run on it, a second LoRA run on the first, and a full run on top
-uv run sft @ sft.toml --output-dir outputs --run.name full
-uv run sft @ sft-lora.toml --output-dir outputs --run.name lora --model.name outputs/full/checkpoints/step_100
-uv run sft @ sft-lora.toml --output-dir outputs --run.name lora2 --model.name outputs/lora/checkpoints/step_100
-uv run sft @ sft.toml --output-dir outputs --run.name top --model.name outputs/lora2/checkpoints/step_100
-```
-
-To continue a LoRA step's adapter in a new LoRA run instead of training a new one on top of it, keep `model.name` at the step's base and set `model.lora.init_from` to the step (see [LoRA](advanced.md#lora)).
-
-A LoRA step holds only its adapter, so the steps below it in the chain must stay. Before it loads, the trainer checks that every base is still the one its LoRA step was trained on, and stops if a base step was saved again or deleted. Keep the steps that other runs build on, for example with `ckpt.keep_interval`. A step saved before steps had a manifest can be the root of a chain, unless it is a LoRA step. In RL, a LoRA run on a checkpoint step needs `trainer.model.lora.merge_for_inference = true`, because inference has no HF weights to load the base from.
 
 ### Pausing or Checkpointing a Live Run
 

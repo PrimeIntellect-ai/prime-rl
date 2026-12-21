@@ -223,7 +223,7 @@ def test_checkpoint_steps_write_a_manifest(tmp_path, process_group, base, monkey
     lora_manifest, full_manifest = (json.loads((step / "manifest.json").read_text()) for step in (lora_step, full_step))
     for manifest in (lora_manifest, full_manifest):
         assert re.fullmatch(r"[0-9a-f]{32}", manifest.pop("id"))
-        del manifest["prime_rl_version"], manifest["prime_rl_commit"]
+        assert set(manifest.pop("prl")) == {"version", "commit"}
     common = {"format_version": 1, "step": 3, "run_id": "run-1"}
     assert full_manifest == {**common, "kind": "full"}
     assert lora_manifest == {
