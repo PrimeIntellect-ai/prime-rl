@@ -534,3 +534,20 @@ def test_sink_skips_solved_all_and_none_for_rl_except_debug(algorithm, expected_
             wait_for_deletes()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("rewards", [[2.0, 1.0], [0.0, -1.0]])
+def test_sink_trains_solved_groups_whose_rewards_differ(rewards):
+    """Graded rewards above 1, or signed rewards at or below 0, still rank the group's traces."""
+
+    async def run():
+        s = sink(algorithm=GRPOAlgorithm(GRPOAlgoConfig(), None))
+        ep = episode([trace(reward=reward) for reward in rewards], group="g1")
+        try:
+            await s.add(ep)
+            assert s.pending_batch
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
