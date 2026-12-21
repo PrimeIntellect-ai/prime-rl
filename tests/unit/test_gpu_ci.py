@@ -45,6 +45,9 @@ def selected(*changed: str) -> set[str]:
         pytest.param("deps/verifiers", E2E | H100_UNIT, {"b200-kernels"}, id="verifiers"),
         pytest.param("tests/integration/configs/reverse-text/start.toml", {"reverse_text"}, {"pretrain"}, id="config"),
         pytest.param(
+            "tests/integration/configs/pretrain/start.toml", {"pretrain"}, {"reverse_text"}, id="f-string-path"
+        ),
+        pytest.param(
             "tools/convert_dcp_to_fp8.py", {"reverse_text", "reverse_text_sft"}, {"alphabet_sort"}, id="converter"
         ),
     ],

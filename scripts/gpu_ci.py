@@ -199,6 +199,13 @@ def module_name(file: str) -> str | None:
 
 
 @cache
+def tracked_files() -> list[str]:
+    """The repo's tracked files."""
+    command = ["git", "ls-files"]
+    return subprocess.run(command, cwd=REPO, capture_output=True, text=True, check=True).stdout.splitlines()
+
+
+@cache
 def modules() -> dict[str, str]:
     """The repo's modules and their files."""
     files = {}
@@ -271,19 +278,22 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
                 other.add(node.value)
         elif isinstance(node, ast.JoinedStr):
             # A module or a file named at run time: f"prime_rl.trainer.{entrypoint}.train", f"configs/{name}.toml"
+            is_path = isinstance(node.values[0], ast.Constant) and "/" in node.values[0].value
             parts = [
                 re.escape(part.value)
                 if isinstance(part, ast.Constant)
                 else re.escape(module)
                 if ast.unparse(part.value) == "__name__"
+                else r"[^/]+"
+                if is_path
                 else r"\w+"
                 for part in node.values
             ]
             pattern = "".join(parts)
             if pattern.startswith(r"prime_rl\."):
                 found |= {name for name in modules() if re.fullmatch(pattern, name)}
-            elif isinstance(node.values[0], ast.Constant) and "/" in node.values[0].value:
-                other |= {file for file in modules().values() if re.fullmatch(pattern, file)}
+            elif is_path:
+                other |= {file for file in tracked_files() if re.fullmatch(pattern, file)}
     # pytest puts a test's folder on the path, for imports such as `from tiny_models import ...`
     found |= {f"{package}.{name}" for name in other}
     other |= {name for name in found - modules().keys() if re.fullmatch(r"[\w.]+", name)}
