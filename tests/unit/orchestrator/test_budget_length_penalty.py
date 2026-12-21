@@ -1262,3 +1262,56 @@ def test_default_pricing_matches_legacy_cost():
     budget = evaluate_budget(graph, default_cfg)
     # (500 + 100 + 150 + 200) / 1e6 = 950 / 1e6 (cached 600 tokens ignored by default)
     assert budget.cost == pytest.approx(950 / 1e6)
+
+
+def test_unlinked_parent_compaction_resume_after_physical_forks():
+    """An unlinked parent compaction resume after physical forks attaches to the waiting parent
+    (so Pass 3b joins every fork back into it), while a fork compacting mid-flight while sibling
+    forks are still running still extends that fork.
+    """
+    cfg = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(default_latency_seconds=0.0),
+    )
+
+    # 1. Parent p0 physically forks F_heavy (shorter wall-clock [1.2, 4.0], 6.0s modeled) and
+    #    F_light (longer wall-clock [1.2, 5.0], 1.0s modeled), then compacts into unlinked p1 [6.0, 8.0].
+    b1 = _TraceBuilder()
+    u0 = b1.add_user(None)
+    p0 = b1.add_turn(u0, input_tokens=100, output_tokens=100, start=0.0, end=1.0)  # call 0: 1.0s
+    f1_u = b1.add_user(p0, "fork-heavy")
+    b1.add_turn(f1_u, input_tokens=100, output_tokens=600, start=1.2, end=4.0)  # call 1: 6.0s
+    f2_u = b1.add_user(p0, "fork-light")
+    b1.add_turn(f2_u, input_tokens=100, output_tokens=100, start=1.2, end=5.0)  # call 2: 1.0s
+    p1_u = b1.add_user(None, "parent-compacted-resume")
+    b1.add_turn(p1_u, input_tokens=100, output_tokens=200, start=6.0, end=8.0)  # call 3: 2.0s
+
+    g1 = extract_execution_graph(b1.build())
+    # p1 (3) must depend on p0 (0) AND receive return joins from both F_heavy (1) and F_light (2).
+    assert any(e.src == 0 and e.dst == 3 for e in g1.edges)
+    assert any(e.src == 1 and e.dst == 3 for e in g1.edges)
+    assert any(e.src == 2 and e.dst == 3 for e in g1.edges)
+    # Critical path: p0(1.0) + max(F_heavy(6.0), F_light(1.0)) + p1(2.0) = 9.0s.
+    assert evaluate_budget(g1, cfg).time == pytest.approx(9.0)
+
+    # 2. F1 compacts into F1_b [5.5, 7.0] while sibling fork F2 [1.2, 6.5] is still running,
+    #    then parent resumes after both finish at p1 [8.0, 9.0].
+    b2 = _TraceBuilder()
+    u2 = b2.add_user(None)
+    q0 = b2.add_turn(u2, input_tokens=100, output_tokens=100, start=0.0, end=1.0)  # call 0: 1.0s
+    qf1 = b2.add_user(q0, "f1")
+    b2.add_turn(qf1, input_tokens=100, output_tokens=200, start=1.2, end=5.0)  # call 1: 2.0s
+    qf2 = b2.add_user(q0, "f2")
+    b2.add_turn(qf2, input_tokens=100, output_tokens=300, start=1.2, end=6.5)  # call 2: 3.0s
+    qf1b = b2.add_user(None, "f1-compacted")
+    b2.add_turn(qf1b, input_tokens=100, output_tokens=400, start=5.5, end=7.0)  # call 3: 4.0s
+    qp1 = b2.add_user(None, "parent-resume")
+    b2.add_turn(qp1, input_tokens=100, output_tokens=100, start=8.0, end=9.0)  # call 4: 1.0s
+
+    g2 = extract_execution_graph(b2.build())
+    assert any(e.src == 1 and e.dst == 3 for e in g2.edges)  # F1 -> F1_b
+    assert any(e.src == 0 and e.dst == 4 for e in g2.edges)  # q0 -> parent-resume
+    assert any(e.src == 3 and e.dst == 4 for e in g2.edges)  # F1_b -> parent-resume
+    assert any(e.src == 2 and e.dst == 4 for e in g2.edges)  # F2 -> parent-resume
+    # Critical path: q0(1.0) + max(F1(2.0)+F1_b(4.0), F2(3.0)) + p1(1.0) = 8.0s.
+    assert evaluate_budget(g2, cfg).time == pytest.approx(8.0)

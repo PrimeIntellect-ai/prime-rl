@@ -419,6 +419,22 @@ def _resolve_causal_structure(
                 return selected[k][1].time.start
         return None
 
+    def _parent_waiting_for_forks(fork_chain: list[int], c_start: float, cur_chains: list[list[int]]) -> bool:
+        """True if the fork's parent still has no continuation and all of its forks finished by ``c_start``."""
+        u = phys_fork_parent.get(fork_chain[0])
+        if u is None:
+            return False
+        parent_chain = next((ch for ch in cur_chains if u in ch), None)
+        if parent_chain is None or parent_chain[-1] != u:
+            return False
+        for ch in cur_chains:
+            if phys_fork_parent.get(ch[0]) != u:
+                continue
+            ch_end = max(selected[k][1].time.end for k in ch)
+            if ch_end <= 0.0 or ch_end > c_start:
+                return False
+        return True
+
     # Track tails that Pass 3a extends (mapping tail -> latest claimer end time) so Pass 3b can
     # still anchor overlapping parallel continuations that started after those tails ended without
     # serializing unrelated roots or stealing outgoing edges from physical-fork leaves.
@@ -442,9 +458,12 @@ def _resolve_causal_structure(
                     continue
                 if other_chain[0] in phys_fork_parent:
                     # Only attach a compaction continuation inside a joining physical fork if
-                    # it finishes before the fork's parent join; otherwise keep the join intact.
+                    # it finishes before the fork's parent join; also leave a waiting parent's
+                    # post-fork resume free to attach to the parent so Pass 3b links all joins.
                     join_start = _phys_fork_join_start(other_chain, chains)
                     if join_start is not None and c_end > join_start:
+                        continue
+                    if _parent_waiting_for_forks(other_chain, c_start, chains):
                         continue
                 other_last = other_chain[-1]
                 other_end = selected[other_last][1].time.end
