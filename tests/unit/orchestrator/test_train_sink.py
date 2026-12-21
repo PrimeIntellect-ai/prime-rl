@@ -15,17 +15,11 @@ from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
-from prime_rl.orchestrator.train_sink import (
-    QueuedSample,
-    TrainSink,
-    cap_group_shares,
-    queued_samples,
-    write_token_advantages,
-)
+from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
 from prime_rl.transports import payload
-from prime_rl.transports.batch.types import MicroBatchPlan, SampleRef, TrainingSample
+from prime_rl.transports.batch.types import MicroBatchPlan, TrainingSample
 from prime_rl.transports.payload import PayloadHook, build_sample, sample_url, wait_for_deletes
 from prime_rl.utils.logger import setup_logger
 
@@ -470,26 +464,3 @@ def test_truncated_sampling_requires_replayed_support(support):
             wait_for_deletes()
 
     asyncio.run(run())
-
-
-def test_cap_group_shares_scales_advantages_down_to_the_cap():
-    def sample(outcome, advantage, tokens=10):
-        ref = SampleRef(
-            url="u",
-            id="s",
-            num_tokens=tokens,
-            env_name="e",
-            trace_id="t",
-            branch_index=0,
-            temperature=1.0,
-            advantage=advantage,
-            rl_weight=1.0 / tokens,
-        )
-        return QueuedSample(ref, {0: tokens}, {"rl": {0: tokens}}, group_outcome=outcome)
-
-    # six groups' weight unsolved, one solved, one mixed: unsolved scales to 10% of 8, solved stays under its cap
-    samples = [sample("unsolved", -0.5) for _ in range(6)] + [sample("solved", 0.2), sample("mixed", 0.5)]
-    weights, scales = cap_group_shares(samples, {"unsolved": 0.1, "solved": 0.2})
-    assert weights == pytest.approx({"unsolved": 6.0, "solved": 1.0, "mixed": 1.0})
-    assert scales == pytest.approx({"unsolved": 0.8 / 6, "solved": 1.0})
-    assert [s.ref.advantage for s in samples] == pytest.approx([-0.5 * 0.8 / 6] * 6 + [0.2, 0.5])

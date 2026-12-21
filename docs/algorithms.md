@@ -427,13 +427,6 @@ charge_failed_groups = true
 ungraded_reward = -0.6       # below every failure (-C - 0.2)
 ```
 
-Training groups where every rollout failed makes them a large part of each batch. `orchestrator.max_group_share` caps the share of a batch's `rl` weight that groups where no rollout succeeded (`unsolved`) or every rollout did (`solved`) can hold: over its cap, a kind's advantages in that batch are scaled down to that share. Only those advantages shrink: the trainer still divides by the unscaled weight, so the other groups keep theirs. W&B logs each kind's share before scaling (`batch/group_share/<kind>`) and the scale (`batch/group_scale/<kind>`).
-
-```toml
-[orchestrator]
-max_group_share = { unsolved = 0.1, solved = 0.1 }
-```
-
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.

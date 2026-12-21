@@ -19,7 +19,7 @@ import asyncio
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
@@ -61,8 +61,6 @@ class QueuedSample:
     """Zero-advantage tokens are out of its rl component."""
     zero_advantage: bool = False
     """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
-    group_outcome: Literal["unsolved", "solved", "mixed"] = "mixed"
-    """Whether no rollout of its group succeeded, every one did, or some did (``max_group_share``)."""
 
     def is_fresh(self, version: int, min_version: int | None) -> bool:
         """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
@@ -137,27 +135,6 @@ def queued_samples(
         zero = advantage == 0.0 if token_values is None else not token_values[int(index)].any()
         samples.append(QueuedSample(ref, _counts(summary["trainable"]), loss, zero_advantage=zero))
     return samples
-
-
-def cap_group_shares(samples: list[QueuedSample], caps: dict[str, float]) -> tuple[dict[str, float], dict[str, float]]:
-    """Scale the advantages of each group outcome whose share of the batch's rl weight is over its cap
-    (``max_group_share``) down to that share. Returns each outcome's rl weight and each capped outcome's scale."""
-    weights: dict[str, float] = defaultdict(float)
-    for sample in samples:
-        rl_weight = sample.ref.rl_weight if sample.ref.rl_weight is not None else 1.0
-        weights[sample.group_outcome] += rl_weight * sample.num_trainable
-    total = sum(weights.values())
-    scales = {
-        outcome: min(1.0, cap * total / weights[outcome]) if weights[outcome] else 1.0 for outcome, cap in caps.items()
-    }
-    for sample in samples:
-        scale = scales.get(sample.group_outcome, 1.0)
-        if scale == 1.0:
-            continue
-        if sample.ref.advantage is None:
-            raise ValueError("max_group_share scales advantages per trace, but a sample is credited per token")
-        sample.ref.advantage *= scale
-    return dict(weights), scales
 
 
 def write_token_advantages(traces: Iterable[TraceHead]) -> list[TraceHead]:
@@ -438,8 +415,6 @@ class TrainSink(Reconfigurable):
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         if survivors:
             await env.algorithm.score_group(group)
-        solved = sum(trace.reward > 0 for trace in survivors)
-        outcome = "unsolved" if not solved else "solved" if solved == len(survivors) else "mixed"
         admitted = self._admit(group) if group else False
         if not survivors or not admitted:
             self._close([group_id])
@@ -474,7 +449,6 @@ class TrainSink(Reconfigurable):
                 seq_len=self.config.seq_len,
             )
             for sample in samples:
-                sample.group_outcome = outcome
                 if env.requires_sampling_masks and "sampler_support_replayed" not in sample.ref.fields:
                     # Rollout logprobs are mask-renormalized; training without the masks
                     # silently biases every importance ratio.
@@ -638,11 +612,6 @@ class TrainSink(Reconfigurable):
         masked = sum(sample.stale_tokens(min_version) for sample in samples)
         kept = sum(sample.num_trainable for sample in samples) - masked
         self.rollout_window.metrics.rate("staleness/token/masked", {"": float(masked)}, kept + masked)
-        if self.config.max_group_share:
-            weights, scales = cap_group_shares(samples, self.config.max_group_share)
-            self.rollout_window.metrics.rate("batch/group_share", weights, sum(weights.values()))
-            for outcome, scale in scales.items():
-                self.rollout_window.metrics.rate(f"batch/group_scale/{outcome}", {"": scale}, 1)
 
         shipped_ids = set(selected_by_trace)
         traces_by_episode: dict[str, list[TraceHead]] = defaultdict(list)
