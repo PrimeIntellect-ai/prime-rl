@@ -36,6 +36,8 @@ def test_router_command_runs_the_prl_router(monkeypatch):
         "2",
         "--threads",
         "0",
+        "--prometheus-port",
+        "29000",
         "--worker-urls",
         "http://w0:8100",
         "http://w1:8100",

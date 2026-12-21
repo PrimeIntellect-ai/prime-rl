@@ -229,6 +229,18 @@ The orchestrator drives the engines only through this fan-out: `/admin/pause`, `
 | `/admin/<path>` | Fan the request out to every engine |
 | Any other path | Proxy to the engine of the session |
 
+The router also serves Prometheus metrics on a separate port, `prometheus_port` (default `29000`, `GET /metrics`). Each metric means the same as vllm-router's metric with the `vllm_router_` prefix, so a dashboard moves over by renaming the prefix:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `prl_router_requests_total` | `route` | Inference requests. Router endpoints and `/admin/*` do not count. |
+| `prl_router_request_errors_total` | `route`, `status` | Inference requests answered with a 4xx or 5xx status |
+| `prl_router_generate_duration_seconds` | `route` | Histogram of the time until the response head (the first byte of a stream) |
+| `prl_router_running_requests` | `worker`, `role`, `dp_rank` | Requests in flight per engine and data parallel rank |
+| `prl_router_processed_requests_total` | `worker`, `role`, `dp_rank` | Requests routed per engine and data parallel rank |
+| `prl_router_active_workers` | | Engines and data parallel ranks the router routes to |
+| `prl_router_pd_bidirectional_turns_total` | `source` | With bidirectional KV transfer: token-in turns by outcome, as in `/router/stats` |
+
 
 ## Admin Routes
 

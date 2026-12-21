@@ -119,6 +119,8 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path, monk
         "3",
         "--threads",
         "0",
+        "--prometheus-port",
+        "29000",
         "--prefill-urls",
         "http://p0:8100",
         "http://p1:8100",

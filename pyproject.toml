@@ -288,8 +288,8 @@ modelexpress-server = [
     { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-8387229/modelexpress_server-0.8.0-py3-none-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
 prl-router = [
-    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
-    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
+    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },
+    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'" },
 ]
 vllm = [
     { url = "https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0-cp38-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'" },

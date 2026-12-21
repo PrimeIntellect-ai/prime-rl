@@ -47,6 +47,8 @@ def router_command(config: RouterConfig) -> list[str]:
         "--threads",
         str(config.router.threads),
     ]
+    if config.prometheus_port is not None:
+        cmd += ["--prometheus-port", str(config.prometheus_port)]
     if config.pd_bidirectional_ttl_s is not None:
         cmd += ["--pd-bidirectional-ttl-secs", str(config.pd_bidirectional_ttl_s)]
     if config.worker_urls:

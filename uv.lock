@@ -5372,8 +5372,8 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "prime-rl-configs" },
     { name = "prime-runs", extra = ["train"] },
-    { name = "prl-router", version = "0.1.3", source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
-    { name = "prl-router", version = "0.1.3", source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "prl-router", version = "0.1.4", source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
+    { name = "prl-router", version = "0.1.4", source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "prometheus-client" },
     { name = "psutil" },
     { name = "pybase64" },
@@ -5582,8 +5582,8 @@ requires-dist = [
     { name = "prime-rl-configs", editable = "packages/prime-rl-configs" },
     { name = "prime-runs", extras = ["train"], specifier = ">=0.1.6" },
     { name = "prl-router", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'" },
-    { name = "prl-router", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_aarch64.whl" },
-    { name = "prl-router", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_x86_64.whl" },
+    { name = "prl-router", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_aarch64.whl" },
+    { name = "prl-router", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_x86_64.whl" },
     { name = "prometheus-client", specifier = ">=0.20.0" },
     { name = "psutil", specifier = ">=7.0.0" },
     { name = "pybase64", specifier = ">=1.4.2" },
@@ -5721,24 +5721,24 @@ wheels = [
 
 [[package]]
 name = "prl-router"
-version = "0.1.3"
-source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_aarch64.whl" }
+version = "0.1.4"
+source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_aarch64.whl" }
 resolution-markers = [
     "platform_machine == 'aarch64' and sys_platform == 'linux'",
 ]
 wheels = [
-    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:651b9af9d4fe31ae3dac473643f768c95da4f3c831d4c12e7890b6160e4b82b6" },
+    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:c360dbd01a34c0ffd11c44253d38edce271213527ada477a49e34a0a8d68cc10" },
 ]
 
 [[package]]
 name = "prl-router"
-version = "0.1.3"
-source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_x86_64.whl" }
+version = "0.1.4"
+source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_x86_64.whl" }
 resolution-markers = [
     "platform_machine == 'x86_64' and sys_platform == 'linux'",
 ]
 wheels = [
-    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.3/prl_router-0.1.3-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:aaba17395e36ce878c1f0a0d32d3d9413cd2a34f9d1e404386bba5df310e67a6" },
+    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-v0.1.4/prl_router-0.1.4-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:41572e1a9ae1d4a5064267d01c1301a3e1f6b2f28b39a0b46b4425581fa198e1" },
 ]
 
 [[package]]
