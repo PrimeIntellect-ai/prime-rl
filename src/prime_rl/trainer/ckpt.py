@@ -1371,6 +1371,7 @@ class CheckpointManager:
     def resumes_base_from_checkpoint(self, step: int, path: Path | None = None) -> bool:
         """Whether a LoRA run resumes its frozen base from its own step rather than from ``model.name``: a step saved
         before steps had a manifest holds its base. Every rank gets the master's answer."""
+        # TODO(0.14.0): remove with the steps saved before manifests; a LoRA run then always resumes its adapter only
         if self.lora is None:
             return False
         return bool(
@@ -1388,6 +1389,7 @@ class CheckpointManager:
 
         def check() -> None:
             raw = read_manifest()
+            # TODO(0.14.0): require the manifest once no step predates it
             if raw is not None:
                 check_base(json.loads(raw)["base"], portable_name(self.model_name), label)
 
@@ -1693,6 +1695,7 @@ def prepare_resumed_model_files(
         if _exists_on_every_node(step_dir / "config.json"):
             use_resumed_model_files(model, tokenizer, step_dir)
         else:
+            # TODO(0.14.0): remove; only a step saved before steps held their own config.json and tokenizer gets here
             get_logger().warning(f"{step_dir} has no config.json; resuming with model.name={model.name}")
     return checkpoint_step, step_dir, remote_steps
 
@@ -1774,7 +1777,7 @@ def setup_ckpt_manager(
     )
 
 
-# Compat, remove once no run resumes from such a checkpoint. Full offload used to save the BF16 GPU weights as the model
+# TODO(0.14.0): remove, and with it the old layout's resume. Full offload used to save the BF16 GPU weights as the model
 # weights and its FP32 masters in the optimizer state. A resume with full offload reads such a checkpoint in that
 # layout, so that the masters load exactly; other loads read its BF16 model weights, as they did.
 def _saved_masters_in_optimizer_state(saved_keys: set[str], optimizers: list[OptimizerLike]) -> bool:
@@ -1819,6 +1822,7 @@ def _load_app_state(
     if metadata is None:
         metadata = storage_reader.read_metadata()
     checkpoint_keys = set(metadata.state_dict_metadata)
+    # TODO(0.14.0): remove with the LoRA steps saved before manifests, which hold their adapter without one
     reads_adapter = part == "adapter" or (part == "all" and has_lora_layers(model))
     if not reads_adapter and any(_is_lora_key(key) for key in checkpoint_keys):
         raise ValueError(

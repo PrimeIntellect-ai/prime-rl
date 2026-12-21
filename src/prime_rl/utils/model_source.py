@@ -38,6 +38,8 @@ def read_step_file(step_dir: str | Path, name: str) -> bytes | None:
 
 def read_step_manifest(step_dir: str | Path) -> dict[str, Any] | None:
     """The manifest of a checkpoint step, or None for a step saved before steps had one."""
+    # TODO(0.14.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
+    # model_root
     raw = read_step_file(step_dir, STEP_MANIFEST)
     return None if raw is None else json.loads(raw)
 
