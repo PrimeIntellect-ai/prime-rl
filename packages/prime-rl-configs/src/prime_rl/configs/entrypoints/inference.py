@@ -71,6 +71,7 @@ class ServingSection(EngineSection):
             intra_node_data_parallel_size=(self.vllm.data_parallel_size_local or self.vllm.data_parallel_size)
             if local
             else 1,
+            prometheus_port=self.server.port + 21000,
             **wired,
         )
 

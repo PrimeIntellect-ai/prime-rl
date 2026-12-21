@@ -30,7 +30,7 @@ class RouterConfig(ComponentConfig):
     port: int = Field(8000, ge=1, le=65535)
     """Client-facing port."""
 
-    prometheus_port: int | None = Field(29000, ge=1, le=65535)
+    prometheus_port: int | None = Field(None, ge=1, le=65535)
     """Port of the router's Prometheus endpoint (``GET /metrics``). None disables it."""
 
     worker_urls: list[str] = []

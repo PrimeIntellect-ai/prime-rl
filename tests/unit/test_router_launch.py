@@ -21,7 +21,9 @@ def test_multi_node_launchers_start_the_router_from_its_config():
 
 def test_router_command_runs_the_prl_router(monkeypatch):
     monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
-    config = RouterConfig(worker_urls=["http://w0:8100", "http://w1:8100"], intra_node_data_parallel_size=4)
+    config = RouterConfig(
+        worker_urls=["http://w0:8100", "http://w1:8100"], intra_node_data_parallel_size=4, prometheus_port=29000
+    )
     assert router_command(config) == [
         "/opt/prl-router",
         "--host",
