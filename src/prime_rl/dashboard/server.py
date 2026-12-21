@@ -208,7 +208,7 @@ def config_attempt_numbers(run_dir: Path) -> list[int]:
 
 
 def config_attempt_dir(run_dir: Path, attempt: str = "latest") -> tuple[Path, int | None]:
-    """Return one config attempt root, with a fallback for legacy run layouts."""
+    """Return one config attempt root, or ``configs`` itself for a run without attempts."""
     configs = run_dir / "configs"
     attempts = config_attempt_numbers(run_dir)
     if not attempts:
@@ -222,10 +222,9 @@ def config_attempt_dir(run_dir: Path, attempt: str = "latest") -> tuple[Path, in
 
 
 def resolved_config_dir(run_dir: Path, attempt: str = "latest") -> Path:
-    """Return resolved JSON dumps for one attempt or a legacy run."""
+    """Return resolved JSON dumps for one attempt, or for a run of independently launched components."""
     configs, _ = config_attempt_dir(run_dir, attempt)
-    resolved = configs / "resolved"
-    return resolved if resolved.is_dir() else configs
+    return configs / "resolved"
 
 
 def main_config(run_dir: Path) -> tuple[str, dict]:
@@ -256,11 +255,9 @@ def step_numbers(run_dir: Path) -> list[int]:
 
 
 def eval_env(config: dict) -> str | None:
-    """The taskset(s) of an eval run: the ``[[source]]`` list, else a single ``[env]``."""
+    """The taskset(s) of an eval run's ``[[source]]`` list."""
     sources = config.get("source") or []
-    if sources:
-        return "+".join(((s.get("env") or {}).get("taskset") or {}).get("id") or "?" for s in sources)
-    return ((config.get("env") or {}).get("taskset") or {}).get("id")
+    return "+".join(((s.get("env") or {}).get("taskset") or {}).get("id") or "?" for s in sources) or None
 
 
 def source_total_episodes(source: dict) -> int | None:
@@ -283,11 +280,8 @@ def eval_totals(config: dict) -> dict[str, int | None]:
 
 
 def eval_total_episodes(config: dict) -> int | None:
-    sources = config.get("source") or []
-    if sources:
-        totals = [source_total_episodes(s) for s in sources]
-        return None if any(t is None for t in totals) else sum(totals) or None
-    return ((config.get("select") or {}).get("limit") or 0) * (config.get("num_rollouts") or 0) or None
+    totals = [source_total_episodes(s) for s in config.get("source") or []]
+    return None if any(t is None for t in totals) else sum(totals) or None
 
 
 def run_meta(run_dir: Path, progress: bool = True) -> dict:
@@ -439,9 +433,6 @@ def list_logfiles(run: str, attempt: str = "latest") -> dict:
         for path in sorted(attempt_dir.rglob("*.log")):
             component, label = log_component(path.relative_to(attempt_dir))
             add(path, component, label)
-    # Include unscoped env logs from runs created before attempt-scoped eval logging.
-    for path in sorted((run_dir / "logs" / "envs").rglob("*.log")):
-        add(path, f"env:{path.stem}", f"{path.stem} (eval)")
     return {"attempt": attempt_num, "attempts": attempts, "files": files}
 
 
