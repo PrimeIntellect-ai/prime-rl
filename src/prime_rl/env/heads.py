@@ -91,6 +91,8 @@ class TraceHead(BaseModel):
     length_tokens: LengthTokens = Field(default_factory=LengthTokens)
     versions: dict[int, int] = Field(default_factory=dict)
     """Sampled tokens per policy version that sampled them (``UNLABELED``: the engine reported none)."""
+    security_events: dict[str, int] = Field(default_factory=dict)
+    """Counts of containment/security events recorded on the trace, keyed by event kind."""
 
     @property
     def has_error(self) -> bool:
@@ -212,6 +214,21 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     )
 
 
+def _security_event_counts(trace: vf.Trace) -> dict[str, int]:
+    """Extract compact per-kind containment event counts from a trace."""
+    counts: dict[str, int] = {}
+    raw = trace.info.get("security_event_counts")
+    if isinstance(raw, dict):
+        for kind, count in raw.items():
+            if isinstance(kind, str) and isinstance(count, (int, float)) and int(count) > 0:
+                counts[kind] = int(count)
+    if "capability_mediated" not in counts:
+        mediated = sum(1 for call in trace.calls if call.policy is not None)
+        if mediated:
+            counts["capability_mediated"] = mediated
+    return counts
+
+
 def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
     info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
     return TraceHead(
@@ -237,6 +254,7 @@ def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
         num_output_tokens=trace.num_output_tokens,
         num_total_tokens=trace.num_total_tokens,
         is_truncated=trace.is_truncated,
+        security_events=_security_event_counts(trace),
         **(_training_fields(trace) if training else {}),
     )
 

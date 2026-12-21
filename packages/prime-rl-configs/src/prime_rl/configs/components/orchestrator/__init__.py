@@ -5,6 +5,8 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
+from verifiers.v1.configs.agent import agent_config_fields
+from verifiers.v1.configs.runtime import NetworkPolicyConfig
 
 from prime_rl.configs.base import (
     AdminTokenUse,
@@ -91,6 +93,26 @@ class OrchestratorMonitorsSection(BaseConfig):
     """Which episode traces the file monitor writes. It applies while the run's ``monitors.file`` is on."""
 
 
+class OrchestratorSecurityConfig(BaseConfig):
+    """Opt-in containment guardrails and security telemetry alerts for the orchestrator."""
+
+    require_restricted_network: bool = False
+    """Reject training sources whose agent runtime is unrestricted (``allow = ["*"]`` with
+    no blocklist) or does not enforce network policies (e.g. ``SubprocessConfig``)."""
+
+    require_offline: bool = False
+    """Reject training sources whose agent runtime does not enforce framework-only egress
+    (``allow = []``). Implies ``require_restricted_network``."""
+
+    warn_on_security_events: bool = True
+    """Log a warning per step when rollouts report containment security events (egress blocks,
+    capability mediations, or interception rate-limit trips)."""
+
+    max_security_events_per_step: int | None = Field(None, ge=1)
+    """Optional circuit breaker: halt the run before shipping a training batch if a step's
+    rollouts report more than this many containment security events. None disables it."""
+
+
 class OrchestratorSection(BaseConfig):
     """The orchestrator settings that a user writes: the ``[orchestrator]`` block of ``rl``."""
 
@@ -166,6 +188,9 @@ class OrchestratorSection(BaseConfig):
     monitors: OrchestratorMonitorsSection = OrchestratorMonitorsSection()
     """The monitor settings that only the orchestrator reads."""
 
+    security: OrchestratorSecurityConfig = OrchestratorSecurityConfig()
+    """Opt-in network guardrails and containment security telemetry alerts."""
+
     def dynamo_sampling_conflict(self) -> str | None:
         """Why the policy sampling cannot run on Dynamo engines, or None. Dynamo's sidecar rejects
         prime-rl's request extensions (``extra_args``), which sampling replay and logprob heads use."""
@@ -195,6 +220,32 @@ class OrchestratorSection(BaseConfig):
         """Let each algorithm reject environments it cannot score correctly."""
         for env_cfg in self.train.source:
             env_cfg.algo.validate_env(env_cfg.env)
+        return self
+
+    @model_validator(mode="after")
+    def validate_security_guardrails(self):
+        """Enforce opt-in run-level network policy guardrails across training sources."""
+        if not (self.security.require_restricted_network or self.security.require_offline):
+            return self
+        for env_cfg in self.train.source:
+            for agent_name, agent in agent_config_fields(env_cfg.env).items():
+                runtime = agent.runtime
+                if not isinstance(runtime, NetworkPolicyConfig):
+                    raise ValueError(
+                        f"Training source '{env_cfg.resolved_name}' agent '{agent_name}' uses runtime "
+                        f"'{runtime.type}' which does not enforce network policies "
+                        "(orchestrator.security requires a restricted network runtime)."
+                    )
+                if self.security.require_offline and runtime.allow != []:
+                    raise ValueError(
+                        f"Training source '{env_cfg.resolved_name}' agent '{agent_name}' allows external "
+                        f"egress (allow={runtime.allow!r}), violating orchestrator.security.require_offline."
+                    )
+                if not runtime.network_restricted:
+                    raise ValueError(
+                        f"Training source '{env_cfg.resolved_name}' agent '{agent_name}' has unrestricted "
+                        "egress (allow=['*']), violating orchestrator.security.require_restricted_network."
+                    )
         return self
 
     @model_validator(mode="after")
