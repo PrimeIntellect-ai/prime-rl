@@ -8,6 +8,7 @@ mod handles;
 mod metrics;
 mod pd;
 mod policy;
+mod subs;
 mod upstream;
 
 use std::convert::Infallible;

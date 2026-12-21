@@ -17,6 +17,8 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHasher};
 use serde_json::{json, Value};
 
+use crate::subs::Subs;
+
 struct Handle {
     params: Value,
     covered: usize,
@@ -28,8 +30,23 @@ struct Handle {
 pub struct Handles {
     ttl: Duration,
     max_sessions: usize,
-    entries: Mutex<FxHashMap<String, Handle>>,
+    table: Mutex<Table>,
     counts: Counts,
+}
+
+#[derive(Default)]
+struct Table {
+    entries: FxHashMap<String, Handle>,
+    /// The sub-agent sessions among `entries`, by the session they extend: finishing a session scans nothing.
+    subs: Subs,
+}
+
+impl Table {
+    fn remove(&mut self, session: &str) -> Option<Handle> {
+        let handle = self.entries.remove(session)?;
+        self.subs.remove(session);
+        Some(handle)
+    }
 }
 
 /// What happened to each token-in turn's lookup and each kept handle, for `/router/stats`.
@@ -101,7 +118,7 @@ impl Handles {
         Self {
             ttl,
             max_sessions: max_sessions.max(1),
-            entries: Mutex::new(FxHashMap::default()),
+            table: Mutex::new(Table::default()),
             counts: Counts::default(),
         }
     }
@@ -147,7 +164,7 @@ impl Handles {
         prompt: &[u32],
         now: Instant,
     ) -> Option<Value> {
-        let Some(handle) = self.entries.lock().remove(session) else {
+        let Some(handle) = self.table.lock().remove(session) else {
             self.counts.none.fetch_add(1, Ordering::Relaxed);
             return None;
         };
@@ -172,21 +189,20 @@ impl Handles {
     }
 
     pub fn remove(&self, session: &str) {
-        self.entries.lock().remove(session);
+        self.table.lock().remove(session);
     }
 
     /// Drop the handles of a finished session and of its sub-agent sessions (`<session>:<agent>`).
     pub fn finish(&self, session: &str) {
-        let mut entries = self.entries.lock();
-        entries.remove(session);
-        entries.retain(|key, _| {
-            !key.strip_prefix(session)
-                .is_some_and(|rest| rest.starts_with(':'))
-        });
+        let mut table = self.table.lock();
+        table.remove(session);
+        for sub in table.subs.take(session) {
+            table.entries.remove(&*sub);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().len()
+        self.table.lock().entries.len()
     }
 
     pub fn is_full(&self) -> bool {
@@ -275,15 +291,23 @@ impl Handles {
             request_key,
             stored_at: now,
         };
-        let mut entries = self.entries.lock();
+        let mut table = self.table.lock();
+        let Table { entries, subs } = &mut *table;
         if entries.len() >= self.max_sessions && !entries.contains_key(session) {
             let ttl = self.ttl;
-            entries.retain(|_, h| now.saturating_duration_since(h.stored_at) <= ttl);
+            entries.retain(|id, h| {
+                let live = now.saturating_duration_since(h.stored_at) <= ttl;
+                if !live {
+                    subs.remove(id);
+                }
+                live
+            });
             if entries.len() >= self.max_sessions {
                 return false;
             }
         }
         entries.insert(session.to_owned(), handle);
+        subs.add(session);
         true
     }
 }
@@ -383,9 +407,38 @@ mod tests {
             assert!(cached(&handles, session));
         }
         handles.finish("t");
-        let mut left: Vec<String> = handles.entries.lock().keys().cloned().collect();
+        let mut left: Vec<String> = handles.table.lock().entries.keys().cloned().collect();
         left.sort();
         assert_eq!(left, ["tx:a", "u"]);
+    }
+
+    #[test]
+    fn a_used_or_expired_sub_agent_handle_is_not_finished_again() {
+        let handles = Handles::new(Duration::from_secs(10), 3);
+        let t0 = Instant::now();
+        let put = |s: &str, t: u64| {
+            handles.put_at(
+                s,
+                KEY,
+                &params("h", 2),
+                "http://d:1",
+                &[1, 2],
+                &[],
+                t0 + Duration::from_secs(t),
+            )
+        };
+        assert!(put("t:old", 0));
+        assert!(put("t:used", 5));
+        assert!(put("t:a:b", 5));
+        assert!(put("u", 11), "the expired handle of t:old makes room");
+        assert!(handles.take("t:used", KEY, &[1, 2, 3]).is_some());
+        handles.remove("t:never");
+        handles.finish("t:a");
+        assert_eq!(handles.len(), 1);
+        handles.finish("t");
+        handles.finish("u");
+        assert_eq!(handles.len(), 0);
+        assert!(handles.table.lock().subs.is_empty());
     }
 
     #[test]
