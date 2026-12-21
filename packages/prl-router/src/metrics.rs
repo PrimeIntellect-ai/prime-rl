@@ -1,5 +1,5 @@
-//! Prometheus metrics. They keep the names and meaning of vllm-router's, so dashboards and
-//! alerts built on vllm-router read prl-router unchanged.
+//! Prometheus metrics. Each `prl_router_*` metric means the same as vllm-router's
+//! `vllm_router_*` metric of the same suffix, so a dashboard moves over by a rename.
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,30 +93,30 @@ impl Metrics {
         let mut out = String::new();
         let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
 
-        out.push_str("# HELP vllm_router_requests_total Inference requests by route.\n");
-        out.push_str("# TYPE vllm_router_requests_total counter\n");
+        out.push_str("# HELP prl_router_requests_total Inference requests by route.\n");
+        out.push_str("# TYPE prl_router_requests_total counter\n");
         for (route, n) in ROUTES.iter().zip(&self.requests) {
             let _ = writeln!(
                 out,
-                "vllm_router_requests_total{{route=\"{route}\"}} {}",
+                "prl_router_requests_total{{route=\"{route}\"}} {}",
                 load(n)
             );
         }
 
-        out.push_str("# HELP vllm_router_request_errors_total Inference requests answered with a 4xx or 5xx status.\n");
-        out.push_str("# TYPE vllm_router_request_errors_total counter\n");
+        out.push_str("# HELP prl_router_request_errors_total Inference requests answered with a 4xx or 5xx status.\n");
+        out.push_str("# TYPE prl_router_request_errors_total counter\n");
         let mut errors: Vec<_> = self.errors.lock().iter().map(|(&k, &n)| (k, n)).collect();
         errors.sort_unstable();
         for ((route, status), n) in errors {
             let _ = writeln!(
                 out,
-                "vllm_router_request_errors_total{{route=\"{}\",status=\"{status}\"}} {n}",
+                "prl_router_request_errors_total{{route=\"{}\",status=\"{status}\"}} {n}",
                 ROUTES[route]
             );
         }
 
-        out.push_str("# HELP vllm_router_generate_duration_seconds Time until the response head of an inference request.\n");
-        out.push_str("# TYPE vllm_router_generate_duration_seconds histogram\n");
+        out.push_str("# HELP prl_router_generate_duration_seconds Time until the response head of an inference request.\n");
+        out.push_str("# TYPE prl_router_generate_duration_seconds histogram\n");
         for (route, histogram) in ROUTES.iter().zip(&self.durations) {
             let mut cumulative = 0;
             for (i, n) in histogram.buckets.iter().enumerate() {
@@ -124,17 +124,17 @@ impl Metrics {
                 let le = BUCKETS.get(i).map_or("+Inf".to_owned(), |b| b.to_string());
                 let _ = writeln!(
                     out,
-                    "vllm_router_generate_duration_seconds_bucket{{route=\"{route}\",le=\"{le}\"}} {cumulative}"
+                    "prl_router_generate_duration_seconds_bucket{{route=\"{route}\",le=\"{le}\"}} {cumulative}"
                 );
             }
             let _ = writeln!(
                 out,
-                "vllm_router_generate_duration_seconds_sum{{route=\"{route}\"}} {}",
+                "prl_router_generate_duration_seconds_sum{{route=\"{route}\"}} {}",
                 load(&histogram.sum_micros) as f64 / 1e6
             );
             let _ = writeln!(
                 out,
-                "vllm_router_generate_duration_seconds_count{{route=\"{route}\"}} {cumulative}"
+                "prl_router_generate_duration_seconds_count{{route=\"{route}\"}} {cumulative}"
             );
         }
 
@@ -150,37 +150,37 @@ impl Metrics {
             ),
             None => format!("worker=\"{}\",role=\"{role}\"", w.base),
         };
-        out.push_str("# HELP vllm_router_running_requests Requests in flight per worker.\n");
-        out.push_str("# TYPE vllm_router_running_requests gauge\n");
+        out.push_str("# HELP prl_router_running_requests Requests in flight per worker.\n");
+        out.push_str("# TYPE prl_router_running_requests gauge\n");
         for (role, w) in &workers {
             let _ = writeln!(
                 out,
-                "vllm_router_running_requests{{{}}} {}",
+                "prl_router_running_requests{{{}}} {}",
                 labels(role, w),
                 w.inflight.load(Ordering::Relaxed)
             );
         }
-        out.push_str("# HELP vllm_router_processed_requests_total Requests routed per worker.\n");
-        out.push_str("# TYPE vllm_router_processed_requests_total counter\n");
+        out.push_str("# HELP prl_router_processed_requests_total Requests routed per worker.\n");
+        out.push_str("# TYPE prl_router_processed_requests_total counter\n");
         for (role, w) in &workers {
             let _ = writeln!(
                 out,
-                "vllm_router_processed_requests_total{{{}}} {}",
+                "prl_router_processed_requests_total{{{}}} {}",
                 labels(role, w),
                 load(&w.processed)
             );
         }
-        out.push_str("# HELP vllm_router_active_workers Workers the router routes to.\n");
-        out.push_str("# TYPE vllm_router_active_workers gauge\n");
-        let _ = writeln!(out, "vllm_router_active_workers {}", workers.len());
+        out.push_str("# HELP prl_router_active_workers Workers the router routes to.\n");
+        out.push_str("# TYPE prl_router_active_workers gauge\n");
+        let _ = writeln!(out, "prl_router_active_workers {}", workers.len());
 
         if let Some(handles) = handles {
-            out.push_str("# HELP vllm_router_pd_bidirectional_turns_total P/D turns by the source of the session's previous KV.\n");
-            out.push_str("# TYPE vllm_router_pd_bidirectional_turns_total counter\n");
+            out.push_str("# HELP prl_router_pd_bidirectional_turns_total P/D turns by the source of the session's previous KV.\n");
+            out.push_str("# TYPE prl_router_pd_bidirectional_turns_total counter\n");
             for (source, n) in handles.turns() {
                 let _ = writeln!(
                     out,
-                    "vllm_router_pd_bidirectional_turns_total{{source=\"{source}\"}} {n}"
+                    "prl_router_pd_bidirectional_turns_total{{source=\"{source}\"}} {n}"
                 );
             }
         }

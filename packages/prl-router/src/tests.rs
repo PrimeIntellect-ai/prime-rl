@@ -434,26 +434,26 @@ async fn metrics_count_inference_requests_errors_and_load_per_worker() {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
     for line in [
-        r#"vllm_router_requests_total{route="/v1/chat/completions"} 2"#.to_owned(),
-        r#"vllm_router_requests_total{route="other"} 0"#.to_owned(),
-        r#"vllm_router_request_errors_total{route="/v1/chat/completions",status="500"} 1"#
+        r#"prl_router_requests_total{route="/v1/chat/completions"} 2"#.to_owned(),
+        r#"prl_router_requests_total{route="other"} 0"#.to_owned(),
+        r#"prl_router_request_errors_total{route="/v1/chat/completions",status="500"} 1"#
             .to_owned(),
-        r#"vllm_router_generate_duration_seconds_count{route="/v1/chat/completions"} 2"#.to_owned(),
-        r#"vllm_router_generate_duration_seconds_bucket{route="/v1/chat/completions",le="+Inf"} 2"#
+        r#"prl_router_generate_duration_seconds_count{route="/v1/chat/completions"} 2"#.to_owned(),
+        r#"prl_router_generate_duration_seconds_bucket{route="/v1/chat/completions",le="+Inf"} 2"#
             .to_owned(),
         format!(
-            r#"vllm_router_processed_requests_total{{worker="{}",role="worker"}} 1"#,
+            r#"prl_router_processed_requests_total{{worker="{}",role="worker"}} 1"#,
             healthy.url
         ),
         format!(
-            r#"vllm_router_processed_requests_total{{worker="{}",role="worker"}} 1"#,
+            r#"prl_router_processed_requests_total{{worker="{}",role="worker"}} 1"#,
             failing.url
         ),
         format!(
-            r#"vllm_router_running_requests{{worker="{}",role="worker"}} 0"#,
+            r#"prl_router_running_requests{{worker="{}",role="worker"}} 0"#,
             healthy.url
         ),
-        "vllm_router_active_workers 2".to_owned(),
+        "prl_router_active_workers 2".to_owned(),
     ] {
         assert!(
             text.lines().any(|l| l == line),
