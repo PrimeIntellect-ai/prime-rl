@@ -196,8 +196,7 @@ class OrchestratorSection(BaseConfig):
         aggregations = {algo.loss_aggregation if isinstance(algo, GRPOAlgoConfig) else "token" for algo in algos}
         if len(aggregations) > 1:
             raise ValueError(
-                "All train envs with an rl loss must use the same loss_aggregation: a prompt-mean group "
-                "would weigh as much as a single token of a token-mean env."
+                f"All train envs with an rl loss must use the same loss_aggregation, got {sorted(aggregations)}"
             )
         return self
 

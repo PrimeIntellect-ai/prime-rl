@@ -56,8 +56,8 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
 
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
-    policy per example; credit = reward minus the group mean (optionally
-    length-shaped); action tokens feed the ``rl`` loss."""
+    policy per example and center their shaped rewards on the group baseline.
+    Action tokens feed the ``rl`` loss."""
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
@@ -120,11 +120,15 @@ class GRPOAlgorithm(Algorithm):
         if self.length_weighted_baseline:
             lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
+        n = len(traces)
         num_tokens = sum(trace.trainable_tokens for trace in traces)
-        if self.loss_aggregation == "prompt" and num_tokens:
-            # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
-            # rl loss by the sum of rl weights, i.e. the number of groups.
-            for trace in traces:
+        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
+            scale = 1.0
+            if self.loss_aggregation == "prompt_loo":
+                # Scale A so A * weight uses n times the mean peer length as its divisor.
+                # Changing the weights themselves would also change the trainer's denominator.
+                peer_tokens = num_tokens - trace.trainable_tokens
+                scale = (n - 1) * num_tokens / (n * peer_tokens) if peer_tokens else 0.0
+            assign_reward_advantage(trace, shaped_reward, baseline.item(), scale=scale)
+            if self.loss_aggregation in ("prompt", "prompt_loo") and num_tokens:
                 assign_rl_weight(trace, 1.0 / num_tokens)
