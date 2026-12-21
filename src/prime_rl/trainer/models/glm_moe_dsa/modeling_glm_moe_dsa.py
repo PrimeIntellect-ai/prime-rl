@@ -36,6 +36,7 @@ def _sparse_mla_attention_args(config: GlmMoeDsaConfig, layer_idx: int) -> Spars
         use_index_cache=getattr(config, "use_index_cache", False),
         skip_topk=_index_cache_skip_topk(config, layer_idx),
         dsa_backend=getattr(config, "dsa_backend", "cudnn_flashmla"),
+        rope_parameters=getattr(config, "rope_parameters", None),
     )
 
 
