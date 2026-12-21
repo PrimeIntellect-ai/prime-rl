@@ -205,6 +205,20 @@ def test_grpo_plain_mean():
     assert sum(advs) == pytest.approx(0.0, abs=1e-6)
 
 
+@pytest.mark.parametrize("length_weighted_baseline", [False, True])
+def test_grpo_centers_fractional_rewards(length_weighted_baseline):
+    lengths = [1, 2, 3, 4] * 2
+    # The two rewards are adjacent float32 values. The baseline must fall strictly between them.
+    rewards = [0.8999999] * 8
+    rewards[3] = 0.9
+    advs = _grpo(_make_group(rewards, lengths), length_weighted_baseline=length_weighted_baseline)
+    assert advs[0] < 0 < advs[3]
+
+    # The train sink prunes only exact zeros.
+    tied = _make_group([0.7] * 8, lengths)
+    assert _grpo(tied, length_weighted_baseline=length_weighted_baseline) == [0.0] * 8
+
+
 def test_grpo_singleton_group_is_zero():
     # A group of size 1 has reward == mean, so its advantage is 0.
     assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
@@ -335,6 +349,13 @@ def test_linear_equal_lengths_reduce_to_plain_grpo():
     )
     plain = _grpo(_make_group(rewards=[1.0, 0.0, 1.0], completion_lengths=[10, 10, 10], num_turns=[2, 2, 2]))
     assert penalized == pytest.approx(plain, abs=1e-6)
+
+    # The six rollouts at the mean must still be pruned in either arrival order.
+    rewards = [0.0, 0.2] + [0.1] * 6
+    for order in (rewards, rewards[::-1]):
+        plain = _grpo(_make_group(order))
+        assert plain.count(0.0) == 6
+        assert _grpo(_make_group(order), length_penalty=LinearLengthPenaltyConfig()) == plain
 
 
 def test_grpo_reconfigure_applies_new_length_penalty():
