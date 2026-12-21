@@ -170,7 +170,7 @@ def base_model() -> torch.nn.Module:
 def lora_model(rank: int = 2) -> torch.nn.Module:
     """The base model with a random LoRA adapter."""
     model = base_model()
-    apply_lora_to_model(model, replace(LORA, rank=rank))
+    apply_lora_to_model(model, LORA.model_copy(update={"rank": rank}))
     torch.seed()
     torch.nn.init.normal_(model.q_proj.lora_B)
     return model
@@ -188,7 +188,7 @@ def manager(output_dir, model_name: str | None = None, lora: LoRAConfig | None =
 
 def save(output_dir, model, model_name: str | None = None, *, lora: bool = True, step: int = 3) -> str:
     """Save ``model`` as step ``step`` of a run in ``output_dir`` on ``model_name``; return the step directory."""
-    run = manager(output_dir, model_name, replace(LORA, rank=model.q_proj.rank) if lora else None)
+    run = manager(output_dir, model_name, LORA.model_copy(update={"rank": model.q_proj.rank}) if lora else None)
     run.save(step, model, [trainable_optimizer(model)], Progress(step=step))
     run.close()
     return str(get_step_path(get_ckpt_dir(output_dir), step))
@@ -311,7 +311,7 @@ def test_init_adapter_continues_a_matching_step(tmp_path, process_group, base, r
     step_dir = save(tmp_path / "source", source, str(base))
 
     model = lora_model(rank)
-    run = manager(tmp_path / "run", str(base), replace(LORA, rank=rank, init_from=step_dir))
+    run = manager(tmp_path / "run", str(base), LORA.model_copy(update={"rank": rank, "init_from": step_dir}))
     if error is not None:
         with pytest.raises(ValueError, match=error):
             run.init_adapter(step_dir, model, [trainable_optimizer(model)])
