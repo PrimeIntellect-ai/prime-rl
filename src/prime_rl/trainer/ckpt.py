@@ -1337,8 +1337,9 @@ class CheckpointManager:
         path: Path | None = None,
     ) -> None:
         """Load the trainer checkpoint for a given step (in-place). ``path`` overrides
-        where the checkpoint is read from (an external run's local ``step_<N>/trainer``)."""
-        part = "all" if self.lora is None else "adapter"
+        where the checkpoint is read from (an external run's local ``step_<N>/trainer``). A LoRA run reads only its
+        adapter, on the base it loaded from ``model.name``, unless the step holds its base."""
+        part = "adapter" if self.lora is not None and not self.resumes_base_from_checkpoint(step, path) else "all"
         if (remote_source := self._resolve_remote_source(step, path)) is not None:
             manifest_key = f"step_{remote_source.step}/{STEP_MANIFEST}"
             self._check_resumed_base(
@@ -1360,6 +1361,27 @@ class CheckpointManager:
                 f"The checkpoint at {source_label} finished step {progress.step}, not the resume step {step} (with "
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
+
+    def _read_resumed_step_file(self, step: int, path: Path | None, name: str) -> bytes | None:
+        """The file ``name`` of the step directory that ``load`` reads ``step`` from, or None if it has none."""
+        if (remote_source := self._resolve_remote_source(step, path)) is not None:
+            return _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/{name}")
+        return _read_local_file((path if path is not None else self.get_ckpt_path(step)).parent / name)
+
+    def resumes_base_from_checkpoint(self, step: int, path: Path | None = None) -> bool:
+        """Whether a LoRA run resumes its frozen base from its own step rather than from ``model.name``: a step saved
+        before steps had a manifest holds its base, unless the previous format's ``ckpt.adapter_only`` left it out
+        (``adapter/manifest.json``). Every rank gets the master's answer."""
+        if self.lora is None:
+            return False
+
+        def check() -> bool:
+            if self._read_resumed_step_file(step, path, STEP_MANIFEST) is not None:
+                return False
+            raw = self._read_resumed_step_file(step, path, "adapter/manifest.json")
+            return raw is None or not json.loads(raw)["adapter_only"]
+
+        return bool(master_value(check, error_context=f"checking the checkpoint format of step {step}"))
 
     def _check_resumed_base(self, read_manifest: Callable[[], bytes | None], label: str) -> None:
         """Before a LoRA run resumes its adapter on the base it loaded from ``model.name``, check on the master that
@@ -1800,10 +1822,11 @@ def _load_app_state(
     if metadata is None:
         metadata = storage_reader.read_metadata()
     checkpoint_keys = set(metadata.state_dict_metadata)
-    if part != "adapter" and any(_is_lora_key(key) for key in checkpoint_keys):
+    reads_adapter = part == "adapter" or (part == "all" and has_lora_layers(model))
+    if not reads_adapter and any(_is_lora_key(key) for key in checkpoint_keys):
         raise ValueError(
-            "The checkpoint holds a LoRA adapter and its base but no manifest (it was saved before checkpoint steps "
-            "had one), so it cannot start another run: only its own run can resume from it"
+            "The checkpoint holds a LoRA adapter but no manifest that names its base (it was saved before checkpoint "
+            "steps had one), so it cannot start another run: only its own run can resume from it"
         )
     saved_keys = None if model_only else checkpoint_keys
     if saved_keys is not None:

@@ -169,7 +169,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # Set up checkpoint manager
     logger.info(f"Initializing checkpoint manager ({config.ckpt})")
     model_files = setup_model_files(config.model, tokenizer, processor)
-    source = setup_model_source(source_model_name)
     ckpt_manager = setup_ckpt_manager(
         config.run_dir,
         config.ckpt,
@@ -208,14 +207,19 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
     # The weights come from model.name's source: an HF root loads here, a root step and the LoRA steps on top of it
-    # load below. A resume reads a full fine-tune's weights from its own checkpoint, and only a LoRA run's adapter.
-    load_source = config.model.init.type == "pretrained" and (checkpoint_step is None or config.model.lora is not None)
+    # load below. A resume reads a full fine-tune's weights from its own checkpoint, and a LoRA run's adapter, or its
+    # base too from a step that holds it.
+    base_in_checkpoint = checkpoint_step is not None and (
+        config.model.lora is None or ckpt_manager.resumes_base_from_checkpoint(checkpoint_step, external_local_path)
+    )
+    load_source = config.model.init.type == "pretrained" and not base_in_checkpoint
+    source = setup_model_source(source_model_name) if load_source else None
     root_from_hf = load_source and not source.root_is_step
     model = setup_model(
         config.model,
         parallel_dims,
         loading_from_checkpoint_later=not root_from_hf and (checkpoint_step is not None or load_source),
-        hf_weights=source.root,
+        hf_weights=source.root if root_from_hf else None,
     )
 
     if parallel_dims.cp_enabled:

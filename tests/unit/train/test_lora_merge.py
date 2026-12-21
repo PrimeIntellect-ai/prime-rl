@@ -9,6 +9,8 @@ from torch.distributed.tensor import Shard, distribute_tensor
 
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.trainer.lora import apply_lora_to_model, merge_adapter, policy_state_dict
+from prime_rl.trainer.models.fusions import apply_model_fusions
+from prime_rl.trainer.models.layers.attn import AttentionConfig, FlashAttention
 from prime_rl.trainer.models.layers.lora import LoRAGptOssGroupedExperts, LoRALinear
 from prime_rl.trainer.models.layers.lora.base import merge_lora_weight
 from prime_rl.trainer.models.layers.moe import GroupedExperts
@@ -104,6 +106,39 @@ def test_merge_adapter_merges_a_checkpointed_adapter_into_a_model_without_lora()
     expected |= {f"experts.{key}": value for key, value in adapted.experts.merged_weights().items()}
     for name, weight in expected.items():
         torch.testing.assert_close(plain.get_parameter(name), weight, rtol=0, atol=0)
+
+
+@torch.no_grad()
+def test_merge_adapter_reaches_fused_projections():
+    """A full run fuses q/k/v into one parameter at runtime; an adapter on the unfused projections still merges."""
+
+    def attention() -> nn.Module:
+        torch.manual_seed(0)
+        config = AttentionConfig(
+            hidden_size=16,
+            head_dim=8,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            is_causal=True,
+            attention_bias=False,
+            use_qk_norm=False,
+            rms_norm_eps=1e-6,
+        )
+        return _randomized(FlashAttention(config))
+
+    adapted = attention()
+    apply_lora_to_model(adapted, LoRAConfig(rank=8, alpha=4.0, target_modules=["q_proj", "k_proj", "v_proj"]))
+    _randomized(adapted)
+    adapter = {key: value for key, value in adapted.state_dict().items() if "lora_" in key}
+    fused = attention()
+    apply_model_fusions(fused, ["qkv"])
+    fused.load_state_dict({key: value for key, value in adapted.state_dict().items() if "lora_" not in key})
+
+    merge_adapter(fused, adapter, scaling=adapted.q_proj.scaling)
+
+    for proj in ("q_proj", "k_proj", "v_proj"):
+        merged = getattr(adapted, proj).merged_weights()["weight"]
+        torch.testing.assert_close(fused.state_dict()[f"{proj}.weight"], merged, rtol=0, atol=0)
 
 
 def test_sharded_merge_matches_unsharded(tmp_path):
