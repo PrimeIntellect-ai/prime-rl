@@ -1,4 +1,4 @@
-"""Export DCP checkpoints as layer-parallel BF16 HF weights on CPU."""
+"""Export DCP checkpoints as layer-parallel BF16 HF weights on CPU, or a LoRA run's checkpoint as its PEFT adapter."""
 
 import argparse
 import json
@@ -26,6 +26,7 @@ from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.ckpt import load_generation_config
 from prime_rl.trainer.dcp_safety import SafeFileSystemReader, SafeLoadPlanner
+from prime_rl.trainer.lora import apply_lora_to_model, get_lora_state, write_peft_adapter
 from prime_rl.trainer.model import freeze_engram_tables, get_model, setup_tokenizer
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, Passthrough
@@ -84,7 +85,9 @@ def resolve_run_configs(
 
 def check_not_lora(model_config: TrainerModelConfig, metadata: Metadata) -> None:
     if model_config.lora is not None:
-        raise ValueError("LoRA checkpoints are not supported - CPU export supports full fine-tunes only")
+        raise ValueError(
+            "LoRA checkpoints have no full weights to export: export the adapter with tools/convert_dcp_to_bf16.py"
+        )
     lora_keys = [
         key for key in metadata.state_dict_metadata if "lora_A" in key or "lora_B" in key or ".base_layer." in key
     ]
@@ -132,14 +135,19 @@ class RowSlicePlanner(SafeLoadPlanner):
         return self.state_dict[index.fqn]
 
 
-def open_checkpoint(ckpt_dir: Path, source: str | None = None, *, trust_remote_code: bool = False) -> Checkpoint:
+def open_checkpoint(
+    ckpt_dir: Path, source: str | None = None, *, trust_remote_code: bool = False, lora: bool = False
+) -> Checkpoint:
+    """Read a checkpoint's metadata and build its model on the meta device. ``lora`` accepts a LoRA run's checkpoint
+    and applies its adapters to the model."""
     logger = get_logger()
     if int(os.environ.get("WORLD_SIZE", "1")) > 1:
         raise ValueError("CPU export requires one process; use --workers instead of torchrun")
     dcp_dir = resolve_dcp_dir(ckpt_dir)
     metadata = SafeFileSystemReader(dcp_dir).read_metadata()
     model_config, tokenizer_config = resolve_run_configs(dcp_dir.parent, trust_remote_code=trust_remote_code)
-    check_not_lora(model_config, metadata)
+    if not lora or model_config.lora is None:
+        check_not_lora(model_config, metadata)
     if model_config.attn == "auto":
         # attn=auto resolves on the training GPU; any flash backend builds the same meta model.
         model_config.attn = "flash_attention_2"
@@ -150,6 +158,8 @@ def open_checkpoint(ckpt_dir: Path, source: str | None = None, *, trust_remote_c
     model = get_model(model_config, dtype=torch.bfloat16)
     if model_config.freeze_engram_tables:
         freeze_engram_tables(model)
+    if model_config.lora is not None:
+        apply_lora_to_model(model, model_config.lora)
     return Checkpoint(dcp_dir, metadata, model, model_config, tokenizer_config, source or model_config.name)
 
 
@@ -230,6 +240,27 @@ def load_layer(checkpoint: Checkpoint, keys: list[str]) -> dict[str, Tensor]:
         no_dist=True,
     )
     return convert_state_dict_to_hf(model, state_dict)
+
+
+def load_adapter(checkpoint: Checkpoint) -> dict[str, Tensor]:
+    """A LoRA checkpoint's adapter in its stored dtype, keyed and laid out as the trainer sends it to inference."""
+    model = checkpoint.model
+    stored = checkpoint.metadata.state_dict_metadata
+    state_dict = {
+        name: torch.empty(param.shape, dtype=stored[f"app.model.{name}"].properties.dtype)
+        for name, param in model.named_parameters()
+        if "lora_A" in name or "lora_B" in name
+    }
+    dcp_load(
+        {"app": {"model": state_dict}},
+        storage_reader=MetadataReader(checkpoint.dcp_dir, checkpoint.metadata),
+        planner=SafeLoadPlanner(),
+        no_dist=True,
+    )
+    for name, tensor in state_dict.items():
+        module_name, _, param_name = name.rpartition(".")
+        setattr(model.get_submodule(module_name), param_name, nn.Parameter(tensor, requires_grad=False))
+    return get_lora_state().adapter_state_dict()
 
 
 def stored_row_ranges(checkpoint: Checkpoint, key: str) -> list[tuple[int, int]]:
@@ -428,16 +459,20 @@ def convert(
     source: str | None = None,
     trust_remote_code: bool = False,
 ) -> Path:
-    """Export a full trainer checkpoint with CPU streaming only."""
+    """Export a full trainer checkpoint with CPU streaming only, or a LoRA run's checkpoint as its PEFT adapter."""
     logger = get_logger()
-    checkpoint = open_checkpoint(ckpt_dir, source, trust_remote_code=trust_remote_code)
+    checkpoint = open_checkpoint(ckpt_dir, source, trust_remote_code=trust_remote_code, lora=True)
     output_dir = resolve_output_dir(checkpoint, output_dir, "weights", overwrite)
     with tempfile.TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as directory:
         staging_dir = Path(directory)
-        logger.info(f"Saving model assets to {staging_dir}")
-        save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
-        logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU")
-        write_weights(checkpoint, staging_dir, workers)
+        if (lora := checkpoint.model_config.lora) is not None:
+            logger.info(f"Reading the LoRA adapter from {checkpoint.dcp_dir} on CPU")
+            write_peft_adapter(checkpoint.model, load_adapter(checkpoint), staging_dir, lora)
+        else:
+            logger.info(f"Saving model assets to {staging_dir}")
+            save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
+            logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU")
+            write_weights(checkpoint, staging_dir, workers)
         publish_export(staging_dir, output_dir)
     logger.info(f"Done: {output_dir}")
     return output_dir
