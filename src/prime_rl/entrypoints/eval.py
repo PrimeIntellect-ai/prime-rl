@@ -119,6 +119,7 @@ def main():
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.pathing import (
         component_config_entries,
+        ensure_run_id,
         env_worker_pool_command,
         env_worker_pool_names,
         format_config_message,
@@ -132,6 +133,7 @@ def main():
     from prime_rl.utils.wiring import Wiring
 
     # The run identity is stamped on every episode and inherited by the env worker pools.
+    ensure_run_id()
     prepare_run(config)
     config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
     os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)

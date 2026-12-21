@@ -23,6 +23,7 @@ import asyncio
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -381,6 +382,9 @@ def main() -> None:
     parser.add_argument("--ranks-per-node", type=int, required=True)
     parser.add_argument("--report-progress", action="store_true")
     args = parser.parse_args()
+    # A stop SIGTERMs the trainer's whole process group, this process included. Only the trainer stops it: it sends
+    # ``exit`` once the pending uploads are done, and its death closes stdin. A SIGKILL still ends it.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
     # Reserve stdout for the trainer protocol. Logs go to stderr.
     answers = os.fdopen(os.dup(sys.stdout.fileno()), "w")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())

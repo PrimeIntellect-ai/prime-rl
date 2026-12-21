@@ -6,6 +6,7 @@ import json
 import math
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -13,6 +14,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -785,6 +787,9 @@ class CheckpointManager:
         self.writer: ThreadPoolExecutor | None = None
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
+        self.busy = 0
+        """How many saves and waits are running; a stop signal waits for them."""
+        self.stop_signal: int | None = None
         # The master deletes past checkpoints in its own thread
         self.deleter: ThreadPoolExecutor | None = None
         # The deleter runs in order, so the last deletion's future covers all earlier ones
@@ -1336,6 +1341,42 @@ class CheckpointManager:
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
 
+    def finish_on_sigterm(self) -> None:
+        """On SIGTERM, finish the checkpoint in flight (a save in progress or a background write) and its uploads to
+        ``ckpt.remote``, then exit with 143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it."""
+        signal.signal(signal.SIGTERM, self._on_stop_signal)
+
+    def _on_stop_signal(self, signum: int, frame: Any) -> None:
+        if self.busy:
+            # The save or wait that runs stops the process when it finishes
+            self.stop_signal = signum
+            return
+        self._stop(signum)
+
+    def _stop(self, signum: int) -> None:
+        if self.pending is not None:
+            self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
+        if self.sync is not None:
+            self.logger.warning("Stopping: finishing the checkpoint uploads first")
+        try:
+            self.close()
+        except Exception as error:
+            self.logger.error(f"Stopping without a finished checkpoint: {error}")
+        self.logger.warning(f"Stopping on signal {signum}")
+        raise SystemExit(128 + signum)
+
+    @contextmanager
+    def _finishing(self):
+        """Run a save or wait to its end, even when a stop signal arrives during it."""
+        self.busy += 1
+        try:
+            yield
+        finally:
+            self.busy -= 1
+        if not self.busy and self.stop_signal is not None:
+            signum, self.stop_signal = self.stop_signal, None
+            self._stop(signum)
+
     def _check_resumed_base(self, read_manifest: Callable[[], bytes | None], label: str) -> bool:
         """Whether a LoRA step resumes on the base loaded from ``model.name``, so the step's own copy of the base, if
         it has one, is not read again. That needs the step's manifest, checked on the master against the loaded base.
@@ -1380,6 +1421,17 @@ class CheckpointManager:
         """Save the full checkpoint state for a specified step. With ``async_save``, this returns once the state is
         staged (without optimizer offload, once staging started) and the write finishes in the background: call
         ``wait_for_staging`` before the next optimizer step and ``wait`` before relying on the checkpoint."""
+        with self._finishing():
+            self._save(step, model, optimizers, progress, dataloader)
+
+    def _save(
+        self,
+        step: int,
+        model: nn.Module,
+        optimizers: list[OptimizerLike],
+        progress: Progress,
+        dataloader: StatefulDataLoader | None,
+    ) -> None:
         # One save in flight: the previous write must finish before its host buffers are reused
         self.wait()
         start_time = time.perf_counter()
@@ -1425,6 +1477,10 @@ class CheckpointManager:
         Raises if the write failed."""
         if self.pending is None:
             return
+        with self._finishing():
+            self._wait(timeout)
+
+    def _wait(self, timeout: float | None) -> None:
         pending = self.pending
         wait_start_time = time.perf_counter()
         try:
@@ -1450,7 +1506,7 @@ class CheckpointManager:
 
     def wait_before_exit(self) -> bool:
         """Let a pending async write finish before the process exits on a failure, so its step is kept on local disk.
-        Ctrl-C, SIGTERM and SIGKILL end every rank without reaching this wait. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
+        Ctrl-C and SIGKILL end every rank without reaching this wait; SIGTERM goes to ``finish_on_sigterm``. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
         failed or unfinished write is logged, not raised, so it does not replace the error the process exits with.
         Returns whether the write is still running, inside the write group's collectives."""
         if self.pending is None:

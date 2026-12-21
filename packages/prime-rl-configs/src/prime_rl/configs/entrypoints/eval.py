@@ -35,6 +35,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     ``prime login``) with the concurrency pinned at 128."""
 
     entrypoint = "eval"
+    launchable = False
 
     mode: Literal["eval"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run eval`` accepts only
@@ -122,7 +123,7 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
         components = {}
         for key, source in sources.items():
             component = env_worker_pool_config(
-                source, self.log, self.run_dir, ports[key], owner=self.env_worker_pool_owner
+                source, self.log, self.run_dir, ports[key], run_name=self.run.name, owner=self.env_worker_pool_owner
             )
             pool = component.serve.pool
             # Only this one epoch feeds the pool. A manual target can exceed

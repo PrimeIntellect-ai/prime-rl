@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import model_validator
 
 from prime_rl.configs.base import BaseConfig
 
@@ -38,9 +38,6 @@ class SlurmConfig(BaseConfig):
     launch_modelexpress: bool = True
     """Start a job-scoped ModelExpress server for ModelExpress weight broadcasts on multi-node jobs."""
 
-    cleanup_grace_period: int = Field(3600, ge=0)
-    """Maximum seconds a multi-node RL job that hit a non-zero exit waits for an in-flight trainer checkpoint to finish before tearing down. Without an in-flight checkpoint (or without ``[ckpt]``) it tears down immediately. Set to 0 to never wait."""
-
     shared_fs: bool = True
     """Whether the project filesystem (including the venv) is shared across nodes (e.g. NFS). When True, a single ``uv sync`` on the batch node suffices. Set to False when the venv is node-local (e.g. ``UV_PROJECT_ENVIRONMENT`` on ``/tmp``) so ``uv sync`` runs on every node via srun."""
 
@@ -59,7 +56,6 @@ class SlurmConfig(BaseConfig):
             "account": self.account,
             "time": self.time,
             "pre_run_command": self.pre_run_command,
-            "cleanup_grace_period": self.cleanup_grace_period,
             "shared_fs": self.shared_fs,
             "sync_args": self.sync_args,
         }

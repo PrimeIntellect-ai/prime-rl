@@ -94,6 +94,9 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
             sends=self.client.admin_token_var, checks=self.control.admin_token_var if self.control else None
         )
 
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
+
     def ports(self, placement: Placement) -> list[LaunchPort]:
         return [] if self.control is None else [LaunchPort(name="control", port=self.control.port)]
 

@@ -230,17 +230,39 @@ def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path)
     assert "pd-sidecar --" not in script
 
 
-def test_slurm_scripts_pin_their_attempt_and_run_in_the_synced_env(tmp_path: Path):
-    script = write_slurm_script(
-        InferenceConfig(deployment={"type": "multi_node", "num_nodes": 2}, slurm={}, output_dir=tmp_path)
-    ).read_text()
+def slurm_script(entrypoint: str, output_dir: Path) -> str:
+    if entrypoint == "inference":
+        config = InferenceConfig(deployment={"type": "multi_node", "num_nodes": 2}, slurm={}, output_dir=output_dir)
+        return write_slurm_script(config).read_text()
+    from prime_rl.configs.entrypoints.rl import RLConfig
+    from prime_rl.entrypoints.rl import write_slurm_script as write_rl_slurm_script
+
+    config = RLConfig.model_validate(
+        {
+            "trainer": {},
+            "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
+            "inference": {},
+            "slurm": {},
+            "output_dir": output_dir,
+        }
+    )
+    return write_rl_slurm_script(config)[0].read_text()
+
+
+@pytest.mark.parametrize("entrypoint", ["inference", "rl"])
+def test_slurm_scripts_pin_their_attempt_and_run_in_the_synced_env(tmp_path: Path, monkeypatch, entrypoint: str):
+    monkeypatch.setenv("PRL_RUN_ID", "run-1")
+    script = slurm_script(entrypoint, tmp_path)
     # Another job of the run may advance configs/latest; this job reads the attempt that its init step allocated.
     assert "configs/latest" not in script
-    init = script.index("prepare-attempt inference @")
+    init = script.index(f"prepare-attempt {entrypoint} @")
     assert script.index("export PRL_ATTEMPT_FILE=") < init < script.index("export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)")
     # A node-local env (UV_PROJECT_ENVIRONMENT) exists only after the sync, and runs every process.
     assert "source .venv/bin/activate" not in script
     assert script.index('source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"') > script.index("uv sync")
+    if entrypoint == "inference":
+        # An agent that dies tells no other: srun ends them once the longest stop grace has passed.
+        assert "srun --wait=" in script
 
 
 @pytest.mark.parametrize(("sidecar", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
@@ -304,7 +326,7 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     from prime_rl.configs.components.engine.kv_cache import MooncakeKVCacheOffloadConfig
     from prime_rl.configs.components.mooncake import MooncakeMasterConfig
     from prime_rl.configs.entrypoints.rl import RLConfig
-    from prime_rl.entrypoints.inference import inference_local
+    from prime_rl.entrypoints.inference import inference
     from prime_rl.entrypoints.mooncake import MooncakeMasterEntrypointConfig, resolve_mooncake_master_config
     from prime_rl.entrypoints.rl import rl
     from prime_rl.utils.process import wait_for_port
@@ -455,13 +477,13 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     with pytest.raises(TimeoutError, match="Timed out"):
         wait_for_port("127.0.0.1", unused_port, timeout=0.1, poll_interval=0.02)
 
-    # Local engine/inference_local/rl fail fast without MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH.
+    # Local engine/inference/rl fail fast without MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH.
     monkeypatch.delenv("MOONCAKE_MASTER_HOST", raising=False)
     monkeypatch.delenv("MOONCAKE_CONFIG_PATH", raising=False)
     with pytest.raises(RuntimeError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
         engine(EngineConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
-    with pytest.raises(RuntimeError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
-        inference_local(InferenceConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
+    with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
+        inference(InferenceConfig(kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 1000}}))
     run_dir = tmp_path / "run"
     with pytest.raises(ValueError, match="MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH"):
         rl(
@@ -586,7 +608,8 @@ def test_slurm_mooncake_master_is_a_launch_service_and_engines_join_it(tmp_path:
         )
         script = write_slurm_script(config).read_text()
         assert "mooncake_client @" not in script and "mooncake @" not in script
-        launch = json.loads((tmp_path / deployment["type"] / "launcher/bundle/resolved/launch.json").read_text())
+        [launch_path] = (tmp_path / deployment["type"]).glob("launcher/bundles/*/resolved/launch.json")
+        launch = json.loads(launch_path.read_text())
         master = launch["components"]["mooncake"]
         assert (master["command"], master["kind"], master["colocate"]) == (["mooncake"], "service", [engine_key])
         nodes = node_map(
