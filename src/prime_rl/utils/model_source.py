@@ -8,6 +8,7 @@ import functools
 import hashlib
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.utils.pathing import has_step_dir_name
 
 STEP_MANIFEST = "manifest.json"
+# TODO(0.15.0): remove with the LoRA steps of the previous format, which kept their manifest in adapter/
+ADAPTER_MANIFEST = "adapter/manifest.json"
 
 
 def read_step_file(step_dir: str | Path, name: str) -> bytes | None:
@@ -36,12 +39,32 @@ def read_step_file(step_dir: str | Path, name: str) -> bytes | None:
     return path.read_bytes() if path.is_file() else None
 
 
-def read_step_manifest(step_dir: str | Path) -> dict[str, Any] | None:
-    """The manifest of a checkpoint step, or None for a step saved before steps had one."""
-    # TODO(0.14.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
+def parse_step_manifest(read: Callable[[str], bytes | None]) -> dict[str, Any] | None:
+    """The manifest of a checkpoint step whose files ``read`` returns by name, or None for a step saved before steps
+    had one. A LoRA step of the previous format (``adapter/manifest.json``) reads as one of this format, without an
+    ``id``, and with ``holds_base`` when its trainer checkpoint holds the base."""
+    # TODO(0.15.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
     # model_root
-    raw = read_step_file(step_dir, STEP_MANIFEST)
-    return None if raw is None else json.loads(raw)
+    if (raw := read(STEP_MANIFEST)) is not None:
+        return json.loads(raw)
+    # TODO(0.15.0): remove with the LoRA steps of the previous format
+    if (raw := read(ADAPTER_MANIFEST)) is None:
+        return None
+    previous = json.loads(raw)
+    base = previous["base_model"]
+    return {
+        "id": None,
+        "kind": "lora",
+        "holds_base": not previous["adapter_only"],
+        "step": previous["step"],
+        "base": {"type": "hf", "name": base["name"], "files": base["files"]},
+        "lora": {key: previous[key] for key in ("rank", "alpha", "target_modules", "dtype", "layout")},
+    }
+
+
+def read_step_manifest(step_dir: str | Path) -> dict[str, Any] | None:
+    """The manifest of a checkpoint step directory, as ``parse_step_manifest`` reads it."""
+    return parse_step_manifest(lambda name: read_step_file(step_dir, name))
 
 
 def portable_name(name: str) -> str:
@@ -93,7 +116,8 @@ def check_base(recorded: dict[str, Any], name: str, source: str) -> None:
             f"{source} was trained on the checkpoint step {recorded['name']} with id {recorded['id']}, but {name} has "
             f"id {current['id']}: it is another step, or the step was saved again"
         )
-    if recorded["type"] == "hf" and recorded["files"] != current["files"]:
+    # TODO(0.15.0): drop the files None case; a previous-format manifest identifies a Hub base by its commit instead
+    if recorded["type"] == "hf" and recorded["files"] is not None and recorded["files"] != current["files"]:
         raise ValueError(
             f"{source} was trained on {recorded['name']}, but the safetensors files of {name} differ from it: it is "
             "another model, or its Hub repository has new weights"

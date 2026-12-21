@@ -14,7 +14,6 @@ from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
-from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -90,6 +89,7 @@ from prime_rl.utils.model_source import (
     LoRAStep,
     ModelSource,
     check_base,
+    parse_step_manifest,
     portable_name,
     read_step_manifest,
     resolve_model_source,
@@ -1341,10 +1341,8 @@ class CheckpointManager:
         adapter, on the base it loaded from ``model.name``, unless the step holds its base."""
         part = "adapter" if self.lora is not None and not self.resumes_base_from_checkpoint(step, path) else "all"
         if (remote_source := self._resolve_remote_source(step, path)) is not None:
-            manifest_key = f"step_{remote_source.step}/{STEP_MANIFEST}"
-            self._check_resumed_base(
-                partial(_read_remote_bytes, remote_source.remote, manifest_key), remote_source.label
-            )
+            if part == "adapter":
+                self._check_resumed_base(step, path, remote_source.label)
             self.load_from_remote(remote_source, model, optimizers, progress, dataloader, part=part)
             source_label: Path | str = remote_source.label
         else:
@@ -1352,8 +1350,8 @@ class CheckpointManager:
             if not ckpt_path.exists():
                 raise FileNotFoundError(f"Checkpoint not found at {ckpt_path}")
             check_model_config(self.model_files.config, ckpt_path.parent)
-            manifest_path = ckpt_path.parent / STEP_MANIFEST
-            self._check_resumed_base(partial(_read_local_file, manifest_path), str(ckpt_path.parent))
+            if part == "adapter":
+                self._check_resumed_base(step, path, str(ckpt_path.parent))
             self.load_from_path(ckpt_path, model, optimizers, progress, dataloader, part=part)
             source_label = ckpt_path
         if progress is not None and progress.step != step:
@@ -1362,36 +1360,37 @@ class CheckpointManager:
                 "resume.dir, the step comes from the directory name): the learning rate schedule would be out of step"
             )
 
-    def _read_resumed_step_file(self, step: int, path: Path | None, name: str) -> bytes | None:
-        """The file ``name`` of the step directory that ``load`` reads ``step`` from, or None if it has none."""
-        if (remote_source := self._resolve_remote_source(step, path)) is not None:
-            return _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/{name}")
-        return _read_local_file((path if path is not None else self.get_ckpt_path(step)).parent / name)
+    def _read_resumed_manifest(self, step: int, path: Path | None) -> dict[str, Any] | None:
+        """The manifest of the step directory that ``load`` reads ``step`` from, as ``parse_step_manifest`` reads it."""
+
+        def read(name: str) -> bytes | None:
+            if (remote_source := self._resolve_remote_source(step, path)) is not None:
+                return _read_remote_bytes(remote_source.remote, f"step_{remote_source.step}/{name}")
+            return _read_local_file((path if path is not None else self.get_ckpt_path(step)).parent / name)
+
+        return parse_step_manifest(read)
 
     def resumes_base_from_checkpoint(self, step: int, path: Path | None = None) -> bool:
         """Whether a LoRA run resumes its frozen base from its own step rather than from ``model.name``: a step saved
-        before steps had a manifest holds its base. Every rank gets the master's answer."""
-        # TODO(0.14.0): remove with the steps saved before manifests; a LoRA run then always resumes its adapter only
+        before steps had a manifest holds its base, and so does a step of the previous LoRA format saved without
+        ``ckpt.adapter_only``. Every rank gets the master's answer."""
+        # TODO(0.15.0): remove with the steps that hold their base; a LoRA run then always resumes its adapter only
         if self.lora is None:
             return False
-        return bool(
-            master_value(
-                lambda: self._read_resumed_step_file(step, path, STEP_MANIFEST) is None,
-                error_context=f"checking the checkpoint format of step {step}",
-            )
-        )
 
-    def _check_resumed_base(self, read_manifest: Callable[[], bytes | None], label: str) -> None:
+        def check() -> bool:
+            manifest = self._read_resumed_manifest(step, path)
+            return manifest is None or manifest.get("holds_base", False)
+
+        return bool(master_value(check, error_context=f"checking the checkpoint format of step {step}"))
+
+    def _check_resumed_base(self, step: int, path: Path | None, label: str) -> None:
         """Before a LoRA run resumes its adapter on the base it loaded from ``model.name``, check on the master that
-        the step was trained on that base. A step saved before steps had a manifest is not checked."""
-        if self.lora is None:
-            return
+        the step was trained on that base."""
 
         def check() -> None:
-            raw = read_manifest()
-            # TODO(0.14.0): require the manifest once no step predates it
-            if raw is not None:
-                check_base(json.loads(raw)["base"], portable_name(self.model_name), label)
+            manifest = self._read_resumed_manifest(step, path)
+            check_base(manifest["base"], portable_name(self.model_name), label)
 
         master_value(check, error_context=f"checking the base model of {label}")
 
@@ -1695,7 +1694,6 @@ def prepare_resumed_model_files(
         if _exists_on_every_node(step_dir / "config.json"):
             use_resumed_model_files(model, tokenizer, step_dir)
         else:
-            # TODO(0.14.0): remove; only a step saved before steps held their own config.json and tokenizer gets here
             get_logger().warning(f"{step_dir} has no config.json; resuming with model.name={model.name}")
     return checkpoint_step, step_dir, remote_steps
 
@@ -1777,7 +1775,7 @@ def setup_ckpt_manager(
     )
 
 
-# TODO(0.14.0): remove, and with it the old layout's resume. Full offload used to save the BF16 GPU weights as the model
+# Compat, remove once no run resumes from such a checkpoint. Full offload used to save the BF16 GPU weights as the model
 # weights and its FP32 masters in the optimizer state. A resume with full offload reads such a checkpoint in that
 # layout, so that the masters load exactly; other loads read its BF16 model weights, as they did.
 def _saved_masters_in_optimizer_state(saved_keys: set[str], optimizers: list[OptimizerLike]) -> bool:
@@ -1822,7 +1820,7 @@ def _load_app_state(
     if metadata is None:
         metadata = storage_reader.read_metadata()
     checkpoint_keys = set(metadata.state_dict_metadata)
-    # TODO(0.14.0): remove with the LoRA steps saved before manifests, which hold their adapter without one
+    # TODO(0.15.0): remove with the LoRA steps saved before manifests, which hold their adapter without one
     reads_adapter = part == "adapter" or (part == "all" and has_lora_layers(model))
     if not reads_adapter and any(_is_lora_key(key) for key in checkpoint_keys):
         raise ValueError(

@@ -204,6 +204,28 @@ def delta(model) -> torch.Tensor:
     return model.q_proj.scaling * model.q_proj.lora_B.detach() @ model.q_proj.lora_A.detach()
 
 
+def to_previous_format(step_dir: Path, base, *, adapter_only: bool) -> None:
+    """Rewrite a LoRA step's manifest as the previous format wrote it, in ``adapter/manifest.json``."""
+    (step_dir / "manifest.json").unlink()
+    (step_dir / "adapter").mkdir()
+    files = {"model.safetensors": hashlib.sha256((Path(base) / "model.safetensors").read_bytes()).hexdigest()}
+    manifest = {
+        "format_version": 1,
+        "adapter_only": adapter_only,
+        "base_model": {"name": str(base), "revision": None, "files": files},
+        "rank": 2,
+        "alpha": 4.0,
+        "target_modules": ["q_proj"],
+        "dtype": "float32",
+        "layout": "peft",
+        "prime_rl_version": "0.12.1",
+        "prime_rl_commit": None,
+        "run_id": None,
+        "step": 3,
+    }
+    (step_dir / "adapter" / "manifest.json").write_text(json.dumps(manifest))
+
+
 @pytest.fixture
 def base(tmp_path):
     base = tmp_path / "base"
@@ -244,14 +266,18 @@ def test_checkpoint_steps_write_a_manifest(tmp_path, process_group, base, monkey
     assert not (lora_step / "trainer" / "mapping.json").exists()
 
 
-@pytest.mark.parametrize("legacy", [False, True], ids=["manifest", "legacy"])
-def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, legacy):
-    """A resume restores the adapter on the base the trainer loaded and reads no base weights. A step saved before
-    steps had a manifest holds its base, which the resume restores."""
+@pytest.mark.parametrize("format", ["manifest", "legacy", "previous-adapter-only", "previous-full"])
+def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, format):
+    """A resume restores the adapter on the base the trainer loaded and reads no base weights, also from an adapter-only
+    step of the previous format. A step that holds its base, saved before steps had a manifest or by the previous format
+    without ``adapter_only``, resumes its stored base."""
     saved = lora_model()
-    step_dir = Path(save(tmp_path, saved, str(base), lora=not legacy))
-    if legacy:
+    holds_base = format in ("legacy", "previous-full")
+    step_dir = Path(save(tmp_path, saved, str(base), lora=not holds_base))
+    if format == "legacy":
         (step_dir / "manifest.json").unlink()
+    elif format.startswith("previous"):
+        to_previous_format(step_dir, base, adapter_only=format == "previous-adapter-only")
 
     resumed = lora_model()
     with torch.no_grad():
@@ -264,7 +290,7 @@ def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, b
     assert progress.step == 3
     for name in ("lora_A", "lora_B"):
         assert torch.equal(getattr(saved.q_proj, name), getattr(resumed.q_proj, name))
-    expected = saved.q_proj.weight if legacy else torch.full((4, 4), 7.0)
+    expected = saved.q_proj.weight if holds_base else torch.full((4, 4), 7.0)
     assert torch.equal(resumed.q_proj.weight, expected)
 
 
@@ -298,6 +324,11 @@ def test_lora_resume_refuses_another_base(tmp_path, process_group, base):
     run.close()
 
 
+def test_adapter_only_is_deprecated_and_ignored():
+    with pytest.warns(UserWarning, match="ckpt.adapter_only is deprecated and ignored"):
+        TrainerCheckpointConfig(adapter_only=True)
+
+
 def test_adapter_dtype_lists_mixed_dtypes_instead_of_failing():
     model = lora_model()
     assert adapter_dtype(model) == "float32"
@@ -305,11 +336,15 @@ def test_adapter_dtype_lists_mixed_dtypes_instead_of_failing():
     assert adapter_dtype(model) == ["bfloat16", "float32"]
 
 
+@pytest.mark.parametrize("previous_format", [False, True], ids=["manifest", "previous"])
 @pytest.mark.parametrize("rank, error", [(2, None), (4, "rank 2 there, 4 here")], ids=["same-rank", "other-rank"])
-def test_init_adapter_continues_a_matching_step(tmp_path, process_group, base, rank, error):
-    """``model.lora.init_from`` loads another run's adapter onto this run's base, and refuses other LoRA settings."""
+def test_init_adapter_continues_a_matching_step(tmp_path, process_group, base, rank, error, previous_format):
+    """``model.lora.init_from`` loads another run's adapter onto this run's base, also from a step of the previous
+    format, and refuses other LoRA settings."""
     source = lora_model()
     step_dir = save(tmp_path / "source", source, str(base))
+    if previous_format:
+        to_previous_format(Path(step_dir), base, adapter_only=True)
 
     model = lora_model(rank)
     run = manager(tmp_path / "run", str(base), LORA.model_copy(update={"rank": rank, "init_from": step_dir}))
@@ -348,9 +383,12 @@ def test_runs_chain_full_lora_lora_full(tmp_path, process_group, base):
     assert torch.equal(top.q_proj.bias, full.q_proj.bias)
 
 
-def test_full_run_merges_a_lora_step_on_an_hf_model(tmp_path, process_group, base):
+@pytest.mark.parametrize("previous_format", [False, True], ids=["manifest", "previous"])
+def test_full_run_merges_a_lora_step_on_an_hf_model(tmp_path, process_group, base, previous_format):
     adapted = lora_model()
     step_dir = save(tmp_path, adapted, str(base))
+    if previous_format:
+        to_previous_format(Path(step_dir), base, adapter_only=True)
 
     model = base_model()
     source = resolve_model_source(step_dir)
