@@ -63,6 +63,8 @@ class ServingSection(EngineSection):
         line once it knows the hosts."""
         host = (self.server.host or "0.0.0.0") if local else "0.0.0.0"
         worker_host = "localhost" if host == "0.0.0.0" else host
+        # vllm-router's metrics port, kept so that existing scrape configs find the router.
+        prometheus_port = self.server.port + 21000
         return RouterConfig(
             router=self.router,
             host=host,
@@ -71,7 +73,7 @@ class ServingSection(EngineSection):
             intra_node_data_parallel_size=(self.vllm.data_parallel_size_local or self.vllm.data_parallel_size)
             if local
             else 1,
-            prometheus_port=self.server.port + 21000,
+            prometheus_port=prometheus_port if prometheus_port <= 65535 else None,
             **wired,
         )
 

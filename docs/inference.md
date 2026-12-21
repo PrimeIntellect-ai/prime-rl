@@ -229,7 +229,7 @@ The orchestrator drives the engines only through this fan-out: `/admin/pause`, `
 | `/admin/<path>` | Fan the request out to every engine |
 | Any other path | Proxy to the engine of the session |
 
-The router also serves Prometheus metrics at `GET /metrics` on a separate port, `server.port + 21000` (29000 for the default port 8000). Each metric means the same as vllm-router's metric with the `vllm_router_` prefix, so a dashboard moves over by renaming the prefix:
+The router also serves Prometheus metrics at `GET /metrics` on a separate port, `server.port + 21000` (29000 for the default port 8000). A `server.port` above 44535 disables the metrics. Each metric means the same as vllm-router's metric with the `vllm_router_` prefix, so a dashboard moves over by renaming the prefix:
 
 | Metric | Labels | Meaning |
 |---|---|---|

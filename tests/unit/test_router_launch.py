@@ -119,3 +119,9 @@ def test_inference_fails_when_its_router_exits(monkeypatch, tmp_path, router: li
             assert started[0].poll() is not None
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+@pytest.mark.parametrize(("port", "prometheus_port"), [(8000, 29000), (9000, 30000), (50000, None)])
+def test_router_metrics_port_follows_the_server_port(port: int, prometheus_port: int | None):
+    config = InferenceConfig.model_validate({"server": {"port": port}})
+    assert config.router_config().prometheus_port == prometheus_port
