@@ -37,9 +37,7 @@ from obstore.exceptions import BaseError, GenericError
 from obstore.store import ObjectStore, from_url
 
 from prime_rl.utils.ckpt_store import (
-    TRAINER_METADATA_FILE as METADATA_FILE,
-)
-from prime_rl.utils.ckpt_store import (
+    ADAPTER_DIR,
     atomic_partial_path,
     download_model_files,
     list_remote_steps,
@@ -49,6 +47,9 @@ from prime_rl.utils.ckpt_store import (
     uploading_metadata_key,
     weights_metadata_key,
     write_bytes_atomic,
+)
+from prime_rl.utils.ckpt_store import (
+    TRAINER_METADATA_FILE as METADATA_FILE,
 )
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import get_step_path, marker_exists, try_rmtree
@@ -182,8 +183,8 @@ class CheckpointSync:
             remove_remote_trainer_step(self.remote, step)
 
     def upload(self, step: int) -> None:
-        """Upload model weight shards first (layer order) so inference can deploy early, then optimizer/dataloader
-        files and commit ``.metadata`` last."""
+        """Upload the model files, a LoRA run's ``adapter/`` and ``mapping.json`` first, then model weight shards (layer
+        order) so inference can deploy early, then optimizer/dataloader files, and commit ``.metadata`` last."""
         path = self._get_path(step)
         start_time = time.perf_counter()
         weight_files, other_files = _split_rank_files(path, self.ranks)
@@ -195,7 +196,8 @@ class CheckpointSync:
             return
 
         model_files = [file for file in path.parent.iterdir() if file.is_file()]
-        extra_files = [*model_files, *path.glob("mapping.json")]
+        adapter_files = sorted(file for file in (path.parent / ADAPTER_DIR).glob("*") if file.is_file())
+        extra_files = [*model_files, *adapter_files, *path.glob("mapping.json")]
         world_weight_files, world_other_files = _split_rank_files(path, self.world)
         metadata_file = path / METADATA_FILE
         rank_files = [*weight_files, *other_files]

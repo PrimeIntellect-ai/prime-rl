@@ -1,9 +1,22 @@
+import functools
+import hashlib
+import importlib.metadata
+import json
+import os
 import re
-from typing import Callable, List
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, List
 
 import torch
 import torch.nn as nn
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+from torch.distributed.tensor import DTensor
 
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointSection
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.trainer.models.layers.lora import (
     LoRAGptOssGroupedExperts,
@@ -12,8 +25,10 @@ from prime_rl.trainer.models.layers.lora import (
     LoRAModule,
 )
 from prime_rl.trainer.models.layers.moe import GroupedExperts
+from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.weights import resolve_fqn
+from prime_rl.utils.pathing import has_step_dir_name
+from prime_rl.utils.weights import resolve_fqn, safetensors_paths, save_state_dict
 
 
 class LoRAState:
@@ -215,24 +230,13 @@ def policy_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
     return state_dict
 
 
+def lora_target_modules(model: nn.Module) -> list[str]:
+    """The names of the adapted modules' own attributes, e.g. ``q_proj``, as PEFT's ``target_modules`` lists them."""
+    return sorted({name.split(".")[-1] for name, module in model.named_modules() if isinstance(module, LoRAModule)})
+
+
 def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropout: float) -> None:
-    """
-    Save LoRA configuration as JSON for adapter portability.
-
-    Args:
-        model: Model with LoRA layers to introspect
-        save_path: Path object or string pointing to directory where adapter_config.json will be saved
-        rank: LoRA rank
-        alpha: LoRA alpha scaling parameter
-        dropout: LoRA dropout rate
-    """
-    import json
-    from pathlib import Path
-
-    save_path = Path(save_path)
-
-    target_modules = {name.split(".")[-1] for name, module in model.named_modules() if isinstance(module, LoRAModule)}
-
+    """Save the PEFT ``adapter_config.json`` of the model's adapters to ``save_path``."""
     adapter_config = {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
@@ -241,9 +245,188 @@ def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropo
         "lora_alpha": alpha,
         "lora_dropout": dropout,
         "bias": "none",
-        "target_modules": sorted(target_modules),
+        "target_modules": lora_target_modules(model),
     }
+    (Path(save_path) / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
 
-    config_path = save_path / "adapter_config.json"
-    with open(config_path, "w") as f:
-        json.dump(adapter_config, f, indent=2)
+
+ADAPTER_MANIFEST = "manifest.json"
+ADAPTER_FORMAT_VERSION = 1
+
+
+def gather_adapter_state_dict() -> dict[str, torch.Tensor] | None:
+    """The PEFT adapter, whole and on the CPU, on the master; None on the other ranks. Every rank must call it, since
+    it gathers sharded adapter tensors."""
+    is_master = get_world().is_master
+    state_dict = {}
+    for key, value in get_lora_state().adapter_state_dict().items():
+        if isinstance(value, DTensor):
+            value = value.full_tensor()
+        if is_master:
+            state_dict[key] = value.to("cpu")
+    return state_dict if is_master else None
+
+
+def write_peft_adapter(
+    model: nn.Module, state_dict: dict[str, torch.Tensor], directory: Path, config: LoRAConfig
+) -> None:
+    """Write a PEFT adapter directory: ``adapter_model.safetensors`` and ``adapter_config.json``. Empties
+    ``state_dict``."""
+    save_state_dict(state_dict, directory, save_sharded=False, adapter=True)
+    save_lora_config(model, directory, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
+
+
+@dataclass(frozen=True)
+class CheckpointAdapter:
+    """A LoRA run's checkpoint settings: what its steps record in ``adapter/``, and whether they hold the base."""
+
+    lora: LoRAConfig
+    base_model: str
+    """The configured ``model.name``."""
+    adapter_only: bool
+    """Leave the frozen base out of the trainer checkpoint."""
+
+    @property
+    def base_from_model_name(self) -> bool:
+        """Whether the base loads from ``model.name`` (an HF model) rather than from a checkpoint step's trainer
+        checkpoint, its only copy of the base."""
+        return not has_step_dir_name(self.base_model)
+
+
+def setup_checkpoint_adapter(
+    lora: LoRAConfig | None, ckpt: TrainerCheckpointSection | None, base_model: str
+) -> CheckpointAdapter | None:
+    """The checkpoint settings of a LoRA run on ``base_model`` (the configured ``model.name``), None for other runs."""
+    adapter_only = ckpt is not None and ckpt.adapter_only
+    if lora is None:
+        if adapter_only:
+            raise ValueError("ckpt.adapter_only needs model.lora: only a LoRA run has a frozen base to leave out")
+        return None
+    adapter = CheckpointAdapter(lora, base_model, adapter_only)
+    if not adapter.base_from_model_name:
+        for name, value in (("ckpt.adapter_only", adapter_only), ("model.lora.init_from", lora.init_from)):
+            if value:
+                raise ValueError(
+                    f"{name} needs model.name to be an HF model to load the base from, but {base_model} is a "
+                    "checkpoint step"
+                )
+    return adapter
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _hub_revision(name: str) -> str | None:
+    """The commit of the cached snapshot of Hub model ``name``, or None when the cache does not hold it."""
+    try:
+        return Path(snapshot_download(repo_id=name, repo_type="model", local_files_only=True)).name
+    except LocalEntryNotFoundError:
+        return None
+
+
+@functools.cache
+def base_model_identity(name: str) -> dict[str, Any]:
+    """How a manifest identifies a base model: a model directory by the SHA-256 of each safetensors file, a Hub model
+    by the commit of its cached snapshot. Cached, since hashing reads the whole base."""
+    if Path(name).exists():
+        files = {path.name: _sha256(path) for path in safetensors_paths(Path(name))}
+        return {"name": name, "revision": None, "files": files}
+    return {"name": name, "revision": _hub_revision(name), "files": None}
+
+
+@functools.cache
+def prime_rl_commit() -> str | None:
+    """The git commit of the prime-rl checkout this module runs from, or None when it runs from an installed package
+    (images copy the source without ``.git``)."""
+    repo = Path(__file__).resolve().parents[3]
+    if not (repo / ".git").exists() or shutil.which("git") is None:
+        return None
+    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def adapter_layout(model: nn.Module) -> str:
+    """``peft`` when PEFT and vLLM load the adapter as is, ``prime-moe-experts`` when it holds grouped expert
+    adapters that only prime-rl's vLLM patch reads."""
+    experts = (LoRAGroupedExperts, LoRAGptOssGroupedExperts)
+    return "prime-moe-experts" if any(isinstance(module, experts) for module in model.modules()) else "peft"
+
+
+def adapter_dtype(model: nn.Module) -> str | list[str]:
+    """The dtype the checkpoint stores the model's adapter parameters in, or the sorted list of them if they differ.
+    It is informational, so a mix does not fail the save."""
+    dtypes = sorted(
+        {
+            str(param.dtype).removeprefix("torch.")
+            for name, param in model.named_parameters()
+            if "lora_A" in name or "lora_B" in name
+        }
+    )
+    return dtypes[0] if len(dtypes) == 1 else dtypes
+
+
+def write_adapter_manifest(directory: Path, model: nn.Module, adapter: CheckpointAdapter, step: int) -> None:
+    """Write a checkpoint step's ``adapter/manifest.json``: the adapter's LoRA settings and the base model it applies
+    to. The adapter weights stay in the trainer checkpoint; ``tools/convert_dcp_to_bf16.py`` exports them."""
+    manifest = {
+        "format_version": ADAPTER_FORMAT_VERSION,
+        "adapter_only": adapter.adapter_only,
+        "base_model": base_model_identity(adapter.base_model),
+        "rank": adapter.lora.rank,
+        "alpha": adapter.lora.alpha,
+        "target_modules": lora_target_modules(model),
+        "dtype": adapter_dtype(model),
+        "layout": adapter_layout(model),
+        "prime_rl_version": importlib.metadata.version("prime-rl"),
+        "prime_rl_commit": prime_rl_commit(),
+        "run_id": os.environ.get("PRL_RUN_ID"),
+        "step": step,
+    }
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / ADAPTER_MANIFEST).write_text(json.dumps(manifest, indent=2))
+
+
+def check_adapter_base(manifest: dict[str, Any], base_model: str, source: str) -> None:
+    """Raise unless ``base_model`` is the base the adapter of the manifest from ``source`` was trained on."""
+    saved = manifest["base_model"]
+    current = base_model_identity(base_model)
+    if (saved["files"] is None) != (current["files"] is None):
+        by = {True: "the hashes of its weight files (a local directory)", False: "its Hub commit"}
+        raise ValueError(
+            f"{source} identifies its base {saved['name']} by {by[saved['files'] is not None]}, but model.name "
+            f"({base_model}) by {by[current['files'] is not None]}, so they cannot be compared: spell model.name the "
+            "way the run that saved it did"
+        )
+    if saved["files"] is not None:
+        if current["files"] != saved["files"]:
+            raise ValueError(
+                f"{source} was trained on the base at {saved['name']}, and the weight files of model.name "
+                f"({base_model}) differ from it"
+            )
+    elif saved["revision"] is not None:
+        if current["revision"] != saved["revision"]:
+            raise ValueError(
+                f"{source} was trained on {saved['name']} at commit {saved['revision']}, but model.name is "
+                f"{base_model} at {current['revision'] or 'no cached commit'}"
+            )
+    elif saved["name"] != base_model:
+        raise ValueError(f"{source} was trained on {saved['name']}, but model.name is {base_model}")
+
+
+def check_adapter_init(manifest: dict[str, Any], model: nn.Module, adapter: CheckpointAdapter, source: str) -> None:
+    """Raise unless the adapter of the manifest from ``source`` can start this run's adapter: the same base, rank,
+    alpha, adapted modules and layout."""
+    check_adapter_base(manifest, adapter.base_model, source)
+    expected = {
+        "rank": adapter.lora.rank,
+        "alpha": adapter.lora.alpha,
+        "target_modules": lora_target_modules(model),
+        "layout": adapter_layout(model),
+    }
+    changed = [
+        f"{key} {manifest[key]!r} there, {value!r} here" for key, value in expected.items() if manifest[key] != value
+    ]
+    if changed:
+        raise ValueError(f"The adapter of {source} does not match model.lora: {'; '.join(changed)}")
