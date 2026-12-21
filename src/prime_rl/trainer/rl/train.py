@@ -241,6 +241,7 @@ def train(config: TrainerConfig):
         lora=config.model.lora,
         model_name=source_model_name,
     )
+    ckpt_manager.finish_on_sigterm()
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
     controller = Controller(

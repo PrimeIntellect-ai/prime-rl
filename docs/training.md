@@ -85,11 +85,10 @@ Orchestrator
 
 An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
 launcher. `config.components()` (in `prime-rl-configs`) gives the `EnvWorkerPoolConfig` of each
-pool the run would start, keyed `envs/<split>/<source name>`, without writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
-where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
-`PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
-source's own `serve.address` still wins, and a source with neither waits on its address file
-as under the launcher. One address per source: replicas are the launcher's.
+pool the run would start, keyed `envs/<split>/<source name>`, and `config.placement()` its
+replicas. Run `env-worker-pool @ <config>` for each replica with the wiring env of the
+[configs package](../packages/prime-rl-configs/README.md). Each pool listens on its config's
+`port`, and the orchestrator connects to that port on every host of the pool.
 
 The orchestrator selects the least-loaded replica; its broker dispatches to the least-busy
 worker. Each worker loads its own Verifiers env and can execute multiple episodes concurrently.
@@ -107,9 +106,8 @@ the replica. `[serve.scoring]` bounds those calls in flight per replica (`max_co
 and how often each is tried before its rollout fails (`attempts`).
 
 `[serve]` configures the pool's address, static/elastic worker count and per-worker episode
-concurrency. Each broker publishes its bound address under
-`configs/attempt_N/resolved/envs/<split>/<name>.address` (or `<name>.<replica>.address` for
-multiple replicas). Broker and worker logs share the source's log file.
+concurrency. Each pool listens on a fixed port of its config (`env_worker_pool_port`, 7400, for
+the first pool, then counting up). Set another `env_worker_pool_port` to run two runs on one host. Broker and worker logs share the source's log file.
 
 ## RL Trainer
 
@@ -155,7 +153,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `--run.name <name>` | Run name, also the run directory name under `<output_dir>` (override the directory separately via `--run.dir`). Auto-generated as `<envs>--<model>--<short-id>` when unset, so every launch gets a fresh, readable run directory. Set an explicit name for a predictable path — required to resume the run later. |
 | `--clean` | Wipe the run directory before starting. Useful when re-running a named run during iteration. |
 | `--max-steps N` | Stop after `N` trainer steps. Overrides the config value. |
-| `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. The fastest way to debug a misbehaving config. |
+| `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. With `[slurm]`, they go to `<run_dir>/launcher/bundles/<run id>/resolved/`, since the job creates its attempt when it starts. The fastest way to debug a misbehaving config. |
 
 ### Algorithms
 
@@ -349,7 +347,7 @@ num_train_gpus = 1  # trainer
 num_infer_gpus = 1  # inference
 ```
 
-`deployment.num_infer_gpus` defaults to 0 for SFT, since only online evals use inference, so a run with an `[inference]` block sets it. The launcher starts the inference server, one env worker pool per eval source, and an online-eval process next to the trainer (it logs to `logs/attempt_<n>/eval.log`). NCCL is the default weight transport; set `[weight_broadcast] type = "modelexpress"` to send the weights through [ModelExpress](model-express.md) instead. The trainer broadcasts weights at startup (fail-fast) and at every step an eval env is due, Every broadcast runs the same four-stage handshake in `broadcasts/step_{n}`: the trainer offers the version (`.sender_ready`) and blocks, the online-eval process acknowledges (`.receiver_ready`), then the trainer transfers (`.started`) and commits (`.finished`). It runs the due envs sequentially per broadcast, so every epoch measures exactly one policy version. Set `[weight_broadcast] type = "filesystem"` to reload weights from disk instead. Externally managed inference, and LoRA without `model.lora.merge_for_inference`, use filesystem broadcast automatically. The base model is evaluated before the first step (disable with `eval.skip_first_step`), and the final broadcast always fires every env. In-flight eval episodes are cancelled by default when the next checkpoint is ready, so stale evals do not delay a weight update. Set `eval.cancel_on_new_checkpoint = false` to drain every triggered epoch instead. The trainer can idle while it waits for slow evals. They are sized by the same adaptive concurrency controller as the orchestrator; bound it with `[eval.concurrency]` (`min_inflight` / `max_inflight`; set them equal for fixed concurrency).
+`deployment.num_infer_gpus` defaults to 0 for SFT, since only online evals use inference, so a run with an `[inference]` block sets it. The launcher starts the inference server, one env worker pool per eval source, and an online-eval process next to the trainer (it logs to `logs/attempt_<n>/online-eval.log`). NCCL is the default weight transport; set `[weight_broadcast] type = "modelexpress"` to send the weights through [ModelExpress](model-express.md) instead. The trainer broadcasts weights at startup (fail-fast) and at every step an eval env is due, Every broadcast runs the same four-stage handshake in `broadcasts/step_{n}`: the trainer offers the version (`.sender_ready`) and blocks, the online-eval process acknowledges (`.receiver_ready`), then the trainer transfers (`.started`) and commits (`.finished`). It runs the due envs sequentially per broadcast, so every epoch measures exactly one policy version. Set `[weight_broadcast] type = "filesystem"` to reload weights from disk instead. Externally managed inference, and LoRA without `model.lora.merge_for_inference`, use filesystem broadcast automatically. The base model is evaluated before the first step (disable with `eval.skip_first_step`), and the final broadcast always fires every env. In-flight eval episodes are cancelled by default when the next checkpoint is ready, so stale evals do not delay a weight update. Set `eval.cancel_on_new_checkpoint = false` to drain every triggered epoch instead. The trainer can idle while it waits for slow evals. They are sized by the same adaptive concurrency controller as the orchestrator; bound it with `[eval.concurrency]` (`min_inflight` / `max_inflight`; set them equal for fixed concurrency).
 
 #### Multi-Node Trainer and Inference Pool
 
@@ -760,10 +758,11 @@ Only these fields are live; every other field is frozen:
 | `train.source[*].ratio` | Changes the env mix weights. |
 | `train.source[*].group_size` | Changes how many rollouts each new group of the source gets. Groups that already started keep the size they started with. `batch_size` must stay divisible by every source's group size, and `concurrency.max_inflight` must stay at least the largest. Set it per source: the group-level `train.group_size` is only a default for the sources and is frozen. |
 | `train.source[*].sampling` | Changes a source's `temperature`, `max_completion_tokens` and `extra_body`. `top_p`, `top_k` and `logprobs` are frozen: they decide sampling replay and top-logprob streams at launch. Set sampling per source: the group-level `train.sampling` is only a default for the sources and is frozen. |
+| `train.source[*].curriculum.min_pass_rate`, `train.source[*].curriculum.max_pass_rate` | Moves a source's pass-rate window. Groups finalized from then on train only inside the new window, and the difficulty-pool sampler applies it from the next draw. Set it per source: the group-level `train.curriculum` is only a default for the sources and is frozen. |
 | `eval.source[*].interval` | Changes eval cadence from the next policy update. |
 | `train.source[*].algo.length_penalty` | Changes a GRPO source's length penalty: its weights, its type, or turning it on (a config) or off (`null`). It applies to every group scored from the next step on, including groups already running, since a group is scored when its last rollout finishes. Set it per source: the group-level `train.algo` is only a default for the sources and is frozen. |
 
-Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula, eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.utils.diff`); every other field is frozen.
+Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula (except the pass-rate window), eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.utils.diff`); every other field is frozen.
 
 ### Exporting Checkpoints
 
@@ -796,20 +795,23 @@ Each launch writes its command, input TOML, and resolved JSON files to
 
 ### Log Files
 
-The launcher tees every process's stdout/stderr into `<run_dir>/logs/attempt_<n>/` — every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. The full layout (single-node runs skip the `node_*.log` and `router.log` files — there the router logs into `inference.log`):
+Each process copies its stdout and stderr into `<run_dir>/logs/attempt_<n>/<key>.log`, where `<key>` is its component key. Every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. A component that runs on several nodes logs to `<key>/node_<rank>.log`, and `<key>.log` links to its node 0. Output that a process writes to stderr before its log opens (e.g. a config error) goes to the terminal or the SLURM job log. The full layout:
 
 ```
 <run_dir>/logs/latest/     # symlink -> attempt_<n>, one per launch
 ├── trainer.log                  # rank 0 only; symlink → trainer/node_0.log on multi-node
 ├── orchestrator.log             # single instance, single file
-├── eval.log                     # `uv run eval` process, or the SFT online-eval process
-├── inference.log                # symlink → inference/node_0.log on multi-node
+├── eval.log                     # `uv run eval` process
+├── online-eval.log              # the SFT online-eval process
+├── engine.log                   # symlink → engine/node_0.log on multi-node
+├── engine-{prefill,decode}.log  # per-role engines of a disaggregated deployment
+├── router.log                   # the router in front of the engines
+├── modelexpress-server.log      # the run's ModelExpress server, if it starts one
+├── mooncake.log                 # the run's Mooncake master, if it starts one
 ├── trainer/
 │   ├── node_*.log               # per-node trainer stdout (multi-node only)
 │   └── torchrun/<rdzv>/attempt_0/<rank>/{stdout,stderr}.log   # per-rank
-├── inference/
-│   ├── node_*.log               # per-node inference stdout (multi-node only)
-│   └── router.log               # the single global router (multi-node only)
+├── engine/node_*.log             # per-node engine stdout (multi-node only)
 └── envs/{train,eval}/<env_name>.log # source's worker pool (broker + worker processes)
 ```
 
@@ -818,9 +820,8 @@ Env logs are the first place to look for env-side errors (most user code lives t
 Live tailing from a single point (works on the head node for multi-node runs over a shared filesystem):
 
 ```bash
-tail -F <run_dir>/logs/latest/{trainer,orchestrator,eval,inference}.log
+tail -F <run_dir>/logs/latest/{trainer,orchestrator,online-eval,engine,router}.log
 tail -F <run_dir>/logs/latest/trainer/node_*.log   # multi-node only
-tail -F <run_dir>/logs/latest/inference/router.log # multi-node only
 ```
 
 ### Dashboard
@@ -868,9 +869,9 @@ Or turn it on with a `[monitors.prime]` table, which can also name the Prime run
 name = "my-experiment"
 ```
 
-The process that supervises the launch registers the run before the components start, and every component logs to it. That is the `rl` or `sft` launcher, also inside a single-node SLURM job, or the run owner that wraps a multi-node SLURM job's step. The run's id is also the run identity (`PRL_RUN_ID`) and the W&B run id. On `rl` the orchestrator uploads the episodes and its metrics, and the trainer uploads its per-step metrics. A trainer started without the `rl` launcher has no Prime run to log to, so it fails with the monitor on. On `sft` the run carries the dataset-batched training fields (`max_steps`, `batch_size`, `seq_len`) and the trainer's per-step metrics and validation losses. Online evals log to the same run, like an `rl` run's: the online-eval process uploads its eval metrics and every eval episode. The components only flush their uploads; the process that registered the run finishes it once every component exited. A launch that fails marks the run failed, and so does a SLURM job that SLURM cancels or stops at its time limit.
+The process that supervises the launch registers the run before the components start, and every component logs to it. That is the local `rl` or `sft` launcher, or the run owner that wraps the node agents of a SLURM job. The run's id is also the run identity (`PRL_RUN_ID`) and the W&B run id. On `rl` the orchestrator uploads the episodes and its metrics, and the trainer uploads its per-step metrics. A trainer started without the `rl` launcher has no Prime run to log to, so it fails with the monitor on. On `sft` the run carries the dataset-batched training fields (`max_steps`, `batch_size`, `seq_len`) and the trainer's per-step metrics and validation losses. Online evals log to the same run, like an `rl` run's: the online-eval process uploads its eval metrics and every eval episode. The components only flush their uploads; the process that registered the run finishes it once every component exited. A launch that fails marks the run failed, and so does a SLURM job that SLURM cancels or stops at its time limit.
 
-The platform run needs `PRIME_API_KEY` (`prime login` or the env var) and a team (`PRIME_TEAM_ID`, or the team selected with `prime login`) enabled for external runs. Like the W&B monitor, an enabled monitor without a key, or one whose registration fails (no team, a team outside the allowlist), fails the launch: authenticate, select a team with `prime switch`, or leave the monitor off. `PRIME_RUNS_MODE=disabled` keeps the monitor configured but opens no platform run; `RUN_ID=<id>` attaches to an external run a launcher already created instead of registering a new one. Hosted runs log to their platform run without `--monitors.prime`: `RUN_ID`, or `PRIME_RUNS_EVAL_ID` for a hosted eval, turns the monitor on. `PRIME_RUNS_MODE=disabled` turns that off too. Currently internal-only.
+The platform run needs `PRIME_API_KEY` (`prime login` or the env var) and a team (`PRIME_TEAM_ID`, or the team selected with `prime login`) enabled for external runs. Like the W&B monitor, an enabled monitor without a key, or one whose registration fails (no team, a team outside the allowlist), fails the launch: authenticate, select a team with `prime switch`, or leave the monitor off. `PRIME_RUNS_MODE=disabled` keeps the monitor configured but opens no platform run. `monitors.prime.run_id` attaches to a run that a platform already created instead of registering a new one: the launcher makes it `PRL_RUN_ID` and leaves the run's status to the platform. A platform that launches the components itself sets `monitors.prime` (with `run_id`) in the config it builds and `PRL_RUN_ID` to the same id. A hosted eval logs to its evaluation without `--monitors.prime`: `PRIME_RUNS_EVAL_ID` turns the monitor on, and `PRIME_RUNS_MODE=disabled` turns that off too. Currently internal-only.
 
 ## Rules of Thumb
 

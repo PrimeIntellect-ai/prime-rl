@@ -72,7 +72,7 @@ ENCODER = msgspec.msgpack.Encoder(enc_hook=lambda value: value.tolist())
 def sink(*, batch_size=100, names=("test",), group_size=None) -> TrainSink:
     config = OrchestratorConfig(batch_size=batch_size, max_staleness=8)
     env = SimpleNamespace(
-        config=SimpleNamespace(group_size=1),
+        config=SimpleNamespace(group_size=1, curriculum=CurriculumConfig()),
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
