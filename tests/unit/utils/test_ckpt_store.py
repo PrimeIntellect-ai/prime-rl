@@ -91,6 +91,26 @@ def test_a_remote_step_without_config_json_is_rejected(remote: Path, tmp_path: P
     assert not list((tmp_path / "cache").rglob("*.partial"))
 
 
+def test_fetches_named_chat_templates_without_other_nested_files(remote: Path, tmp_path: Path):
+    files = {
+        "tool_use.jinja": "root template",
+        "additional_chat_templates/tool_use.jinja": "named template",
+        "additional_chat_templates/model.safetensors": "not a template",
+        "trainer/other.jinja": "not model files",
+    }
+    for name, contents in files.items():
+        path = remote / "step_7" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+
+    local_dir = fetch_remote_model_files(STEP_URL, cache_dir=tmp_path / "cache")
+
+    assert (local_dir / "tool_use.jinja").read_text() == "root template"
+    assert (local_dir / "additional_chat_templates/tool_use.jinja").read_text() == "named template"
+    assert not (local_dir / "additional_chat_templates/model.safetensors").exists()
+    assert not (local_dir / "trainer").exists()
+
+
 @pytest.mark.parametrize(
     "bad_name",
     [
