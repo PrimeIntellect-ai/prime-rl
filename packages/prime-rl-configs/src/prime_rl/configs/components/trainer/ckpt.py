@@ -19,6 +19,11 @@ class TrainerCheckpointSection(BaseConfig):
     optimizer offload the copy also overlaps the next step, until its optimizer step. A save first waits for the
     previous write to finish."""
 
+    adapter_only: bool = False
+    """Leave a LoRA run's frozen base out of its checkpoints, which then hold the adapter, its optimizer state and the
+    progress. A resume loads the base from ``model.name`` and checks it against the base recorded in the step's
+    ``adapter/manifest.json``. Needs ``model.lora`` and a ``model.name`` that is not a checkpoint step."""
+
 
 class TrainerCheckpointConfig(TrainerCheckpointSection, BaseCheckpointConfig):
     """Trainer checkpoints: the model, optimizer, scheduler and dataloader state of a step."""
