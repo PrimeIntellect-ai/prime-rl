@@ -10,6 +10,7 @@ from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated, d
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import PolicyClientConfig
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.model import BaseModelConfig
 from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
@@ -351,10 +352,8 @@ class OrchestratorSection(BaseConfig):
 
     @property
     def env_addresses(self) -> dict[tuple[str, str], str | None]:
-        """Where each source's env worker pool lives, keyed by ``(split, resolved_name)``: the
-        source's own ``serve.address`` when set (an externally managed pool), else None —
-        the launcher starts the pool, whose broker binds an OS-assigned port and publishes it
-        to the source's address file for the orchestrator to pick up."""
+        """The ``serve.address`` of each source, keyed by ``(split, resolved_name)``: the address of an externally
+        managed pool, else None for a pool that the run starts."""
         return {(split, source.resolved_name): source.serve.address for split, source in self.env_sources}
 
 
@@ -383,12 +382,18 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory, shared with the trainer: checkpoints, rollouts, and logs are written as subdirectories. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
-    env_worker_pool_replicas: int | None = Field(None, ge=1)
-    """Replicas of each launcher-managed env worker pool, each publishing its address to
-    ``<name>.<replica>.address``; the orchestrator spreads each source's episodes over them,
-    least loaded first. None means one pool publishing to ``<name>.address``. Set by the
-    ``rl`` launcher: multi-node runs start one replica per inference node, so pool
-    memory spreads over all of them."""
+    inference: InferenceEndpoints | None = None
+    """The run's router and engines. When set, ``model.client`` keeps a default ``base_url`` only until the
+    process starts: it then points at the router, ``admin_base_url`` (if unset) at every engine API server, and
+    ``inference_metrics_roles`` (if unset) at their P/D roles, on the hosts in ``PRL_HOSTS``."""
+
+    env_worker_pool_ports: dict[str, int] = {}
+    """Port of each env worker pool the run starts, keyed ``envs/<split>/<source name>``. The orchestrator spreads
+    a source's episodes over the pool's replicas, one per host in ``PRL_HOSTS``, least loaded first."""
+
+    env_worker_pool_owner: str | None = None
+    """The run directory that the run's env worker pools name in their health answer. A pool that names another
+    run fails the start: another run's pool holds the port."""
 
     @model_validator(mode="after")
     def auto_setup_prime_monitor_name(self):

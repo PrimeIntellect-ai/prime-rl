@@ -40,7 +40,6 @@ from prime_rl.env.worker import LATE_CANCEL_SECONDS, EnvWorker
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import set_proc_title
 
-_HEALTH = msgpack.packb(HealthResponse().model_dump(mode="json"), use_bin_type=True)
 _CANCEL_MISS = msgpack.packb(CancelResponse(cancelled=False).model_dump(mode="json"), use_bin_type=True)
 
 BROADCAST = (b"save", b"release")
@@ -107,7 +106,9 @@ class EnvWorkerPool:
         config_data: dict,
         max_concurrent: int | None,
         worker_setup: Callable[[], None] | None,
+        owner: str | None = None,
     ) -> None:
+        self.health = msgpack.packb(HealthResponse(owner=owner).model_dump(mode="json"), use_bin_type=True)
         self.pool = pool
         self.elastic = isinstance(pool, ElasticPoolConfig)
         self.max_workers = pool.max_workers if self.elastic else pool.num_workers
@@ -213,7 +214,7 @@ class EnvWorkerPool:
                     else:
                         client_id, request_id, method, payload = frames
                         if method == b"health":
-                            await self.frontend.send_multipart([client_id, request_id, b"reply", _HEALTH])
+                            await self.frontend.send_multipart([client_id, request_id, b"reply", self.health])
                         elif method == b"cancel":
                             # Route the cancel to the worker holding the target run,
                             # or to the one that replied to it within
@@ -404,11 +405,10 @@ def run_env_worker_pool(
     config_data: dict,
     max_concurrent: int | None,
     eval_only: bool = False,
-    address_queue=None,
+    owner: str | None = None,
     worker_setup: Callable[[], None] | None = None,
 ) -> None:
-    """Run one source's pool replica: a ZMQ broker over env worker processes. Reports
-    the bound address on `address_queue` (for a spawner that passed an OS-assigned `:0`).
+    """Run one source's pool replica: a ZMQ broker over env worker processes.
 
     `config_data` is the env config as plain data (`model_dump(mode="json")`), since a
     dynamically-narrowed config type can't be pickled into spawned workers.
@@ -427,12 +427,10 @@ def run_env_worker_pool(
         worker_setup()
     try:
         server = (
-            EnvWorker(resolve_env_config(config_data), address, max_concurrent)
+            EnvWorker(resolve_env_config(config_data), address, max_concurrent, owner=owner)
             if direct
-            else EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup)
+            else EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup, owner=owner)
         )
-        if address_queue is not None:
-            address_queue.put(server.address)
         asyncio.run(server.run())
     except KeyboardInterrupt:
         pass

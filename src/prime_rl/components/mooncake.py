@@ -21,6 +21,7 @@ from prime_rl.configs.entrypoints.inference import InferenceSection
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import cleanup_processes, wait_for_port
+from prime_rl.utils.wiring import Wiring
 
 MOONCAKE_RPC_PORT = 50051
 MOONCAKE_METADATA_PORT = 8080
@@ -459,6 +460,14 @@ def setup_mooncake_client(
     return client_procs
 
 
+def wired_master_host() -> str | None:
+    """The host of the run's Mooncake master in ``PRL_HOSTS``, or None if the launcher wired no master."""
+    wiring = Wiring.from_env()
+    if wiring.is_local or "mooncake" not in (wiring.hosts or {}):
+        return None
+    return wiring.host("mooncake")
+
+
 @contextmanager
 def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> Iterator[None]:
     """Ensure ``PYTHONHASHSEED=0`` for offloaded engines and manage Kubernetes ``mooncake_client`` lifecycle."""
@@ -467,12 +476,19 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
     client_procs: list[subprocess.Popen] = []
     stopping = Event()
     if isinstance(kv_cache_offload, MooncakeKVCacheOffloadConfig):
-        if master_host := os.environ.get("MOONCAKE_MASTER_HOST", "").strip():
-            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host)
-        elif not os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
+        # A launcher that already joined this node to the store (SLURM) sets MOONCAKE_CONFIG_PATH instead.
+        store_configured = bool(os.environ.get("MOONCAKE_CONFIG_PATH", "").strip())
+        master_host = os.environ.get("MOONCAKE_MASTER_HOST", "").strip() or (
+            None if store_configured else wired_master_host()
+        )
+        if master_host:
+            wiring = Wiring.from_env()
+            local_ip = None if wiring.is_local else wiring.own_ip
+            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host, local_ip=local_ip)
+        elif not store_configured:
             raise RuntimeError(
-                "Mooncake KV cache offload requires MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH "
-                "(run via `rl` on SLURM/Kubernetes, or start `mooncake` separately)"
+                "Mooncake KV cache offload requires a mooncake host in PRL_HOSTS, MOONCAKE_MASTER_HOST or "
+                "MOONCAKE_CONFIG_PATH (run via `rl` on SLURM/Kubernetes, or start `mooncake` separately)"
             )
     logger = get_logger()
     for proc in client_procs:

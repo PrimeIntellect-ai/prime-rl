@@ -5,11 +5,12 @@ from pathlib import Path
 
 from prime_rl.components.mooncake import require_mooncake_store
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
+from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
 from prime_rl.configs.components.trainer.data import BaseValConfig
 from prime_rl.configs.entrypoints._supervised import SupervisedConfig
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.modelexpress_server import launch_modelexpress_server
-from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, submit_sbatch
+from prime_rl.entrypoints.slurm import load_slurm_template, modelexpress_template_vars, node_map, submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.logger import setup_logger
@@ -38,6 +39,7 @@ from prime_rl.utils.process import (
     partition_gpus,
     torchrun_cmd,
 )
+from prime_rl.utils.wiring import Wiring
 
 
 def admin_token_uses(config: SupervisedConfig) -> AdminTokenUses:
@@ -113,19 +115,16 @@ def write_slurm_script(
                 **config.inference.env_vars,
             }
             eval_vars = {
-                "router": config.inference.router,
-                "router_port": config.inference.server.port,
-                "backend_port": config.inference.backend_port,
-                "data_parallel_rpc_port": config.inference.vllm.data_parallel_rpc_port,
-                "dp_per_node": config.deployment.gpus_per_node // config.inference.vllm.tensor_parallel_size,
-                "enable_expert_parallel": config.inference.vllm.enable_expert_parallel,
                 "inference_env_vars": inference_env_vars,
                 "online_eval_env_vars": {
                     **DEFAULT_COMMON_ENV_VARS,
                     "LOGURU_FORCE_COLORS": "1",
                     **config.env_vars,
                 },
-                "eval_env_names": env_worker_pool_names(config.components(), "eval"),
+                "env_worker_pools": [
+                    (env_worker_pool_key("eval", name), "eval", name)
+                    for name in env_worker_pool_names(config.components(), "eval")
+                ],
             }
         script = template.render(
             **config.slurm.template_vars,
@@ -147,11 +146,7 @@ def write_slurm_script(
             run_name=config.run.name,
             online_eval=online_eval,
             admin_token=admin_token_uses(config),
-            use_nccl_broadcast=(
-                config.eval is not None
-                and config.weight_broadcast is not None
-                and config.weight_broadcast.type == "nccl"
-            ),
+            node_map=node_map(config.placement()),
             entrypoint=entrypoint,
             **eval_vars,
             **modelexpress_vars,
@@ -279,6 +274,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
         }
 
     base_env, admin_envs = admin_token_uses(config).split(os.environ)
+    wiring = Wiring.local(config.placement())
 
     with ProcessGroup() as processes:
         modelexpress = config.modelexpress_server_config()
@@ -298,7 +294,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
             processes.start(
                 "router",
                 ["router", "@", component_config_path(config_dir, "router").as_posix()],
-                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
+                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars, **wiring.env("router")},
                 log_path=log_dir / "router.log",
             )
             processes.start(
@@ -311,19 +307,24 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
                     **config.env_vars,
                     **config.inference.env_vars,
                     **admin_envs.get("inference", {}),
+                    **wiring.env("engine"),
                     "CUDA_VISIBLE_DEVICES": ",".join(map(str, infer_gpu_ids)),
                 },
                 log_path=log_dir / "inference.log",
             )
 
-        # Start one env worker pool per eval source. The online-eval process waits for each
-        # server's published address and polls until it answers.
+        # Start one env worker pool per eval source. The online-eval process polls each pool until it answers.
         for name in env_worker_pool_names(keys, "eval"):
             logger.info(f"Starting {name} env worker pool")
             processes.start(
                 f"env/eval/{name}",
                 env_worker_pool_command(config_dir, "eval", name),
-                env={**base_env, **DEFAULT_COMMON_ENV_VARS, **config.env_vars},
+                env={
+                    **base_env,
+                    **DEFAULT_COMMON_ENV_VARS,
+                    **config.env_vars,
+                    **wiring.env(env_worker_pool_key("eval", name)),
+                },
                 log_path=log_dir / "envs" / "eval" / f"{name}.log",
             )
 
@@ -348,6 +349,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
                     "PRL_ATTEMPT_LOG_DIR": str(log_dir),
                     "PRL_LOG_DIR": str(log_dir),
                     **wandb_shared_env,
+                    **wiring.env("online-eval"),
                     "WANDB_SHARED_LABEL": "online-eval",
                 },
                 log_path=log_dir / "eval.log",
@@ -363,6 +365,7 @@ def launch_local(config: SupervisedConfig, entrypoint: str):
             **admin_envs.get("trainer", {}),
             **wandb_shared_env,
             **launcher_attempt_env(config_dir, log_dir),
+            **wiring.env("trainer"),
         }
         if config.eval is not None:
             trainer_env["LOGURU_FORCE_COLORS"] = "1"
