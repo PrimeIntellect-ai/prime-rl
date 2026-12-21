@@ -70,9 +70,8 @@ def selective_log_softmax(
 def _segment_logsumexp(values: Tensor, rows: Tensor, num_rows: int) -> Tensor:
     """Differentiable logsumexp per row of flat ``values``; -inf for empty rows (their gradient is zero)."""
     row_max = values.new_full((num_rows,), float("-inf")).scatter_reduce(0, rows, values.detach(), "amax")
-    safe_max = torch.where(torch.isfinite(row_max), row_max, 0.0)
-    shifted = torch.where(torch.isfinite(values), values - safe_max[rows], float("-inf"))
-    total = values.new_zeros(num_rows).index_add(0, rows, torch.exp(shifted))
+    safe_max = torch.where(row_max == float("-inf"), 0.0, row_max)
+    total = values.new_zeros(num_rows).index_add(0, rows, torch.exp(values - safe_max[rows]))
     return row_max + torch.where(total > 0, total, 1.0).log()
 
 
