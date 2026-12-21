@@ -783,7 +783,9 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
         )
 
 
-def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
+def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig, name: str | None = None):
+    """Load the weights of the HF model ``name`` (``config.name`` by default) into ``model``."""
+    name = config.name if name is None else name
     device = "cuda"
     model.to_empty(device=device)
     torch.distributed.barrier()
@@ -792,13 +794,13 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
     model.init_buffers_post_meta()
 
     logger = get_logger()
-    if not Path(config.name).exists():
-        snapshot_path = Path(snapshot_download(repo_id=config.name, repo_type="model"))
+    if not Path(name).exists():
+        snapshot_path = Path(snapshot_download(repo_id=name, repo_type="model"))
     else:
         logger.info(
-            f"Loading model weights from path {config.name}, skipping snapshot download. If this is not expected, please remove the directory {config.name} and run again"
+            f"Loading model weights from path {name}, skipping snapshot download. If this is not expected, please remove the directory {name} and run again"
         )
-        snapshot_path = Path(config.name)
+        snapshot_path = Path(name)
 
     if config.conversion_dir is not None:
         logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
@@ -1093,7 +1095,10 @@ def setup_model(
     config: TrainerModelConfig,
     parallel_dims: ParallelDims,
     loading_from_checkpoint_later: bool = False,
+    hf_weights: str | None = None,
 ) -> nn.Module:
+    """Build the model of ``config``, with the weights of the HF model ``hf_weights`` (``config.name`` by default)
+    unless they load from a checkpoint later or start from scratch."""
     resolve_auto_attn(config)
 
     if config.attn == "flash_attention_3" and not _is_flash_attn_3_available():
@@ -1181,7 +1186,7 @@ def setup_model(
     elif config.init.type == "scratch":
         initialize_from_scratch(model, config.init.seed)
     else:
-        load_dcp_from_hf(model, config)
+        load_dcp_from_hf(model, config, hf_weights)
 
     _reset_runtime_moe_buffers(model)
     return model

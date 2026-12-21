@@ -101,11 +101,11 @@ def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None, stale_for
             _hide(Path(tmp_dir) / stale_for_node_1, until_parent_opened=True)
     model, tokenizer = TrainerModelConfig(name=str(source)), TokenizerConfig(name=str(source))
     try:
-        init_ckpt = prepare_init_checkpoint(model, tokenizer)
+        prepare_init_checkpoint(model, tokenizer)
         step, _, _ = prepare_resumed_model_files(
             model, tokenizer, ckpt_dir, ResumeConfig(), None, 5 if rank == 0 else 3
         )
-        result = {"init_ckpt": str(init_ckpt), "step": step, "model": model.name, "tokenizer": tokenizer.name}
+        result = {"step": step, "model": model.name, "tokenizer": tokenizer.name}
     except Exception as err:
         result = {"error": f"{type(err).__name__}: {err}"}
     finally:
@@ -139,7 +139,7 @@ def run_from_checkpoint(tmp_path: Path) -> tuple[Path, Path]:
 @pytest.mark.parametrize("stale", [None, "source/step_7/config.json", "run/checkpoints/step_5/config.json"])
 def test_every_rank_starts_from_what_rank_0_sees(tmp_path, run_from_checkpoint, stale):
     source, step_dir = run_from_checkpoint
-    expected = {"init_ckpt": str(source / "trainer"), "step": 5, "model": str(step_dir), "tokenizer": str(step_dir)}
+    expected = {"step": 5, "model": str(step_dir), "tokenizer": str(step_dir)}
     assert _run_on_two_nodes(tmp_path, stale_for_node_1=stale) == [expected] * 2
 
 

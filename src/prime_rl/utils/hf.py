@@ -7,14 +7,17 @@ from huggingface_hub import snapshot_download
 
 from prime_rl.configs.components.trainer.data import BaseDataConfig, SFTDataConfig
 from prime_rl.utils.logger import format_time, get_logger
+from prime_rl.utils.model_source import model_root
 from prime_rl.utils.pathing import has_step_dir_name
 
 
 def pre_download_model(model_name: str, *, skip_weights: bool = False) -> None:
-    """Pre-download model from HuggingFace Hub so all nodes have cached weights before training.
+    """Pre-download model from HuggingFace Hub so all nodes have cached weights before training. A checkpoint step's
+    weights start from the HF model at the root of its LoRA steps, if any, which is downloaded instead.
 
     With ``skip_weights`` (weights that do not come from the HF model), only config and tokenizer files are fetched.
     """
+    model_name = model_root(model_name)
     # A checkpoint step directory (gone by a resume, which reads the run's own copies of its files) is never on the Hub.
     if Path(model_name).exists() or has_step_dir_name(model_name):
         get_logger().info(f"Model {model_name} is a local path, skipping download")

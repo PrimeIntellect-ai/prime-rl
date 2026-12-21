@@ -1,0 +1,138 @@
+"""Where a model's weights come from: an HF model, or a trainer checkpoint step.
+
+Every checkpoint step holds a ``manifest.json``. A full step holds all of the model's weights. A LoRA step holds only
+its adapter, and its manifest names the base the adapter applies to: an HF model or another checkpoint step. A model
+source follows these references to the HF model or full step at the root, with the LoRA steps on top of it."""
+
+import functools
+import hashlib
+import json
+import re
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Any
+
+import obstore
+from huggingface_hub import snapshot_download
+from huggingface_hub.errors import LocalEntryNotFoundError
+from obstore.exceptions import NotFoundError
+from obstore.store import from_url
+
+from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
+from prime_rl.utils.pathing import has_step_dir_name
+
+STEP_MANIFEST = "manifest.json"
+
+
+def read_step_file(step_dir: str | Path, name: str) -> bytes | None:
+    """The file ``name`` of a checkpoint step directory, local or an object store URL, or None if it has none."""
+    if is_remote_url(step_dir):
+        parent_url, step = split_remote_step_url(str(step_dir))
+        try:
+            return bytes(obstore.get(from_url(parent_url), f"step_{step}/{name}").bytes())
+        except (FileNotFoundError, NotFoundError):
+            return None
+    path = Path(step_dir) / name
+    return path.read_bytes() if path.is_file() else None
+
+
+def read_step_manifest(step_dir: str | Path) -> dict[str, Any] | None:
+    """The manifest of a checkpoint step, or None for a step saved before steps had one."""
+    raw = read_step_file(step_dir, STEP_MANIFEST)
+    return None if raw is None else json.loads(raw)
+
+
+def portable_name(name: str) -> str:
+    """``name`` as a manifest records it: a local path made absolute, so that a run started elsewhere finds it."""
+    return name if is_remote_url(name) or not Path(name).exists() else str(Path(name).resolve())
+
+
+def _sha256(path: Path) -> str:
+    # The HF cache names the blob of a large (LFS) file by its SHA-256, so a cached file needs no hashing
+    target = path.resolve()
+    if path.is_symlink() and re.fullmatch(r"[0-9a-f]{64}", target.name):
+        return target.name
+    with target.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def _hf_model_dir(name: str) -> Path:
+    if Path(name).exists():
+        return Path(name)
+    try:
+        return Path(snapshot_download(repo_id=name, repo_type="model", local_files_only=True))
+    except LocalEntryNotFoundError:
+        return Path(snapshot_download(repo_id=name, repo_type="model"))
+
+
+@functools.cache
+def base_identity(name: str) -> dict[str, Any]:
+    """How a LoRA step's manifest identifies its base: a checkpoint step by the ``id`` of its manifest, which a new save
+    of the step changes, and an HF model (a Hub id or a local directory) by the SHA-256 of each of its safetensors
+    files, which only a change of the weights changes. Cached, since hashing a local directory reads the whole base."""
+    if has_step_dir_name(name):
+        manifest = read_step_manifest(name)
+        return {"type": "step", "name": name, "id": None if manifest is None else manifest["id"]}
+    files = {path.name: _sha256(path) for path in sorted(_hf_model_dir(name).glob("*.safetensors"))}
+    return {"type": "hf", "name": name, "files": files}
+
+
+def check_base(recorded: dict[str, Any], name: str, source: str) -> None:
+    """Raise unless ``name`` is the base that ``source`` was trained on, which its manifest records as ``recorded``."""
+    current = base_identity(name)
+    if recorded["type"] != current["type"]:
+        kinds = {"step": "the checkpoint step", "hf": "the HF model"}
+        raise ValueError(
+            f"{source} was trained on {kinds[recorded['type']]} {recorded['name']}, but {name} is "
+            f"{kinds[current['type']]}"
+        )
+    if recorded["type"] == "step" and recorded["id"] != current["id"]:
+        raise ValueError(
+            f"{source} was trained on the checkpoint step {recorded['name']} with id {recorded['id']}, but {name} has "
+            f"id {current['id']}: it is another step, or the step was saved again"
+        )
+    if recorded["type"] == "hf" and recorded["files"] != current["files"]:
+        raise ValueError(
+            f"{source} was trained on {recorded['name']}, but the safetensors files of {name} differ from it: it is "
+            "another model, or its Hub repository has new weights"
+        )
+
+
+@dataclass(frozen=True)
+class LoRAStep:
+    """A LoRA checkpoint step whose adapter merges into the weights of its base."""
+
+    step_dir: str
+    scaling: float
+    """``alpha / rank`` of the adapter."""
+
+
+@dataclass(frozen=True)
+class ModelSource:
+    root: str
+    """The HF model or full checkpoint step that the weights start from."""
+    root_is_step: bool
+    adapters: tuple[LoRAStep, ...] = ()
+    """The LoRA steps whose adapters merge into the root's weights, innermost first."""
+
+
+def resolve_model_source(name: str) -> ModelSource:
+    """The source of the weights of ``name`` (a configured ``model.name``). It checks that every LoRA step's base is
+    still the one the step was trained on."""
+    if not has_step_dir_name(name):
+        return ModelSource(name, root_is_step=False)
+    manifest = read_step_manifest(name)
+    if manifest is None or manifest["kind"] == "full":
+        return ModelSource(name, root_is_step=True)
+    base = manifest["base"]
+    check_base(base, base["name"], name)
+    source = resolve_model_source(base["name"])
+    lora = manifest["lora"]
+    return replace(source, adapters=(*source.adapters, LoRAStep(name, lora["alpha"] / lora["rank"])))
+
+
+def model_root(name: str) -> str:
+    """The HF model or full checkpoint step at the root of ``name``'s source, without checking the bases on the way."""
+    while has_step_dir_name(name) and (manifest := read_step_manifest(name)) is not None and manifest["kind"] == "lora":
+        name = manifest["base"]["name"]
+    return name

@@ -76,11 +76,17 @@ class LoRAModule(nn.Module):
         """Adapter tensors in the vLLM/PEFT layout, keyed relative to this module."""
         ...
 
+    @staticmethod
     @abstractmethod
+    def merge(base_layer: nn.Module, adapter: dict[str, torch.Tensor], scaling: float) -> dict[str, torch.Tensor]:
+        """``base_layer``'s adapted weights with ``adapter`` merged in, keyed like its parameters. ``adapter`` holds this
+        class's adapter parameters by name, e.g. ``lora_A``."""
+        ...
+
     def merged_weights(self) -> dict[str, torch.Tensor]:
         """The adapted base weights with the adapter merged in, keyed like ``base_layer``'s parameters. Every rank
         must call it, since it gathers the adapter."""
-        ...
+        return self.merge(self.base_layer, dict(self.named_parameters(recurse=False)), self.scaling)
 
     def extra_repr(self) -> str:
         return f"rank={self.rank}, alpha={self.alpha}"

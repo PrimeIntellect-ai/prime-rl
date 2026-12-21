@@ -1,22 +1,18 @@
 import functools
-import hashlib
 import importlib.metadata
 import json
 import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+import uuid
 from pathlib import Path
 from typing import Any, Callable, List
 
 import torch
 import torch.nn as nn
-from huggingface_hub import snapshot_download
-from huggingface_hub.errors import LocalEntryNotFoundError
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointSection
 from prime_rl.configs.components.trainer.model import LoRAConfig
 from prime_rl.trainer.models.layers.lora import (
     LoRAGptOssGroupedExperts,
@@ -27,8 +23,8 @@ from prime_rl.trainer.models.layers.lora import (
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.pathing import has_step_dir_name
-from prime_rl.utils.weights import resolve_fqn, safetensors_paths, save_state_dict
+from prime_rl.utils.model_source import base_identity, check_base, portable_name
+from prime_rl.utils.weights import resolve_fqn, save_state_dict
 
 
 class LoRAState:
@@ -151,6 +147,38 @@ def freeze_all_except_lora(model: nn.Module) -> None:
         param.requires_grad = "lora_A" in name or "lora_B" in name
 
 
+def lora_wrapper_class(model: nn.Module, base_module: nn.Module) -> type[LoRAModule]:
+    """The LoRA module class that adapts ``base_module``, a linear layer or grouped experts of ``model``."""
+    from prime_rl.trainer.models import PreTrainedModelPrimeRL
+
+    if isinstance(base_module, nn.Linear):
+        return LoRALinear
+    if isinstance(model, PreTrainedModelPrimeRL) and getattr(model.config, "model_type", None) == "gpt_oss":
+        return LoRAGptOssGroupedExperts
+    return LoRAGroupedExperts
+
+
+@torch.no_grad()
+def merge_adapter(model: nn.Module, adapter: dict[str, torch.Tensor], scaling: float) -> None:
+    """Merge a LoRA adapter into the weights of ``model``, in place. ``adapter`` holds the adapter parameters keyed as
+    in a checkpoint, e.g. ``model.layers.0.self_attn.q_proj.lora_A``. A module that ``model`` adapts with its own LoRA
+    takes the merge in its base layer."""
+    by_module: dict[str, dict[str, torch.Tensor]] = {}
+    for key, tensor in adapter.items():
+        prefix, _, name = key.rpartition(".")
+        by_module.setdefault(prefix, {})[name] = tensor
+    modules = {resolve_fqn(model, name): module for name, module in model.named_modules() if name}
+    for prefix, params in by_module.items():
+        if prefix not in modules:
+            raise ValueError(f"The adapter adapts {prefix}, which the model does not have")
+        module = modules[prefix]
+        base = module.base_layer if isinstance(module, LoRAModule) else module
+        device = next(base.parameters()).device
+        params = {name: tensor.to(device) for name, tensor in params.items()}
+        for name, merged in lora_wrapper_class(model, base).merge(base, params, scaling).items():
+            getattr(base, name).copy_(merged)
+
+
 def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
     """
     Apply LoRA to target modules in the model and freeze non-LoRA parameters.
@@ -168,9 +196,6 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
     lora_state = setup_lora_state()
     if isinstance(model, PreTrainedModelPrimeRL):
         lora_state.register_adapter_state_dict_converter(type(model).convert_adapter_to_hf)
-    uses_gpt_oss_moe_adapter = (
-        isinstance(model, PreTrainedModelPrimeRL) and getattr(model.config, "model_type", None) == "gpt_oss"
-    )
 
     from torch.distributed.fsdp import FSDPModule
 
@@ -191,12 +216,7 @@ def apply_lora_to_model(model: nn.Module, config: LoRAConfig) -> None:
 
     for module_name in target_modules:
         base_module = model.get_submodule(module_name)
-        if isinstance(base_module, nn.Linear):
-            wrapper = LoRALinear
-        elif uses_gpt_oss_moe_adapter:
-            wrapper = LoRAGptOssGroupedExperts
-        else:
-            wrapper = LoRAGroupedExperts
+        wrapper = lora_wrapper_class(model, base_module)
         lora_module = wrapper(base_module, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
         lora_state.register_module(module_name, lora_module)
         model.set_submodule(module_name, lora_module)
@@ -250,10 +270,6 @@ def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropo
     (Path(save_path) / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
 
 
-ADAPTER_MANIFEST = "manifest.json"
-ADAPTER_FORMAT_VERSION = 1
-
-
 def gather_adapter_state_dict() -> dict[str, torch.Tensor] | None:
     """The PEFT adapter, whole and on the CPU, on the master; None on the other ranks. Every rank must call it, since
     it gathers sharded adapter tensors."""
@@ -274,66 +290,6 @@ def write_peft_adapter(
     ``state_dict``."""
     save_state_dict(state_dict, directory, save_sharded=False, adapter=True)
     save_lora_config(model, directory, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
-
-
-@dataclass(frozen=True)
-class CheckpointAdapter:
-    """A LoRA run's checkpoint settings: what its steps record in ``adapter/``, and whether they hold the base."""
-
-    lora: LoRAConfig
-    base_model: str
-    """The configured ``model.name``."""
-    adapter_only: bool
-    """Leave the frozen base out of the trainer checkpoint."""
-
-    @property
-    def base_from_model_name(self) -> bool:
-        """Whether the base loads from ``model.name`` (an HF model) rather than from a checkpoint step's trainer
-        checkpoint, its only copy of the base."""
-        return not has_step_dir_name(self.base_model)
-
-
-def setup_checkpoint_adapter(
-    lora: LoRAConfig | None, ckpt: TrainerCheckpointSection | None, base_model: str
-) -> CheckpointAdapter | None:
-    """The checkpoint settings of a LoRA run on ``base_model`` (the configured ``model.name``), None for other runs."""
-    adapter_only = ckpt is not None and ckpt.adapter_only
-    if lora is None:
-        if adapter_only:
-            raise ValueError("ckpt.adapter_only needs model.lora: only a LoRA run has a frozen base to leave out")
-        return None
-    adapter = CheckpointAdapter(lora, base_model, adapter_only)
-    if not adapter.base_from_model_name:
-        for name, value in (("ckpt.adapter_only", adapter_only), ("model.lora.init_from", lora.init_from)):
-            if value:
-                raise ValueError(
-                    f"{name} needs model.name to be an HF model to load the base from, but {base_model} is a "
-                    "checkpoint step"
-                )
-    return adapter
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as file:
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
-def _hub_revision(name: str) -> str | None:
-    """The commit of the cached snapshot of Hub model ``name``, or None when the cache does not hold it."""
-    try:
-        return Path(snapshot_download(repo_id=name, repo_type="model", local_files_only=True)).name
-    except LocalEntryNotFoundError:
-        return None
-
-
-@functools.cache
-def base_model_identity(name: str) -> dict[str, Any]:
-    """How a manifest identifies a base model: a model directory by the SHA-256 of each safetensors file, a Hub model
-    by the commit of its cached snapshot. Cached, since hashing reads the whole base."""
-    if Path(name).exists():
-        files = {path.name: _sha256(path) for path in safetensors_paths(Path(name))}
-        return {"name": name, "revision": None, "files": files}
-    return {"name": name, "revision": _hub_revision(name), "files": None}
 
 
 @functools.cache
@@ -367,66 +323,50 @@ def adapter_dtype(model: nn.Module) -> str | list[str]:
     return dtypes[0] if len(dtypes) == 1 else dtypes
 
 
-def write_adapter_manifest(directory: Path, model: nn.Module, adapter: CheckpointAdapter, step: int) -> None:
-    """Write a checkpoint step's ``adapter/manifest.json``: the adapter's LoRA settings and the base model it applies
-    to. The adapter weights stay in the trainer checkpoint; ``tools/convert_dcp_to_bf16.py`` exports them."""
+STEP_MANIFEST_FORMAT_VERSION = 1
+
+
+def step_manifest(model: nn.Module, lora: LoRAConfig | None, model_name: str | None, step: int) -> dict[str, Any]:
+    """The ``manifest.json`` of a checkpoint step: a new ``id``, whether the step holds the full weights or a LoRA
+    adapter, and for an adapter its LoRA settings and the base it applies to (``model_name``, the configured
+    ``model.name``). The adapter weights stay in the trainer checkpoint; ``tools/convert_dcp_to_bf16.py`` exports
+    them."""
     manifest = {
-        "format_version": ADAPTER_FORMAT_VERSION,
-        "adapter_only": adapter.adapter_only,
-        "base_model": base_model_identity(adapter.base_model),
-        "rank": adapter.lora.rank,
-        "alpha": adapter.lora.alpha,
-        "target_modules": lora_target_modules(model),
-        "dtype": adapter_dtype(model),
-        "layout": adapter_layout(model),
+        "format_version": STEP_MANIFEST_FORMAT_VERSION,
+        "id": uuid.uuid4().hex,
+        "kind": "full" if lora is None else "lora",
+        "step": step,
+        "run_id": os.environ.get("PRL_RUN_ID"),
         "prime_rl_version": importlib.metadata.version("prime-rl"),
         "prime_rl_commit": prime_rl_commit(),
-        "run_id": os.environ.get("PRL_RUN_ID"),
-        "step": step,
     }
-    directory.mkdir(parents=True, exist_ok=True)
-    (directory / ADAPTER_MANIFEST).write_text(json.dumps(manifest, indent=2))
+    if lora is not None:
+        manifest["base"] = base_identity(portable_name(model_name))
+        manifest["lora"] = {
+            "rank": lora.rank,
+            "alpha": lora.alpha,
+            "target_modules": lora_target_modules(model),
+            "dtype": adapter_dtype(model),
+            "layout": adapter_layout(model),
+        }
+    return manifest
 
 
-def check_adapter_base(manifest: dict[str, Any], base_model: str, source: str) -> None:
-    """Raise unless ``base_model`` is the base the adapter of the manifest from ``source`` was trained on."""
-    saved = manifest["base_model"]
-    current = base_model_identity(base_model)
-    if (saved["files"] is None) != (current["files"] is None):
-        by = {True: "the hashes of its weight files (a local directory)", False: "its Hub commit"}
-        raise ValueError(
-            f"{source} identifies its base {saved['name']} by {by[saved['files'] is not None]}, but model.name "
-            f"({base_model}) by {by[current['files'] is not None]}, so they cannot be compared: spell model.name the "
-            "way the run that saved it did"
-        )
-    if saved["files"] is not None:
-        if current["files"] != saved["files"]:
-            raise ValueError(
-                f"{source} was trained on the base at {saved['name']}, and the weight files of model.name "
-                f"({base_model}) differ from it"
-            )
-    elif saved["revision"] is not None:
-        if current["revision"] != saved["revision"]:
-            raise ValueError(
-                f"{source} was trained on {saved['name']} at commit {saved['revision']}, but model.name is "
-                f"{base_model} at {current['revision'] or 'no cached commit'}"
-            )
-    elif saved["name"] != base_model:
-        raise ValueError(f"{source} was trained on {saved['name']}, but model.name is {base_model}")
-
-
-def check_adapter_init(manifest: dict[str, Any], model: nn.Module, adapter: CheckpointAdapter, source: str) -> None:
+def check_adapter_init(
+    manifest: dict[str, Any], model: nn.Module, lora: LoRAConfig, model_name: str, source: str
+) -> None:
     """Raise unless the adapter of the manifest from ``source`` can start this run's adapter: the same base, rank,
     alpha, adapted modules and layout."""
-    check_adapter_base(manifest, adapter.base_model, source)
+    if manifest["kind"] != "lora":
+        raise ValueError(f"{source} holds full weights, not a LoRA adapter: set model.name to it instead")
+    check_base(manifest["base"], portable_name(model_name), source)
     expected = {
-        "rank": adapter.lora.rank,
-        "alpha": adapter.lora.alpha,
+        "rank": lora.rank,
+        "alpha": lora.alpha,
         "target_modules": lora_target_modules(model),
         "layout": adapter_layout(model),
     }
-    changed = [
-        f"{key} {manifest[key]!r} there, {value!r} here" for key, value in expected.items() if manifest[key] != value
-    ]
+    saved = manifest["lora"]
+    changed = [f"{key} {saved[key]!r} there, {value!r} here" for key, value in expected.items() if saved[key] != value]
     if changed:
         raise ValueError(f"The adapter of {source} does not match model.lora: {'; '.join(changed)}")

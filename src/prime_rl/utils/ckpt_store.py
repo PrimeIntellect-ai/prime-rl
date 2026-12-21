@@ -34,8 +34,6 @@ WEIGHTS_METADATA_FILE = "weights.metadata"
 UPLOADING_METADATA_FILE = ".metadata.uploading"
 ORCHESTRATOR_PROGRESS_FILE = "progress.pt"
 SNAPSHOTS_FILE = "rollout_snapshots.json"
-ADAPTER_DIR = "adapter"
-"""The directory of a LoRA checkpoint step that holds its PEFT adapter and ``manifest.json``."""
 
 MODEL_FILE_PATTERNS = (
     "*.json",

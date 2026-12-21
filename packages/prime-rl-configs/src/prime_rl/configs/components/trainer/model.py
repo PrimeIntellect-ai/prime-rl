@@ -105,10 +105,10 @@ class LoRAConfig(BaseConfig):
     """Module names or regex patterns to apply LoRA to. Simple names (e.g. ``q_proj``) match any component in the module path; regex patterns match anywhere in the name. Names unknown to the current model are silently ignored, so defaults cover multiple architectures. NemotronH note: ``experts`` matches the ReLU² grouped experts; ``fc1_latent_proj``/``fc2_latent_proj`` adapt the latent projections. Add ``in_proj``/``out_proj`` to also LoRA Mamba."""
 
     init_from: str | None = None
-    """A checkpoint step of another LoRA run, local or remote (``s3://.../step_<N>``), to start the adapter from. The
+    """A checkpoint step of another LoRA run, local or remote (``s3://.../step_<N>``), to continue its adapter. The
     base still loads from ``model.name`` and must be the one the step was trained on, with the same ``rank``,
-    ``alpha`` and adapted modules; the optimizer, progress and data start fresh. Ignored on resume, which loads the
-    run's own adapter."""
+    ``alpha`` and adapted modules; the optimizer, progress and data start fresh. To train a new adapter on top of the
+    step's adapter instead, set ``model.name`` to the step. Ignored on resume, which loads the run's own adapter."""
 
     merge_for_inference: bool = False
     """Merge the adapter into the base weights on the trainer and send full weights, so inference serves a plain model without LoRA and every weight broadcast type works. Otherwise only the adapter is sent, which requires ``weight_broadcast.type = 'filesystem'``."""

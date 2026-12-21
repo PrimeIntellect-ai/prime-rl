@@ -19,8 +19,8 @@ def setup_model_source(config: EngineConfig) -> None:
     if config.vllm.enable_lora:
         raise ValueError(
             f"LoRA sends only the adapter, so inference loads the base weights from model.name, but {model} "
-            "is a checkpoint step directory without HF weights: export it with tools/convert_dcp_to_bf16.py and set "
-            "model.name to the export"
+            "is a checkpoint step directory without HF weights: set trainer.model.lora.merge_for_inference = true, so "
+            "that the trainer sends the full weights"
         )
     setup_dummy_load(config, dummy=True)
     if is_remote_url(model):
