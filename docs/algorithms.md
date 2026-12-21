@@ -377,6 +377,26 @@ This is intentionally simple — it does the right thing for most envs. Write a 
 
 RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
 
+Use `curriculum.min_pass_rate` and `curriculum.max_pass_rate` to filter training groups and control which tasks the difficulty pool draws again. Set defaults on `[orchestrator.train.curriculum]` or override either bound in a source's `curriculum`. The pass rate is the fraction of trainable traces with `reward >= 1`. For example, if four traces survive and two pass, the rate is 0.5 regardless of the requested group size.
+
+The bounds are inclusive and default to `[0, 1]`. All algorithms apply the window, including distillation and `debug`. The curriculum observes groups outside the window. The orchestrator skips scoring and length penalties for those groups and draws replacements to fill the batch.
+
+```toml
+[orchestrator.train]
+group_size = 32
+
+[orchestrator.train.curriculum]
+max_pass_rate = 0.85  # Skip groups with 28 or more passes out of 32.
+```
+
+The orchestrator counts skipped groups under `train/{agg,<env>}/all/skipped_groups/{solved_all,solved_none,below_min_pass_rate,above_max_pass_rate}`. The solved-all and solved-none checks take precedence, so each skipped group counts once. Effective metrics cover only the groups that trained.
+
+The default `difficulty_pool` sampler stops drawing a task when all trainable traces pass or the pass rate falls outside the window. With `min_pass_rate = 0`, a task with zero passes remains eligible even though RL skips training on solved-none groups. In the example above, the sampler can retry tasks with 0–27 passes out of 32. A group with 1–27 passes also clears the RL training filter.
+
+The sampler keeps the latest trainable pass rate across checkpoints. A group without trainable traces leaves the rate unchanged. Live updates to either bound apply to the next draw. A result from an in-flight group can make a task eligible again. Sampling raises an error if every task has zero weight. The `standard` sampler continues cycling through tasks regardless of their results.
+
+Filtering on a group's own outcome biases the policy gradient because even a group with 14/16 passes carries learning signal. To adjust sampling frequency while retaining that signal, leave the window at `[0, 1]` and tune `curriculum.sampler.pools`.
+
 A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
 
 ```toml
@@ -544,29 +564,29 @@ The orchestrator filters samples with no training signal. This includes samples 
 
 Each training source has a `Curriculum` composed from one `TaskSampler` and any number of named `AdmissionGate`s. The sampler chooses tasks and observes every finalized `list[vf.Episode]`; each gate inspects the same native episodes. The group trains only if every gate admits it. Rejected groups remain observable while the orchestrator samples again to fill the batch.
 
+Leave `curriculum.sampler` unset to keep the default sampler below. Setting only gates or the pass-rate window does not change the sampler.
+
 Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `metrics` methods are included in orchestrator checkpoints and logged under `curriculum/<env>/`.
 
 Three small implementations are included:
 
-- `DifficultyPoolSampler` is the default for finite RL sources (excluding `debug`): it samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. By default, `hard` (`<= 0.25`) and `normal` (`<= 0.75`) have weight `1.0`, and `easy` (`<= 1.0`) has weight `0.0` so easy tasks are never resampled. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
+- `DifficultyPoolSampler` samples finite tasksets with replacement and is the default for finite RL sources excluding `debug`. Eligible tasks have weight 1. Tasks without a trainable result use `unseen_weight`, which defaults to 1. The sampler reports counts under `sampler/pool/{unseen,eligible,filtered}`. It uses each task's pass rate directly, so rewards `[2, 0]` give a 50% pass rate and `[1, 1]` give 100%.
 - `StandardSampler` advances the task iterator and cycles finite tasksets in source order. It is used by default for streaming tasksets, `debug`, and distillation algorithms (`opd`, `opsd`, `sft`).
 - `AdvRangeGate` rejects a group when every trainable-token advantage falls inside `reject_min` through `reject_max`. Unlike the built-in token filter, it can reject a configurable advantage range. Groups without an advantage stream are admitted.
+
+For custom weights, define `curriculum.sampler.pools`. These pools replace the default weights inside the pass-rate window, including the weight of fully solved tasks. The sampler assigns each observed task to a named pool by its latest mean reward. Each threshold is an inclusive upper bound, and the highest pool also takes larger rewards. Tasks outside the pass-rate window always have zero weight. The example below gives tasks with a mean reward at most 0.5 twice the weight of other tasks inside the window.
 
 ```toml
 [orchestrator.train.source.curriculum.sampler]
 type = "difficulty_pool"
 
 [orchestrator.train.source.curriculum.sampler.pools.hard]
-threshold = 0.25
-weight = 1.0
-
-[orchestrator.train.source.curriculum.sampler.pools.normal]
-threshold = 0.75
-weight = 1.0
+threshold = 0.5
+weight = 2.0
 
 [orchestrator.train.source.curriculum.sampler.pools.easy]
 threshold = 1.0
-weight = 0.0
+weight = 1.0
 
 [orchestrator.train.source.curriculum.gates.low_signal]
 type = "advantage_range"
