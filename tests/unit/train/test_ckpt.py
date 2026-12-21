@@ -244,20 +244,14 @@ def test_checkpoint_steps_write_a_manifest(tmp_path, process_group, base, monkey
     assert not (lora_step / "trainer" / "mapping.json").exists()
 
 
-@pytest.mark.parametrize("format", ["manifest", "adapter-only", "legacy"])
-def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, format):
-    """A resume restores the adapter on the base the trainer loaded and reads no base weights, also from a step of the
-    previous adapter-only format. A step saved before steps had a manifest holds its base, which the resume restores."""
+@pytest.mark.parametrize("legacy", [False, True], ids=["manifest", "legacy"])
+def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, base, legacy):
+    """A resume restores the adapter on the base the trainer loaded and reads no base weights. A step saved before
+    steps had a manifest holds its base, which the resume restores."""
     saved = lora_model()
-    if format == "legacy":
-        step_dir = Path(save(tmp_path, saved, lora=False))
-    else:
-        step_dir = Path(save(tmp_path, saved, str(base)))
-    if format != "manifest":
+    step_dir = Path(save(tmp_path, saved, str(base), lora=not legacy))
+    if legacy:
         (step_dir / "manifest.json").unlink()
-    if format == "adapter-only":
-        (step_dir / "adapter").mkdir()
-        (step_dir / "adapter" / "manifest.json").write_text(json.dumps({"adapter_only": True}))
 
     resumed = lora_model()
     with torch.no_grad():
@@ -270,7 +264,7 @@ def test_lora_resume_restores_the_adapter_on_the_base(tmp_path, process_group, b
     assert progress.step == 3
     for name in ("lora_A", "lora_B"):
         assert torch.equal(getattr(saved.q_proj, name), getattr(resumed.q_proj, name))
-    expected = saved.q_proj.weight if format == "legacy" else torch.full((4, 4), 7.0)
+    expected = saved.q_proj.weight if legacy else torch.full((4, 4), 7.0)
     assert torch.equal(resumed.q_proj.weight, expected)
 
 

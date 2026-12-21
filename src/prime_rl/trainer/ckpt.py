@@ -1370,18 +1370,15 @@ class CheckpointManager:
 
     def resumes_base_from_checkpoint(self, step: int, path: Path | None = None) -> bool:
         """Whether a LoRA run resumes its frozen base from its own step rather than from ``model.name``: a step saved
-        before steps had a manifest holds its base, unless the previous format's ``ckpt.adapter_only`` left it out
-        (``adapter/manifest.json``). Every rank gets the master's answer."""
+        before steps had a manifest holds its base. Every rank gets the master's answer."""
         if self.lora is None:
             return False
-
-        def check() -> bool:
-            if self._read_resumed_step_file(step, path, STEP_MANIFEST) is not None:
-                return False
-            raw = self._read_resumed_step_file(step, path, "adapter/manifest.json")
-            return raw is None or not json.loads(raw)["adapter_only"]
-
-        return bool(master_value(check, error_context=f"checking the checkpoint format of step {step}"))
+        return bool(
+            master_value(
+                lambda: self._read_resumed_step_file(step, path, STEP_MANIFEST) is None,
+                error_context=f"checking the checkpoint format of step {step}",
+            )
+        )
 
     def _check_resumed_base(self, read_manifest: Callable[[], bytes | None], label: str) -> None:
         """Before a LoRA run resumes its adapter on the base it loaded from ``model.name``, check on the master that
