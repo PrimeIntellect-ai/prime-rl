@@ -85,9 +85,15 @@ def patch_untrained_weight_capture() -> None:
         info = LAYERWISE_INFO.get(owner.layer)
         if info is None or info.kernel_tensors is None:
             return
-        untrained = set().union(*untrained_groups(self._model)) & self._captured.engine.runtime.runtime_alias_slots
-        for leaf, live in info.kernel_tensors[0].items():
-            if f"{owner.path}.{leaf}" in untrained and getattr(owner.layer, leaf) is not live:
+        slots = self._captured.engine.runtime.runtime_alias_slots
+        kept = {leaf: live for leaf, live in info.kernel_tensors[0].items() if f"{owner.path}.{leaf}" in slots}
+        if not kept:
+            return
+        # An execution serves one update. The search walks the whole model, too slow to repeat for every layer.
+        if not hasattr(self, "_prime_rl_untrained_weights"):
+            self._prime_rl_untrained_weights = set().union(*untrained_groups(self._model))
+        for leaf, live in kept.items():
+            if f"{owner.path}.{leaf}" in self._prime_rl_untrained_weights and getattr(owner.layer, leaf) is not live:
                 getattr(owner.layer, leaf).data.copy_(live)
 
     capture._prime_rl_skips_untrained_weights = True

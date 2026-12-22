@@ -506,23 +506,32 @@ def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):
     model = torch.nn.Module()
     model.gate = torch.nn.Linear(2, 2)
     model.gate.bias_vl = torch.nn.Parameter(torch.ones(2))
-    live = dict(model.gate._parameters)
+    model.proj = torch.nn.Linear(2, 2)
+    live = {layer: dict(layer._parameters) for layer in (model.gate, model.proj)}
+    searches = []
 
     def materialize(self, owner):
-        for name, parameter in live.items():
+        for name, parameter in live[owner.layer].items():
             setattr(owner.layer, name, torch.nn.Parameter(torch.full_like(parameter, torch.nan)))
 
-    monkeypatch.setattr(untrained_weights, "untrained_groups", lambda model: [{"gate.bias_vl"}])
+    monkeypatch.setattr(
+        untrained_weights, "untrained_groups", lambda model: searches.append(model) or [{"gate.bias_vl"}]
+    )
     monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: None)
     monkeypatch.setattr(_VllmInstaller, "_runtime_alias_slots", _VllmInstaller._runtime_alias_slots)
     monkeypatch.setattr(_InstallExecution, "_begin_source_owner", materialize)
-    monkeypatch.setitem(layerwise.LAYERWISE_INFO, model.gate, SimpleNamespace(kernel_tensors=(live, {})))
+    for layer, tensors in live.items():
+        monkeypatch.setitem(layerwise.LAYERWISE_INFO, layer, SimpleNamespace(kernel_tensors=(tensors, {})))
     untrained_weights.patch_untrained_weight_capture()
 
     runtime = SimpleNamespace(runtime_alias_slots=frozenset({"gate.bias_vl"}))
     execution = SimpleNamespace(_model=model, _captured=SimpleNamespace(engine=SimpleNamespace(runtime=runtime)))
-    _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="gate", layer=model.gate))
-    assert model.gate.bias_vl is not live["bias_vl"] and model.gate.bias_vl.eq(1).all()
+    _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="proj", layer=model.proj))
+    assert not searches and model.proj.weight.isnan().all()
+    for _ in range(2):
+        _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="gate", layer=model.gate))
+    assert len(searches) == 1
+    assert model.gate.bias_vl is not live[model.gate]["bias_vl"] and model.gate.bias_vl.eq(1).all()
     assert model.gate.weight.isnan().all() and model.gate.bias.isnan().all()
 
 
