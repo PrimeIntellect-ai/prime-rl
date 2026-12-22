@@ -22,6 +22,11 @@ INFERENCE_CONFIG = "inference.json"
 INFERENCE_SBATCH = "inference.sbatch"
 
 
+def job_nodes(config: InferenceConfig) -> int:
+    """The nodes of the job: the nodes of every engine replica."""
+    return sum(where.replicas * where.nodes for where in config.placement().values() if not where.colocate)
+
+
 def write_slurm_script(config: InferenceConfig) -> Path:
     """Write the SLURM script of ``config`` and the launch files its job reads. Return the script."""
     assert config.slurm is not None
@@ -32,7 +37,7 @@ def write_slurm_script(config: InferenceConfig) -> Path:
         *component_config_entries(bundle, list(config.components())),
     ]
     get_logger().info(f"Launch files:\n{format_config_message(bundle, 'inference', components)}")
-    num_nodes = getattr(config.deployment, "num_nodes", 1)
+    num_nodes = job_nodes(config)
     template = load_slurm_template(config.slurm)
     script = template.render(
         **config.slurm.template_vars,
@@ -58,9 +63,7 @@ def inference_slurm(config: InferenceConfig):
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     script_path = write_slurm_script(config)
     log_dir = get_log_dir(config.output_dir) / "latest"
-    log_message = format_log_message(
-        log_dir=log_dir, inference=True, job_log=True, num_infer_nodes=getattr(config.deployment, "num_nodes", 1)
-    )
+    log_message = format_log_message(log_dir=log_dir, inference=True, job_log=True, num_infer_nodes=job_nodes(config))
 
     if config.dry_run:
         get_logger().success(f"Dry run complete. To submit manually:\n\n  sbatch {script_path}\n\n{log_message}")

@@ -45,6 +45,7 @@ KNOWN_FAILURES = {
     "afmoe": "#4804 (fp32 router bias), #4814 (vLLM reload patches) and ai-dynamo/modelexpress#1089 (aliased bias)",
     "laguna": "#4804 (fp32 router bias) and #4814 (interim vLLM reload patches)",
     "minimax_m2": "#4804 (fp32 router bias) and #4814 (interim vLLM reload patches)",
+    "deepseek_v41": "ModelExpress support for frozen engram tables, which the trainer leaves out of every update",
 }
 """Cases that fail today, with what fixes them. They run as strict xfails, so a fix shows up as a failure until its
 entry is removed."""
@@ -68,6 +69,38 @@ WIRE_FP32 = {
     "glm5_next": rf"hc\.(fn|base|scale)$|self_attn\.decay\.(A_log|dt_bias)$|{ROUTER_BIAS}",
     "inkling2": rf"attn_res\.|{ROUTER_BIAS}",
     "nemotron_h": rf"mamba\.(A_log|D)$|{ROUTER_BIAS}",
+}
+# Variants of a model, on other kernels or with another layer pattern, send the same tensors
+WIRE_FP32.update(
+    {
+        "inkling2_loop": WIRE_FP32["inkling2"],
+        "glm_moe_dsa-bf16_kv": WIRE_FP32["glm_moe_dsa"],
+        "glm5_next-bf16_kv-cutlass_moe": WIRE_FP32["glm5_next"],
+    }
+)
+
+# Four trainer GPUs to four inference GPUs: the trainer's fields, the engine's arguments. MX plans a transfer from both
+# layouts, so each pair splits, joins or replicates the tensors differently.
+DENSE_LAYOUTS = {
+    "fsdp4-tp4": ({}, {"tensor_parallel_size": 4}),
+    "fsdp4-dp4": ({}, {"data_parallel_size": 4}),
+    "hsdp2-tp2_dp2": ({"dp_replicate": 2}, {"tensor_parallel_size": 2, "data_parallel_size": 2}),
+}
+MOE_LAYOUTS = {
+    "fsdp4-tp4": ({"ep": 1}, {"tensor_parallel_size": 4}),
+    "ep4-dp4_ep": ({"ep": 4}, {"data_parallel_size": 4, "enable_expert_parallel": True}),
+    "ep2-tp2_dp2_ep": (
+        {"ep": 2},
+        {"tensor_parallel_size": 2, "data_parallel_size": 2, "enable_expert_parallel": True},
+    ),
+    "hsdp2_ep2-tp4_ep": (
+        {"dp_replicate": 2, "ep": 2},
+        {"tensor_parallel_size": 4, "enable_expert_parallel": True},
+    ),
+    "ep4-dp4_ep-quantized": (
+        {"ep": 4},
+        {"data_parallel_size": 4, "enable_expert_parallel": True, "quantization": "online"},
+    ),
 }
 
 
@@ -131,6 +164,30 @@ def case_param(case: Case):
 @pytest.mark.parametrize("case", [case_param(case) for case in CASES])
 def test_modelexpress_update_is_bit_exact(case: Case, tmp_path: Path):
     run_check(case, tmp_path, trainer_gpus="0", inference_gpus="1")
+
+
+def layout_params():
+    for case in CASES:
+        is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
+        for layout, (model, engine) in (MOE_LAYOUTS if is_moe else DENSE_LAYOUTS).items():
+            yield pytest.param(case, model, engine, id=f"{case.name}-{layout}", marks=case_param(case).marks)
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
+@pytest.mark.parametrize(("case", "model", "engine"), layout_params())
+def test_modelexpress_update_is_bit_exact_across_layouts(case: Case, model: dict, engine: dict, tmp_path: Path):
+    """Bounded staging and compiled engines, as in production, and a forward pass after every update."""
+    if engine.get("quantization") == "online":
+        engine = {**engine, "quantization_config": {"moe": "mxfp8" if on_sm100() else "fp8_per_block"}}
+    run_check(
+        case,
+        tmp_path,
+        trainer_gpus="0,1,2,3",
+        inference_gpus="4,5,6,7",
+        model_override=model,
+        engine_override={"enforce_eager": False, **engine},
+        extra_args=["--staging-buffer-bytes", str(256 * 2**20), "--staging-buffers-count", "2", "--forward"],
+    )
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 4 or not on_sm100(), reason="needs four Blackwell GPUs")

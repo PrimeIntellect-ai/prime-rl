@@ -149,6 +149,16 @@ class EngineConfig(EngineSection, ComponentConfig):
         # out every client. A server that requires one fails to start without it.
         return AdminTokenUse(checks=self.server.admin_token_var, optional=True)
 
+    @property
+    def group_spans_nodes(self) -> bool:
+        """Whether the engine's servers form one expert parallel group over several nodes."""
+        vllm = self.vllm
+        return (
+            self.server_per_rank
+            and vllm.enable_expert_parallel
+            and vllm.data_parallel_size > vllm.data_parallel_size_local
+        )
+
     def ports(self, placement: Placement) -> list[LaunchPort]:
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
@@ -157,8 +167,8 @@ class EngineConfig(EngineSection, ComponentConfig):
             ports.append(LaunchPort(name="pd-sidecar", port=port, count=servers))
         if self.pd_kv_transfer is not None:
             ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
-        if self.server_per_rank and self.vllm.enable_expert_parallel and self.vllm.data_parallel_size > servers:
-            # The expert parallel group spans nodes; its first node runs the group's coordinator.
+        if self.group_spans_nodes:
+            # The first node of the group runs its coordinator.
             ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
         if isinstance(self.kv_cache_offload, MooncakeKVCacheOffloadConfig):
             # The node starts one client per NUMA node of its RDMA NICs, which only the node knows: list the most.
