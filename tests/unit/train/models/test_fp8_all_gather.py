@@ -17,7 +17,8 @@ from prime_rl.trainer.models.kernels.fp8_utils import (
     grouped_per_block_cast_to_fp8_triton,
     ue8m0_for_device,
 )
-from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight, all_gather_expert_weights_in_fp8
+from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertMaster, Fp8ExpertWeight, GatheredFp8ExpertMaster
+from prime_rl.trainer.models.layers.quantized_weights import all_gather_expert_weights
 
 pytestmark = [
     pytest.mark.gpu,
@@ -75,7 +76,7 @@ def expert_gather_worker(rank: int, world_size: int, init_file: str) -> None:
     experts = Experts(experts=4, width=128, latent=256)
     full = {name: param.detach().clone() for name, param in experts.named_parameters()}
     ue8m0 = ue8m0_for_device()
-    all_gather_expert_weights_in_fp8(experts, world_size, interleave_gate_up=not ue8m0)
+    all_gather_expert_weights(experts, Fp8ExpertMaster if ue8m0 else GatheredFp8ExpertMaster, world_size)
     fully_shard(experts, mesh=mesh, mp_policy=BF16_PARAMS)
     for name, interleave in (("gate_up_proj", not ue8m0), ("down_proj", False)):
         data, scale = gathered(experts, name)
