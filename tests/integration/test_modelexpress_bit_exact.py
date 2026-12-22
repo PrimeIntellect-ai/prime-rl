@@ -116,8 +116,8 @@ MAX_TP2 = {
     "qwen3_8_flash_next",
     "nemotron_h",
 }
-# Forward passes write their sparse attention indices here, and the live engine has run more of them than a cold load
-SCRATCH = r"\.topk_indices_buffer$"
+# Not weights: a buffer that forward passes write their sparse attention indices to, and a tensor of kernel pointers
+SCRATCH = r"\.(topk_indices_buffer|workspace)$"
 
 
 def on_sm100() -> bool:

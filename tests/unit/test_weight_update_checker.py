@@ -100,3 +100,22 @@ def test_checkpoint_versions_keep_tied_embeddings_equal(tmp_path, tied):
     write_version(checkpoint, version, 1)
     result = load_file(version / "weights.safetensors")
     assert torch.equal(result["model.embed_tokens.weight"], result["lm_head.weight"]) is tied
+
+
+def test_a_forward_probe_that_is_not_finite_fails_even_when_both_sides_agree():
+    plan = {"steps": [0], "transport": "filesystem", "forward": True}
+    tensors = {"weight": entry()}
+    broken = [{"token_ids": [1], "logprobs": {"content": [{"logprob": -9999.0}]}}]
+    steps = compare(
+        plan, {0: {"tensors": tensors, "forward": broken}}, {-1: tensors, 0: tensors}, {0: broken}, {}, None
+    )
+    report = {
+        "error": None,
+        "trainer_checkpoint_check": {"compared": 1, "differ": []},
+        "reference_changes": True,
+        "steps": steps,
+    }
+    assert failures(plan, report) == [
+        "Step 0 reference forward probe is not finite",
+        "Step 0 installed forward probe is not finite",
+    ]

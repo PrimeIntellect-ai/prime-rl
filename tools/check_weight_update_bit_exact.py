@@ -121,13 +121,14 @@ def checkpoint_mismatches(model, model_dir: Path) -> dict:
 
 
 def expected_wire_shards(model, fp32_pattern: str | None) -> dict:
+    import torch
     from torch.distributed.tensor import DTensor
     from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
     keep_fp32 = re.compile(fp32_pattern).search if fp32_pattern is not None else model.keep_in_fp32_for_weight_transfer
     expected = {}
     for name, tensor in model.state_dict().items():
-        if not tensor.is_floating_point() or not tensor.numel():
+        if not tensor.numel():
             continue
         shape = tuple(tensor.shape)
         if isinstance(tensor, DTensor):
@@ -136,8 +137,10 @@ def expected_wire_shards(model, fp32_pattern: str | None) -> dict:
                 continue
         else:
             local, offset = shape, (0,) * len(shape)
-        dtype, itemsize = ("torch.float32", 4) if keep_fp32(name) else ("torch.bfloat16", 2)
-        expected[name] = [dtype, itemsize, list(shape), [[list(offset), list(local)]]]
+        dtype = tensor.dtype
+        if tensor.is_floating_point():
+            dtype = torch.float32 if keep_fp32(name) else torch.bfloat16
+        expected[name] = [str(dtype), dtype.itemsize, list(shape), [[list(offset), list(local)]]]
     return expected
 
 
@@ -410,6 +413,15 @@ def compare_tensors(reference: dict, actual: dict, ignore: re.Pattern | None, *,
     }
 
 
+def probe_is_finite(outputs) -> bool:
+    """vLLM reports a logprob that is not finite as -9999."""
+    if isinstance(outputs, dict):
+        return all(probe_is_finite(value) for value in outputs.values())
+    if isinstance(outputs, list):
+        return all(probe_is_finite(value) for value in outputs)
+    return not isinstance(outputs, float) or (math.isfinite(outputs) and outputs > -9999)
+
+
 def probe_matches(reference, actual) -> bool:
     if isinstance(reference, float) and isinstance(actual, (float, int)):
         return math.isclose(reference, actual, rel_tol=0, abs_tol=1e-3)
@@ -443,8 +455,7 @@ def compare(plan: dict, references: dict, installed: dict, probes: dict, wire: d
         result.update(version=version, wire=wire.get(step))
         if plan["forward"]:
             result["forward_matches"] = step in probes and probe_matches(references[version]["forward"], probes[step])
-            if not result["forward_matches"]:
-                result["forward"] = {"reference": references[version]["forward"], "installed": probes.get(step)}
+            result["forward"] = {"reference": references[version]["forward"], "installed": probes.get(step)}
         results[step] = result
     return results
 
@@ -472,8 +483,12 @@ def failures(plan: dict, report: dict) -> list[str]:
                 found.append(f"Step {step} {key}: {result[key]}")
         if plan["transport"] == "modelexpress" and not (result["wire"] and result["wire"]["matches"]):
             found.append(f"Step {step} MX wire manifest differs: {result['wire']}")
-        if plan["forward"] and not result["forward_matches"]:
-            found.append(f"Step {step} forward probe differs")
+        if plan["forward"]:
+            if not result["forward_matches"]:
+                found.append(f"Step {step} forward probe differs")
+            for side, outputs in result["forward"].items():
+                if not probe_is_finite(outputs):
+                    found.append(f"Step {step} {side} forward probe is not finite")
     return found
 
 

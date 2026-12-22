@@ -369,3 +369,33 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     assert calls == ([(0, "release"), (0, "barrier"), (1, "release"), (1, "barrier")] if outcome == "success" else [])
     if errors:
         assert errors[1] == "Inference weight installation failed on trainer rank zero"
+
+
+def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):
+    """DeepSeek-V4 with TP 4: 16 local sinks in a tensor of 64. The padding is -inf after a cold load and an update."""
+    import torch
+    import vllm.distributed
+    from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
+    from modelexpress_rl.refit.reshard.types import run_epilogue
+    from vllm.model_executor.model_loader import weight_utils
+
+    from prime_rl.inference.patches import monkey_patch_attention_sink_padding
+
+    monkeypatch.setattr(weight_utils, "load_attention_sink", weight_utils.load_attention_sink)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_rank", lambda: 1)
+    monkey_patch_attention_sink_padding()
+
+    checkpoint = torch.arange(64, dtype=torch.float32)
+    cold = weight_utils.make_attention_sink(64, torch.float32)
+    cold.weight_loader(cold, checkpoint)
+    assert torch.equal(cold[:16], checkpoint[16:32]) and torch.isneginf(cold[16:]).all()
+
+    model = torch.nn.Module()
+    model.sink = torch.nn.Parameter(torch.empty(64, device="meta"), requires_grad=False)
+    model.sink.weight_loader = cold.weight_loader
+    model.load_weights = lambda weights: [model.sink.weight_loader(model.sink, weight) for _, weight in weights]
+    (copy,) = capture_weights(model, build_lazy_weights([("sink", torch.float32, (64,))]), source_replay=True).copies
+    live = torch.zeros(64)
+    live[:16] = checkpoint[16:32]
+    assert torch.equal(run_epilogue(live, copy.epilogue), cold)
