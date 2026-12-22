@@ -5635,7 +5635,7 @@ requires-dist = [
     { name = "renderers", extras = ["multimodal"], editable = "deps/renderers" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "setproctitle", specifier = ">=1.3.0" },
-    { name = "sonic-moe", marker = "sys_platform == 'linux' and extra == 'sonic-moe'", git = "https://github.com/S1ro1/sonic-moe?rev=0bf06ac" },
+    { name = "sonic-moe", marker = "sys_platform == 'linux' and extra == 'sonic-moe'", git = "https://github.com/Dao-AILab/sonic-moe?rev=371fcce" },
     { name = "sympy", specifier = ">=1.13.3" },
     { name = "tenacity", specifier = ">=8.2.0" },
     { name = "tilelang", marker = "sys_platform == 'linux' and extra == 'train'", specifier = ">=0.1.8" },
@@ -7093,7 +7093,7 @@ wheels = [
 [[package]]
 name = "sonic-moe"
 version = "0.1.2.post1"
-source = { git = "https://github.com/S1ro1/sonic-moe?rev=0bf06ac#0bf06ac7bf5b0800a7202743c1fb5722ed004350" }
+source = { git = "https://github.com/Dao-AILab/sonic-moe?rev=371fcce#371fcce5752b750b53e856a3f9ac9ed6d61eeaea" }
 dependencies = [
     { name = "quack-kernels" },
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
