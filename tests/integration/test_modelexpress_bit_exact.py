@@ -111,6 +111,9 @@ SCRATCH = r"\.(topk_indices_buffer|workspace)$"
 # vLLM 0.35 serves this model with tensor parallelism wrongly even without an update: compiled engines return logprobs
 # that are not finite, and eager ones answer the same request differently. Its tensors are still compared.
 UNSTABLE_TP_FORWARD = {"minimax_m2"}
+# vLLM 0.35 cannot start this model compiled with tensor parallelism on Blackwell: its fused all-reduce and RMS norm
+# requires a norm weight, which this model lacks
+EAGER_TP = {"muse_glimmer"}
 
 
 def on_sm100() -> bool:
@@ -190,16 +193,16 @@ def test_modelexpress_update_is_bit_exact_across_layouts(case: Case, model: dict
     """Bounded staging and compiled engines, as in production, and a forward pass after every update."""
     if engine.get("quantization") == "online":
         engine = {**engine, "quantization_config": {"moe": "mxfp8" if on_sm100() else "fp8_per_block"}}
-    unstable = case.name in UNSTABLE_TP_FORWARD and engine.get("tensor_parallel_size", 1) > 1
+    has_tp = engine.get("tensor_parallel_size", 1) > 1
     run_check(
         case,
         tmp_path,
         trainer_gpus="0,1,2,3",
         inference_gpus="4,5,6,7",
         model_override=model,
-        engine_override={"enforce_eager": False, **engine},
+        engine_override={"enforce_eager": has_tp and case.name in EAGER_TP, **engine},
         extra_args=["--staging-buffer-bytes", str(256 * 2**20), "--staging-buffers-count", "2"]
-        + ([] if unstable else ["--forward"]),
+        + ([] if has_tp and case.name in UNSTABLE_TP_FORWARD else ["--forward"]),
     )
 
 
