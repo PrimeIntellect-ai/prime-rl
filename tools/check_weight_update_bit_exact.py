@@ -44,10 +44,11 @@ def free_port_range(count: int) -> int:
                 listener.close()
 
 
-def write_version(model_dir: Path, destination: Path, version: int) -> None:
+def write_version(model_dir: Path, destination: Path, version: int, bf16_values: str | None = None) -> None:
     """Perturb whole checkpoint tensors before loading or sharding them on either side.
 
     Tied embeddings share one perturbation. vLLM unties them when the checkpoint holds two different tensors.
+    Tensors matching ``bf16_values`` keep their dtype, but hold only values that BF16 can represent.
     """
     import torch
     from safetensors import safe_open
@@ -75,7 +76,10 @@ def write_version(model_dir: Path, destination: Path, version: int) -> None:
                     work = tensor.to(torch.float64 if tensor.dtype == torch.float64 else torch.float32)
                     noise = torch.randn(work.shape, generator=generator, dtype=work.dtype)
                     scale = work.square().mean().sqrt() * 0.1 + 0.01
-                    tensor = (work + scale * noise).to(tensor.dtype)
+                    perturbed = work + scale * noise
+                    if bf16_values and re.search(bf16_values, name):
+                        perturbed = perturbed.bfloat16()
+                    tensor = perturbed.to(tensor.dtype)
                 tensors[name] = tensor
             save_file(tensors, destination / shard.name, metadata=source.metadata())
 
@@ -569,7 +573,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
     error = None
     try:
         for version in (1, 2):
-            write_version(model_dir, checkpoints[version], version)
+            write_version(model_dir, checkpoints[version], version, args.bf16_values)
         for version, checkpoint in enumerate(checkpoints):
             with ProcessGroup() as processes:
                 engine_url = start_engine(processes, checkpoint, f"reference_w{version}")
@@ -651,6 +655,9 @@ def main() -> None:
     parser.add_argument("--inference-gpus", default="1", help="Comma-separated visible GPU indices of the engine")
     parser.add_argument("--ignore", help="Regex of engine tensor names to leave out of the checks")
     parser.add_argument("--wire-fp32", help="Regex specifying FP32 wire tensors by native trainer name")
+    parser.add_argument(
+        "--bf16-values", help="Regex of FP32 checkpoint tensors that the trainer rounds to BF16 on load"
+    )
     parser.add_argument("--staging-buffer-bytes", type=int)
     parser.add_argument("--staging-buffers-count", type=int, default=1)
     parser.add_argument("--forward", action="store_true", help="Compare deterministic generation on every DP engine")

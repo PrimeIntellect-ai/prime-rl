@@ -54,10 +54,10 @@ entry is removed."""
 ENGINE = {key: value for key, value in ENGINE_ARGS.items() if key not in ("load_format", "skip_tokenizer_init")}
 # vLLM checks that a cold load fills every parameter, including the alignment padding of these models' fused linears
 # (Inkling 2's attention projection, Qwen3.8 Flash Next's hyper-connection projections), which no checkpoint holds
-UNCHECKED_COLD_LOAD = {"inkling2", "qwen3_8_flash_next"}
-# Checkpoint tensors the trainer rounds to bf16 when it loads them, although it publishes them in fp32: the checkpoint
-# holds bf16 values, so that it equals the trainer's initial weights
-BF16_ON_LOAD = {"inkling2": "model.llm.attn_res."}
+UNCHECKED_COLD_LOAD = {"inkling2", "inkling2_loop", "qwen3_8_flash_next"}
+# Checkpoint tensors in fp32 that the trainer rounds to bf16 when it loads them, and publishes in fp32: the checkpoint
+# holds bf16 values, so that it equals the trainer's weights
+BF16_VALUES = dict.fromkeys(("inkling2", "inkling2_loop"), r"attn_res\.|middle_cycle_cross_pass_")
 
 # These expectations belong to the fixtures, so changing a production dtype declaration cannot
 # also change the oracle. Unlisted tensors travel in BF16.
@@ -67,7 +67,7 @@ WIRE_FP32 = {
     **dict.fromkeys(("qwen3_5", "qwen3_5_moe"), r"linear_attn\.A_log$"),
     "deepseek_v4": r"attn_hc|ffn_hc|hc_head|sinks|position_bias|selection_bias|norm",
     "glm5_next": rf"hc\.(fn|base|scale)$|self_attn\.decay\.(A_log|dt_bias)$|{ROUTER_BIAS}",
-    "inkling2": rf"attn_res\.|{ROUTER_BIAS}",
+    "inkling2": rf"attn_res\.|middle_cycle_cross_pass_|{ROUTER_BIAS}",
     "nemotron_h": rf"mamba\.(A_log|D)$|{ROUTER_BIAS}",
 }
 # Variants of a model, on other kernels or with another layer pattern, send the same tensors
@@ -157,10 +157,9 @@ def write_checkpoint(case: Case, config: PretrainedConfig, model_dir: Path) -> N
     if case.serve_format is not None:
         state_dict = case.serve_format(state_dict)
     state_dict = {name: tensor.contiguous().cpu() for name, tensor in state_dict.items()}
-    if case.name in BF16_ON_LOAD:
-        for name, tensor in state_dict.items():
-            if name.startswith(BF16_ON_LOAD[case.name]):
-                state_dict[name] = tensor.bfloat16()
+    for name, tensor in state_dict.items():
+        if case.name in BF16_VALUES and re.search(BF16_VALUES[case.name], name):
+            state_dict[name] = tensor.bfloat16().float()
     save_file(state_dict, model_dir / "model.safetensors", metadata={"format": "pt"})
     AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(model_dir)
     del model, state_dict
@@ -261,6 +260,8 @@ def run_check(
         SCRATCH,
         "--wire-fp32",
         WIRE_FP32.get(case.name, r"(?!)"),
+        "--bf16-values",
+        BF16_VALUES.get(case.name, r"(?!)"),
         *(extra_args or []),
     ]
     result = subprocess.run(command, env=os.environ, capture_output=True, text=True, timeout=TIMEOUT)

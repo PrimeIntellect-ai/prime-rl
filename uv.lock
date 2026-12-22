@@ -3961,10 +3961,13 @@ wheels = [
 
 [[package]]
 name = "modelexpress"
-version = "0.8.0"
+version = "0.10.0.dev20261221"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
+    { name = "azure-identity" },
+    { name = "azure-storage-blob" },
     { name = "boto3" },
+    { name = "cuda-python" },
     { name = "google-crc32c" },
     { name = "grpcio" },
     { name = "huggingface-hub", version = "2.4.0", source = { registry = "https://pypi.org/simple" } },
@@ -3978,11 +3981,10 @@ dependencies = [
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
     { name = "zstandard" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/0f/c8/33d08978e622ddfbeae27888550606863a70d45a160e04140d16850a7448/modelexpress-0.8.0.tar.gz", hash = "sha256:84fcf2b45d6f1f901d28d0587373376b0335fd9e251072089befcdae4241d9db", size = 1013038, upload-time = "2026-11-13T01:03:56.327Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/20/b7/949e852a0d251757d14540c4e9b96b2a52bdd95c466bdaee54d8a32b90d0/modelexpress-0.8.0-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:3236d12b60d7e60c805aadbae4613b8ddcdb2dff7abc11bfd9d1797a4f45fd3b", size = 700877, upload-time = "2026-11-13T01:02:11.858Z" },
-    { url = "https://files.pythonhosted.org/packages/de/97/eef90742699c88a3e82416575d530449e57f0b2cc165eed885d44da4dd4a/modelexpress-0.8.0-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4b188e8ee149882675bd8638f2430e9613c8529d9dbaef2114b79b8d8bf0a192", size = 700432, upload-time = "2026-11-13T00:59:22.897Z" },
-    { url = "https://files.pythonhosted.org/packages/9d/03/04faa697d98612e9751fdcbbe8062cf0a8d96c773354d229128f91a3861d/modelexpress-0.8.0-py3-none-any.whl", hash = "sha256:d4eb15390f9850c623cb67f00b8d061c5b14cdc393c24108bbe6bafb9f09a88e", size = 614473, upload-time = "2026-11-13T01:03:36.661Z" },
+    { url = "https://files.pythonhosted.org/packages/c8/e5/e38e3556e89fd668700df99b58d2d46dab600565a7bdfa68d1d628ed5dc0/modelexpress-0.10.0.dev20261221-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9ca96f0b03d238e6be9d12ad4e08b8fdf48315d5397516eb630907d47014e621", size = 836482, upload-time = "2026-12-21T11:38:48.607Z" },
+    { url = "https://files.pythonhosted.org/packages/72/23/d484ff67f1c65b0bca400edcc936204e2205817e10ff6a782c7386bb6b67/modelexpress-0.10.0.dev20261221-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:da3764d0e34451e21df67b4028081797483218447f496eb51e51d10cdc4b6c6d", size = 836035, upload-time = "2026-12-21T11:39:08.657Z" },
+    { url = "https://files.pythonhosted.org/packages/3d/78/60f299988531c6c93eeca1e28a6f666f72ba30210f93f86405aca13d2843/modelexpress-0.10.0.dev20261221-py3-none-any.whl", hash = "sha256:71030b623ea634a8e5022ce1275c57ccefdd845347b58f2b43632a5140c95b41", size = 749740, upload-time = "2026-12-21T11:40:16.737Z" },
 ]
 
 [[package]]
@@ -5600,7 +5602,7 @@ requires-dist = [
     { name = "jaxtyping", specifier = ">=0.3.2" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "mamba-ssm", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/state-spaces/mamba?rev=f577286" },
-    { name = "modelexpress", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.8.0" },
+    { name = "modelexpress", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.10.0.dev20261221" },
     { name = "modelexpress-server", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-8387229/modelexpress_server-0.8.0-py3-none-manylinux_2_28_aarch64.whl" },
     { name = "modelexpress-server", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.8.0" },
     { name = "modelexpress-server", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-8387229/modelexpress_server-0.8.0-py3-none-manylinux_2_28_x86_64.whl" },
@@ -6751,7 +6753,7 @@ wheels = [
 
 [[package]]
 name = "runai-model-streamer"
-version = "0.17.0"
+version = "0.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "humanize" },
@@ -6759,8 +6761,8 @@ dependencies = [
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b9/12/7fe4ed110506c992a1194983a816f16e0f2410416952207f89c895af7d04/runai_model_streamer-0.17.0-py3-none-manylinux_2_30_aarch64.whl", hash = "sha256:e722bb0338ed9b047c140745d3f5431af01fd2d5d6d809be01423bc6c62d7eb2", size = 745324, upload-time = "2026-10-13T16:09:10.62Z" },
-    { url = "https://files.pythonhosted.org/packages/42/8e/56727805954fc8bc44f4b193d2aca28ff3ff46578474c8ce300b66299692/runai_model_streamer-0.17.0-py3-none-manylinux_2_30_x86_64.whl", hash = "sha256:d7189e8f6963adc39d38eb7423ac79542e69d1a2eac5e76a473c60ae942b8760", size = 767860, upload-time = "2026-10-13T16:09:12.303Z" },
+    { url = "https://files.pythonhosted.org/packages/58/95/e354379821f13a25e94cdf3ac323a490fe26c7ba1a237bf7f65faca0e45a/runai_model_streamer-0.18.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:451086a8b72244d23f2550580ddd94f9178724c11d783ca3024512e877d29ee5", size = 972304, upload-time = "2026-12-07T14:45:43.594Z" },
+    { url = "https://files.pythonhosted.org/packages/aa/b2/a0dadded88cdf2a08c1b0c24d00342dd5404b4a30d67ed811217c42ce93a/runai_model_streamer-0.18.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:22a761717f351051d389ccf67d414ba04a032327865a0c93c7aa1f037188b78a", size = 995409, upload-time = "2026-12-07T14:45:45.058Z" },
 ]
 
 [package.optional-dependencies]
@@ -6776,40 +6778,40 @@ s3 = [
 
 [[package]]
 name = "runai-model-streamer-azure"
-version = "0.17.0"
+version = "0.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-identity" },
     { name = "azure-storage-blob" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ea/de/67913a3cfedd03764ea5b79fdd8b1a36b78daeb56ed399993759e704a861/runai_model_streamer_azure-0.17.0-py3-none-manylinux_2_30_aarch64.whl", hash = "sha256:a258d8c02391e60e9ad9cec3a24ad655dee769cd82b60e912fa866f198f4ea3e", size = 5298945, upload-time = "2026-10-13T16:09:13.684Z" },
-    { url = "https://files.pythonhosted.org/packages/15/b4/17fe77269581f1229dd3588d9844835a9c6281582dc2cc16829c43ab9591/runai_model_streamer_azure-0.17.0-py3-none-manylinux_2_30_x86_64.whl", hash = "sha256:19d89d841001ec93c17855bc57e80c77ddaad02d2a815782352947fa9988257f", size = 5056165, upload-time = "2026-10-13T16:09:15.638Z" },
+    { url = "https://files.pythonhosted.org/packages/8a/66/73dea101391ecfdec2b9ae45a139dcd13120d976fe83fe4561451a0a8467/runai_model_streamer_azure-0.18.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:51e0ac748fe75d59c3d4aaf53e415c86cb075883169cc5cbf46c71ee1bda787f", size = 5355599, upload-time = "2026-12-07T14:45:46.13Z" },
+    { url = "https://files.pythonhosted.org/packages/04/2d/cc367004ce29d65beb16baa37b8e7a0183af5a2bf521a8b6e861ff5a2ddb/runai_model_streamer_azure-0.18.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:66ff4b321e6a75cdc46af063ed05490b01c9ae2c028db40f2cd4743cdf4c4316", size = 5083577, upload-time = "2026-12-07T14:45:47.756Z" },
 ]
 
 [[package]]
 name = "runai-model-streamer-gcs"
-version = "0.17.0"
+version = "0.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "google-auth" },
     { name = "google-cloud-storage" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f8/06/c21ac3bb75d1bd6c22a4c27810e9f43b4593371507e9b81ac2df55116321/runai_model_streamer_gcs-0.17.0-py3-none-manylinux_2_30_aarch64.whl", hash = "sha256:285766335c9787361ead9ec8c087abc9b41ee4a676b2c8d9f028b4421a5ba236", size = 9624394, upload-time = "2026-10-13T16:09:17.712Z" },
-    { url = "https://files.pythonhosted.org/packages/10/d3/4b50d264ab13103de71906e7037a6b5e8e459167822ebc4379dfda03a4f9/runai_model_streamer_gcs-0.17.0-py3-none-manylinux_2_30_x86_64.whl", hash = "sha256:56fe648fb49e879f5678197b6f23b6a6d2210b6d4651536172e8c0da4dcd42ab", size = 10031945, upload-time = "2026-10-13T16:09:20.019Z" },
+    { url = "https://files.pythonhosted.org/packages/9f/eb/80397974d9c5269de80816a8e3761ca2e23e9d2c8898671ac64994606219/runai_model_streamer_gcs-0.18.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:662f544e3e787b60628e282fe7950f62e90a1f52c2ebf24ef8f117acd1f3681b", size = 10162134, upload-time = "2026-12-07T14:45:49.401Z" },
+    { url = "https://files.pythonhosted.org/packages/eb/34/99c4801491f65bf67c335df774d3f219b235812f6a726cb299006d28d635/runai_model_streamer_gcs-0.18.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:a09c7e5ad75e05ca2aa612060ee60b2bb5daf9641e9ffff76e2bb75c80c211c7", size = 10530546, upload-time = "2026-12-07T14:45:51.45Z" },
 ]
 
 [[package]]
 name = "runai-model-streamer-s3"
-version = "0.17.0"
+version = "0.18.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "boto3" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2b/51/9ee67ae206da42d76040caeae68e96c30504671632f159dc12876ddd94f4/runai_model_streamer_s3-0.17.0-py3-none-manylinux_2_30_aarch64.whl", hash = "sha256:1090bf836fd5552a4f8fa21a5a12601b64f886721fbac72535187e19589d1647", size = 6035912, upload-time = "2026-10-13T16:09:22.19Z" },
-    { url = "https://files.pythonhosted.org/packages/bb/6a/9e46fa6be1e280deb0f1153d1384ea1737990ab66a86469ff3567109f5cf/runai_model_streamer_s3-0.17.0-py3-none-manylinux_2_30_x86_64.whl", hash = "sha256:87ddb91f0f89959b08657d1d95318a3dfbe7dcc04aa1731a028247ae436d1358", size = 5785929, upload-time = "2026-10-13T16:09:23.923Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/db/5c9ea9ec1d2fc70a637b1ec2c681e4d013b9cd65a1551d7503e718ed212d/runai_model_streamer_s3-0.18.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:bd1b0d4e53e20eafeb8f8bc849e6b1a8534d6ef8dcaa4cd4c9b6f8e3c8ae924f", size = 6234886, upload-time = "2026-12-07T14:45:53.655Z" },
+    { url = "https://files.pythonhosted.org/packages/f0/c7/5f9f157fc02b57b568cef8d8faa162a0e1b6a47554276fdb0cae50e11ae7/runai_model_streamer_s3-0.18.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:8d13a24fbc508ecd8fea8f0f618fc400800b4c93bfbad62127edee64d81abd50", size = 5972587, upload-time = "2026-12-07T14:45:55.384Z" },
 ]
 
 [[package]]
