@@ -35,7 +35,8 @@ from prime_rl.trainer.models.conversion_ops import (
     apply_prime_to_hf,
 )
 from prime_rl.utils.logger import get_logger
-from prime_rl.utils.weights import group_by_layer, safetensors_paths
+from prime_rl.utils.model_source import safetensors_paths
+from prime_rl.utils.weights import group_by_layer
 
 # Layers read ahead of the one being copied to the device.
 PREFETCH_GROUPS = 2

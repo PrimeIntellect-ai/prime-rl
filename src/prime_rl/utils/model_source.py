@@ -81,6 +81,18 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def safetensors_paths(save_dir: Path) -> list[Path]:
+    """Return safetensors shard paths, respecting ``model.safetensors.index.json`` when present."""
+    index_path = save_dir / "model.safetensors.index.json"
+    if not index_path.is_file():
+        return sorted(save_dir.glob("*.safetensors"))
+    listed = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
+    missing = [name for name in listed if not (save_dir / name).is_file()]
+    if missing:
+        raise RuntimeError(f"{index_path} lists missing safetensors files: {missing}")
+    return [save_dir / name for name in listed]
+
+
 def _hf_model_dir(name: str) -> Path:
     if Path(name).exists():
         return Path(name)
@@ -93,12 +105,14 @@ def _hf_model_dir(name: str) -> Path:
 @functools.cache
 def base_identity(name: str) -> dict[str, Any]:
     """How a LoRA step's manifest identifies its base: a checkpoint step by the ``id`` of its manifest, which a new save
-    of the step changes, and an HF model (a Hub id or a local directory) by the SHA-256 of each of its safetensors
-    files, which only a change of the weights changes. Cached, since hashing a local directory reads the whole base."""
+    of the step changes, and an HF model (a Hub id or a local directory) by the SHA-256 of each safetensors file that
+    its weights load from, which only a change of the weights changes. Cached, since hashing a local directory reads
+    the whole base."""
     if has_step_dir_name(name):
         manifest = read_step_manifest(name)
         return {"type": "step", "name": name, "id": None if manifest is None else manifest["id"]}
-    files = {path.name: _sha256(path) for path in sorted(_hf_model_dir(name).glob("*.safetensors"))}
+    model_dir = _hf_model_dir(name)
+    files = {path.relative_to(model_dir).as_posix(): _sha256(path) for path in safetensors_paths(model_dir)}
     return {"type": "hf", "name": name, "files": files}
 
 

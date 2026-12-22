@@ -22,21 +22,10 @@ from transformers.utils import (
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.distributed import all_gather_bytes
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.model_source import safetensors_paths
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.conversion_ops import ChunkedConvOp
-
-
-def safetensors_paths(save_dir: Path) -> list[Path]:
-    """Return safetensors shard paths, respecting ``model.safetensors.index.json`` when present."""
-    index_path = save_dir / SAFE_WEIGHTS_INDEX_NAME
-    if not index_path.is_file():
-        return sorted(save_dir.glob("*.safetensors"))
-    listed = sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
-    missing = [name for name in listed if not (save_dir / name).is_file()]
-    if missing:
-        raise RuntimeError(f"{index_path} lists missing safetensors files: {missing}")
-    return [save_dir / name for name in listed]
 
 
 def load_state_dict_keys(save_dir: Path) -> list[str]:
