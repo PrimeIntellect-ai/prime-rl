@@ -39,4 +39,5 @@ env.agent.runtime.type = "subprocess"
 max_model_len = 2048
 gpu_memory_utilization = 0.7
 [orchestrator.renderer]
-name = "default"
+name = "custom"
+import_path = "tests/integration/configs/reverse-text-moe/renderer.py:GLM4Renderer"

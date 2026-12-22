@@ -5,6 +5,7 @@ import math
 import time
 import asyncio
 from datetime import timedelta
+from functools import partial
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -231,7 +232,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Set up the dataset and dataloader
     logger.info(f"Initializing data ({config.data})")
-    multimodal = config.model.vlm is not None
+    process_images = getattr(model, "process_images", None) if config.model.vlm is not None else None
+    if process_images is not None:
+        process_images = partial(process_images, processor=processor)
     dp_rank, dp_size = parallel_dims.data_parallel
     if isinstance(config, PretrainTrainerConfig):
         rows = dp_size * config.data.num_workers * config.data.micro_batch_size
@@ -288,8 +291,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             dp_rank=dp_rank,
             dp_size=dp_size,
             renderer_config=config.renderer,
-            processor=processor,
-            multimodal=multimodal,
+            process_images=process_images,
         )
     dataloader = setup_dataloader(dataset, config.data, config.model.cp)
 
@@ -440,8 +442,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             max_epochs=1,
             raw_datasets=val_raw_datasets,
             renderer_config=config.renderer,
-            processor=processor,
-            multimodal=multimodal,
+            process_images=process_images,
         )
         val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
         mean_loss, nan_count = run_eval_loop(val_dataloader)

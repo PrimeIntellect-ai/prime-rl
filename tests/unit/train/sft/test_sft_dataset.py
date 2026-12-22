@@ -5,8 +5,9 @@ import numpy as np
 import pytest
 import torch
 from datasets import Dataset
+from PIL import Image
 from renderers import create_renderer
-from renderers.base import MultiModalData, PlaceholderRange, RenderedTrainingSample
+from renderers.base import MediaPlaceholder, RenderedTrainingSample
 from transformers import AutoTokenizer
 
 import prime_rl.trainer.sft.data as sft_data
@@ -333,24 +334,43 @@ def test_null_messages_falls_back_to_prompt_and_completion():
     assert _as_lists(mixed_row_dataset.sample(0)) == _as_lists(expected_dataset.sample(0))
 
 
-def test_vlm_truncation_does_not_append_trainable_eos(monkeypatch, dummy_renderer):
-    mm = MultiModalData(
-        mm_placeholders={"image": [PlaceholderRange(offset=1, length=1)]},
-        mm_items={"image": [{"pixel_values": torch.ones(1, 1), "image_grid_thw": torch.tensor([[1, 1, 1]])}]},
+def _image_source(monkeypatch, renderer, seq_len: int) -> HFSource:
+    """A source whose only sample has two images, of 2 and 3 tokens, and ends with a trained stop token."""
+    parts = [{"type": "image", "image": Image.new("RGB", (size, 1))} for size in (2, 3)]
+    sample = RenderedTrainingSample(
+        token_ids=[10, 7, _STOP_TOKEN_ID, 7, 12, _STOP_TOKEN_ID],
+        loss_mask=[False, False, True, False, True, True],
+        media=[MediaPlaceholder("image", 1, parts[0]), MediaPlaceholder("image", 3, parts[1])],
     )
+    monkeypatch.setattr(sft_data, "build_training_sample", lambda *args, **kwargs: sample)
 
-    def fake_build_training_sample(*args, **kwargs):
-        return RenderedTrainingSample(
-            token_ids=[10, 11, 12, _STOP_TOKEN_ID],
-            loss_mask=[False, False, False, True],
-            multi_modal_data=mm,
-            mm_token_type_ids=[0, 1, 0, 0],
-        )
+    def process_images(images):
+        [image] = images
+        return {"pixel_values": torch.full((image.width, 1), image.width)}, [image.width]
 
-    monkeypatch.setattr(sft_data, "build_training_sample", fake_build_training_sample)
-    dataset = HFSource(Dataset.from_list([]), lambda _: dummy_renderer, seq_len=2, multimodal=True)
+    return HFSource(Dataset.from_list([]), lambda _: renderer, seq_len=seq_len, process_images=process_images)
 
-    assert dataset._process({"messages": [{"role": "assistant", "content": "ignored"}]}) is None
+
+@pytest.mark.parametrize(
+    ("seq_len", "input_ids", "image_tokens", "pixels"),
+    [
+        (9, [10, 7, 7, _STOP_TOKEN_ID, 7, 7, 7, 12], [0, 1, 1, 0, 1, 1, 1, 0], [2, 2, 3, 3, 3]),
+        (6, [10, 7, 7, _STOP_TOKEN_ID], [0, 1, 1, 0], [2, 2]),
+    ],
+    ids=["fits", "second image cut"],
+)
+def test_images_expand_and_truncate_as_a_whole(monkeypatch, dummy_renderer, seq_len, input_ids, image_tokens, pixels):
+    source = _image_source(monkeypatch, dummy_renderer, seq_len)
+    sample = source._process({"messages": [{"role": "assistant", "content": "ignored"}]})
+    assert sample["input_ids"].tolist() == input_ids
+    assert sample["mm_token_type_ids"].tolist() == image_tokens
+    assert sample["mm_kwargs"]["pixel_values"].flatten().tolist() == pixels
+    assert len(sample["target_ids"]) == len(sample["loss_mask"]) == len(input_ids)
+
+
+def test_vlm_truncation_does_not_append_trainable_eos(monkeypatch, dummy_renderer):
+    source = _image_source(monkeypatch, dummy_renderer, seq_len=2)
+    assert source._process({"messages": [{"role": "assistant", "content": "ignored"}]}) is None
 
 
 def _sft_sample(
