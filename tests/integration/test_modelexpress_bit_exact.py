@@ -4,6 +4,7 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -445,5 +446,8 @@ def run_check(
     report_path = run_dir / "report.json"
     assert report_path.exists(), f"No report (exit code {result.returncode}):\n{result.stdout[-5000:]}"
     report = json.loads(report_path.read_text())
+    if report["failures"] and "PYTEST_OUTPUT_DIR" in os.environ:
+        # CI uploads the logs in this folder
+        shutil.copytree(run_dir / "logs", Path(os.environ["PYTEST_OUTPUT_DIR"], tmp_path.name), dirs_exist_ok=True)
     assert not report["failures"], "\n".join(report["failures"])
     assert result.returncode == 0, result.stdout[-5000:]

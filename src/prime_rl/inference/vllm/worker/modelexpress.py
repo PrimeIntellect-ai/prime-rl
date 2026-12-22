@@ -19,7 +19,6 @@ from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in
 from prime_rl.inference.vllm.slice_reads import patch_slice_reads
 from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
-from prime_rl.utils.nixl import allow_transfers_without_network
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -60,7 +59,6 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         from prime_rl.trainer.models import get_custom_causal_lm_cls
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
-        allow_transfers_without_network()
         patch_untrained_weight_capture()
         patch_slice_reads()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
