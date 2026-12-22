@@ -62,8 +62,9 @@ class Group:
     """Processes the group's tests are split across, to run at the same time."""
     models: tuple[str, ...] | None = None
     """The model families the group trains. None: any."""
-    own_container: bool = False
-    """Run apart from the other groups, whose CPU use would slow this one down, and the other way round."""
+    containers: int = 0
+    """Containers of its own that the shards are spread over, apart from the other groups, whose CPU use would slow
+    this one down, and the other way round. 0: run in the container of its GPU type."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,17 @@ MODELEXPRESS_FULL = tuple(
     f"{MODELEXPRESS}::test_modelexpress_update_{name}"
     for name in ("is_bit_exact", "keeps_the_vision_weights", "is_bit_exact_from_a_restarted_trainer")
 )
+MODELEXPRESS_LAYOUTS = tuple(
+    f"{MODELEXPRESS}::test_modelexpress_{name}"
+    for name in (
+        "update_is_bit_exact_across_layouts",
+        "merged_lora_update_is_bit_exact_across_layouts",
+        "update_is_bit_exact_from_a_restarted_trainer_across_layouts",
+        "update_is_bit_exact_on_prefill_and_decode",
+        "distributed_quantized_update_is_bit_exact",
+    )
+)
+MULTI_GPU = dict(gpus=8, timeout=120, shards=24, containers=4, paths=MODELEXPRESS_LAYOUTS)
 RL = dict(gpus=2, timeout=30, vram=14, models=("qwen3",))
 SUITES = {
     "tiny": Suite(
@@ -158,8 +170,8 @@ SUITES = {
             ),
             # From one trainer GPU to one engine GPU. The `modelexpress` suite runs the other layouts.
             # Every case starts five processes that compile, so more cases at once are not faster.
-            Group("modelexpress", gpus=2, timeout=75, shards=4, paths=MODELEXPRESS_FULL, own_container=True),
-            Group("modelexpress-lora", gpus=2, timeout=75, shards=4, paths=(MODELEXPRESS_LORA,), own_container=True),
+            Group("modelexpress", gpus=2, timeout=75, shards=4, paths=MODELEXPRESS_FULL, containers=1),
+            Group("modelexpress-lora", gpus=2, timeout=75, shards=4, paths=(MODELEXPRESS_LORA,), containers=1),
             Group("rest", gpus=2, timeout=40, shards=3),
             # Kernels that only run on Blackwell, or run other code there than on Hopper. B200s cost more, so these groups
             # list what they run and have no rest group.
@@ -205,8 +217,8 @@ SUITES = {
     "modelexpress": Suite(
         marker="gpu",
         groups=(
-            Group("hopper", gpus=8, timeout=120, shards=6, paths=(MODELEXPRESS,)),
-            Group("blackwell", gpus=8, timeout=120, gpu="B200", shards=6, paths=(MODELEXPRESS,)),
+            Group("hopper", **MULTI_GPU),
+            Group("blackwell", gpu="B200", **MULTI_GPU),
         ),
     ),
 }

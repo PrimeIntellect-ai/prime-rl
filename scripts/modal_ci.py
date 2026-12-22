@@ -1,4 +1,4 @@
-"""Run prime-rl's GPU test suites on Modal: one container per GPU type, and one for each group that needs its own.
+"""Run prime-rl's GPU test suites on Modal: one container per GPU type, and more for each group that needs its own.
 
     uvx modal run scripts/modal_ci.py --suite tiny|full|parallel [--groups name,name]
 
@@ -331,13 +331,17 @@ async def main(suite: str = "tiny", groups: str = ""):
     by_name = {group.name: group for group in test_suite.groups}
     by_container = {}
     for group in [by_name[name] for name in groups.split(",")] if groups else test_suite.groups:
-        container = f"{group.gpu}-{group.name}" if group.own_container else group.gpu
-        by_container.setdefault(container, []).append(group)
+        for index, job in enumerate(jobs_of(test_suite, group)):
+            container = group.gpu
+            if group.containers:
+                container += f"-{group.name}"
+            if group.containers > 1:
+                container += f"-{index % group.containers + 1}"
+            by_container.setdefault(container, (group.gpu, []))[1].append(job)
 
-    async def run(container: str, selected: list[Group]) -> tuple[list[Job], list[float], float, float]:
-        jobs = [job for group in selected for job in jobs_of(test_suite, group)]
+    async def run(container: str, gpu: str, jobs: list[Job]) -> tuple[list[Job], list[float], float, float]:
         fn = run_groups.with_options(
-            gpu=f"{selected[0].gpu}:{max(job.gpus for job in jobs)}",
+            gpu=f"{gpu}:{max(job.gpus for job in jobs)}",
             # Billed by use above the request
             cpu=(16.0, 64.0),
             memory=65536,
@@ -353,7 +357,7 @@ async def main(suite: str = "tiny", groups: str = ""):
         shutil.rmtree(artifacts_dir)
     artifacts_dir.mkdir(parents=True)
     results = await asyncio.gather(
-        *(run(container, selected) for container, selected in by_container.items()), return_exceptions=True
+        *(run(container, *selected) for container, selected in by_container.items()), return_exceptions=True
     )
     failed = False
     for container, result in zip(by_container, results):

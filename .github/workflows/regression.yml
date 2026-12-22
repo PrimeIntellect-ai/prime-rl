@@ -4,7 +4,7 @@ name: Regression
 # to run one of them.
 #   parallel: test_parallel_invariance.py on Modal (4xH100)
 #   modelexpress: tests/integration/test_modelexpress_bit_exact.py on Modal
-#             (8xH100 and 8xB200)
+#             (4 machines of 8xH100 and 4 of 8xB200)
 #   eval:     every configs/eval/*.toml through `uv run eval` against Prime
 #             Inference, compared against baselines/eval/. reports/eval/ holds
 #             the error bars of each baseline. Also runs on PRs that touch the
