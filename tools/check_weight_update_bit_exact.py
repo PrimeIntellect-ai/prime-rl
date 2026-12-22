@@ -493,8 +493,9 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
                 (output_dir / f"actual_wire_step_{step}.json").write_text(json.dumps(actual))
             await super().update_modelexpress_weights(version_uid=version_uid, step=step, on_paused=on_paused)
 
-    plan["metadata_port"] = free_port_range(len(plan["trainer_gpus"]))
-    plan["manifest_port"] = free_port_range(len(plan["trainer_gpus"]))
+    ranks = len(plan["trainer_gpus"])
+    plan["metadata_port"] = free_port_range(2 * ranks)
+    plan["manifest_port"] = plan["metadata_port"] + ranks
     start_trainer(plan, processes, env)
     urls = defaultdict(list)
     for engine in engines:
