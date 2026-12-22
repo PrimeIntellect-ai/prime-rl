@@ -101,6 +101,10 @@ class Algorithm:
     """Whether groups whose traces all have the same reward are excluded from training: true for
     algorithms whose credit is relative to the group, where such a group earns no advantage."""
 
+    pool_by_default = False
+    """Whether a finite taskset defaults to the difficulty-pool sampler, which stops drawing tasks
+    every rollout passed: true for the group-relative algorithms."""
+
     def __init__(self, config: AlgoConfig, clients: InferenceClient):
         self.action_loss_type = config.action_loss_type
         self.clients = clients

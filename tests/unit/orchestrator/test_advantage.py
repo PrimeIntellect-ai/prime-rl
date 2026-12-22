@@ -6,6 +6,7 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import (
     DebugAlgoConfig,
+    EchoAlgoConfig,
     GRPOAlgoConfig,
     HierarchicalGRPOAlgoConfig,
     MaxRLAlgoConfig,
@@ -18,6 +19,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
+from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
@@ -550,10 +552,14 @@ OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, nu
         (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.0], [1.0 - 0.0625, -0.25]),
         # weight * output, whatever the rest of the group
         (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [1.0, 0.0], [0.9, -0.4]),
-        # solved-none groups are not charged
+        # groups where no rollout passed and no reward is above 0 are not charged
         (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.0, 0.0], [0.0, 0.0]),
         (CostLengthPenaltyConfig(weight=1e-2), [0.0, 0.0], [0.0, 0.0]),
         (CostLengthPenaltyConfig(weight=1e-2), [-0.2, -0.1], [-0.2, -0.1]),
+        # partial credit where no rollout passed is charged, as before Task.passed (the linear
+        # scale, the pass rate, is 0 there)
+        (CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0), [0.3, 0.4], [0.2, 0.0]),
+        (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [0.3, 0.4], [0.3, 0.4]),
         # a group where every rollout passed is charged in full
         (LinearLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.8], [0.875, 0.3]),
         (LinearSubagentLengthPenaltyConfig(**OUTPUT_ONLY), [1.0, 0.8], [0.875, 0.3]),
@@ -668,3 +674,19 @@ def test_length_penalty_without_a_verdict_counts_reward_at_least_one(cfg, reward
     assert _shaped(_grpo_heads(unjudged, length_penalty=cfg)) == pytest.approx(
         _shaped(_grpo_heads(judged, length_penalty=cfg))
     )
+
+
+@pytest.mark.parametrize(
+    "length_penalty",
+    [
+        LinearLengthPenaltyConfig(**OUTPUT_ONLY),
+        CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0),
+    ],
+)
+def test_echo_gives_a_uniform_reward_group_no_length_credit(length_penalty):
+    """ECHO admits uniform-reward groups for its ce term; their rl advantage stays 0 under a length penalty."""
+    group = _make_group([1.0, 1.0], completion_lengths=[10, 40])
+    echo = EchoAlgorithm(EchoAlgoConfig(length_penalty=length_penalty), clients=None)
+    assert [_scalar(head) for head in _score(echo, group)] == [0.0, 0.0]
+    # GRPO shapes the same group by length; the sink never admits it for GRPO.
+    assert _grpo(_make_group([1.0, 1.0], completion_lengths=[10, 40]), length_penalty=length_penalty)[0] > 0.0

@@ -41,7 +41,7 @@ class TrainSource(Reconfigurable):
             if env.tasks is None:
                 raise RuntimeError(f"env {env.name} not started")
             tasks = env.tasks if env.num_tasks is None else list(env.tasks)
-            pool_by_default = getattr(getattr(env, "algorithm", None), "skip_uniform_reward", True)
+            pool_by_default = getattr(getattr(env, "algorithm", None), "pool_by_default", True)
             self.curricula[env.name] = Curriculum(env.config.curriculum, tasks, pool_by_default=pool_by_default)
 
         self.streaming = {env.name for env in self.envs if env.num_tasks is None}

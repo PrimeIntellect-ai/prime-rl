@@ -31,6 +31,7 @@ from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
+from prime_rl.orchestrator.credit import trace_advantage
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
@@ -504,6 +505,54 @@ def rae_off_baseline() -> RAEAlgorithm:
     algorithm = RAEAlgorithm(RAEAlgoConfig(), None)
     algorithm.baselines = defaultdict(lambda: 0.5)
     return algorithm
+
+
+def echo_trace(reward: float) -> vf.Trace:
+    """A trace whose second tool result follows a sampled turn, so ECHO weights it for ce."""
+    base = trace(reward=reward)
+    nodes = [
+        *base.nodes,
+        MessageNode(
+            parent=2,
+            message=ToolMessage(content="more", tool_call_id="call2", name="search"),
+            token_ids=[5],
+            mask=[False],
+        ),
+        MessageNode(
+            parent=3,
+            message=AssistantMessage(content="done"),
+            sampled=True,
+            token_ids=[6, 7],
+            mask=[True, True],
+            is_content=[True, True],
+            logprobs=[-0.1, -0.2],
+            reference_logprobs=[-0.3, -0.4],
+            routed_experts=np.ones((2, 2, 2), dtype=np.uint8),
+        ),
+    ]
+    return base.model_copy(update={"nodes": nodes})
+
+
+@pytest.mark.parametrize(("algorithm_type", "queued"), [(EchoAlgorithm, True), (GRPOAlgorithm, False)])
+def test_echo_trains_its_ce_term_on_a_uniform_reward_group(algorithm_type, queued):
+    async def run():
+        config = EchoAlgoConfig() if algorithm_type is EchoAlgorithm else GRPOAlgoConfig()
+        algorithm = algorithm_type(config, None)
+        s = sink(algorithm=algorithm)
+        whole = whole_episode([echo_trace(0.5), echo_trace(0.5)], group="g1")
+        await algorithm.score_episode(whole)
+        ep = received(whole)
+        try:
+            await s.add(ep)
+            assert bool(s.pending_batch) is queued
+            if queued:
+                # Only the ce term trains: the group's rl advantage is zero.
+                assert [trace_advantage(t) for t in ep.traces] == [0.0, 0.0]
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("reward", [1.0, 0.0, -1.0])
