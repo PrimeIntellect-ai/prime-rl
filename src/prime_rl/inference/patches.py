@@ -1335,9 +1335,13 @@ def monkey_patch_trtllm_bf16_swiglu_clamp():
     ``TrtLlmBf16ExpertsBase`` passes the SwiGLU clamp to FlashInfer only for ``SWIGLUSTEP``. The unquantized experts of
     GLM-5.3 and DeepSeek-V4 are ``SILU`` with a ``swiglu_limit``, so on SM100, where vLLM picks this backend by
     default, they silently run without the clamp. vLLM's other backends apply it.
+
+    ``TrtLlmBf16LoRAExperts``, which vLLM picks for MoE LoRA on SM100, drops the clamp too. It raises for such
+    experts instead of running without it.
     """
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import TrtLlmBf16ExpertsBase
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import TrtLlmBf16LoRAExperts
 
     original_init = TrtLlmBf16ExpertsBase.__init__
     if getattr(original_init, "_prime_rl_swiglu_clamp", False):
@@ -1355,3 +1359,14 @@ def monkey_patch_trtllm_bf16_swiglu_clamp():
 
     __init__._prime_rl_swiglu_clamp = True
     TrtLlmBf16ExpertsBase.__init__ = __init__
+
+    original_lora_init = TrtLlmBf16LoRAExperts.__init__
+
+    def lora_init(self, moe_config, quant_config):
+        if moe_config.activation == MoEActivation.SILU and moe_config.swiglu_limit is not None:
+            raise NotImplementedError(
+                "vLLM's BF16 TRTLLM MoE LoRA experts drop swiglu_limit; set lora_target_modules without expert modules"
+            )
+        original_lora_init(self, moe_config, quant_config)
+
+    TrtLlmBf16LoRAExperts.__init__ = lora_init
