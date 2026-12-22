@@ -15,6 +15,7 @@ from modelexpress_rl import (
 )
 from torch import nn
 
+from prime_rl.inference.vllm.slice_reads import patch_slice_reads
 from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 from prime_rl.utils.nixl import allow_transfers_without_network
@@ -60,6 +61,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
 
         allow_transfers_without_network()
         patch_untrained_weight_capture()
+        patch_slice_reads()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
         # PrimeRL config class registered on import above, not vLLM's own config class.
         model_config = self.model_runner.model_config
