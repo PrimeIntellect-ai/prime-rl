@@ -227,7 +227,7 @@ class EngineConfig(EngineSection, ComponentConfig):
         bidirectional = pd.bidirectional if pd is not None else None
         spill = bidirectional.spill_to_store if bidirectional is not None else None
         if pd is not None:
-            nixl_extra: dict[str, Any] = {"num_threads": 1}
+            nixl_extra: dict[str, Any] = {"num_threads": 1, "kv_lease_duration": 180}
             if bidirectional is not None:
                 nixl_extra |= {
                     "bidirectional_kv_xfer": True,

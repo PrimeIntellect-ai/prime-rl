@@ -22,6 +22,19 @@ class CPUOffloadOptimizer(OffloadOptimizer):
         self._initialized = False
         self._cpu_buffers: dict[tuple[torch.Tensor, str], torch.Tensor] = {}
 
+    def new_checkpoint_moment(self, param: torch.Tensor, key: str) -> torch.Tensor:
+        """Allocate DCP's destination in the same CPU storage the optimizer will use after restore."""
+        local = param.to_local() if isinstance(param, DTensor) else param
+        if self.pin_memory:
+            buffer = empty_pinned(local.shape, local.dtype)
+            self._cpu_buffers[(param, key)] = buffer
+            buffer.zero_()
+        else:
+            buffer = torch.zeros_like(local, device="cpu")
+        if isinstance(param, DTensor):
+            return DTensor(buffer, param._spec, requires_grad=False)
+        return buffer
+
     def _offload_to_cpu(self, param: torch.Tensor, key: str, src: torch.Tensor) -> torch.Tensor:
         if not self.pin_memory:
             return src.to("cpu", non_blocking=True)

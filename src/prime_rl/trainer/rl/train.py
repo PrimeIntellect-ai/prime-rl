@@ -90,7 +90,9 @@ from prime_rl.trainer.utils import (
     finish_backward,
     get_ckpt_disk_metrics,
     get_peak_memory_across_ranks,
+    log_host_memory,
     prepare_gradient_offload,
+    reclaim_host_memory,
     scale_gradients_,
     setup_cpu_offload,
     setup_torch_distributed,
@@ -821,6 +823,9 @@ def train(config: TrainerConfig):
         logger.debug(f"Loaded batch in {format_time(load_data_time)}")
 
         batch_size = len(micro_batches)
+        if is_data_master:
+            lengths = [mb["input_ids"].shape[1] for mb in micro_batches]
+            logger.info(f"Packed lengths step={progress.step} rank={world.rank} tokens={lengths}")
         memory_profiler = None
         if config.memory_profiler_path is not None:
             memory_profiler = MemoryProfiler(progress.step, config.memory_profiler_path)
@@ -833,6 +838,8 @@ def train(config: TrainerConfig):
         )
         # Free this batch before the next one is received and converted
         del micro_batches
+        if config.model.offload != "none" or config.model.ac_offloading is not None:
+            reclaim_host_memory()
 
         # Divide by max_scale and undo FSDP's per-rank averaging across dp_cp so the final
         # gradient is the true per-token mean over the global batch.
@@ -892,6 +899,8 @@ def train(config: TrainerConfig):
         # The last step is written once after the loop (final ckpt), so skip it here.
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
             controller.progress.report("saving_checkpoint", step=progress.step)
+            reclaim_host_memory()
+            log_host_memory(f"step={progress.step}:pre-ckpt")
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
@@ -907,8 +916,11 @@ def train(config: TrainerConfig):
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
 
             ckpt_manager.maybe_clean()
+            reclaim_host_memory()
+            log_host_memory(f"step={progress.step}:post-ckpt")
         else:
             save_ckpt_time = 0
+            log_host_memory(f"step={progress.step}")
 
         # Optionally, dump memory snapshot
         if memory_profiler is not None:

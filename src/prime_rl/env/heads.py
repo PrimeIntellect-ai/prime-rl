@@ -210,7 +210,7 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
 
 
 def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
-    info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
+    info = {key: trace.info[key] for key in (PAYLOAD_INFO_KEY, "scoring_skipped") if key in trace.info}
     return TraceHead(
         id=trace.id,
         task=task_head(trace.task),
