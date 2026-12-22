@@ -399,3 +399,44 @@ def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):
     live = torch.zeros(64)
     live[:16] = checkpoint[16:32]
     assert torch.equal(run_epilogue(live, copy.epilogue), cold)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
+    """Data-parallel replicas map one Qwen3.8 n-gram table, and vLLM loads it on the first replica only."""
+    import torch
+    from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
+    from vllm.models.qwen4_exp.common import ngram_embedding
+
+    from prime_rl.inference.vllm.qwen38_weight_loading import patch_shared_ple_capture
+
+    shared_cls = ngram_embedding.Qwen4ExpPLESharedHostEmbedding
+    monkeypatch.setattr(shared_cls, "weight_loader", shared_cls.weight_loader)
+    monkeypatch.setattr(
+        shared_cls,
+        "_copy_embedding_shard_",
+        lambda self, param, weight, *, checkpoint_start: param[checkpoint_start:][: len(weight)].copy_(weight),
+    )
+    barriers = []
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: barriers.append(group))
+    patch_shared_ple_capture()
+
+    table = shared_cls.__new__(shared_cls)
+    torch.nn.Module.__init__(table)
+    table._shared_group = SimpleNamespace(rank_in_group=rank, cpu_group="replicas")
+    table.weight = torch.nn.Parameter(torch.empty(8, 2, device="meta"), requires_grad=False)
+    table.weight.shared_host_file = object()
+    table.load_weights = lambda weights: [
+        table.weight_loader(table.weight, weight, checkpoint_start=4 * index)
+        for index, (_, weight) in enumerate(weights)
+    ]
+    shards = [(f"shard_{index}", torch.float32, (4, 2)) for index in range(2)]
+    capture = capture_weights(table, build_lazy_weights(shards), source_replay=True)
+    assert [copy.param_name for copy in capture.copies] == ["weight", "weight"]
+    assert not barriers
+
+    # A load from disk keeps vLLM's behavior
+    table.weight = torch.nn.Parameter(torch.zeros(8, 2), requires_grad=False)
+    table.weight.shared_host_file = object()
+    table.load_weights([(name, torch.ones(shape)) for name, _, shape in shards])
+    assert table.weight.sum() == (16 if rank == 0 else 0) and barriers == ["replicas", "replicas"]

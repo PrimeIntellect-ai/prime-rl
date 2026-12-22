@@ -84,3 +84,31 @@ def patch_qwen38_weight_loading() -> None:
 
     load_weights._prime_rl_filters_ple_shards = True
     Qwen4ExpNGramEmbedding.load_weights = load_weights
+
+
+def patch_shared_ple_capture() -> None:
+    """Let every DP replica record its writes to an n-gram table that the replicas share.
+
+    vLLM maps a CPU-offloaded table once per node, lets only the first replica load it, and makes the replicas wait for
+    each other on every shard. ModelExpress traces the loader on each replica and requires a write to every parameter,
+    so it rejects the update on the other replicas, and its retry then waits in the barrier forever. The replicas write
+    the same bytes while the engine is paused.
+    """
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLEPinnedHostEmbedding,
+        Qwen4ExpPLESharedHostEmbedding,
+    )
+
+    original_weight_loader = Qwen4ExpPLESharedHostEmbedding.weight_loader
+    if getattr(original_weight_loader, "_prime_rl_records_every_replica", False):
+        return
+
+    @wraps(original_weight_loader)
+    def weight_loader(self, param, loaded_weight, checkpoint_start=None):
+        # ModelExpress traces with a tensor subclass
+        if type(loaded_weight) is torch.Tensor:
+            return original_weight_loader(self, param, loaded_weight, checkpoint_start)
+        return Qwen4ExpPLEPinnedHostEmbedding.weight_loader(self, param, loaded_weight, checkpoint_start)
+
+    weight_loader._prime_rl_records_every_replica = True
+    Qwen4ExpPLESharedHostEmbedding.weight_loader = weight_loader
