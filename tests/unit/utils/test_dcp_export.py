@@ -465,6 +465,17 @@ def test_a_run_from_a_checkpoint_exports_without_its_source_step_dir(tmp_path, e
     assert model_config.name == tokenizer_config.name == str(step_dir)
 
 
+def test_a_run_config_saved_by_an_older_version_resolves(tmp_path, exporter, monkeypatch):
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    config_dir = tmp_path / "run" / "configs" / "latest" / "resolved"
+    config_dir.mkdir(parents=True)
+    model = {"name": "Qwen/Qwen3-0.6B", "init_from": None, "conversion_dir": None, "debug": {"random_init": False}}
+    (config_dir / "trainer.json").write_text(json.dumps({"model": model, "tokenizer": {"name": "Qwen/Qwen3-0.6B"}}))
+
+    model_config, _ = exporter.resolve_run_configs(tmp_path / "run" / "checkpoints" / "step_1")
+    assert model_config.name == "Qwen/Qwen3-0.6B"
+
+
 def test_open_checkpoint_runs_no_custom_code_that_only_the_run_config_trusts(tmp_path, exporter, monkeypatch):
     monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
     monkeypatch.setattr("transformers.dynamic_module_utils.HF_MODULES_CACHE", str(tmp_path / "hf_modules"))
