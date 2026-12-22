@@ -238,12 +238,25 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90),
     ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
+    quantized_all_gather: bool = False
+    """``mxfp8`` only: FSDP all-gathers the routed experts' weights as the MXFP8 operands the kernels read (scaled along
+    the input dim for the forward, along the output dim for the backward), cast on every all-gather, and the kernels
+    read them instead of casting the weights themselves. About 2 bytes per element, as in bf16. The numerics do not
+    change. Needs the ``gate_up`` fusion and each rank's experts to split evenly over the FSDP ranks that shard them,
+    more than one."""
+
     @model_validator(mode="after")
     def validate_llep_precision(self):
         if self.llep is not None and self.precision not in ("bf16", "mxfp8", "mxfp8_qat", "nvfp4"):
             raise ValueError(
                 "model.moe.dispatch.llep requires model.moe.dispatch.precision 'bf16', 'mxfp8', 'mxfp8_qat' or 'nvfp4'."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_quantized_all_gather_precision(self):
+        if self.quantized_all_gather and self.precision != "mxfp8":
+            raise ValueError("model.moe.dispatch.quantized_all_gather requires model.moe.dispatch.precision 'mxfp8'.")
         return self
 
     @model_validator(mode="after")

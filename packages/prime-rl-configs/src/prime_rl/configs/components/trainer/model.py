@@ -365,6 +365,13 @@ class TrainerModelConfig(BaseModelConfig):
                     "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
                 )
             flags.append("model.moe.compute.quantized_all_gather")
+        if isinstance(self.moe.dispatch, MegaMoeMoEDispatchConfig) and self.moe.dispatch.quantized_all_gather:
+            if self.fusions.shard_fused_on_dim1:
+                raise ValueError(
+                    "model.moe.dispatch.quantized_all_gather casts each FSDP shard of whole experts, but "
+                    "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+                )
+            flags.append("model.moe.dispatch.quantized_all_gather")
         if isinstance(self.quantization, QuantizedLinearConfig) and self.quantization.quantized_all_gather:
             flags.append("model.quantization.quantized_all_gather")
         for flag in flags:

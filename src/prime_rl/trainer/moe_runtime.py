@@ -255,7 +255,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())
         # Each quantized expert compute names the master its weights are all-gathered as
         master_cls = getattr(compute, "quantized_master_cls", None)
-        if master_cls is not None and config.moe.compute.quantized_all_gather:
+        flags = dispatch if is_mega_moe else config.moe.compute
+        if master_cls is not None and flags.quantized_all_gather:
             all_gather_expert_weights(moe.experts, master_cls, parallel_dims.expert_fsdp_shards())
 
     get_logger().info(

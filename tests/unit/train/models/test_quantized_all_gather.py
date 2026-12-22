@@ -39,6 +39,17 @@ BF16_PARAMS = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
 DIM, EXPERTS = 256, 8
 
 
+def mega_moe_available() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from prime_rl.trainer.models.layers.mega_moe import mega_moe_available
+
+    return mega_moe_available("mxfp8")
+
+
+MEGA_MOE = pytest.mark.skipif(not mega_moe_available(), reason="needs prime-mega-moe's MXFP8 kernels (SM100)")
+
+
 def needs_gpus(world_size: int):
     return pytest.mark.skipif(torch.cuda.device_count() < world_size, reason=f"needs {world_size} GPUs")
 
@@ -251,6 +262,18 @@ def mxfp8_expert_master(weight):
     return MXFP8ExpertMaster(weight)
 
 
+def mega_moe_gate_up_master(weight):
+    from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master
+
+    return MegaMoeMXFP8Master(weight, True)
+
+
+def mega_moe_down_master(weight):
+    from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master
+
+    return MegaMoeMXFP8Master(weight, False)
+
+
 def nvfp4_expert_master(weight):
     from prime_rl.trainer.models.layers.nvfp4_weights import NVFP4ExpertMaster
 
@@ -264,6 +287,8 @@ def nvfp4_expert_master(weight):
         pytest.param(mxfp8_linear_master, 64, (384,), marks=SM100, id="mxfp8_linear"),
         pytest.param(mxfp8_expert_master, 2, (256, 128), marks=SM100, id="mxfp8_experts"),
         pytest.param(nvfp4_expert_master, 2, (256, 128), marks=SM100, id="nvfp4_experts"),
+        pytest.param(mega_moe_gate_up_master, 2, (512, 256), marks=[SM100, MEGA_MOE], id="mega_moe_gate_up"),
+        pytest.param(mega_moe_down_master, 2, (256, 256), marks=[SM100, MEGA_MOE], id="mega_moe_down"),
     ],
 )
 @pytest.mark.parametrize("shards", [2, 4])
@@ -336,3 +361,89 @@ def test_uneven_shard_raises_on_every_rank():
     for rows in (2, 2, 2, 1):  # FSDP's chunks of 7 rows over 4 ranks
         with pytest.raises(ValueError, match="evenly"):
             Fp8LinearMaster(torch.zeros(rows, 256)).fsdp_pre_all_gather(mesh, (7, 256), None, None, BF16_PARAMS)
+
+
+MEGA_E, MEGA_K, MEGA_H, MEGA_I, MEGA_T = 16, 4, 1024, 512, 512
+
+
+def mega_moe_experts(gathered: bool, rank: int, local_experts: int):
+    from prime_rl.trainer.models.fusions import fuse_gate_up_projections
+    from prime_rl.trainer.models.layers.activations import ClampedSilu
+    from prime_rl.trainer.models.layers.moe import GroupedExperts
+    from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master
+
+    torch.manual_seed(1 + rank)
+    module = GroupedExperts(MEGA_H, MEGA_I, local_experts, activation=ClampedSilu(10.0)).cuda()
+    module.init_weights(0.02)
+    fuse_gate_up_projections(module)
+    module.to(torch.bfloat16)
+    if gathered:  # what a one-rank FSDP mesh would all-gather: the master's cast of the local experts
+        for name in ("gate_up_proj", "down_proj"):
+            weight = getattr(module, name).data
+            master = MegaMoeMXFP8Master(weight, name == "gate_up_proj")
+            module.register_parameter(name, nn.Parameter(master.gathered(master.cast(weight), torch.bfloat16)))
+    return module
+
+
+def mega_moe_worker(rank: int, world_size: int, init_file: str, llep: bool, compiled: bool) -> None:
+    import torch.nn.functional as F
+
+    from prime_rl.configs.components.trainer.moe import LLEPConfig
+    from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute
+    from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{init_file}",
+        rank=rank,
+        world_size=world_size,
+        device_id=torch.device("cuda", rank),
+    )
+    group = dist.group.WORLD
+    num_sms = torch.cuda.get_device_properties(rank).multi_processor_count - 32
+    args = (MEGA_E, MEGA_K, MEGA_H, MEGA_I, group, MEGA_T, num_sms)
+    compute = (
+        LLEPMegaMoEExpertCompute(*args, LLEPConfig(), precision="mxfp8")
+        if llep
+        else MegaMoEExpertCompute(*args, precision="mxfp8")
+    )
+    generator = torch.Generator().manual_seed(5 + rank)
+    indices = torch.stack([torch.randperm(MEGA_E, generator=generator)[:MEGA_K] for _ in range(MEGA_T)]).cuda()
+    scores = (F.softmax(torch.randn(MEGA_T, MEGA_K, generator=generator), dim=-1) * 1.5).cuda()
+    x = torch.randn(MEGA_T, MEGA_H, generator=generator).cuda().bfloat16()
+    dy = (torch.randn(MEGA_T, MEGA_H, generator=generator) * 1e-3).cuda().bfloat16()
+
+    def run(gathered: bool):
+        experts = mega_moe_experts(gathered, rank, MEGA_E // world_size)
+        fn = torch.compile(compute) if compiled else compute
+        x_, scores_ = x.clone().requires_grad_(), scores.clone().requires_grad_()
+        y = fn(experts, x_, scores_, indices)
+        y.backward(dy)
+        return y.detach(), x_.grad, scores_.grad, experts.gate_up_proj.grad, experts.down_proj.grad
+
+    def deviation(a, b) -> float:
+        squares = torch.tensor([(a.float() - b.float()).square().sum(), b.float().square().sum()], device="cuda")
+        dist.all_reduce(squares)
+        return (squares[0] / squares[1]).sqrt().item()
+
+    plain, again, gathered = run(False), run(False), run(True)
+    for name, a, b, c in zip(("y", "dx", "dscores", "dw1", "dw2"), plain, again, gathered):
+        if name in ("y", "dx"):
+            assert torch.equal(bits(a), bits(c)), f"{name} differs on rank {rank}"
+        else:  # the kernels accumulate these with atomics: the gathered run differs as two plain runs do
+            assert deviation(c, a) <= max(4 * deviation(b, a), 1e-6), f"{name} differs beyond run-to-run noise"
+    dist.barrier()
+    compute.destroy()
+    dist.destroy_process_group()
+
+
+@SM100
+@MEGA_MOE
+@needs_gpus(2)
+@pytest.mark.parametrize("llep", [False, True], ids=["mega_moe", "llep"])
+@pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
+def test_mega_moe_on_all_gathered_weights_matches_the_bf16_weights(tmp_path, llep, compiled):
+    """Mega MoE (and LLEP) on MXFP8 all-gathered expert weights gives the output and input gradient of the bf16 weights
+    bit for bit, and their weight and routing gradients up to the kernels' run-to-run noise."""
+    mp.spawn(mega_moe_worker, args=(2, str(tmp_path / "init"), llep, compiled), nprocs=2)
