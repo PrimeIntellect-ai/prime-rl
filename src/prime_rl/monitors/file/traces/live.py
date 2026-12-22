@@ -104,7 +104,7 @@ class LiveFolds:
 
     def __init__(self, factory=None) -> None:
         self.factory = factory if factory is not None else import_module("verifiers.v1.delta").EpisodeAssembly
-        self._folds: dict[Path, tuple[int, dict[str, Any], EpisodeAssembly]] = {}
+        self._folds: dict[Path, tuple[int, dict[str, Any], EpisodeAssembly, tuple[int, int]]] = {}
         # the list and the single-trace endpoints serve from one cache on a thread pool:
         # a delta must fold once, and a caller serializes a copy, never the growing fold
         self._lock = threading.Lock()
@@ -112,12 +112,14 @@ class LiveFolds:
     def read(self, path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
         with self._lock:
             try:
-                size = path.stat().st_size
+                stat = path.stat()
             except FileNotFoundError:
                 self._folds.pop(path, None)
                 return None
-            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, self.factory())
-            if size < consumed:  # the file was replaced
+            size, identity = stat.st_size, (stat.st_dev, stat.st_ino)
+            consumed, dispatch, assembly, previous_identity = self._folds.get(path) or (0, {}, self.factory(), identity)
+            if identity != previous_identity or size < consumed:
+                self._folds.pop(path, None)
                 consumed, dispatch, assembly = 0, {}, self.factory()
             if size > consumed:
                 try:
@@ -133,7 +135,7 @@ class LiveFolds:
                     self._folds.pop(path, None)
                     return None
                 consumed += read
-                self._folds[path] = (consumed, dispatch, assembly)
+                self._folds[path] = (consumed, dispatch, assembly, identity)
             if not assembly.traces:
                 return None
             (trace,) = assembly.traces.values()
