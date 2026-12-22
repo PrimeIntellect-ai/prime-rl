@@ -181,7 +181,7 @@ def layout_params():
     for case in CASES:
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
         for layout, (model, engine) in (MOE_LAYOUTS if is_moe else DENSE_LAYOUTS).items():
-            if case.name in MAX_TP2 and engine.get("tensor_parallel_size") == 4:
+            if case.name.split("-")[0] in MAX_TP2 and engine.get("tensor_parallel_size") == 4:
                 layout = layout.replace("tp4", "tp2_dp2")
                 engine = {**engine, "tensor_parallel_size": 2, "data_parallel_size": 2}
             yield pytest.param(case, model, engine, id=f"{case.name}-{layout}", marks=case_param(case).marks)
