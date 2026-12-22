@@ -619,6 +619,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
     from prime_rl.utils.rdma import rdma_net_devices
     from prime_rl.utils.startup import common_env
     from prime_rl.utils.startup import trainer_env as trainer_defaults
+    from prime_rl.utils.wiring import Wiring
 
     setup_logger("info")
     output_dir, model_dir = args.output_dir.resolve(), args.model_dir.resolve()
@@ -638,13 +639,19 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
     trainer_gpus = physical(args.trainer_gpus, trainer_hosts[0])
     used = [(host, gpu) for host in trainer_hosts for gpu in trainer_gpus]
     for engine in engines:
-        engine["gpus"] = physical(engine["gpus"], engine.get("host"))
-        used += [(engine.get("host"), gpu) for gpu in engine["gpus"]]
+        hosts = engine.setdefault("hosts", [None])
+        engine["gpus"] = physical(engine["gpus"], hosts[0])
+        used += [(host, gpu) for host in hosts for gpu in engine["gpus"]]
+        num_gpus = len(hosts) * len(engine["gpus"])
         engine_args = engine["vllm"]
         engine["dp"] = dp = engine_args.get("data_parallel_size", 1)
-        tp = engine_args.setdefault("tensor_parallel_size", len(engine["gpus"]) // dp)
-        if dp * tp * engine_args.get("pipeline_parallel_size", 1) != len(engine["gpus"]):
+        tp = engine_args.setdefault("tensor_parallel_size", num_gpus // dp)
+        if dp * tp * engine_args.get("pipeline_parallel_size", 1) != num_gpus:
             raise ValueError("Inference TP × DP × PP must match the inference GPU count")
+        if len(hosts) > 1:
+            # As in a run: one API server per data parallel rank
+            engine_args["data_parallel_size_local"] = dp // len(hosts)
+            engine["config"] = {**engine.get("config", {}), "server_per_rank": True}
         engine_args.update(served_model_name=["mx-check"], enable_prefix_caching=False)
     if len(set(used)) != len(used):
         raise ValueError("The trainer and the engines must use distinct GPUs")
@@ -665,7 +672,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "trainer_gpus": trainer_gpus,
         "trainer_hosts": trainer_hosts,
         "remote_launcher": args.remote_launcher,
-        "inference_world_size": sum(len(engine["gpus"]) for engine in engines),
+        "inference_world_size": sum(len(engine["hosts"]) * len(engine["gpus"]) for engine in engines),
         "served_model": "mx-check",
         "staging": {
             "staging_buffer_bytes": args.staging_buffer_bytes,
@@ -683,29 +690,34 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         started = []
         for index, engine in enumerate(engines):
             label = name if len(engines) == 1 else f"{name}_engine{index}"
-            host, port = engine.get("host"), free_port_range()
+            hosts, gpus = engine["hosts"], engine["gpus"]
+            servers = engine["dp"] // len(hosts) if len(hosts) > 1 else 1
+            port = free_port_range(servers)
             config = {
                 **engine.get("config", {}),
-                "server": {"host": "0.0.0.0" if host else "127.0.0.1", "port": port},
+                "server": {"host": "0.0.0.0" if hosts[0] else "127.0.0.1", "port": port},
                 "weight_broadcast": {"type": args.transport},
                 "vllm": {**engine["vllm"], "model": str(path), "data_parallel_rpc_port": free_port_range()},
             }
             config_path = output_dir / f"{label}.json"
             config_path.write_text(json.dumps(config, indent=2))
-            processes.start(
-                label,
-                on_host(
-                    plan,
-                    host,
-                    [str(bin_dir / "engine"), "@", str(config_path)],
-                    engine["gpus"],
-                    # The KV transfer ports of the engine's ranks (P/D)
-                    VLLM_NIXL_SIDE_CHANNEL_PORT=free_port_range(len(engine["gpus"])),
-                ),
-                env=base_env,
-                log_path=output_dir / "logs" / f"{label}.log",
-            )
-            started.append({**engine, "url": f"http://{host or '127.0.0.1'}:{port}"})
+            # The KV transfer ports of the engine's ranks (P/D)
+            env = {"VLLM_NIXL_SIDE_CHANNEL_PORT": free_port_range(len(gpus))}
+            for node, host in enumerate(hosts):
+                node_label = label if len(hosts) == 1 else f"{label}_node{node}"
+                if host:
+                    env |= Wiring({label: hosts}).env(label, node)
+                command = on_host(plan, host, [str(bin_dir / "engine"), "@", str(config_path)], gpus, **env)
+                processes.start(node_label, command, env=base_env, log_path=output_dir / "logs" / f"{node_label}.log")
+                for server in range(servers):
+                    started.append(
+                        {
+                            **engine,
+                            "url": f"http://{host or '127.0.0.1'}:{port + server}",
+                            "gpus": gpus[server::servers],
+                            "dp": engine["dp"] if len(hosts) == 1 else 1,
+                        }
+                    )
         return started
 
     async def wait_all_healthy(started: list[dict]) -> None:
@@ -819,8 +831,8 @@ def main() -> None:
         action="append",
         default=[],
         help="One engine as JSON, instead of --vllm and --inference-gpus: `gpus`, its `vllm` arguments, other "
-        "`config` fields of the engine, its `role` (`prefill` or `decode`) and the `host` it runs on. Repeat it for "
-        "engines that differ, such as P/D",
+        "`config` fields of the engine, its `role` (`prefill` or `decode`) and the `hosts` it spans, each with `gpus`. "
+        "Repeat it for engines that differ, such as P/D",
     )
     parser.add_argument("--trainer-hosts", help="Comma-separated hosts, each with --trainer-gpus. Default: this one")
     parser.add_argument(
