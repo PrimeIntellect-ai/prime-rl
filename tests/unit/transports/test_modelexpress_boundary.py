@@ -572,6 +572,39 @@ def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):
     assert model.gate.weight.isnan().all() and model.gate.bias.isnan().all()
 
 
+def test_trainer_computes_each_shard_layout_once(monkeypatch, tmp_path):
+    import torch
+    from modelexpress_rl.train.engines.fsdp import publisher
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor.placement_types import Shard, _StridedShard
+
+    from prime_rl.transports.weights.sender.shard_layouts import remember_shard_layouts
+
+    calls = []
+    compute = publisher.compute_local_shape_and_global_offset
+    monkeypatch.setattr(
+        publisher, "compute_local_shape_and_global_offset", lambda *args: calls.append(args) or compute(*args)
+    )
+    torch.distributed.init_process_group("gloo", init_method=f"file://{tmp_path}/store", rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1, 1))
+        remember_shard_layouts()
+        remember_shard_layouts()
+        for _ in range(3):
+            # Every broadcast publishes new tensors
+            for rows in (4, 6):
+                placements = [_StridedShard(0, split_factor=1), Shard(0)]
+                table = DTensor.from_local(torch.ones(rows, 2), mesh, placements)
+                layout = publisher.compute_local_shape_and_global_offset(
+                    table.shape, table.device_mesh, table.placements
+                )
+                assert layout == ((rows, 2), (0, 0))
+    finally:
+        torch.distributed.destroy_process_group()
+    assert len(calls) == 2
+
+
 @pytest.mark.parametrize("has_network", [False, True])
 def test_ucx_starts_without_peer_failure_detection_only_without_a_network(monkeypatch, tmp_path, has_network):
     from nixl._api import nixl_agent

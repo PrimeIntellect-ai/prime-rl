@@ -25,6 +25,7 @@ from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcast
 from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.transports.weights.base import INSTALLED_MARKER, MARKER_POLL_INTERVAL, VERSION_MARKER, modelexpress_host
 from prime_rl.transports.weights.sender.base import WeightSender
+from prime_rl.transports.weights.sender.shard_layouts import remember_shard_layouts
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.nixl import allow_transfers_without_network
 from prime_rl.utils.pathing import marker_exists
@@ -61,6 +62,7 @@ class ModelExpressWeightSender(WeightSender):
         os.environ["MX_WORKER_GRPC_PORT"] = str(self.config.manifest_port)
         wait_for_port(host, self.config.port)
         allow_transfers_without_network()
+        remember_shard_layouts()
         self._trainer = ModelExpressTrainerClient.initialize(
             ModelExpressTrainerConfig(
                 engine_context=FSDPTrainerContext(wire_dtype_overrides=overrides),
