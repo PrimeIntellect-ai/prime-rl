@@ -210,7 +210,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # The weights come from model.name's source: an HF root loads here, a root step and the LoRA steps on top of it
     # load below. A resume reads a full fine-tune's weights from its own checkpoint, and a LoRA run's adapter, or its
     # base too from a step that holds it.
-    # TODO(0.15.0): once no LoRA step predates manifests, this is `checkpoint_step is not None and lora is None`
+    # TODO(0.20.0): once no LoRA step predates manifests, this is `checkpoint_step is not None and lora is None`
     base_in_checkpoint = checkpoint_step is not None and (
         config.model.lora is None or ckpt_manager.resumes_base_from_checkpoint(checkpoint_step, external_local_path)
     )

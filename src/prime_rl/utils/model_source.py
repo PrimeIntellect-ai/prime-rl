@@ -23,7 +23,7 @@ from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.utils.pathing import has_step_dir_name
 
 STEP_MANIFEST = "manifest.json"
-# TODO(0.15.0): remove with the LoRA steps of the previous format, which kept their manifest in adapter/
+# TODO(0.20.0): remove with the LoRA steps of the previous format, which kept their manifest in adapter/
 ADAPTER_MANIFEST = "adapter/manifest.json"
 
 
@@ -43,11 +43,11 @@ def parse_step_manifest(read: Callable[[str], bytes | None]) -> dict[str, Any] |
     """The manifest of a checkpoint step whose files ``read`` returns by name, or None for a step saved before steps
     had one. A LoRA step of the previous format (``adapter/manifest.json``) reads as one of this format, without an
     ``id``, and with ``holds_base`` when its trainer checkpoint holds the base."""
-    # TODO(0.15.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
+    # TODO(0.20.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
     # model_root
     if (raw := read(STEP_MANIFEST)) is not None:
         return json.loads(raw)
-    # TODO(0.15.0): remove with the LoRA steps of the previous format
+    # TODO(0.20.0): remove with the LoRA steps of the previous format
     if (raw := read(ADAPTER_MANIFEST)) is None:
         return None
     previous = json.loads(raw)
@@ -116,7 +116,7 @@ def check_base(recorded: dict[str, Any], name: str, source: str) -> None:
             f"{source} was trained on the checkpoint step {recorded['name']} with id {recorded['id']}, but {name} has "
             f"id {current['id']}: it is another step, or the step was saved again"
         )
-    # TODO(0.15.0): drop the files None case; a previous-format manifest identifies a Hub base by its commit instead
+    # TODO(0.20.0): drop the files None case; a previous-format manifest identifies a Hub base by its commit instead
     if recorded["type"] == "hf" and recorded["files"] is not None and recorded["files"] != current["files"]:
         raise ValueError(
             f"{source} was trained on {recorded['name']}, but the safetensors files of {name} differ from it: it is "

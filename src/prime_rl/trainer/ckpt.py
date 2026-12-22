@@ -1415,7 +1415,7 @@ class CheckpointManager:
         """Whether a LoRA run resumes its frozen base from its own step rather than from ``model.name``: a step saved
         before steps had a manifest holds its base, and so does a step of the previous LoRA format saved without
         ``ckpt.adapter_only``. Every rank gets the master's answer."""
-        # TODO(0.15.0): remove with the steps that hold their base; a LoRA run then always resumes its adapter only
+        # TODO(0.20.0): remove with the steps that hold their base; a LoRA run then always resumes its adapter only
         if self.lora is None:
             return False
 
@@ -1876,7 +1876,7 @@ def _load_app_state(
     if metadata is None:
         metadata = storage_reader.read_metadata()
     checkpoint_keys = set(metadata.state_dict_metadata)
-    # TODO(0.15.0): remove with the LoRA steps saved before manifests, which hold their adapter without one
+    # TODO(0.20.0): remove with the LoRA steps saved before manifests, which hold their adapter without one
     reads_adapter = part == "adapter" or (part == "all" and has_lora_layers(model))
     if not reads_adapter and any(_is_lora_key(key) for key in checkpoint_keys):
         raise ValueError(
