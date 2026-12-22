@@ -1,10 +1,15 @@
 name: GPU Tests
 
+# The full GPU suite: the groups of `scripts/gpu_ci.py --suite full` that the changes can break, all of them nightly and
+# on manual dispatch. Each GPU type runs its groups side by side in one Modal container (`scripts/modal_ci.py`).
 on:
   pull_request:
     types: [labeled]
   push:
     branches: [main]
+  # 02:00 PST (10:00 UTC)
+  schedule:
+    - cron: "0 10 * * *"
   workflow_dispatch:
     inputs:
       suite:
@@ -30,17 +35,20 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  gate:
-    name: Gate
+  select:
+    name: Select
     runs-on: ubuntu-latest
     if: >-
-      github.event_name == 'push'
+      github.event_name == 'push' || github.event_name == 'schedule'
       || (github.event_name == 'workflow_dispatch' && inputs.suite == 'full')
       || (github.event.pull_request.head.repo.full_name == github.repository
           && github.event.label.name == 'gpu-ci')
     permissions:
       contents: read
+      actions: read
       pull-requests: write
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
     steps:
       - name: Remove gpu-ci label
         if: github.event_name == 'pull_request'
@@ -49,15 +57,56 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels/gpu-ci"
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          persist-credentials: false
+      # A PR runs what its changes can break. A push to main runs what the changes since the last passing run can
+      # break, so that the commits of cancelled runs are covered too.
+      - name: Find the base commit
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          case "$EVENT" in
+            pull_request) base="$PR_BASE" ;;
+            push) base=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/gpu.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""') ;;
+            *) base="" ;;
+          esac
+          if [ -n "$base" ] && ! git fetch --depth=1 origin "$base"; then
+            base=""
+          fi
+          echo "sha=$base" >> "$GITHUB_OUTPUT"
+      - name: Select test groups
+        id: select
+        env:
+          BASE: ${{ steps.base.outputs.sha }}
+        run: |
+          matrix=$(python3 scripts/gpu_ci.py --suite full ${BASE:+--base "$BASE"})
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Base: ${BASE:-none, every group}. Selected: $matrix" | tee -a "$GITHUB_STEP_SUMMARY"
 
-  # The full suite runs only when the tiny one passes
-  tiny:
-    name: Tiny (GPU)
-    needs: gate
+  full:
+    name: Full (${{ matrix.gpu }})
+    needs: select
+    if: needs.select.outputs.matrix != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Covers a cold run, which runs the jobs in waves (`container_timeout` in scripts/modal_ci.py: 179 min for every
+    # H100 group), and the setup around it
+    timeout-minutes: 210
+    # One full run at a time across PRs and main, so that Tiny runs keep their GPUs: a run waits for the one in
+    # progress. GitHub keeps one waiting run per group, and a newer one replaces it.
+    concurrency:
+      group: gpu-full-suite-${{ matrix.gpu }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.select.outputs.matrix) }}
     env:
-      MODAL_APP_NAME: prime-rl-ci-${{ github.run_id }}-${{ github.run_attempt }}-tiny
+      MODAL_APP_NAME: prime-rl-ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.gpu }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -76,11 +125,12 @@ jobs:
             uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
             with:
               enable-cache: false
-      - name: Run tiny tests on Modal
+      - name: Run the test groups on Modal
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-        run: uvx --from modal==1.6.4 modal run --name "$MODAL_APP_NAME" scripts/modal_ci.py --suite tiny
+          GROUPS: ${{ matrix.groups }}
+        run: uvx --from modal==1.6.4 modal run --name "$MODAL_APP_NAME" scripts/modal_ci.py --suite full --groups "$GROUPS"
       # A cancelled job kills the Modal client before it stops the app, whose containers would keep running.
       - name: Stop the Modal app
         if: cancelled()
@@ -95,20 +145,10 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: tiny-logs
+          name: full-${{ matrix.gpu }}-logs
           path: outputs/modal-ci
           retention-days: 7
           if-no-files-found: ignore
-
-  full:
-    name: Full (GPU)
-    needs: tiny
-    # One full run at a time across PRs and main, so that Tiny runs keep their GPUs: a run waits for the one in
-    # progress. GitHub keeps one waiting run per group, and a newer one replaces it.
-    concurrency:
-      group: gpu-full-suite
-    uses: ./.github/workflows/gpu-full.yml
-    secrets: inherit
 
   modelexpress:
     name: ModelExpress exact weight updates

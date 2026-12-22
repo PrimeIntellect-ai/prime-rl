@@ -3,6 +3,7 @@ from pathlib import Path
 from pydantic import model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.utils.config import find_package_resource
 
 
 class SlurmConfig(BaseConfig):
@@ -15,7 +16,7 @@ class SlurmConfig(BaseConfig):
     """Path to the project root, used to source .env, activate .venv, and run uv sync."""
 
     template_path: Path | None = None
-    """SLURM template file. If None, uses the bundled single-node or multi-node template."""
+    """SLURM template file. If None, uses the bundled template, which every entrypoint shares."""
 
     partition: str | None = None
     """SLURM partition (#SBATCH --partition). If None, the job goes to the cluster's default partition."""
@@ -59,6 +60,12 @@ class SlurmConfig(BaseConfig):
             "shared_fs": self.shared_fs,
             "sync_args": self.sync_args,
         }
+
+    @model_validator(mode="after")
+    def auto_setup_template_path(self):
+        if self.template_path is None and (templates_dir := find_package_resource("templates")) is not None:
+            self.template_path = templates_dir / "job.sbatch.j2"
+        return self
 
     @model_validator(mode="after")
     def resolve_project_dir(self):

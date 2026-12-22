@@ -14,7 +14,7 @@ from prime_rl.orchestrator.metrics import (
     Stat,
     TrainEpisodes,
 )
-from prime_rl.orchestrator.utils import compute_pass_metrics
+from prime_rl.orchestrator.utils import compute_pass_metrics, group_passed
 
 _ids = count()
 
@@ -22,6 +22,7 @@ _ids = count()
 def mk(
     reward: float = 0.0,
     *,
+    passed: bool | None = None,
     episode_id: str = "",
     agent_name: str = "agent",
     num_total_tokens: int = 10,
@@ -55,6 +56,7 @@ def mk(
     trace = SimpleNamespace(
         id=f"t{next(_ids)}",
         reward=reward,
+        passed=passed,
         rewards=rewards or {},
         num_total_tokens=num_total_tokens,
         num_input_tokens=num_input_tokens,
@@ -357,8 +359,12 @@ def test_eval_avg_at_k_and_pass_k():
     all_out = binary.metrics.to_wandb(prefix="eval/x", subset="all")
     assert all_out["eval/x/all/agent/avg@2"] == 0.5
     assert not any("pass@" in k or "pass^" in k for k in all_out)  # pass@k effective-only
-    non_binary = EvalEpisodes([mk(reward=0.5, group_id="g0"), mk(reward=1.0, group_id="g0")], group_size=2)
-    assert not any("pass@" in k for k in non_binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective"))
+    signed = EvalEpisodes(
+        [mk(reward=-0.3, passed=True, group_id="g0"), mk(reward=2.0, passed=True, group_id="g0")], group_size=2
+    )
+    assert (
+        signed.effective.metrics.to_wandb(prefix="eval/x", subset="effective")["eval/x/effective/agent/pass^2"] == 1.0
+    )
 
     multi_agent = EvalEpisodes(
         [
@@ -374,7 +380,7 @@ def test_eval_avg_at_k_and_pass_k():
 
 
 def test_compute_pass_metrics_matches_closed_form():
-    out = compute_pass_metrics([1.0, 1.0, 0.0, 0.0])  # n=4, c=2
+    out = compute_pass_metrics([True, True, False, False])  # n=4, c=2
     assert out["pass@1"] == 1.0 - math.comb(2, 1) / math.comb(4, 1)
     assert out["pass@2"] == 1.0 - math.comb(2, 2) / math.comb(4, 2)
     assert out["pass^2"] == math.comb(2, 2) / math.comb(4, 2)
@@ -440,3 +446,42 @@ def test_eval_accumulator_matches_eval_episodes():
     assert acc.prime_summary() == pr.metrics.from_episodes(episodes)
     assert acc.policy_versions == {1, 2}
     assert acc.effective_trace_ids == [record.trace.id for record in ref_eff.records]
+
+
+def test_solve_rates_and_pass_at_k_follow_passed_for_any_reward_range():
+    groups = {"A": [(2.0, True), (-1.0, True)], "B": [(-0.5, False), (-0.1, False)], "C": [(3.0, True), (0.0, False)]}
+    out = train_wandb([mk(reward=r, passed=p, group_id=g) for g, rs in groups.items() for r, p in rs])
+    rates = (
+        out["train/agg/all/agent/solved_all"],
+        out["train/agg/all/agent/solved_none"],
+        out["train/agg/all/agent/solved_some"],
+    )
+    assert rates == pytest.approx((1 / 3, 1 / 3, 1 / 3))
+    assert compute_pass_metrics([True, False]) == {"pass@1": 0.5, "pass^1": 0.5, "pass@2": 1.0, "pass^2": 0.0}
+
+
+def test_groups_without_a_verdict_are_inferred_only_from_binary_rewards():
+    binary = [mk(reward=1.0, group_id="A"), mk(reward=0.0, group_id="A")]  # inferred: solved some
+    unknown = [mk(reward=0.7, group_id="B"), mk(reward=0.2, group_id="B")]  # no verdict: skipped
+    out = train_wandb(binary + unknown)
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+    assert group_passed([None, None], [1.0, 0.0]) == [True, False]
+    assert group_passed([None, True], [0.7, 0.2]) is None
+    assert group_passed([False, True], [0.7, 0.2]) == [False, True]
+
+
+def test_an_errored_trace_does_not_hide_its_siblings_verdicts():
+    group = [
+        mk(reward=0.7, passed=True, group_id="A"),
+        mk(reward=0.4, passed=False, group_id="A"),
+        mk(reward=0.0, has_error=True, group_id="A"),  # failed before the env judged it
+    ]
+    out = train_wandb(group)
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+
+
+def test_an_errored_trace_keeps_the_verdict_the_env_gave_it():
+    # e.g. a rollout the env scored as solved, then marked errored by a later timeout
+    group = [mk(reward=0.7, passed=True, group_id="A"), mk(reward=0.8, passed=True, has_error=True, group_id="A")]
+    out = train_wandb(group)
+    assert out["train/agg/all/agent/solved_all"] == 1.0
