@@ -2952,7 +2952,8 @@ def replica_inference(nodes: int, **inference) -> dict:
 def four_infer_nodes(entrypoint: str, inference: dict):
     deployment = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 4}
     if entrypoint == "rl":
-        return rl_config(deployment=deployment, inference=inference, slurm={})
+        sources = {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}}
+        return rl_config(orchestrator=sources, deployment=deployment, inference=inference, slurm={})
     return SFTConfig.model_validate(
         {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": deployment, "max_steps": 10}
     )
@@ -2992,6 +2993,16 @@ def test_runs_take_their_inference_replicas_from_the_inference_nodes(entrypoint)
             rl_config(inference=inference)
         else:
             SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_env_worker_pools_run_a_replica_on_each_inference_node(entrypoint, nodes):
+    """rl and sft place their engines and env worker pools the same way: one pool replica on each node of the
+    engines of every inference replica."""
+    config = four_infer_nodes(entrypoint, replica_inference(nodes, **EP))
+    pools = [where for key, where in config.placement().items() if key.startswith("envs/")]
+    assert pools and all((where.replicas, where.colocate) == (4, ["engine"]) for where in pools)
 
 
 def test_sft_online_eval_replicas_must_fit_the_inference_nodes():

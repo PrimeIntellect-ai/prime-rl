@@ -288,6 +288,10 @@ class InferenceSection(ServingSection):
             }
         return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
 
+    def replica_placement(self, nodes: int, gpus_per_node: int) -> dict[str, Placement]:
+        """Where the engines run on ``nodes`` inference nodes: a copy of the deployment per replica."""
+        return self.engine_placement(max(nodes // self.nodes_per_replica, 1), self.nodes_per_replica, gpus_per_node)
+
     def mooncake_master_config(self) -> MooncakeMasterConfig | None:
         """The Mooncake master process's config, or None unless Mooncake KV offload is enabled."""
         return mooncake_master_config(self.kv_cache_offload_by_role)
@@ -368,7 +372,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             placement = self.engine_placement(1, 1, gpus)
         else:
             replicas = deployment.num_replicas if deployment.type == "multi_node" else 1
-            placement = self.engine_placement(replicas, deployment.num_nodes, deployment.gpus_per_node)
+            placement = self.replica_placement(replicas * deployment.num_nodes, deployment.gpus_per_node)
         first = next(iter(placement))
         if self.mooncake_master_config() is not None:
             placement["mooncake"] = Placement(colocate=[first])

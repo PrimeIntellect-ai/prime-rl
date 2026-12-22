@@ -42,6 +42,7 @@ from prime_rl.configs.components.env_worker_pool import (
     EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
+    env_worker_pool_placement,
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
@@ -333,13 +334,6 @@ class RLConfig(EntrypointConfig):
         return self.deployment.total_infer_nodes // self.infer_nodes_per_replica
 
     @property
-    def env_worker_pool_replicas(self) -> int:
-        """Multi-node runs start one replica of each env worker pool per inference node."""
-        if self.deployment.type == "multi_node" and self.deployment.total_infer_nodes > 0:
-            return self.deployment.total_infer_nodes
-        return 1
-
-    @property
     def inference_world_size(self) -> int:
         """Inference GPUs across all engines. Each one is a worker of the in-memory weight transfer."""
         if self.deployment.type == "multi_node":
@@ -586,9 +580,7 @@ class RLConfig(EntrypointConfig):
         elif deployment.type == "single_node":
             engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
         else:
-            engines = self.inference.engine_placement(
-                self.num_infer_replicas, self.infer_nodes_per_replica, deployment.gpus_per_node
-            )
+            engines = self.inference.replica_placement(deployment.total_infer_nodes, deployment.gpus_per_node)
         first_engine = next(iter(engines), "trainer")
         if engines and getattr(deployment, "orchestrator_on_inference", False):
             placement["orchestrator"] = Placement(colocate=[list(engines)[-1]], colocate_node=-1)
@@ -600,9 +592,7 @@ class RLConfig(EntrypointConfig):
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first_engine])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(
-                replicas=self.env_worker_pool_replicas, colocate=list(engines) or [first_engine]
-            )
+            placement[name] = env_worker_pool_placement(engines, first_engine)
         return placement
 
     def _resolve_run_name(self) -> None:
