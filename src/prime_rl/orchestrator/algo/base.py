@@ -10,6 +10,7 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.utils import group_passed
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
@@ -42,6 +43,26 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
 def has_uniform_reward(traces: Iterable[TraceHead]) -> bool:
     """Whether every trace in the group has the same reward, so the group carries no signal."""
     return len({trace.reward for trace in traces}) == 1
+
+
+def pass_rate(traces: list[TraceHead]) -> float | None:
+    """Fraction of a nonempty group's trainable traces that passed (``group_passed``), or None
+    when the group has no verdict."""
+    passed = group_passed([trace.passed for trace in traces], [trace.reward for trace in traces])
+    return None if passed is None else sum(passed) / len(passed)
+
+
+def pass_rate_skip_reason(
+    rate: float, min_pass_rate: float, max_pass_rate: float, *, skip_solved_all: bool
+) -> str | None:
+    """Shared eligibility check for training groups and subsequent task draws."""
+    if skip_solved_all and rate == 1.0:
+        return "solved all"
+    if rate < min_pass_rate:
+        return "below min_pass_rate"
+    if rate > max_pass_rate:
+        return "above max_pass_rate"
+    return None
 
 
 class Algorithm:

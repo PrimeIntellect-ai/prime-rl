@@ -1,0 +1,16 @@
+{#- The run's admin token for the node agents of a multi-node job, which cannot agree on one of their own. -#}
+{% if admin_token_var %}
+# The run's admin token, which guards the engines' admin routes and the control APIs.
+# Generated here unless the submitting environment or .env provides one, so it is
+# never written to this script. Each process keeps only what it uses of it.
+{% if admin_token_sent %}
+export PRL_ADMIN_TOKEN=${PRL_ADMIN_TOKEN:-${{ '{' }}{{ admin_token_var }}:-$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")}}
+{% else %}
+# No process sends the token, so its SHA-256 digest is enough.
+export PRL_ADMIN_TOKEN=${PRL_ADMIN_TOKEN:-${{ '{' }}{{ admin_token_var }}:-}}
+export PRL_ADMIN_TOKEN_SHA256=${PRL_ADMIN_TOKEN_SHA256:-${{ '{' }}{{ admin_token_var }}_SHA256:-}}
+if [ -z "$PRL_ADMIN_TOKEN$PRL_ADMIN_TOKEN_SHA256" ]; then
+    export PRL_ADMIN_TOKEN=$(python3 -c "import secrets; print(secrets.token_urlsafe(32))")
+fi
+{% endif %}
+{% endif %}

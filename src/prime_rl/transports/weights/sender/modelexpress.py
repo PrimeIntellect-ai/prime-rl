@@ -23,7 +23,7 @@ from torch import nn
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 from prime_rl.trainer.lora import policy_state_dict
-from prime_rl.transports.weights.base import INSTALLED_MARKER, VERSION_MARKER, resolve_weight_broadcast_host
+from prime_rl.transports.weights.base import INSTALLED_MARKER, VERSION_MARKER, modelexpress_host
 from prime_rl.transports.weights.sender.base import WeightSender
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.pathing import marker_exists
@@ -54,7 +54,7 @@ class ModelExpressWeightSender(WeightSender):
         tensors.update(transfer_state_dict(model))
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
-        host = resolve_weight_broadcast_host(self.config.host)
+        host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
         wait_for_port(host, self.config.port)

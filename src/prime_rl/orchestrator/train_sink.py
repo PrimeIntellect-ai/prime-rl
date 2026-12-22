@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import has_uniform_reward, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import has_uniform_reward, iter_trainable_traces, pass_rate, pass_rate_skip_reason
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -151,6 +151,35 @@ def write_token_advantages(traces: Iterable[TraceHead]) -> list[TraceHead]:
                 lost.append(trace)
                 break
     return lost
+
+
+SKIP_REASONS = ("uniform reward", "below min_pass_rate", "above max_pass_rate")
+"""Why a finalized group with trainable traces is skipped: the uniform-reward skip of
+group-relative algorithms, then the source's pass-rate window."""
+
+
+def skip_reason(
+    survivors: list[TraceHead],
+    *,
+    skip_uniform_reward: bool,
+    min_pass_rate: float,
+    max_pass_rate: float,
+    env_name: str,
+) -> str | None:
+    """Why a group with trainable traces ``survivors`` is skipped, or None if it trains. The
+    window ``[min_pass_rate, max_pass_rate]`` is inclusive on both ends and counts the rollouts
+    that passed; groups the uniform-reward skip drops count under that skip, not the window."""
+    if skip_uniform_reward and has_uniform_reward(survivors):
+        return "uniform reward"
+    if min_pass_rate <= 0.0 and max_pass_rate >= 1.0:
+        return None
+    rate = pass_rate(survivors)
+    if rate is None:
+        raise ValueError(
+            f"A pass-rate window needs to know which rollouts passed, but env {env_name!r} gives no "
+            "verdict (Task.passed) and its rewards are not all 0 or 1. Define Task.passed for its tasks."
+        )
+    return pass_rate_skip_reason(rate, min_pass_rate, max_pass_rate, skip_solved_all=False)
 
 
 class TrainSink(Reconfigurable):
@@ -414,8 +443,18 @@ class TrainSink(Reconfigurable):
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         skipped_outcome: str | None = None
-        if survivors and env.algorithm.skip_uniform_reward and has_uniform_reward(survivors):
-            skipped_outcome = "uniform reward"
+        if survivors:
+            skipped_outcome = skip_reason(
+                survivors,
+                skip_uniform_reward=env.algorithm.skip_uniform_reward,
+                min_pass_rate=env.config.curriculum.min_pass_rate,
+                max_pass_rate=env.config.curriculum.max_pass_rate,
+                env_name=env_name,
+            )
+            for prefix in ("train/agg", f"train/{env_name}"):
+                for reason in SKIP_REASONS:
+                    key = f"{prefix}/all/skipped_groups/{reason.replace(' ', '_')}"
+                    self.rollout_window.metrics.count(key, float(reason == skipped_outcome))
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False

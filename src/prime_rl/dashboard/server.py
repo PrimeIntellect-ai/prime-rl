@@ -16,11 +16,15 @@ import hashlib
 import math
 import os
 import sys
+import tempfile
 import threading
 import time
+from array import array
 from collections import OrderedDict
+from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
+from typing import TypedDict
 
 import msgspec
 import numpy as np
@@ -28,9 +32,9 @@ import numpy as np
 from prime_rl.configs.base import default_output_dir
 from prime_rl.entrypoints.dashboard import DAEMON_FILE, DIRS_FILE, STATE_DIR, register_dirs, registry_lock
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path, get_trace_stream
-from prime_rl.monitors.file.traces.chunks import open_chunk
+from prime_rl.monitors.file.traces.chunks import chunk_path, open_chunk
 from prime_rl.monitors.file.traces.index import summarize_episode
-from prime_rl.monitors.file.traces.live import LiveFolds, live_etag, live_path, live_rows, stage
+from prime_rl.monitors.file.traces.live import LiveFolds, live_etag, live_path, live_rows, stage, trace_row
 from prime_rl.monitors.file.traces.update import STREAM_FIELDS, branch_node_paths, fold_trace_updates
 from prime_rl.utils.pathing import get_eval_plan_path, get_file_monitor_dir, get_platform_run_path
 from prime_rl.utils.process import set_proc_title
@@ -39,13 +43,13 @@ try:
     import uvicorn
     from fastapi import FastAPI, HTTPException, Query
     from fastapi.middleware.gzip import GZipMiddleware
-    from fastapi.responses import FileResponse, StreamingResponse
+    from fastapi.responses import FileResponse, Response, StreamingResponse
     from fastapi.staticfiles import StaticFiles
 except ModuleNotFoundError as error:  # the dashboard ships as an extra
     raise SystemExit("the dashboard needs the 'dashboard' extra - install with `uv sync --extra dashboard`") from error
 
 STATIC_DIR = Path(__file__).parent / "static"
-MASTER_LOGS = {"trainer.log", "orchestrator.log", "inference.log", "eval.log"}
+MASTER_LOGS = {"trainer.log", "orchestrator.log", "engine.log", "eval.log", "online-eval.log"}
 MAX_LOG_CHUNK = 2_000_000
 
 app = FastAPI()
@@ -81,8 +85,8 @@ _offsets_cache: OrderedDict[Path, tuple[int, bytes, list[int]]] = OrderedDict()
 _summaries_cache: OrderedDict[Path, tuple[int, list[dict]]] = OrderedDict()
 _series_keys: dict[tuple[Path, str | None], tuple[int, set[str]]] = {}
 """Per stream and kind filter: how many summaries were scanned for series keys, and the keys."""
-_annotations_cache: OrderedDict[Path, tuple[tuple, dict[str, dict], dict[Path, int]]] = OrderedDict()
-_index_cache: OrderedDict[Path, tuple[int, bytes, list[dict]]] = OrderedDict()
+_browse_lock = threading.Lock()
+_index_cache: OrderedDict[Path, tuple[int, bytes, list]] = OrderedDict()
 _rows_cache: OrderedDict[Path, tuple] = OrderedDict()  # key, rows, entered, by_trace, consumed, last row
 _tokenizer_cache: dict[str, object] = {}
 _piece_cache: dict[tuple[str, int], str] = {}
@@ -286,7 +290,7 @@ def eval_total_episodes(config: dict) -> int | None:
     return ((config.get("select") or {}).get("limit") or 0) * (config.get("num_rollouts") or 0) or None
 
 
-def run_meta(run_dir: Path) -> dict:
+def run_meta(run_dir: Path, progress: bool = True) -> dict:
     configs = run_dir / "configs"
     run_type, config = main_config(run_dir)
     resolved = resolved_config_dir(run_dir)
@@ -300,7 +304,7 @@ def run_meta(run_dir: Path) -> dict:
             names.add(source.get("name") or env_id)
         return sorted(name for name in names if name)
 
-    steps = step_numbers(run_dir)
+    steps = step_numbers(run_dir) if progress else []
     metrics_path = metrics_file(run_dir)
     started = updated = None
     if metrics_path.is_file():
@@ -309,7 +313,7 @@ def run_meta(run_dir: Path) -> dict:
         # first-row time from the previous run makes the duration absurd
         with metrics_path.open("rb") as f:
             try:
-                started = msgspec.json.decode(f.readline()).get("time")
+                started = msgspec.json.decode(f.readline(), type=dict).get("time")
             except msgspec.DecodeError:
                 started = None
     # Liveness reads every artifact the processes touch: an eval ships its metrics at
@@ -361,10 +365,10 @@ def run_meta(run_dir: Path) -> dict:
 
 
 @app.get("/api/runs")
-def list_runs() -> dict:
+def list_runs(selected: str | None = None) -> dict:
     runs = []
     for run_id, run_dir in scan_runs().items():
-        meta = run_meta(run_dir)
+        meta = run_meta(run_dir, selected is None or run_id == selected)
         meta["name"] = run_id
         runs.append(meta)
     runs.sort(key=lambda r: r["mtime"], reverse=True)
@@ -383,18 +387,21 @@ def log_component(rel: Path) -> tuple[str, str]:
     """Map a path relative to the attempt dir to (component, label)."""
     parts = rel.parts
     if len(parts) == 1:
+        if rel.stem.startswith("engine"):  # engine.log, or engine-<role>.log under P/D
+            return "infer", rel.stem
         return {
             "trainer.log": ("trainer", "trainer"),
             "orchestrator.log": ("orch", "orchestrator"),
-            "inference.log": ("infer", "inference"),
+            "router.log": ("infer", "router"),
             "eval.log": ("eval", "eval"),
+            "online-eval.log": ("eval", "online-eval"),
         }.get(parts[0], ("other", parts[0]))
     if parts[0] == "trainer":
         if parts[1] == "torchrun":  # trainer/torchrun/<rdzv>/attempt_0/<rank>/std{out,err}.log
             return "trainer", f"rank{parts[-2]}/{rel.stem}"
         return "trainer", rel.stem
-    if parts[0] == "inference":
-        return "infer", rel.stem
+    if parts[0].startswith("engine"):  # engine/node_<rank>.log
+        return "infer", f"{parts[0]}/{rel.stem}"
     if parts[0] == "envs" and len(parts) == 3:  # envs/<split>/<env>.log
         return f"env:{rel.stem}", f"{rel.stem} ({parts[1]})"
     return "other", str(rel.with_suffix(""))
@@ -574,6 +581,152 @@ def read_metrics(run: str, offset: int = 0) -> dict:
         except msgspec.DecodeError:
             continue
     return {"rows": rows, "offset": offset + consumed, "size": size}
+
+
+@lru_cache(maxsize=8)
+class MetricColumns:
+    """Transpose batches into a temporary file. Each block starts with per-series offsets."""
+
+    version = None
+    _tr = tuple(
+        "perf optim loss entropy system mismatch_kl kl_ent_ratio is_masked masked_ unmasked_ max_vio routing_ ref_kl val".split()
+    )
+
+    def __init__(self, path):
+        self.lock = threading.Lock()
+
+    def reset(self, run_dir):
+        self.file, self.blocks, self.ids, self.keys = tempfile.TemporaryFile(buffering=0), [], {}, []
+        self.meta = run_meta(run_dir, progress=False)
+        self.zero, self.step, self.offset = self.meta["started"], None, 0
+        self.version, self.decode, self.order = os.urandom(12).hex(), None, ()
+
+    def producer(self, row):
+        if isinstance(p := row.get("producer"), str):
+            return p
+        if self.meta["type"] == "sft":
+            return "trainer"
+        for k in row:
+            if k.startswith(self._tr) or k.startswith(("train/", "batch/", "staleness/", "curriculum/", "eval/")):
+                return "trainer" if k.startswith(self._tr) else "orchestrator"
+        return "orchestrator" if any(k.startswith("progress/") for k in row) else "trainer"
+
+    def add(self, f, size):
+        widths, xs, slots, values, latest = [], array("d"), array("I"), array("d"), None
+        first, stop = len(self.keys), self.offset
+        f.seek(stop)
+        limit = min(self.offset + (8 << 20 if self.offset >= 1 << 20 else 512 << 10), size)
+        while stop < limit and (raw := f.readline(size - stop)).endswith(b"\n"):
+            stop += len(raw)
+            if self.decode and len(raw) > 128 << 10:
+                t0 = time.thread_time()
+                try:
+                    s = msgspec.structs.astuple(self.decode(raw))
+                    xs.append(max(0, s[1] - self.zero))
+                    widths.append(len(self.order))
+                    slots.extend(self.order)
+                    values.fromlist(list(s[2:-1]))
+                    continue
+                except msgspec.DecodeError:
+                    pass
+                finally:
+                    if time.thread_time() - t0 > len(raw) / 100_000_000:
+                        self.decode = None
+            try:
+                row = msgspec.json.decode(raw, type=dict)
+                if any(type(v) is int and abs(v) > sys.float_info.max for v in row.values()):
+                    continue
+            except (ValueError, RecursionError):
+                continue
+            step, win = row.get("step"), row.get("rollout/window")
+            t = row.get("time") if row.get("time") is not None else row.get("_timestamp")
+            if step is None and type(win) not in (float, int) and type(t) in (float, int):
+                self.zero = float(t) if self.zero is None else self.zero
+                x, producer, axis = max(0, float(t) - self.zero), "infer", 1
+            elif type(step) in (float, int):
+                self.step = step if self.step is None else max(step, self.step)
+                x, axis = (win, 2) if type(win) in (float, int) else (step, 0)
+                producer = self.producer(row)
+            else:
+                continue
+            before = len(slots)
+            for key, v in row.items():
+                if type(v) not in (int, float) or key in ("step", "time", "producer", "_timestamp", "rollout/window"):
+                    continue
+                slot = self.ids.setdefault((producer, key), len(self.keys))
+                if slot == len(self.keys):
+                    self.keys.append([slot, key, producer, axis])
+                elif axis & ~self.keys[slot][3]:
+                    self.keys[slot][3] |= axis
+                    first = min(first, slot)
+                slots.append(slot)
+                values.append(v)
+            xs.append(x)
+            widths.append(len(slots) - before)
+            if axis == 1 and len(raw) > 128 << 10:
+                latest = row
+        known = {k: i for i, k, _, axis in self.keys if axis & 1} if latest else {}
+        if stop > 1 << 20 and len(known) != len(self.order) and 1024 < len(known) <= 8192:
+            names = {k: known[k] for k in latest if k in known} | known
+            self.order = array("I", names.values())
+            fs = [("step", type(None)), ("time", float)]
+            fs += [(f"m{i}", float, msgspec.field(name=k, default=math.nan)) for k, i in names.items()]
+            try:
+                st = msgspec.defstruct("Sample", [*fs, ("producer", object, None)], forbid_unknown_fields=True)
+                self.decode = msgspec.json.Decoder(st).decode
+            except ValueError:
+                self.decode = None
+        if slots:
+            ids = np.asarray(slots)
+            ids[np.isnan(values)] = len(self.keys)
+            order = (ids.astype(np.uint16) if len(self.keys) < 65536 else ids).argsort(kind="stable")
+            ends = np.bincount(ids + 1)[: len(self.keys) + 1].cumsum(dtype=np.uint32)
+            xy = np.column_stack((np.repeat(xs, widths)[order[: ends[-1]]], np.asarray(values)[order[: ends[-1]]]))
+            pos = self.file.tell()
+            self.file.writelines((ends, xy))
+            self.blocks.append((stop, pos, len(ends), np.packbits(ends[1:] != ends[:-1], bitorder="little").tobytes()))
+        self.offset = stop
+        return first
+
+    def read(self, slot, start, limit):
+        pairs = array("d")
+        for stop, pos, width, occ in self.blocks:
+            if stop <= start or slot + 1 >= width or not (occ[slot // 8] & (1 << (slot % 8))):
+                continue
+            left, right = memoryview(os.pread(self.file.fileno(), 8, pos + slot * 4)).cast("I")
+            pairs.frombytes(os.pread(self.file.fileno(), (right - left) * 16, pos + width * 4 + left * 16))
+            if len(pairs) >= limit:
+                return stop, pairs.tolist()
+        return self.offset, pairs.tolist()
+
+
+@app.post("/api/runs/{run}/columns")
+def metric_columns(run: str, offset: int, version: str, cursors: dict[int, int]):
+    path = metrics_file(root := get_run_dir(run))
+    if not path.is_file():
+        return {"version": "", "offset": 0, "columns": [], "pages": {}}
+    if len(cursors) > 128 or any(not (0 <= s < 2**31 and 0 <= v < 2**63) for s, v in cursors.items()):
+        raise HTTPException(400, "invalid metric cursors")
+    index = MetricColumns(path)
+    with index.lock, path.open("rb", buffering=2 << 20) as f:
+        fd, stat, old = f.fileno(), os.fstat(f.fileno()), getattr(index, "stat", None)
+        mark = os.pread(fd, min(64, old.st_size), max(0, old.st_size - 64)) if old else b""
+        rewrote = old and (stat.st_size <= old.st_size and stat.st_ctime_ns != old.st_ctime_ns or mark != index.mark)
+        if not index.version or not old or not os.path.samestat(old, stat) or rewrote:
+            index.reset(root)
+        index.stat, index.mark = stat, os.pread(fd, min(64, stat.st_size), max(0, stat.st_size - 64))
+        n = 6 if index.offset >= 1 << 20 else 1
+        cur = not index.offset or (index.version == version and offset == index.offset)
+        first = min(index.add(f, stat.st_size) for _ in range(n)) if cur else 0
+        pages, rem = {}, 200_000
+        for slot, start in cursors.items() if version == index.version else ():
+            pages[slot] = index.read(slot, start, rem)
+            rem -= len(pages[slot][1])
+            if rem <= 0:
+                break
+        res = dict(version=index.version, offset=index.offset, size=stat.st_size, step=index.step, pages=pages)
+        res["columns"] = index.keys[first:]
+        return Response(msgspec.json.encode(res), media_type="application/json")
 
 
 # ------------------------------------------------------------------------ rollouts
@@ -832,44 +985,14 @@ def annotation_streams(run_dir: Path) -> list[Path]:
     return sorted(path for path in directory.iterdir() if path.is_dir())
 
 
-def annotation_rows(stream: Path) -> list[dict]:
-    """A producer's updates as its index rows - ``{trace_id, info, chunk, offset}``."""
-    return index_rows(get_index_path(stream)) or []
-
-
-def annotation_index(run_dir: Path) -> dict[str, dict]:
-    """Trace id -> the scalars its updates carry, and where each record sits.
-
-    Reads the producers' indexes when they exist, so answering "which cohort, what
-    credit" never touches the token streams — they can outweigh the traces themselves.
-    A producer that wrote no index is read in full."""
-    files = annotation_streams(run_dir)
-    key = tuple((data.name, stream_version(data)) for data in files)
-    cache_key = get_annotations_dir(run_dir)
-    with _lock:
-        cached = _lru_get(_annotations_cache, cache_key)
-    if cached and cached[0] == key:
-        return cached[1]
-    # Producers only append, so the fold resumes from the row each one was last read
-    # to. The map is copied rather than grown in place: a request already iterating
-    # the previous one must not see it change size under it.
-    consumed, index = ({}, {}) if cached is None else (dict(cached[2]), dict(cached[1]))
-
-    def note(trace_id: str | None, info: dict, data: Path, chunk: int, offset: int) -> None:
-        if not trace_id:
-            return
-        entry = index.setdefault(trace_id, {"info": {}, "at": []})
-        entry["info"].update(info)
-        entry["at"].append((data, chunk, offset))
-
-    for data in files:
-        rows = annotation_rows(data)
-        for row in rows[consumed.get(data, 0) :]:
-            note(row.get("trace_id"), row.get("info") or {}, data, row.get("chunk", 0), row.get("offset", 0))
-        consumed[data] = len(rows)
-    with _lock:
-        _lru_put(_annotations_cache, cache_key, (key, index, consumed))
-    return index
+def annotation_rows(run_dir, trace_id):
+    for stream in annotation_streams(run_dir):
+        path = get_index_path(stream)
+        for key, _, pos in index_rows(path, annotations=True) or ():
+            if key == trace_id:
+                with path.open("rb") as f:
+                    f.seek(pos)
+                    yield stream, msgspec.json.decode(f.readline())
 
 
 def resolve_stream_refs(stream: Path, update: dict) -> None:
@@ -890,14 +1013,17 @@ def resolve_stream_refs(stream: Path, update: dict) -> None:
                 branch[field] = None
                 continue
             values = np.frombuffer(data, dtype=np.float32)
-            branch[field] = [float(str(v)) if np.isfinite(v) else None for v in values]
+            keys = np.unique(bits := values.view(np.uint32))
+            src = keys.view(np.float32) if len(keys) * 4 < len(bits) else values
+            dec = [float(str(v)) if math.isfinite(v) else None for v in src]
+            branch[field] = np.array(dec, object)[keys.searchsorted(bits)].tolist() if src is not values else dec
 
 
 def trace_updates(run_dir: Path, trace_id: str) -> list[dict]:
     """Every update recorded against one trace, read by seeking to each record."""
-    entry = annotation_index(run_dir).get(trace_id)
     updates = []
-    for stream, chunk, offset in (entry or {}).get("at", []):
+    for stream, row in annotation_rows(run_dir, trace_id):
+        chunk, offset = row.get("chunk", 0), row.get("offset", 0)
         try:
             with open_chunk(stream, chunk) as f:
                 f.seek(offset)
@@ -955,6 +1081,8 @@ def activity_spans(
         input_tokens, cached_tokens, output_tokens = token_usage(usage)
         text = " ".join(message_text(node.get("message") or {}).split())
         mask = node.get("mask")
+        if isinstance(mask, msgspec.Raw):
+            mask = msgspec.json.decode(mask)
         spans.append(
             {
                 "kind": "model_call",
@@ -1472,7 +1600,14 @@ def stream_index_file(run_dir: Path) -> Path:
     return get_index_path(stream) if stream else get_index_path(get_trace_stream(run_dir))
 
 
-def index_rows(path: Path) -> list[dict] | None:
+_BR_F = [(k, object, None) for k in sorted(SORT_KEYS | {"id", "line", "kind", "env", "ok", "position", "step"})]
+_BR_F += [("chunk", int, 0), ("offset", int, 0), ("trace_ids", tuple, ())]
+_BR_NS = {"get": lambda r, k, d=None: getattr(r, k, d), "__getitem__": object.__getattribute__}
+_BR_NS["__setitem__"] = msgspec.Struct.__setattr__
+BrowseRow = msgspec.defstruct("BrowseRow", _BR_F, namespace=_BR_NS, gc=False)
+
+
+def index_rows(path: Path, annotations=False):
     """The rows of an index the file monitor wrote, read incrementally: an index is
     append-only, so only the bytes past the last read are parsed. ``None`` when there
     is no index, which is the reader's cue to derive what it needs itself."""
@@ -1495,7 +1630,15 @@ def index_rows(path: Path) -> list[dict] | None:
             if not raw.endswith(b"\n"):
                 break  # a torn tail line: the writer is mid-append
             try:
-                rows.append(msgspec.json.decode(raw))
+                if annotations:
+                    u = msgspec.json.decode(raw)
+                    info = u.get("info") or {}
+                    step = (info.get("ship") or {}).get("step") if info.get("effective") else None
+                    rows.append((u.get("trace_id"), step, read_from))
+                else:
+                    row = msgspec.json.decode(raw, type=BrowseRow)
+                    row.position = read_from
+                    rows.append(row)
             except msgspec.DecodeError:
                 break
             read_from += len(raw)
@@ -1510,6 +1653,11 @@ def written_index(run_dir: Path) -> list[dict] | None:
 
 
 def episode_rows(run_dir: Path) -> list[dict]:
+    with _browse_lock:
+        return cohort_rows(run_dir)
+
+
+def cohort_rows(run_dir: Path) -> list[dict]:
     """The run's episode index: one row per episode of the stream, in arrival order,
     carrying the cohort step its annotations give it.
 
@@ -1541,13 +1689,11 @@ def episode_rows(run_dir: Path) -> list[dict]:
         for trace_id in row.get("trace_ids") or []:
             by_trace.setdefault(trace_id, []).append(row)
     for data in files:
-        updates = annotation_rows(data)
-        for update in updates[consumed.get(data, 0) :]:
-            info = update.get("info") or {}
-            step = (info.get("ship") or {}).get("step")
-            if not info.get("effective") or not isinstance(step, int):
+        updates = index_rows(get_index_path(data), annotations=True) or []
+        for trace_id, step, _ in updates[consumed.get(data, 0) :]:
+            if not isinstance(step, int):
                 continue
-            for row in by_trace.get(update.get("trace_id"), ()):
+            for row in by_trace.get(trace_id, ()):
                 row["step"] = step if row["step"] is None else min(row["step"], step)
         consumed[data] = len(updates)
     with _lock:
@@ -1594,7 +1740,8 @@ def filter_rows(rows: list[dict], **narrow) -> list[dict]:
     return [row for row in rows if keep(row)]
 
 
-def index_facets(run_dir: Path) -> tuple[list[str], list[str]]:
+@lru_cache(maxsize=16)
+def index_facets(run_dir: Path, etag: str) -> tuple[list[str], list[str]]:
     """The envs and kinds the stream holds, for the filter controls."""
     rows = episode_rows(run_dir)
     envs = {row["env"] for row in rows if row.get("env")}
@@ -1636,9 +1783,12 @@ def list_stream_episodes(
     lines = len(rows)
     if upto is not None:
         rows = rows[:upto]
-    envs, kinds = index_facets(run_dir)
+    envs, kinds = index_facets(run_dir, current_etag)
     keep = row_filter(step=step, kind=kind, env=env, episode=episode, trace=trace, ok=ok, start=start, end=end)
-    if sort == "arrival":
+    if sort == "arrival" and all(v in (None, "") for v in (step, kind, env, episode, trace, ok, start, end)):
+        page = rows[-1 - offset : -1 - offset - limit : -1] if order == "desc" else rows[offset : offset + limit]
+        total = len(rows)
+    elif sort == "arrival":
         # the index is already in arrival order: walk it from the right end and stop
         # once the page is full, so the common view costs a page rather than a run
         ordered = reversed(rows) if order == "desc" else rows
@@ -1655,6 +1805,11 @@ def list_stream_episodes(
         if sort in SORT_KEYS:
             matching.sort(key=lambda row: (row.get(sort) is None, row.get(sort) or blank), reverse=order == "desc")
         page, total = matching[offset : offset + limit], len(matching)
+    if page and isinstance(page[0], BrowseRow):
+        with stream_index_file(run_dir).open("rb") as f:
+            for i, r in enumerate(page):
+                f.seek(r.position)
+                page[i] = dict(msgspec.json.decode(f.readline()), step=r.step)
     return {
         "etag": current_etag,
         "lines": lines,
@@ -1680,6 +1835,12 @@ def episode_histogram(
     the episodes and the bin is the roundest interval that keeps the bar count sane,
     so a run of any length reads the same."""
     run_dir = get_run_dir(run)
+    path = traces_file(run_dir)
+    return _histogram(run_dir, stream_etag(run_dir, path) if path else None, step, kind, env, ok, bars)
+
+
+@lru_cache(maxsize=16)
+def _histogram(run_dir, version, step, kind, env, ok, bars):
     rows = filter_rows(episode_rows(run_dir), step=step, kind=kind, env=env, ok=ok)
     arrivals = sorted(row["arrival"] for row in rows if isinstance(row.get("arrival"), (int, float)))
     if not arrivals:
@@ -1797,8 +1958,49 @@ def rendered_token_text(trace: dict, model: str | None) -> dict:
     }
 
 
-_live_folds = LiveFolds()
-"""The dashboard's incremental folds of every run's live files."""
+def _view(name, keys, **fields):
+    return TypedDict(name, dict.fromkeys(keys.split(), object) | fields, total=False)
+
+
+_cmn = "id task errors ok num_input_tokens num_output_tokens num_total_tokens num_turns usage stop_condition"
+_node = _view("Node", "message timestamp parent sampled semantic_parents", token_ids=msgspec.Raw, mask=msgspec.Raw)
+_tk = f"{_cmn} agent calls info is_completed is_timeout is_truncated metrics num_branches pending"
+_trace = _view("Tr", f"{_tk} rendered_tokens reward rewards timing tools train_annotations", nodes=list[_node])
+_episode = _view("Ep", f"{_cmn} group num_errors is_timeout timeout env kind", traces=list[_trace])
+
+
+def _count_tokens(node):
+    node.pop("mask", None)
+    ids = bytes(node.pop("token_ids", b"[]"))
+    node["token_count"] = ids.count(b",") + 1 if ids != b"null" and ids[1:-1].strip() else 0
+
+
+class LiveView(msgspec.Struct):
+    delta_type = _view("Delta", "trace dispatch discard open set pending calls links", nodes=list[_node])
+    detail: bool = False
+    traces: dict = {}
+
+    def apply(self, delta):
+        key = delta["trace"]
+        if delta.get("discard"):
+            return self.traces.pop(key, None)
+        if "open" in delta:
+            self.traces[key] = dict(delta["open"], nodes=[], calls=[], pending=[])
+        t = self.traces[key]
+        t.update(delta.get("set") or {}, pending=delta.get("pending", t["pending"]))
+        if self.detail:
+            for i, links in (delta.get("links") or {}).items():
+                t["nodes"][int(i)]["semantic_parents"].extend(links)
+            for node in delta.get("nodes", []):
+                node["semantic_parents"] = node.get("semantic_parents") or []
+                _count_tokens(node)
+                t["nodes"].append(node)
+            t["calls"].extend(delta.get("calls", []))
+        elif last := trace_row(delta)["last"]:
+            t["nodes"] = [{"message": {"role": "assistant", "content": last}}]
+
+
+_live_folds = LiveFolds(LiveView)
 
 
 @app.get("/api/runs/{run}/live")
@@ -1816,7 +2018,7 @@ def live_traces(run: str, etag: str | None = None) -> dict:
 
 
 @app.get("/api/runs/{run}/live/{trace_id}")
-def live_trace(run: str, trace_id: str, etag: str | None = None) -> dict:
+def live_trace(run: str, trace_id: str, etag: str | None = None, compact: bool = False) -> dict:
     """One in-flight trace assembled from its deltas, shaped like a stream record (an
     episode with this one trace) so the trace viewer renders it as it grows. ``etag``
     is the file size the client last folded: nothing appended means ``{unchanged}``."""
@@ -1827,7 +2029,7 @@ def live_trace(run: str, trace_id: str, etag: str | None = None) -> dict:
         raise HTTPException(404, "live trace not found - its episode finished or never streamed")
     if etag is not None and etag == str(size):
         return {"unchanged": True}
-    folded = _live_folds.read(path)
+    folded = LiveFolds((lambda: LiveView(True)) if compact else None).read(path)
     if folded is None:
         raise HTTPException(404, "live trace not found - its episode finished or never streamed")
     dispatch, trace = folded
@@ -1895,7 +2097,7 @@ def episode_series(run: str, kind: str | None = None, etag: str | None = None, a
     return {"etag": current_etag, "count": len(summaries), "after": max(0, after), "series": series}
 
 
-def read_episode_at(path: Path, line: int, at: tuple[int, int] | None = None) -> dict:
+def read_episode_at(path: Path, line: int, at: tuple[int, int] | None = None, *, fields=dict) -> dict:
     """One episode. A written index says which chunk and byte offset it sits at, so
     reading it never touches the rest of the stream; a bare file is scanned for its
     line offsets instead."""
@@ -1910,7 +2112,7 @@ def read_episode_at(path: Path, line: int, at: tuple[int, int] | None = None) ->
     with f:
         f.seek(offset)
         try:
-            return msgspec.json.decode(f.readline())
+            return msgspec.json.decode(f.readline(), type=fields)
         except msgspec.DecodeError as error:
             # a record torn by a crash, or the stream's last line caught mid-append
             raise HTTPException(422, f"episode {line} is unparseable") from error
@@ -1926,6 +2128,27 @@ def episode_at(run_dir: Path, line: int) -> tuple[int, int] | None:
         raise HTTPException(404, "episode line out of range")
     row = rows[line - 1]
     return row.get("chunk", 0), row.get("offset", 0)
+
+
+@app.get("/api/runs/{run}/episodes/{line}/transcript")
+def get_transcript(run: str, line: int, previous: str = "") -> Response:
+    root = get_run_dir(run)
+    path, at = require_stream(root), episode_at(root, line)
+    src = chunk_path(path, at[0]) if at else path
+    st = (src if src.exists() else src.with_suffix(".jsonl.zst")).stat()
+    anns = [p.stat() for s in annotation_streams(root) if (p := get_index_path(s)).exists()]
+    akey = [(a.st_ino, a.st_size, a.st_mtime_ns, a.st_ctime_ns) for a in anns]
+    ver = hashlib.sha256(repr((path, line, at, st.st_ino, st.st_mtime_ns, st.st_size, akey)).encode()).hexdigest()
+    if previous == ver:
+        return Response(b"null", media_type="application/json")
+    ep = read_episode_at(path, line, at, fields=_episode)
+    for trace in ep.get("traces", []):
+        for node in trace.get("nodes", []):
+            _count_tokens(node)
+        trace["info"] = trace.get("info") or {}
+        fold_trace_updates(trace, [row for _, row in annotation_rows(root, trace.get("id"))])
+    body = msgspec.json.encode(dict(ep, _compact=ver))
+    return Response(body, media_type="application/json", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/runs/{run}/episodes/{line}")
@@ -2152,7 +2375,8 @@ async def view_events() -> "StreamingResponse":
 @app.get("/api/runs/{run}/episodes/{line}/timeline")
 def get_episode_timeline(run: str, line: int) -> dict:
     run_dir = get_run_dir(run)
-    return project_episode_timeline(read_episode_at(require_stream(run_dir), line, episode_at(run_dir, line)))
+    ep = read_episode_at(require_stream(run_dir), line, episode_at(run_dir, line), fields=_episode)
+    return project_episode_timeline(ep)
 
 
 # -------------------------------------------------------------------------- static

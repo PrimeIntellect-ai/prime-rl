@@ -21,6 +21,7 @@ from prime_rl.configs.blocks.algorithm import (
     SFTAlgoConfig,
 )
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.control.types import ConfigUpdate
 from prime_rl.env.heads import EpisodeHead, TraceHead, episode_head
 from prime_rl.orchestrator.algo.base import Algorithm
@@ -141,12 +142,16 @@ def sink(
     strict=False,
     algorithm=None,
     on_result=None,
+    pass_rate_window=(0.0, 1.0),
 ):
     config = OrchestratorConfig(
         batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1, strict_staleness=strict
     )
     env = SimpleNamespace(
-        config=SimpleNamespace(group_size=1),
+        config=SimpleNamespace(
+            group_size=1,
+            curriculum=CurriculumConfig(min_pass_rate=pass_rate_window[0], max_pass_rate=pass_rate_window[1]),
+        ),
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
@@ -563,6 +568,180 @@ def test_sink_trains_groups_with_unequal_rewards(rewards, expected_queued):
         try:
             await s.add(ep)
             assert bool(s.pending_batch) is expected_queued
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def _group(passed: int, failed: int, *, errored: int = 0, partial: int = 0) -> list[vf.Trace]:
+    return (
+        [trace(reward=1.0) for _ in range(passed)]
+        + [trace(reward=0.0) for _ in range(failed)]
+        + [trace(reward=0.5) for _ in range(partial)]
+        + [trace(reward=1.0, ok=False) for _ in range(errored)]
+    )
+
+
+class RecordingAlgorithm(Algorithm):
+    skip_uniform_reward = True
+
+    def __init__(self):
+        super().__init__(GRPOAlgoConfig(), None)
+        self.scored: list[list[EpisodeHead]] = []
+
+    async def score_group(self, episodes):
+        self.scored.append(episodes)
+
+
+def _skipped_groups(window, env="test") -> dict[str, float]:
+    metrics = window.metrics.to_dict()
+    prefix = f"train/{env}/all/skipped_groups/"
+    return {key.removeprefix(prefix): value for key, value in metrics.items() if key.startswith(prefix)}
+
+
+@pytest.mark.parametrize(
+    ("passed", "failed", "errored", "window", "reason"),
+    [
+        (8, 8, 0, (0.2, 0.8), None),
+        (4, 12, 0, (0.2, 0.8), None),  # 0.25, inside
+        (3, 13, 0, (0.2, 0.8), "below_min_pass_rate"),
+        (12, 4, 0, (0.2, 0.8), None),  # 0.75, inside
+        (13, 3, 0, (0.2, 0.8), "above_max_pass_rate"),
+        (15, 1, 0, (0.2, 0.8), "above_max_pass_rate"),
+        (16, 0, 0, (0.2, 0.8), "uniform_reward"),
+        (0, 16, 0, (0.2, 0.8), "uniform_reward"),
+        (1, 3, 0, (0.25, 0.75), None),  # both bounds are inclusive
+        (3, 1, 0, (0.25, 0.75), None),
+        # Errored rollouts are not trainable: 2 of 4 survivors pass, not 2 of 8.
+        (2, 2, 4, (0.5, 0.5), None),
+        (2, 3, 0, (0.5, 0.5), "below_min_pass_rate"),
+    ],
+)
+def test_pass_rate_window_skips_groups_outside_it(passed, failed, errored, window, reason):
+    observed = []
+    closed = []
+    algorithm = RecordingAlgorithm()
+
+    def observe(group):
+        observed.append(group)
+        return True
+
+    async def run():
+        s = sink(algorithm=algorithm, on_result=observe, closed=closed, pass_rate_window=window)
+        ep = episode(_group(passed, failed, errored=errored), group="g1")
+        try:
+            await s.add(ep)
+            # The curriculum observes every group; a skipped group is never scored (so no
+            # length penalty), queues nothing toward the batch, and closes.
+            assert len(observed) == 1
+            assert bool(algorithm.scored) is (reason is None)
+            assert bool(s.pending_batch) is (reason is None)
+            assert ("g1" in closed) is (reason is not None)
+            window_metrics = s.take_rollout_window(force=True)
+            expected = dict.fromkeys(("uniform_reward", "below_min_pass_rate", "above_max_pass_rate"), 0.0)
+            if reason is not None:
+                expected[reason] = 1.0
+            assert _skipped_groups(window_metrics) == expected
+            assert _skipped_groups(window_metrics, env="agg") == expected
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_window_filtered_groups_count_like_uniform_groups_toward_the_batch():
+    """Only trained groups fill the batch; the effective cohort holds only their traces."""
+
+    async def run():
+        s = sink(algorithm=RecordingAlgorithm(), batch_size=4, pass_rate_window=(0.25, 0.75))
+        groups = {
+            "solved": _group(4, 0),
+            "easy": _group(7, 1),
+            "hard": _group(1, 7),
+            "kept": _group(2, 2),
+        }
+        batch = None
+        for name, traces in groups.items():
+            batch = await s.add(episode(traces, group=name))
+            assert (batch is None) is (name != "kept")
+        assert {episode_group_id(ep) for ep in batch.cohort.effective} == {"kept"}
+        assert batch.cohort.effective.num_traces == 4
+        window = s.take_rollout_window(force=True)
+        assert window.groups == 4
+        assert _skipped_groups(window) == {
+            "uniform_reward": 1.0,
+            "below_min_pass_rate": 1.0,
+            "above_max_pass_rate": 1.0,
+        }
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("algorithm", "window", "queued"),
+    [
+        (DebugAlgorithm(DebugAlgoConfig(), None), (0.0, 1.0), True),
+        (DebugAlgorithm(DebugAlgoConfig(), None), (0.5, 1.0), False),
+    ],
+)
+def test_pass_rate_window_applies_without_the_uniform_reward_skip(algorithm, window, queued):
+    """An algorithm without the uniform-reward skip trains 0/n groups unless its window drops them."""
+
+    async def run():
+        s = sink(algorithm=algorithm, pass_rate_window=window)
+        ep = episode(_group(0, 4), group="g1")
+        try:
+            await s.add(ep)
+            assert bool(s.pending_batch) is queued
+            skipped = _skipped_groups(s.take_rollout_window(force=True))
+            assert skipped["uniform_reward"] == 0.0
+            assert skipped["below_min_pass_rate"] == float(not queued)
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("passed", "window", "reason"),
+    [
+        # Signed rewards: the window counts the verdicts, not rewards of 1.
+        ([True, True, False, False], (0.25, 0.75), None),
+        ([True, True, True, False], (0.25, 0.5), "above_max_pass_rate"),
+        ([True, False, False, False], (0.5, 1.0), "below_min_pass_rate"),
+    ],
+)
+def test_pass_rate_window_counts_verdicts(passed, window, reason):
+    async def run():
+        s = sink(algorithm=RecordingAlgorithm(), pass_rate_window=window)
+        rewards = [-0.1, -0.2, -0.3, -0.4]
+        ep = episode([trace(reward=r, passed=p) for r, p in zip(rewards, passed)], group="g1")
+        try:
+            await s.add(ep)
+            assert bool(s.pending_batch) is (reason is None)
+            skipped = _skipped_groups(s.take_rollout_window(force=True))
+            assert {key for key, value in skipped.items() if value} == ({reason} if reason else set())
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_a_narrow_window_needs_a_verdict():
+    async def run():
+        s = sink(algorithm=RecordingAlgorithm(), pass_rate_window=(0.2, 0.8))
+        traces = [trace(reward=0.3), trace(reward=0.7)]
+        for t in traces:
+            t.passed = None
+        ep = episode(traces, group="g1")
+        try:
+            with pytest.raises(ValueError, match="Task.passed"):
+                await s.add(ep)
         finally:
             HOOK.discard(ep)
             wait_for_deletes()

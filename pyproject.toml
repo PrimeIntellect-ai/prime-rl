@@ -1,6 +1,6 @@
 [project]
 name = "prime-rl"
-version = "0.12.0"
+version = "0.13.0"
 description = "Async RL Training at Scale"
 readme = "README.md"
 requires-python = "~=3.12.0"
@@ -13,7 +13,7 @@ dependencies = [
     "loguru>=0.7.3",
     "numpy>=2.2.6",
     "sympy>=1.13.3",
-    "transformers==5.20.2",
+    "transformers==5.22.2",
     "wandb>=0.26.1",
     "wandb-workspaces>=0.4.3",
     "prime-runs[train]>=0.1.6",
@@ -28,8 +28,8 @@ dependencies = [
     "rich>=14.0.0",
     "setproctitle>=1.3.0",
     "uvloop>=0.21.0",
-    "verifiers[harbor]>=0.5.1",
-    "renderers[multimodal]>=0.3.0",
+    "verifiers[harbor]>=0.5.2",
+    "renderers[multimodal]>=0.4.1",
     "pillow>=13.0.0",
     "pybase64>=1.4.2",
     "msgspec>=0.18",
@@ -51,6 +51,7 @@ trainer = "prime_rl.components.trainer:main"
 orchestrator = "prime_rl.components.orchestrator:main"
 eval = "prime_rl.entrypoints.eval:main"
 env-worker-pool = "prime_rl.components.env_worker_pool:main"
+prepare-attempt = "prime_rl.entrypoints.attempt:main"
 dashboard = "prime_rl.entrypoints.dashboard:main"
 
 [project.entry-points."vllm.general_plugins"]
