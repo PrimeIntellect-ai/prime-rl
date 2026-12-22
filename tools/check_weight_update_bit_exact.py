@@ -12,6 +12,7 @@ import socket
 import sys
 import sysconfig
 import tempfile
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -19,6 +20,7 @@ import httpx
 
 VERSIONS = (0, 1, 0, 2, 0)
 READY_TIMEOUT_S = 1800
+PUBLISH_TIMEOUT_S = 60
 TENSOR_FIELDS = ("dtype", "shape", "stride", "storage_offset", "hashed_shape", "device", "sha256")
 
 
@@ -340,7 +342,13 @@ async def consume(plan: dict, processes, engine_url: str, fingerprints: dict, pr
     class AuditedAdminPlane(AdminPlane):
         async def update_modelexpress_weights(self, *, version_uid, step=0, on_paused=None):
             expected = json.loads((output_dir / "expected_wire.json").read_text())
-            actual = await asyncio.to_thread(read_wire_shards, plan["modelexpress_port"], version_uid)
+            # An engine needs only one replica of each shard, but this compares the shards of every trainer rank
+            deadline = time.monotonic() + PUBLISH_TIMEOUT_S
+            while True:
+                actual = await asyncio.to_thread(read_wire_shards, plan["modelexpress_port"], version_uid)
+                if len(actual) >= len(expected) or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(0.2)
             wire[step] = wire_mismatches(expected, actual)
             if not wire[step]["matches"]:
                 (output_dir / f"actual_wire_step_{step}.json").write_text(json.dumps(actual))
