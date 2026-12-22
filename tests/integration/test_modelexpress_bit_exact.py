@@ -104,7 +104,7 @@ MAX_TP2 = {
     "nemotron_h",
 }
 # Not weights: buffers that forward passes write sparse attention indices and n-gram lookups to, and kernel pointers
-SCRATCH = r"\.(topk_indices_buffer|workspace|_prefetch_ids|_prefetch_buffer)$"
+SCRATCH = r"\.(topk_indices_buffer|workspace|_prefetch_ids|_prefetch_buffer|staged_rows)$"
 # vLLM 0.35 serves this model with tensor parallelism wrongly even without an update: compiled engines return logprobs
 # that are not finite, and eager ones answer the same request differently. Its tensors are still compared.
 UNSTABLE_TP_FORWARD = {"minimax_m2"}
