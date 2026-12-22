@@ -85,14 +85,15 @@ class SingleNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     type: Literal["single_node"] = "single_node"
 
 
-# Multi-node inference: each node runs an independent vLLM replica.
 class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
-    """Inference on several nodes. Each node runs an independent vLLM replica."""
+    """Inference on several nodes. An expert-parallel engine spans them all; otherwise each node runs an engine of
+    its own."""
 
     type: Literal["multi_node"] = "multi_node"
 
     num_nodes: int = Field(2, ge=1)
-    """Inference nodes."""
+    """Inference nodes of one replica. ``rl``, ``sft`` and ``pretrain`` run ``deployment.num_infer_nodes / num_nodes``
+    replicas."""
 
 
 # Disaggregated prefill/decode inference. Each replica is split into separate

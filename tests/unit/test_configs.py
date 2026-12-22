@@ -2875,7 +2875,6 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
-        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"deployment": {"type": "single_node"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
     ],
@@ -2965,11 +2964,57 @@ def test_sft_inference_takes_its_deployment_from_the_run():
     config = SFTConfig.model_validate(
         {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
     )
-    assert config.placement()["engine"].nodes == 2
+    assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (2, 1)
     assert config.components()["router"].router.type == "llm-d"
     assert [engine.servers_per_node for engine in config.components()["router"].engines] == [8]
     local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
     assert [engine.servers_per_node for engine in local.components()["router"].engines] == [1]
+
+
+EP = {"vllm": {"enable_expert_parallel": True}}
+
+
+def replica_inference(nodes: int, **inference) -> dict:
+    deployment = {"type": "multi_node", "num_nodes": nodes} if nodes > 1 else {"type": "single_node"}
+    return {**inference, "deployment": deployment}
+
+
+def four_infer_nodes(entrypoint: str, inference: dict):
+    deployment = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 4}
+    if entrypoint == "rl":
+        return rl_config(deployment=deployment, inference=inference, slurm={})
+    return SFTConfig.model_validate(
+        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": deployment, "max_steps": 10}
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_an_expert_parallel_engine_spans_the_nodes_of_its_replica(entrypoint, nodes):
+    """deployment.num_infer_nodes is the total and inference.deployment.num_nodes one replica, in rl as in sft.
+    The engine of a replica fills every GPU of the replica's nodes, and the launch places a copy per replica."""
+    config = four_infer_nodes(entrypoint, replica_inference(nodes, **EP))
+    vllm = config.components()["engine"].vllm
+    assert (vllm.data_parallel_size, vllm.data_parallel_size_local) == (nodes * 8, 8)
+    placement = config.placement()["engine"]
+    assert (placement.replicas, placement.nodes) == (4 // nodes, nodes)
+
+
+def test_inference_spans_an_expert_parallel_engine_over_its_nodes():
+    """The inference entrypoint runs one replica of deployment.num_nodes nodes. Only an expert-parallel engine
+    spans them; otherwise each node runs an engine of its own."""
+    for inference, size in ((EP, 16), ({}, 8)):
+        config = InferenceConfig.model_validate({**replica_inference(2, **inference), "slurm": {}})
+        vllm = config.components()["engine"].vllm
+        assert (vllm.data_parallel_size, vllm.data_parallel_size_local) == (size, 8)
+        assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (1, 2)
+
+
+def test_sft_online_eval_replicas_must_divide_the_inference_nodes():
+    with pytest.raises(ValidationError, match=r"num_infer_nodes \(4\) must be divisible"):
+        four_infer_nodes("sft", replica_inference(3, **EP))
+    with pytest.raises(ValidationError, match="do not support a disaggregated inference.deployment"):
+        four_infer_nodes("sft", {"deployment": {"type": "disaggregated"}})
 
 
 def test_rl_validates_the_component_configs_it_builds():

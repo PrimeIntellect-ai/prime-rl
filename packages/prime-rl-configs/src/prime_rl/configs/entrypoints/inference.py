@@ -106,10 +106,19 @@ def engine_endpoints(engines: dict[str, EngineConfig]) -> list[EngineEndpoints]:
 
 
 class InferenceSection(ServingSection):
-    """The ``[inference]`` block of ``rl``: a served model and its deployment."""
+    """The ``[inference]`` block of ``rl``, ``sft`` and ``pretrain``: a served model and its deployment."""
 
     deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
-    """Deployment of the engines: one node, several nodes, or disaggregated prefill and decode."""
+    """Deployment of one replica of the engines: one node, several nodes, or disaggregated prefill and decode."""
+
+    @property
+    def nodes_per_replica(self) -> int:
+        return 1 if self.deployment.type == "single_node" else self.deployment.num_nodes
+
+    def fit_replica_engines(self, gpus_per_node: int) -> None:
+        """Size the engines of a replica on several nodes. An expert-parallel engine spans the replica's nodes;
+        otherwise each node runs an engine of its own."""
+        self.fit_engines(gpus_per_node, nodes=self.nodes_per_replica if self.vllm.enable_expert_parallel else 1)
 
     @model_validator(mode="after")
     def validate_bidirectional_kv_transfer(self):
@@ -305,12 +314,11 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
-        """A single-node engine runs the sizes of its config. Each node of a multi-node deployment runs an engine of
-        its own that fills the node's GPUs."""
+        """A single-node engine runs the sizes of its config. A multi-node deployment is one replica."""
         if self.deployment.type == "single_node":
             self.fit_engines()
         elif self.deployment.type == "multi_node":
-            self.fit_engines(self.deployment.gpus_per_node)
+            self.fit_replica_engines(self.deployment.gpus_per_node)
         return self
 
     @model_validator(mode="after")
