@@ -66,8 +66,10 @@ async def _record_digest(request: Request, data: dict, transport: str, update) -
     after = await client.collective_rpc("weights_digest")
     out = Path(os.environ["PRL_DIGEST_DIR"])
     out.mkdir(parents=True, exist_ok=True)
+    import socket
+
     port = request.url.port
-    (out / f"{port}_v{data['weight_version']}_{transport}.json").write_text(
+    (out / f"{socket.gethostname()}_{port}_v{data['weight_version']}_{transport}.json").write_text(
         json.dumps({"before": before, "after": after})
     )
 

@@ -84,12 +84,22 @@ class ModelExpressWeightSender(WeightSender):
         """Copy the current weights into bound tensors that are not views of them. The state dict
         splits a packed parameter (fused QKV, gate-up) that is sharded along its packing dimension
         into copies, so the tensors bound at initialization would keep their first values."""
+        start, copied, copied_bytes = time.perf_counter(), 0, 0  # DEBUG (exp/mx-bitexact)
+        torch.cuda.reset_peak_memory_stats()
+        base = torch.cuda.memory_allocated()
         for name, tensor in model.state_dict().items():
             bound, current = self._bound[name], tensor
             if isinstance(bound, DTensor):
                 bound, current = bound.to_local(), current.to_local()
             if bound.data_ptr() != current.data_ptr():
                 bound.copy_(current)
+                copied, copied_bytes = copied + 1, copied_bytes + bound.numel() * bound.element_size()
+        torch.cuda.synchronize()
+        print(
+            f"[mx-refresh] rank={dist.get_rank()} copied={copied}/{len(self._bound)} bytes={copied_bytes / 2**30:.3f}GiB "
+            f"peak_extra={(torch.cuda.max_memory_allocated() - base) / 2**30:.3f}GiB time={time.perf_counter() - start:.3f}s",
+            flush=True,
+        )
 
     @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
