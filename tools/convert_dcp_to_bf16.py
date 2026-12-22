@@ -70,9 +70,12 @@ def resolve_run_configs(
                 model["name"] = str(step_dir)
             # Where the weights started does not change the model, and older versions name it otherwise (init_from,
             # debug.random_init, init types hf and ckpt).
+            # TODO(0.14.0): pop "init" only. It exports runs saved before [model.init].
             for key in ("init", "init_from"):
                 model.pop(key, None)
             model.get("debug", {}).pop("random_init", None)
+            # TODO(0.17.0): remove. It exports runs whose saved config still holds model.conversion_dir.
+            model.pop("conversion_dir", None)
             if not trust_remote_code and (model.get("trust_remote_code") or tokenizer.get("trust_remote_code")):
                 raise ValueError(
                     f"The run config {path} sets trust_remote_code: rerun the export with --trust-remote-code to run "

@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
@@ -219,9 +218,6 @@ class TrainerModelConfig(BaseModelConfig):
 
     vlm: VLMConfig | None = None
     """VLM configuration. Setting this enables vision-language model support."""
-
-    conversion_dir: Path | None = None
-    """Ignored. Weights in the other format (HF or PrimeRL) convert in memory while loading, so nothing is written."""
 
     init: InitConfig = PretrainedInit()
     """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""
