@@ -50,7 +50,7 @@ uv sync --all-extras --all-packages
 
 ## Tweak before launching
 
-- The math configs use Slurm partition `all`; the other configs use the launcher's `cluster` default. Override with `--slurm.partition <your-partition>` for another cluster.
+- None of the configs set a `[slurm] partition` — sbatch picks your cluster default. Override with `--slurm.partition <your-partition>`.
 - `--output-dir` defaults to `outputs/` next to the checkout; on a cluster, point it at the shared filesystem.
 - Validate the full config without submitting a job by appending `--dry-run`: it writes `<run_dir>/launcher/rl.sbatch` plus the resolved per-process configs, and exits.
 
