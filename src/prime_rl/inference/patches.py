@@ -16,6 +16,7 @@ def apply_shared_vllm_patches():
     from vllm.tokenizers.registry import TokenizerRegistry
 
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
+    from prime_rl.inference.vllm.hopper_nvfp4 import patch_hopper_nvfp4
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
@@ -23,6 +24,7 @@ def apply_shared_vllm_patches():
     TokenizerRegistry.register("intellect4", "vllm.tokenizers.hf", "CachedHfTokenizer")
     RENDERER_REGISTRY.register("intellect4", "prime_rl.inference.vllm.intellect4", "Intellect4ServingRenderer")
     patch_gpt_oss_weight_loading()
+    patch_hopper_nvfp4()
     patch_qwen38_weight_loading()
     patch_qwen4_moe()
     _patch_lora_key_prefix()
