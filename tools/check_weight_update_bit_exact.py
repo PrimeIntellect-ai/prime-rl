@@ -456,6 +456,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
     from prime_rl.entrypoints.modelexpress_server import start_modelexpress
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.process import ProcessGroup
+    from prime_rl.utils.rdma import rdma_net_devices
     from prime_rl.utils.startup import common_env
     from prime_rl.utils.startup import trainer_env as trainer_defaults
 
@@ -498,7 +499,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "trainer_cmd": [str(bin_dir / "torchrun"), f"--nproc-per-node={len(trainer_gpus)}"],
         "forward": args.forward,
     }
-    base_env = {**common_env(), **os.environ}
+    base_env = {**common_env(), "UCX_NET_DEVICES": rdma_net_devices(), **os.environ}
     trainer_env = {**trainer_defaults(), **base_env, "CUDA_VISIBLE_DEVICES": ",".join(trainer_gpus)}
     inference_env = {
         **base_env,
