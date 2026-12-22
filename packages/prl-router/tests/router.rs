@@ -1,6 +1,7 @@
 //! The `prl-router` binary over HTTP, in front of mock engines.
 
 use std::convert::Infallible;
+use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use hyper::body::Incoming;
 use hyper::header::{HeaderName, HeaderValue, CONTENT_TYPE};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -75,6 +76,7 @@ fn ok(body: Value) -> Answer {
 /// A running `prl-router` binary. Killed on drop.
 struct RouterProcess {
     url: String,
+    metrics_url: String,
     child: Child,
 }
 
@@ -101,33 +103,29 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Start the router on loopback with `args` and wait until it accepts requests.
+/// Start the router on loopback with `args` and wait until it has bound both of its ports. Only its own
+/// output proves that: another server can hold the port and answer a probe.
 async fn start_router(args: &[&str]) -> RouterProcess {
     for _ in 0..5 {
-        let port = free_port().to_string();
-        let child = Command::new(env!("CARGO_BIN_EXE_prl-router"))
+        let (port, metrics_port) = (free_port().to_string(), free_port().to_string());
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prl-router"))
             .args(["--host", "127.0.0.1", "--port", &port, "--threads", "2"])
+            .args(["--prometheus-port", &metrics_port])
             .args(args)
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let mut router = RouterProcess {
+        let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+        let router = RouterProcess {
             url: format!("http://127.0.0.1:{port}"),
+            metrics_url: format!("http://127.0.0.1:{metrics_port}/metrics"),
             child,
         };
-        // `/router/stats` answers without a call to the engines.
-        let stats = format!("{router}/router/stats").parse().unwrap();
-        let client: Client<HttpConnector, Full<Bytes>> =
-            Client::builder(TokioExecutor::new()).build_http();
-        for _ in 0..500 {
-            if client.get(Uri::clone(&stats)).await.is_ok() {
-                return router;
-            }
-            if router.child.try_wait().unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        // The metrics port is the last one the router binds. Its output ends if it exits.
+        if stderr.any(|line| line.unwrap().contains("serves Prometheus metrics")) {
+            std::thread::spawn(move || stderr.for_each(drop));
+            return router;
         }
     }
     panic!("prl-router did not start");
@@ -446,17 +444,8 @@ async fn a_stream_the_engine_breaks_off_fails_for_the_client() {
 async fn metrics_count_inference_requests_errors_and_load_per_worker() {
     let healthy = mock_engine(|_, _| ok(json!({"ok": true}))).await;
     let failing = mock_engine(|_, _| (500, json!({}), Duration::ZERO)).await;
-    let metrics_port = free_port();
-    let router = start_router(&[
-        "--worker-urls",
-        &healthy.url,
-        &failing.url,
-        "--prometheus-port",
-        &metrics_port.to_string(),
-    ])
-    .await;
+    let router = start_router(&["--worker-urls", &healthy.url, &failing.url]).await;
     let url = &router.url;
-    let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
 
     // Without a session, ties go round-robin: one request to each engine.
     for _ in 0..2 {
@@ -479,7 +468,7 @@ async fn metrics_count_inference_requests_errors_and_load_per_worker() {
 
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
-    let response = client.get(metrics_url.parse().unwrap()).await.unwrap();
+    let response = client.get(router.metrics_url.parse().unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
