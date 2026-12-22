@@ -174,6 +174,13 @@ def env_worker_pool_config(
     )
 
 
+def env_worker_pool_placement(engines: dict[str, Placement], fallback: str) -> Placement:
+    """Where an env worker pool runs: a replica on each node of ``engines``, or one next to ``fallback`` when the
+    run starts no engines."""
+    nodes = sum(where.replicas * where.nodes for where in engines.values())
+    return Placement(replicas=max(nodes, 1), colocate=list(engines) or [fallback])
+
+
 def env_worker_pool_key(split: str, name: str) -> str:
     """How a run names one of its env worker pools in ``components()``, ``placement()`` and ``PRL_HOSTS``."""
     return f"envs/{split}/{name}"
