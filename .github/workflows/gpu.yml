@@ -10,7 +10,7 @@ on:
       suite:
         description: GPU suite
         type: choice
-        options: [full, mx-architecture, mx-distributed, mx-all]
+        options: [full, mx-architecture, mx-distributed, mx-layouts, mx-all]
         default: full
       mx_runner:
         description: Native GPU runner label (defaults to PRIME_RL_MX_GPU_RUNNER or mx-gpu)

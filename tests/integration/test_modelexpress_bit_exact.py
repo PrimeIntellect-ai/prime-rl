@@ -34,17 +34,7 @@ pytestmark = [
 TOOL = Path(__file__).parents[2] / "tools" / "check_weight_update_bit_exact.py"
 TIMEOUT = 4800
 
-MX_CAPTURE_FIX = "ai-dynamo/modelexpress#1089 (linear-attention views, concatenated sources, epilogue replay)"
 KNOWN_FAILURES = {
-    "qwen3_5": MX_CAPTURE_FIX,
-    "qwen3_5_moe": MX_CAPTURE_FIX,
-    "qwen3_8_flash_next": MX_CAPTURE_FIX,
-    "nemotron_h": MX_CAPTURE_FIX,
-    "gpt_oss": "#4804 (traceable interleave) and ai-dynamo/modelexpress#1089 (concatenated sources)",
-    "inkling2": "#4804 (traceable interleave) and ai-dynamo/modelexpress#1089 (concatenated sources)",
-    "afmoe": "#4804 (fp32 router bias), #4814 (vLLM reload patches) and ai-dynamo/modelexpress#1089 (aliased bias)",
-    "laguna": "#4804 (fp32 router bias) and #4814 (interim vLLM reload patches)",
-    "minimax_m2": "#4804 (fp32 router bias) and #4814 (interim vLLM reload patches)",
     "deepseek_v41": "ModelExpress support for frozen engram tables, which the trainer leaves out of every update",
 }
 """Cases that fail today, with what fixes them. They run as strict xfails, so a fix shows up as a failure until its
@@ -174,7 +164,7 @@ def write_checkpoint(case: Case, config: PretrainedConfig, model_dir: Path) -> N
 
 def case_param(case: Case):
     marks = []
-    if case.name in KNOWN_FAILURES and os.environ.get("PRIME_RL_MX_STRICT") != "1":
+    if case.name in KNOWN_FAILURES:
         marks.append(pytest.mark.xfail(reason=f"Needs {KNOWN_FAILURES[case.name]}", strict=True))
     return pytest.param(case, id=case.name, marks=marks)
 
