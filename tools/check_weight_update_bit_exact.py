@@ -189,7 +189,7 @@ def train(plan: dict) -> None:
     from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
     from prime_rl.trainer.utils import setup_torch_distributed
     from prime_rl.trainer.world import get_world
-    from prime_rl.transports.weights import setup_weight_sender
+    from prime_rl.transports.weights.sender import setup_weight_sender
     from prime_rl.utils.logger import setup_logger
 
     setup_logger("info")
@@ -306,7 +306,7 @@ async def wait_healthy(engine_url: str) -> None:
 async def consume(plan: dict, processes, engine_url: str, fingerprints: dict, probes: dict, wire: dict, env: dict):
     from prime_rl.configs.blocks.client import VLLMClientConfig
     from prime_rl.orchestrator.clients import AdminPlane
-    from prime_rl.transports.weights import setup_weight_receiver
+    from prime_rl.transports.weights.receiver import setup_weight_receiver
     from prime_rl.utils.pathing import get_broadcast_dir
 
     timeout, output_dir = plan["timeout"], Path(plan["output_dir"])
