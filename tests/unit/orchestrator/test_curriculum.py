@@ -9,9 +9,11 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import (
     DebugAlgoConfig,
+    EchoAlgoConfig,
     FrozenModelConfig,
     GRPOAlgoConfig,
     OPDAlgoConfig,
+    RAEAlgoConfig,
     SFTAlgoConfig,
 )
 from prime_rl.configs.components.orchestrator.curriculum import (
@@ -586,6 +588,20 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(SFTAlgoConfig(teacher=teacher), None),
         ),
+        SimpleNamespace(
+            name="echo",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            algorithm=build_algorithm(EchoAlgoConfig(), None),
+        ),
+        SimpleNamespace(
+            name="rae",
+            tasks=iter(tasks),
+            num_tasks=len(tasks),
+            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            algorithm=build_algorithm(RAEAlgoConfig(), None),
+        ),
     ]
     source = TrainSource(envs)
     assert isinstance(source.curricula["grpo"].sampler, DifficultyPoolSampler)
@@ -593,3 +609,6 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
     assert isinstance(source.curricula["debug"].sampler, StandardSampler)
     assert isinstance(source.curricula["opd"].sampler, StandardSampler)
     assert isinstance(source.curricula["sft"].sampler, StandardSampler)
+    # ECHO trains uniform-reward groups for its ce term but keeps GRPO's default sampler.
+    assert isinstance(source.curricula["echo"].sampler, DifficultyPoolSampler)
+    assert isinstance(source.curricula["rae"].sampler, StandardSampler)

@@ -14,10 +14,9 @@ from prime_rl.utils.wiring import Wiring
 TEMPLATES = Path(__file__).parents[2] / "src" / "prime_rl" / "templates"
 
 
-def test_multi_node_launchers_start_the_router_from_its_config():
-    """Every multi-node template hands its nodes to the node agent, which runs ``router @ router.json``."""
-    for name in ("multi_node_rl.sbatch.j2", "multi_node_sft.sbatch.j2", "inference.sbatch.j2"):
-        assert '{% include "_node_agent.sh.j2" %}' in (TEMPLATES / name).read_text()
+def test_the_slurm_template_starts_the_router_from_its_config():
+    """The SLURM template hands its nodes to the node agent, which runs ``router @ router.json``."""
+    assert '{% include "_node_agent.sh.j2" %}' in (TEMPLATES / "job.sbatch.j2").read_text()
     assert type(InferenceConfig(slurm={}).components()["router"]).command == ["router"]
 
 

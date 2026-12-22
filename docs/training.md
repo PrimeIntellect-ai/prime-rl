@@ -24,7 +24,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Model Initialization](#model-initialization)
   - [Pausing or Checkpointing a Live Run](#pausing-or-checkpointing-a-live-run)
   - [Updating the Config Live](#updating-the-config-live)
-  - [Serving Checkpoints](#serving-checkpoints)
+  - [Exporting Checkpoints](#exporting-checkpoints)
 - [Observability](#observability)
   - [Config Files](#config-files)
   - [Log Files](#log-files)
@@ -134,7 +134,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `orchestrator.strict_staleness` | Bound the staleness of every KV a trained token attends to (default `true`). A rollout counts as old as its dispatch version, since its earliest KVs come from that version. The orchestrator drops whole rollouts past `max_staleness`, and cancels in-flight groups past it before each weight update. Set it when attention to stale KVs destabilizes training; it trades throughput for strict on-policyness. Watch `staleness/rollout/dropped` and `dispatcher/cancelled/train`. |
 | `[orchestrator.train.algo]` | Training algorithm — its `type` names it (`grpo` default, `max_rl`, `rae`, `hierarchical_grpo`, `opd`, `opsd`, `sft`, `echo`). See [Algorithms](#algorithms). |
 | `trainer.model.freeze_moe_router` | Freeze MoE router gates (default `true` for RL, `false` for SFT). Router updates in RL shift the trainer's expert choices away from the ones inference sampled, amplifying the train-inference mismatch, so RL keeps the pretrained router. Set `false` to train it. |
-| `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Training sources](configuration.md#training-sources-orchestratortrainsource). |
+| `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Environments](configuration.md#environments). |
 | `[[orchestrator.eval.source]]` + `orchestrator.eval.interval` | Eval environments and cadence (default every 100 steps). |
 
 **Monitoring:**
@@ -321,7 +321,7 @@ uv run sft @ dev/examples/reverse-text/sft.toml --monitors.wandb
 
 Multi-GPU and multi-node use torchrun under the hood (the `sft` entrypoint manages this for you — see [Scaling § SFT and Torchrun](scaling.md#sft-and-torchrun) for non-default layouts; multi-node SFT goes through [SLURM](scaling.md#slurm)).
 
-The run streams to the Prime Intellect platform by default — see [Prime](#prime).
+Add `--monitors.prime` to stream the run to the Prime Intellect platform — see [Prime](#prime).
 
 ### Online Evals
 
@@ -365,6 +365,8 @@ tensor_parallel_size = 8
 [slurm]
 job_name = "my-run"
 ```
+
+As in `rl`, `[inference.deployment]` sets the nodes of one inference replica, and `deployment.num_infer_nodes` the total. With `inference.vllm.enable_expert_parallel`, the engine of a replica spans its nodes ([Wide-EP](inference.md#wide-ep)).
 
 The shared script passes the trainer rank-0 hostname directly to the online-eval process for NCCL weight broadcasts. With ModelExpress, it starts the server on the trainer head node and points the trainer and the online-eval process at it. Each transfer is synchronous, but eval rollout execution overlaps with later training steps. The allocation remains active while the final eval finishes. Without `max_steps`, online-eval never sees a final broadcast, so the job remains active until walltime. Trainer and online-eval log to one shared W&B run. The trainer creates it, and online-eval finalizes it.
 
@@ -700,14 +702,14 @@ With `orchestrator.ckpt.rollouts`, the orchestrator saves N with its rollouts wh
 A `checkpoint` action takes the same two calls and saves step N without stopping the run. Since the trainer keeps going, the orchestrator has to receive its request before the trainer finishes N and requests N + 1; a later request gets a 409 because the orchestrator no longer has the state of N:
 
 ```bash
-curl -X POST localhost:8040/v1/actions -H 'content-type: application/json' -d '{"type": "checkpoint"}'
-curl -X POST localhost:8041/v1/actions -H 'content-type: application/json' -d '{"type": "checkpoint", "step": 12}'
+curl -X POST localhost:8040/v1/actions -H "$AUTH" -H 'content-type: application/json' -d '{"type": "checkpoint"}'
+curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/json' -d '{"type": "checkpoint", "step": 12}'
 ```
 
 The trainer also lists the checkpoints in its checkpoint dir, ascending by step. A step is `complete` once the trainer finished saving it; an incomplete one is still being written (or was interrupted):
 
 ```bash
-curl localhost:8040/v1/checkpoints
+curl localhost:8040/v1/checkpoints -H "$AUTH"
 # {"checkpoints": [{"step": 10, "complete": true}, {"step": 12, "complete": false}]}
 ```
 
@@ -735,15 +737,15 @@ Each call replaces the component snapshot in memory. Keep credentials, prompts a
 
 ### Updating the Config Live
 
-With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action:
+With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action. `$AUTH` is the admin token header from [Pausing or Checkpointing a Live Run](#pausing-or-checkpointing-a-live-run):
 
 ```bash
-curl localhost:8041/v1/config > current.json
+curl localhost:8041/v1/config -H "$AUTH" > current.json
 # {"revision": 0, "step": 41, "config": {...}}
 jq '{type: "update_config", config: (.config | .max_staleness = 4 | .train.source[0].sampling.temperature = 0.8)}' current.json > update.json
-curl -X POST localhost:8041/v1/actions -H 'content-type: application/json' -d @update.json
+curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/json' -d @update.json
 # {"id": "7b0e...", "type": "update_config", "state": "pending", "step": null, "changes": [{"path": "train.source[0].sampling.temperature", "old": 1.0, "new": 0.8}, {"path": "max_staleness", "old": 8, "new": 4}]}
-curl localhost:8041/v1/actions/7b0e...
+curl localhost:8041/v1/actions/7b0e... -H "$AUTH"
 # {"id": "7b0e...", "type": "update_config", "state": "applied", "step": 43, "changes": [...]}
 ```
 

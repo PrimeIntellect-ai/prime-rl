@@ -149,13 +149,23 @@ class EngineConfig(EngineSection, ComponentConfig):
         # out every client. A server that requires one fails to start without it.
         return AdminTokenUse(checks=self.server.admin_token_var, optional=True)
 
+    @property
+    def group_spans_nodes(self) -> bool:
+        """Whether the engine's servers form one expert parallel group over several nodes."""
+        vllm = self.vllm
+        return (
+            self.server_per_rank
+            and vllm.enable_expert_parallel
+            and vllm.data_parallel_size > vllm.data_parallel_size_local
+        )
+
     def ports(self, placement: Placement) -> list[LaunchPort]:
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
         if self.pd_kv_transfer is not None:
             ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
-        if self.server_per_rank and self.vllm.enable_expert_parallel and self.vllm.data_parallel_size > servers:
-            # The expert parallel group spans nodes; its first node runs the group's coordinator.
+        if self.group_spans_nodes:
+            # The first node of the group runs its coordinator.
             ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
         if isinstance(self.kv_cache_offload, MooncakeKVCacheOffloadConfig):
             # The node starts one client per NUMA node of its RDMA NICs, which only the node knows: list the most.
@@ -355,10 +365,12 @@ class EngineConfig(EngineSection, ComponentConfig):
         if self.enable_return_sampling_mask:
             namespace.return_sampling_mask = True
 
+        # With the Hub offline, vLLM would name the model by its cache path, which ModelExpress rejects.
         # The LoRA adapter is registered under the model name clients send, and vLLM rejects
         # an adapter named like a served base model, so serve the base under another name.
-        if self.vllm.enable_lora and "served_model_name" not in extra_fields:
-            namespace.served_model_name = [f"{self.vllm.model}-base"]
+        if "served_model_name" not in extra_fields:
+            model = self.vllm.model
+            namespace.served_model_name = [f"{model}-base" if self.vllm.enable_lora else model]
 
         kv_transfer_config = self.build_kv_transfer_config()
         if kv_transfer_config is not None:

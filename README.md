@@ -40,7 +40,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 ## Models & Recipes
 
-The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Linked models have a launch-ready [recipe](recipes/README.md) for multi-node RL, SFT and inference.
+The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Linked models have a [recipe](recipes/README.md) for RL, SFT or both, and some also for inference; the [coverage grid](recipes/README.md#coverage) lists them per GPU type.
 
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Provider&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Models | EP | CP |
 |---|---|:-:|:-:|

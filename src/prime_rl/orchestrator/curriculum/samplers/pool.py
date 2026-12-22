@@ -88,7 +88,8 @@ class DifficultyPoolSampler(TaskSampler):
             raise ValueError("A finalized group is missing Task.key")
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         if survivors:
-            self.task_pass_rates[key] = pass_rate(survivors)
+            env = group[0].env
+            self.task_pass_rates[key] = pass_rate(survivors, env.name or env.id)
         if self.pools is None:
             return
         # Explicit reward pools also observe scored traces without sampled tokens.

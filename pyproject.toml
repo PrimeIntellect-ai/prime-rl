@@ -209,6 +209,7 @@ members = [
 # Tau tasksets require litellm<1.82.7, while Harbor requires litellm>=1.92.0.
 # AutomationBench-AA needs upstream automation-bench 1.0.6, which conflicts with pi_automationbench's fork 1.1.1.
 # ALE CLI requires numpy>=2.4.4, while vLLM 0.35.0 (via mistral-common) requires numpy<2.4.
+# SpreadsheetBench 2 Verified pins verifiers==0.5.0, while prime-rl uses the deps/verifiers checkout.
 # IFBench requires setuptools<78, while vLLM 0.35.0 requires setuptools>=78.1.1.
 # A workspace shares one lock, so these packages need separate environments.
 exclude = [
@@ -218,6 +219,7 @@ exclude = [
     "deps/prime-envs/environments/tool_use/tau2_synth",
     "deps/prime-envs/environments/tool_use/tau3_bench",
     "deps/prime-envs/environments/tool_use/automationbench_aa_env",
+    "deps/prime-envs/environments/office/spreadsheetbench2_verified",
 ]
 
 # NIXL publishes its CUDA 12 package as a base dependency even when the

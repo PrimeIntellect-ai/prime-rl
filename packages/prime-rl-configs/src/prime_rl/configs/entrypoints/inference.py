@@ -25,7 +25,6 @@ from prime_rl.configs.components.engine.deployment import (
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.router import RouterConfig, RouterSettings
-from prime_rl.utils.config import find_package_resource
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
 
@@ -96,10 +95,27 @@ def engine_endpoints(engines: dict[str, EngineConfig]) -> list[EngineEndpoints]:
 
 
 class InferenceSection(ServingSection):
-    """The ``[inference]`` block of ``rl``: a served model and its deployment."""
+    """The ``[inference]`` block of ``rl``, ``sft`` and ``pretrain``: a served model and its deployment."""
 
     deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
-    """Deployment of the engines: one node, several nodes, or disaggregated prefill and decode."""
+    """Deployment of one replica of the engines: one node, several nodes, or disaggregated prefill and decode."""
+
+    @property
+    def nodes_per_replica(self) -> int:
+        return 1 if self.deployment.type == "single_node" else self.deployment.num_nodes
+
+    def fit_replica_engines(self, gpus_per_node: int) -> None:
+        """Size the engines of a replica on several nodes. An expert-parallel engine spans the replica's nodes;
+        otherwise each node runs an engine of its own."""
+        self.fit_engines(gpus_per_node, nodes=self.nodes_per_replica if self.vllm.enable_expert_parallel else 1)
+
+    def reject_num_replicas(self) -> None:
+        """``rl``, ``sft`` and ``pretrain`` set the replicas of their inference themselves."""
+        if self.deployment.type == "multi_node" and self.deployment.num_replicas != 1:
+            raise ValueError(
+                "inference.deployment.num_replicas is for the inference entrypoint only. A run on several nodes takes "
+                "its inference replicas from deployment.num_infer_nodes, the total of all replicas."
+            )
 
     @model_validator(mode="after")
     def validate_bidirectional_kv_transfer(self):
@@ -243,6 +259,10 @@ class InferenceSection(ServingSection):
             }
         return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
 
+    def replica_placement(self, nodes: int, gpus_per_node: int) -> dict[str, Placement]:
+        """Where the engines run on ``nodes`` inference nodes: a copy of the deployment per replica."""
+        return self.engine_placement(max(nodes // self.nodes_per_replica, 1), self.nodes_per_replica, gpus_per_node)
+
     def mooncake_master_config(self) -> MooncakeMasterConfig | None:
         """The Mooncake master process's config, or None unless Mooncake KV offload is enabled."""
         return mooncake_master_config(self.kv_cache_offload_by_role)
@@ -274,12 +294,11 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
-        """A single-node engine runs the sizes of its config. Each node of a multi-node deployment runs an engine of
-        its own that fills the node's GPUs."""
+        """A single-node engine runs the sizes of its config. A multi-node deployment is one replica."""
         if self.deployment.type == "single_node":
             self.fit_engines()
         elif self.deployment.type == "multi_node":
-            self.fit_engines(self.deployment.gpus_per_node)
+            self.fit_replica_engines(self.deployment.gpus_per_node)
         return self
 
     @model_validator(mode="after")
@@ -289,13 +308,9 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
+    def auto_setup_slurm_job_name(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = "inference"
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                self.slurm.template_path = templates_dir / "inference.sbatch.j2"
         return self
 
     @model_validator(mode="after")
@@ -320,7 +335,8 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * vllm.pipeline_parallel_size
             placement = self.engine_placement(1, 1, gpus)
         else:
-            placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
+            replicas = deployment.num_replicas if deployment.type == "multi_node" else 1
+            placement = self.replica_placement(replicas * deployment.num_nodes, deployment.gpus_per_node)
         first = next(iter(placement))
         if self.mooncake_master_config() is not None:
             placement["mooncake"] = Placement(colocate=[first])
