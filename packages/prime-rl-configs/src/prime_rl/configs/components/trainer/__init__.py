@@ -120,7 +120,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
         if self.weight_broadcast.type != "filesystem":
             raise ValueError(
                 f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
+                f"'{self.weight_broadcast.type}': updates from a restarted trainer are untested. "
                 "Use weight_broadcast.type = 'filesystem'."
             )
         return self

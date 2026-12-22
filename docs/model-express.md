@@ -17,7 +17,7 @@ staging_buffer_bytes = 4294967296  # the default; "None" stages the full update
 staging_buffers_count = 2          # the default; overlaps the next read with the current install
 ```
 
-A run without a `[weight_broadcast]` section uses MX, or the filesystem where MX does not work (see [Limitations](#limitations)).
+A run without a `[weight_broadcast]` section uses MX, or the filesystem in three cases (see [Limitations](#limitations)).
 
 - `staging_mode`: `COPY_TO_HOST` (default) snapshots trainer shards into host memory. `COPY_TO_DEVICE` uses extra GPU memory. `IN_PLACE` copies nothing, but requires the trainer tensors to stay unchanged and already have the transfer dtype until inference has installed them.
 - `metadata_port` (default 5655): base port of the trainer's NIXL metadata listener. Each trainer GPU listens on this port plus its local device id.
@@ -54,4 +54,4 @@ The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run ever
 
 ## Limitations
 
-MX does not send bare LoRA adapters. It needs `model.lora.merge_for_inference = true` and a copying `staging_mode`. It also does not work with external inference or with `rollout_transport.retain`. Those runs use the filesystem by default. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
+MX does not send bare LoRA adapters, because vLLM loads adapters only from disk. With `model.lora.merge_for_inference = true` and a copying `staging_mode`, it sends the merged weights. MX is untested with external inference and with `rollout_transport.retain`, which the config rejects with MX. By default, runs of these three kinds use the filesystem. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
