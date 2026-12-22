@@ -277,6 +277,12 @@ class TrainerModelConfig(BaseModelConfig):
     quantization: QuantizationConfig | None = None
     """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
 
+    inkling2_causal_tail: bool = False
+    """Use FA4 for the distant, bias-free causal region of each Inkling 2 document."""
+
+    inkling2_banded_window: bool = False
+    """Use the specialized Triton kernel for 1024-token relative-bias windows on Inkling 2 Mini."""
+
     dsa_backend: DSABackend = "cudnn_flashmla"
     """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5), ``deepseek_v4`` and ``deepseek_v41``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
 

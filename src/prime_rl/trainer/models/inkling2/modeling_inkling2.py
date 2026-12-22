@@ -34,6 +34,7 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask
 from torch.nn.attention.flex_attention import flex_attention as _flex_attention
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput, count_active_params
+from prime_rl.trainer.models.inkling2.banded import band_attn
 from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
     Inkling2Config,
     Inkling2LoopConfig,
@@ -41,6 +42,7 @@ from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
     Inkling2TextConfig,
 )
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain
+from prime_rl.trainer.models.inkling2.far_attention import add_causal_tail, add_packed_tail
 from prime_rl.trainer.models.layers.activations import SoftcappedSwiglu
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
@@ -231,7 +233,10 @@ class Inkling2Attention(nn.Module):
         key_hidden_states: Tensor,
         value_hidden_states: Tensor,
         positions: Tensor,
-        block_mask: BlockMask,
+        block_mask: BlockMask | Tensor,
+        split_tail: bool = False,
+        tail_cu: Tensor | None = None,
+        tail_valid: Tensor | None = None,
     ) -> Tensor:
         """``positions [T]`` counts tokens inside each document. ``block_mask`` covers the whole row,
         which under context parallelism is longer than this rank's ``T`` tokens."""
@@ -280,17 +285,33 @@ class Inkling2Attention(nn.Module):
         # Hidden-conditioned relative bias: one profile per (query, head, distance).
         rel_logits = torch.matmul(relative_states, self.rel_logits_proj)  # [B, S, H, rel_extent]
 
-        out, aux = flex_attention(
-            query_states.transpose(1, 2),
-            key_states.transpose(1, 2),
-            value_states.transpose(1, 2),
-            score_mod=_relative_bias_score_mod(rel_logits, self.rel_extent),
-            block_mask=block_mask,
-            scale=self.scaling,
-            enable_gqa=query_states.shape[2] != key_states.shape[2],
-            return_aux=AuxRequest(lse=True),
-        )
-        out, lse = out.transpose(1, 2), aux.lse.transpose(1, 2)  # [B, S, H, D], [B, S, H]
+        if isinstance(block_mask, Tensor):
+            out, lse = band_attn(
+                query_states.contiguous(),
+                key_states.contiguous(),
+                value_states.contiguous(),
+                rel_logits.contiguous(),
+                block_mask,
+                self.scaling,
+            )
+        else:
+            out, aux = flex_attention(
+                query_states.transpose(1, 2),
+                key_states.transpose(1, 2),
+                value_states.transpose(1, 2),
+                score_mod=_relative_bias_score_mod(rel_logits, self.rel_extent),
+                block_mask=block_mask,
+                scale=self.scaling,
+                enable_gqa=query_states.shape[2] != key_states.shape[2],
+                return_aux=AuxRequest(lse=True),
+            )
+            out, lse = out.transpose(1, 2), aux.lse.transpose(1, 2)  # [B, S, H, D], [B, S, H]
+        if tail_cu is not None:
+            out, lse = add_packed_tail(
+                out, lse, query_states, key_states, value_states, self.rel_extent, self.scaling, tail_cu, tail_valid
+            )
+        elif split_tail:
+            out, lse = add_causal_tail(out, lse, query_states, key_states, value_states, self.rel_extent, self.scaling)
         if cp.cp_enabled:
             out = _all_to_all_head_to_seq(out[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
             lse = _all_to_all_head_to_seq(lse[0].unsqueeze(-1), cp.cp_world_size, cp.cp_group).view(
@@ -431,7 +452,7 @@ class Inkling2DecoderLayer(nn.Module):
         attn_query: Tensor | None,
         mlp_query: Tensor,
         positions: Tensor,
-        block_masks: dict[str, BlockMask],
+        block_masks: dict[str, BlockMask | Tensor],
         routed_experts: Tensor | None = None,
         bank: Tensor | None = None,
         message_queries: Tensor | None = None,
@@ -467,12 +488,16 @@ class Inkling2DecoderLayer(nn.Module):
                 q_hidden = self.controllers["attn"](q_hidden, messages[0])
                 k_hidden = self.controllers["k"](k_hidden, messages[1])
                 v_hidden = self.controllers["v"](v_hidden, messages[2])
+            split_tail = not self.is_sliding and "tail_window" in block_masks
             attn_out = self.self_attn(
                 q_norm(q_hidden).to(dtype),
                 k_norm(k_hidden).to(dtype),
                 v_norm(v_hidden).to(dtype),
                 positions,
-                block_masks["sliding" if self.is_sliding else "full"],
+                block_masks["sliding" if self.is_sliding else "tail_window" if split_tail else "full"],
+                split_tail=split_tail,
+                tail_cu=block_masks.get("tail_cu") if split_tail else None,
+                tail_valid=block_masks.get("tail_valid") if split_tail else None,
             )
         attn_out = self.post_attention_convolution(attn_out, positions)
 
@@ -604,6 +629,8 @@ class Inkling2Model(Inkling2PreTrainedModel):
         self.embed_norm = RMSNorm(RMSNormConfig(config.hidden_size, config.rms_norm_eps))
         self.layers = nn.ModuleList([Inkling2DecoderLayer(config, idx) for idx in range(config.num_hidden_layers)])
         self.norm = RMSNorm(RMSNormConfig(config.hidden_size, config.rms_norm_eps))
+        self.use_banded_window = getattr(config, "use_banded_window", False)
+        self.use_causal_tail = getattr(config, "use_causal_tail", False)
         self.attn_res = Inkling2AttnRes(config)
         self.final_input = Inkling2BlockAttentionResidual(config.hidden_size, config.rms_norm_eps)
 
@@ -644,14 +671,35 @@ class Inkling2Model(Inkling2PreTrainedModel):
         row_tokens = num_tokens * cp.cp_world_size
         device = inputs_embeds.device
         seq_lens = seq_lens.to(device=device)
-        cu_seqlens, _ = get_cu_seqlens_from_seq_lens(seq_lens, total_tokens=row_tokens)
+        cu_seqlens, max_doc = get_cu_seqlens_from_seq_lens(seq_lens, total_tokens=row_tokens)
         token = torch.arange(row_tokens, device=device)
         document_start = torch.repeat_interleave(cu_seqlens[:-1].long(), seq_lens.long(), output_size=row_tokens)
         window_start = token - (self.config.sliding_window_size - 1)
-        block_masks = {
-            "full": _block_mask(document_start),
-            "sliding": _block_mask(torch.maximum(document_start, window_start)),
-        }
+        sliding_first = torch.maximum(document_start, window_start)
+        supported = (
+            inputs_embeds.shape[0] == 1
+            and self.config.rel_extent == self.config.sliding_window_size
+            and inputs_embeds.is_cuda
+            and inputs_embeds.dtype == torch.bfloat16
+        )
+        use_band = (
+            supported
+            and self.use_banded_window
+            and row_tokens % 128 == 0
+            and self.config.rel_extent == 1024
+            and self.config.swa_head_dim == self.config.head_dim == 128
+        )
+        block_masks = {"sliding": sliding_first.int() if use_band else _block_mask(sliding_first)}
+        extent = self.config.rel_extent
+        if not (supported and self.use_causal_tail):
+            block_masks["full"] = _block_mask(document_start)
+        elif max_doc <= extent:
+            block_masks["full"] = block_masks["sliding"]
+        else:
+            block_masks["tail_window"] = block_masks["sliding"]
+            if seq_lens.numel() > 1:
+                block_masks["tail_cu"] = cu_seqlens
+                block_masks["tail_valid"] = token[extent:] - document_start[extent:] >= extent
         # A copy: a compiled layer's input must not be a view of a larger tensor.
         positions = (token - document_start)[cp.cp_rank * num_tokens : (cp.cp_rank + 1) * num_tokens].clone()
 

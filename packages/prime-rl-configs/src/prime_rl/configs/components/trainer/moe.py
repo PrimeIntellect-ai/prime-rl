@@ -92,6 +92,7 @@ class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     """Run routed-expert grouped GEMMs with Prime's vendored MXFP8 implementation."""
 
     type: Literal["mxfp8"] = "mxfp8"
+    backend: Literal["grouped", "gathered"] = "grouped"
     recipe: MXFP8Recipe = "mxfp8_rceil"
     """MXFP8 expert-compute recipe."""
 
@@ -289,7 +290,7 @@ class MoERuntimeConfig(BaseConfig):
     @model_validator(mode="after")
     def gathered_requires_fused_dispatch(self):
         gathered = (
-            isinstance(self.compute, (BF16MoEComputeConfig, DeepGemmFP8MoEComputeConfig))
+            isinstance(self.compute, (BF16MoEComputeConfig, DeepGemmFP8MoEComputeConfig, MXFP8MoEComputeConfig))
             and self.compute.backend == "gathered"
         )
         per_rank = isinstance(self.dispatch, TorchMoEDispatchConfig) and self.dispatch.token_copies == "per_rank"

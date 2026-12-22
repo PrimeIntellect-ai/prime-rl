@@ -40,6 +40,9 @@ class TrainerSection(BaseTrainerConfig):
     that train nothing, so compilation, kernel JIT and communicator setup happen while the trainer would idle. The
     warmup leaves the weights and the optimizer state unchanged."""
 
+    error_if_nonfinite: bool = False
+    """When clipping gradients, abort before the optimizer step if the total gradient norm is nonfinite."""
+
     enable_router_replay: bool = False
     """Return routed experts in the batch so the trainer can replay routing. Requires ``enable_return_routed_experts=true`` on the vLLM server (or ``--enable-return-routed-experts``) and is only supported for custom models."""
 

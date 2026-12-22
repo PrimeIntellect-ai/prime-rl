@@ -844,6 +844,12 @@ def train(config: TrainerConfig):
         group_grad_norms: dict[str, torch.Tensor] = {}
         if config.optim.max_norm is not None:
             grad_norm, group_grad_norms = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
+            if config.error_if_nonfinite and not torch.isfinite(grad_norm).item():
+                bad = [name for name, norm in group_grad_norms.items() if not torch.isfinite(norm).item()]
+                raise FloatingPointError(
+                    f"Non-finite gradient norm {grad_norm.item()} at step {progress.step} "
+                    f"(groups={bad}). Stopping before the optimizer update and policy broadcast."
+                )
 
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
