@@ -132,6 +132,9 @@ def serveable_config(config: PretrainedConfig) -> PretrainedConfig:
     if on_sm100() and config.architectures[0] == "DeepseekV4ForCausalLM":
         # The SM100 sparse decode kernel takes index_topk in multiples of 64
         config.index_topk = -(-config.index_topk // 64) * 64
+    if on_sm100() and config.architectures[0] == "DeepseekV41ForCausalLM":
+        # FlashInfer's sparse attention kernel fixes the window
+        config.text_config.sliding_window = 128
     return config
 
 
@@ -142,8 +145,9 @@ def engine_args(case: Case, config: PretrainedConfig) -> dict:
         # the production head dims
         engine.setdefault("kv_cache_dtype", "bfloat16")
     if on_sm100() and case.name == "deepseek_v41":
-        # vLLM's default there, FlashMLA's mega attention, only takes quantized weights
-        engine["attention_backend"] = "FLASHMLA_SPARSE_DSV41"
+        # vLLM's default there, FlashMLA's mega attention with an NVFP4 KV cache, only takes quantized weights
+        engine["attention_backend"] = "FLASHINFER_MLA_SPARSE_DSV41"
+        engine["kv_cache_dtype"] = "bfloat16"
     if case.name in UNCHECKED_COLD_LOAD:
         engine["model_loader_extra_config"] = {"enable_weights_track": False}
     return engine

@@ -27,18 +27,49 @@ def patch_untrained_weight_capture() -> None:
     """Let a ModelExpress update leave weights out that the trainer does not train: the engine keeps the ones it
     loaded. ModelExpress otherwise requires a write to every parameter. A group of which only a part is written still
     fails the update."""
+    from modelexpress_rl.inference.engines.vllm.install_plan import _InstallExecution
     from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+    from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
 
     original_capture = _VllmInstaller.capture
+    original_slots = _VllmInstaller._runtime_alias_slots
+    original_begin = _InstallExecution._begin_source_owner
     if getattr(original_capture, "_prime_rl_skips_untrained_weights", False):
         return
 
+    def untrained_weights(self) -> frozenset[str]:
+        return self.__dict__.get("_prime_rl_untrained_weights", frozenset())
+
+    @wraps(original_slots)
+    def runtime_alias_slots(self, aliases, layerwise_info):
+        # ModelExpress plans no write to these slots and requires none
+        return original_slots(aliases, layerwise_info) | untrained_weights(self)
+
     @wraps(original_capture)
     def capture(self, manifest):
-        result, parameter_layout = original_capture(self, manifest)
-        written = {copy.param_name for copy in result.copies}
-        skipped = {name for group in untrained_groups(self._model) if group.isdisjoint(written) for name in group}
-        return result, {name: layout for name, layout in parameter_layout.items() if name not in skipped}
+        captured = original_capture(self, manifest)
+        written = {copy.param_name for copy in captured[0].copies}
+        skipped = frozenset().union(*(group for group in untrained_groups(self._model) if group.isdisjoint(written)))
+        if skipped != untrained_weights(self):
+            # Only a capture shows which engine weights the trainer sends, so plan again without the others
+            self._prime_rl_untrained_weights = skipped
+            self.source_install_plan = None
+            captured = original_capture(self, manifest)
+        return captured
+
+    @wraps(original_begin)
+    def begin_source_owner(self, owner):
+        original_begin(self, owner)
+        # The update allocated the layer's tensors anew, and will copy each one back into the live tensor
+        info = LAYERWISE_INFO.get(owner.layer)
+        if info is None or info.kernel_tensors is None:
+            return
+        untrained = set().union(*untrained_groups(self._model)) & self._captured.engine.runtime.runtime_alias_slots
+        for leaf, live in info.kernel_tensors[0].items():
+            if f"{owner.path}.{leaf}" in untrained and getattr(owner.layer, leaf) is not live:
+                getattr(owner.layer, leaf).data.copy_(live)
 
     capture._prime_rl_skips_untrained_weights = True
     _VllmInstaller.capture = capture
+    _VllmInstaller._runtime_alias_slots = runtime_alias_slots
+    _InstallExecution._begin_source_owner = begin_source_owner

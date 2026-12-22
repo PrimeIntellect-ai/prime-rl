@@ -443,7 +443,7 @@ def on_host(plan: dict, host: str | None, command: list[str], gpus: list[str], *
     CUDA_VISIBLE_DEVICES in every step."""
     variables = [f"{name}={value}" for name, value in env.items()]
     prefix = [part.format(host=host) for part in plan["remote_launcher"].split()] if host else []
-    return [*prefix, "env", f"CUDA_VISIBLE_DEVICES={','.join(gpus)}", *variables, *command]
+    return [*prefix, "/usr/bin/env", f"CUDA_VISIBLE_DEVICES={','.join(gpus)}", *variables, *command]
 
 
 async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):

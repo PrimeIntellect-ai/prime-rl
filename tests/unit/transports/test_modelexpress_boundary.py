@@ -459,6 +459,7 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
 )
 def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, written, kept):
     import torch
+    from modelexpress_rl.inference.engines.vllm.install_plan import _InstallExecution
     from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
     from vllm.utils.import_utils import resolve_obj_by_qualname
 
@@ -471,14 +472,57 @@ def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, wr
     torch.nn.Module.__init__(model.embed)
     model.embed.weight = torch.nn.Parameter(torch.zeros(2))
     model.embed.weight_scale_inv = torch.nn.Parameter(torch.zeros(2))
-    layout = {name: object() for name, _ in model.named_parameters()}
-    capture = SimpleNamespace(copies=[SimpleNamespace(param_name=name) for name in written])
-    monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: (capture, layout))
+    copies = SimpleNamespace(copies=[SimpleNamespace(param_name=name) for name in written])
+    captures = []
+
+    def capture(self, manifest):
+        slots = self._runtime_alias_slots([], {})
+        captures.append(slots)
+        return copies, {name: object() for name, _ in model.named_parameters() if name not in slots}
+
+    monkeypatch.setattr(_VllmInstaller, "capture", capture)
+    monkeypatch.setattr(_VllmInstaller, "_runtime_alias_slots", staticmethod(lambda aliases, info: frozenset()))
+    monkeypatch.setattr(_InstallExecution, "_begin_source_owner", _InstallExecution._begin_source_owner)
     patch_untrained_weight_capture()
 
-    result, parameter_layout = _VllmInstaller.capture(SimpleNamespace(_model=model), None)
-    assert result is capture and list(parameter_layout) == kept
-    assert len(layout) == 3
+    installer = _VllmInstaller.__new__(_VllmInstaller)
+    installer._model = model
+    for _ in range(2):
+        result, parameter_layout = installer.capture(None)
+        assert result is copies and list(parameter_layout) == kept
+    # Only the first update plans twice, and only if it leaves weights out
+    assert len(captures) == (3 if len(kept) == 1 else 2)
+
+
+def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):
+    import torch
+    from modelexpress_rl.inference.engines.vllm.install_plan import _InstallExecution
+    from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    from prime_rl.inference.vllm import untrained_weights
+
+    model = torch.nn.Module()
+    model.gate = torch.nn.Linear(2, 2)
+    model.gate.bias_vl = torch.nn.Parameter(torch.ones(2))
+    live = dict(model.gate._parameters)
+
+    def materialize(self, owner):
+        for name, parameter in live.items():
+            setattr(owner.layer, name, torch.nn.Parameter(torch.full_like(parameter, torch.nan)))
+
+    monkeypatch.setattr(untrained_weights, "untrained_groups", lambda model: [{"gate.bias_vl"}])
+    monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: None)
+    monkeypatch.setattr(_VllmInstaller, "_runtime_alias_slots", _VllmInstaller._runtime_alias_slots)
+    monkeypatch.setattr(_InstallExecution, "_begin_source_owner", materialize)
+    monkeypatch.setitem(layerwise.LAYERWISE_INFO, model.gate, SimpleNamespace(kernel_tensors=(live, {})))
+    untrained_weights.patch_untrained_weight_capture()
+
+    runtime = SimpleNamespace(runtime_alias_slots=frozenset({"gate.bias_vl"}))
+    execution = SimpleNamespace(_model=model, _captured=SimpleNamespace(engine=SimpleNamespace(runtime=runtime)))
+    _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="gate", layer=model.gate))
+    assert model.gate.bias_vl is not live["bias_vl"] and model.gate.bias_vl.eq(1).all()
+    assert model.gate.weight.isnan().all() and model.gate.bias.isnan().all()
 
 
 @pytest.mark.parametrize("has_network", [False, True])
