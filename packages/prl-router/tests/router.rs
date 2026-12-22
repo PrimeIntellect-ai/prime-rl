@@ -468,7 +468,10 @@ async fn metrics_count_inference_requests_errors_and_load_per_worker() {
 
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
-    let response = client.get(router.metrics_url.parse().unwrap()).await.unwrap();
+    let response = client
+        .get(router.metrics_url.parse().unwrap())
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let text = String::from_utf8(bytes.to_vec()).unwrap();
