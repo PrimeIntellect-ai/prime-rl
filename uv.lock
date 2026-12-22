@@ -3916,7 +3916,7 @@ wheels = [
 
 [[package]]
 name = "modelexpress"
-version = "0.10.0.dev20261221"
+version = "0.10.0.dev20261222"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "azure-identity" },
@@ -3937,9 +3937,9 @@ dependencies = [
     { name = "zstandard" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c8/e5/e38e3556e89fd668700df99b58d2d46dab600565a7bdfa68d1d628ed5dc0/modelexpress-0.10.0.dev20261221-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:9ca96f0b03d238e6be9d12ad4e08b8fdf48315d5397516eb630907d47014e621", size = 836482, upload-time = "2026-12-21T11:38:48.607Z" },
-    { url = "https://files.pythonhosted.org/packages/72/23/d484ff67f1c65b0bca400edcc936204e2205817e10ff6a782c7386bb6b67/modelexpress-0.10.0.dev20261221-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:da3764d0e34451e21df67b4028081797483218447f496eb51e51d10cdc4b6c6d", size = 836035, upload-time = "2026-12-21T11:39:08.657Z" },
-    { url = "https://files.pythonhosted.org/packages/3d/78/60f299988531c6c93eeca1e28a6f666f72ba30210f93f86405aca13d2843/modelexpress-0.10.0.dev20261221-py3-none-any.whl", hash = "sha256:71030b623ea634a8e5022ce1275c57ccefdd845347b58f2b43632a5140c95b41", size = 749740, upload-time = "2026-12-21T11:40:16.737Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/db/8f4434f5834389a4315168e9e7f551a131003979d34ce14362d1e0249aa5/modelexpress-0.10.0.dev20261222-cp312-cp312-manylinux_2_24_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:52ba87fd7e323a087e643ef5e441fea6a8bfb9d8f1fd4a6ee82bafaa29075e9c", size = 838235, upload-time = "2026-12-22T11:55:37.811Z" },
+    { url = "https://files.pythonhosted.org/packages/cf/ec/c0396306c79b4e54ee63d01f49ff95e1418382ed1885bad1b24f5bb2b1c7/modelexpress-0.10.0.dev20261222-cp312-cp312-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:afc2053a7dd338edc3ff76431385bbc01b598b3c60ed9eff18eb71d88739bac6", size = 837788, upload-time = "2026-12-22T11:56:03.165Z" },
+    { url = "https://files.pythonhosted.org/packages/48/a1/aea762b0cfbef82f3e86b280b307f72f805be4ff8d87ae5d4b04dd9867bc/modelexpress-0.10.0.dev20261222-py3-none-any.whl", hash = "sha256:3993f5f7ca86b917728490f4e3121272f565288c33bc0345f3ea2753a333184e", size = 751491, upload-time = "2026-12-22T11:57:09.068Z" },
 ]
 
 [[package]]
@@ -5550,7 +5550,7 @@ requires-dist = [
     { name = "jaxtyping", specifier = ">=0.3.2" },
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "mamba-ssm", marker = "sys_platform == 'linux' and extra == 'train'", git = "https://github.com/state-spaces/mamba?rev=f577286" },
-    { name = "modelexpress", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.10.0.dev20261221" },
+    { name = "modelexpress", marker = "sys_platform == 'linux' and extra == 'inference'", specifier = "==0.10.0.dev20261222" },
     { name = "modelexpress-server", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-8387229/modelexpress_server-0.8.0-py3-none-manylinux_2_28_aarch64.whl" },
     { name = "modelexpress-server", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'inference'", specifier = "==0.8.0" },
     { name = "modelexpress-server", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-8387229/modelexpress_server-0.8.0-py3-none-manylinux_2_28_x86_64.whl" },
