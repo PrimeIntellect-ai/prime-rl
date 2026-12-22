@@ -120,6 +120,14 @@ class InferenceSection(ServingSection):
         otherwise each node runs an engine of its own."""
         self.fit_engines(gpus_per_node, nodes=self.nodes_per_replica if self.vllm.enable_expert_parallel else 1)
 
+    def reject_num_replicas(self) -> None:
+        """``rl``, ``sft`` and ``pretrain`` set the replicas of their inference themselves."""
+        if self.deployment.type == "multi_node" and self.deployment.num_replicas != 1:
+            raise ValueError(
+                "inference.deployment.num_replicas is for the inference entrypoint only. A run on several nodes takes "
+                "its inference replicas from deployment.num_infer_nodes, the total of all replicas."
+            )
+
     @model_validator(mode="after")
     def validate_bidirectional_kv_transfer(self):
         """Bidirectional transfer needs a router that tracks each session's decode blocks, and decode blocks in the
