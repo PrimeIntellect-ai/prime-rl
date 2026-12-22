@@ -22,13 +22,7 @@ READY_TIMEOUT_S = 1800
 TENSOR_FIELDS = ("dtype", "shape", "stride", "storage_offset", "hashed_shape", "device", "sha256")
 
 
-def free_port() -> int:
-    from prime_rl.utils.utils import get_free_port
-
-    return get_free_port()
-
-
-def free_port_range(count: int) -> int:
+def free_port_range(count: int = 1) -> int:
     """The first of ``count`` free consecutive ports, below the range that outgoing connections take theirs from."""
     while True:
         base = random.randrange(20000, 32768 - count)
@@ -354,8 +348,8 @@ async def consume(plan: dict, processes, engine_url: str, fingerprints: dict, pr
     plan_path.write_text(json.dumps(plan, indent=2))
     processes.start(
         "trainer",
-        [*plan["trainer_cmd"], f"--master-port={free_port()}", __file__, "--trainer", str(plan_path)],
-        env={**env, "MX_WORKER_GRPC_PORT": str(free_port())},
+        [*plan["trainer_cmd"], f"--master-port={free_port_range()}", __file__, "--trainer", str(plan_path)],
+        env={**env, "MX_WORKER_GRPC_PORT": str(free_port_range(plan["trainer_world_size"]))},
         log_path=output_dir / "logs" / "trainer.log",
     )
     admin_plane = AuditedAdminPlane(VLLMClientConfig(admin_base_url=[f"{engine_url}/v1"]))
@@ -518,7 +512,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "model": json.loads(args.model),
         "steps": VERSIONS,
         "timeout": args.timeout,
-        "modelexpress_port": free_port(),
+        "modelexpress_port": free_port_range(),
         "trainer_world_size": len(trainer_gpus),
         "inference_world_size": len(inference_gpus),
         "data_parallel_size": dp,
@@ -540,14 +534,14 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
 
     # Each cold load starts a new process on the same devices used by the live engine.
     def start_engine(processes, path: Path, name: str) -> str:
-        engine_port = free_port()
+        engine_port = free_port_range()
         config_path = output_dir / f"{name}.json"
         config_path.write_text(
             json.dumps(
                 {
                     "server": {"host": "127.0.0.1", "port": engine_port},
                     "weight_broadcast": {"type": args.transport},
-                    "vllm": {**engine_args, "model": str(path), "data_parallel_rpc_port": free_port()},
+                    "vllm": {**engine_args, "model": str(path), "data_parallel_rpc_port": free_port_range()},
                 },
                 indent=2,
             )
