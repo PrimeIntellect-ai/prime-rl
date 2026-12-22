@@ -26,13 +26,13 @@ SemVer (`MAJOR.MINOR.PATCH`). Confirm with the user before continuing.
 
 ## 2. Remove the due back-compat shims
 
-A back-compat shim lives for about three months. Its `TODO(<version>)` note names the release six minor versions after the first release that ships it. List the notes:
+Checkpoint shims live for about three months (see the back-compat rules in `AGENTS.md`). Each one has a `TODO(<version>)` note that names the release six minor versions after the first release that ships it. List the notes:
 
 ```bash
 grep -rnE 'TODO\([0-9]+\.[0-9]+\.[0-9]+\)' src packages tools scripts tests
 ```
 
-Remove each shim whose version is the new version or older, with its tests and docs mentions, before the release. List each removed public surface (config field, CLI flag, checkpoint format) and its migration under `# Breaking Changes`.
+Remove each shim whose version is the new version or older, with its tests and docs mentions, before the release. List each checkpoint format that no longer resumes under `# Breaking Changes`. Also list there every config field and CLI flag that changed since the last release, with its migration.
 
 ## 3. Draft the notes
 

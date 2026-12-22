@@ -231,21 +231,14 @@ class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     """Run the trainer and inference on separate nodes as one SLURM job."""
 
     num_infer_nodes: int | None = Field(None, ge=0)
-    """Total inference nodes (or nodes per replica when deprecated ``num_infer_replicas`` is set). If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
-
-    # TODO(0.19.0): remove num_infer_replicas, its uses in total_infer_nodes and the num_infer_nodes check, and its
-    # tests. It keeps configs resolving that set num_infer_nodes per replica.
-    num_infer_replicas: int | None = Field(None, ge=1)
-    """Deprecated legacy multiplier. When unset, ``num_infer_nodes`` is total inference nodes."""
+    """Total inference nodes. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
     orchestrator_on_inference: bool = False
     """Run the orchestrator on the last inference node instead of trainer rank 0 (frees host RAM on the trainer node)."""
 
     @property
     def total_infer_nodes(self) -> int:
-        if not self.num_infer_nodes:
-            return 0
-        return self.num_infer_nodes * (self.num_infer_replicas or 1)
+        return self.num_infer_nodes or 0
 
 
 RLDeploymentConfig: TypeAlias = Annotated[
@@ -698,18 +691,6 @@ class RLConfig(EntrypointConfig):
 
         if self.deployment.num_infer_nodes is None:
             self.deployment.num_infer_nodes = inferred_nodes
-        elif (
-            self.deployment.num_infer_replicas is not None
-            and self.inference is not None
-            and self.deployment.num_infer_nodes > 0
-            and self.deployment.num_infer_nodes != inferred_nodes
-        ):
-            raise ValueError(
-                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the inference replica "
-                f"size ({inferred_nodes}) when deprecated deployment.num_infer_replicas "
-                f"({self.deployment.num_infer_replicas}) is set. Unset deployment.num_infer_replicas "
-                "(e.g. --deployment.num-infer-replicas None) to specify total inference nodes."
-            )
         return self
 
     @model_validator(mode="after")

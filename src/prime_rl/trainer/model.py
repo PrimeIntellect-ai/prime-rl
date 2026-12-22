@@ -800,8 +800,6 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         )
         snapshot_path = Path(config.name)
 
-    if config.conversion_dir is not None:
-        logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
     model_state_dict = model.state_dict()
     to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
     state_dict = strip_lora_from_state_dict(model_state_dict)
