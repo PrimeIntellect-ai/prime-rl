@@ -69,3 +69,17 @@ def test_a_remote_checkpoint_step_serves_from_local_model_files_under_its_url(re
 def test_a_remote_checkpoint_step_rejects_lora(remote_step_url):
     with pytest.raises(ValueError, match="LoRA sends only the adapter"):
         setup_model_source(EngineConfig(vllm={"model": remote_step_url, "enable_lora": True}))
+
+
+@pytest.mark.parametrize(
+    ("vllm", "served"),
+    [
+        ({}, "Qwen/Qwen3-0.6B"),
+        ({"enable_lora": True}, "Qwen/Qwen3-0.6B-base"),
+        ({"served_model_name": ["mine"]}, "mine"),
+    ],
+)
+def test_the_engine_serves_the_model_under_its_configured_name(vllm, served):
+    config = EngineConfig(vllm={"model": "Qwen/Qwen3-0.6B", **vllm})
+
+    assert config.to_namespace().served_model_name == [served]
