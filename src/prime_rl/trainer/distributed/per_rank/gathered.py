@@ -268,9 +268,9 @@ def _down_dgrad(
         grad_act_unscaled = _grouped(grad_rows_out, w2, cu_seqlens, transpose=False)
         dots = (grad_act_unscaled * act).sum(dim=-1)
         grad_act = grad_act_unscaled * row_scores.unsqueeze(1)
-        # The clamp passes the gradient where it does not saturate, boundary inclusive (torch.clamp's backward).
-        grad_gate = grad_act * up * sigmoid * (1 + gate * (1 - sigmoid)) * (raw_gate <= limit)
-        grad_up = grad_act * gate * sigmoid * (raw_up.abs() <= limit)
+        # The clamp passes the gradient only strictly inside the limit (torch.clamp's backward).
+        grad_gate = torch.where(raw_gate < limit, grad_act * up * sigmoid * (1 + gate * (1 - sigmoid)), 0.0)
+        grad_up = torch.where(raw_up.abs() < limit, grad_act * gate * sigmoid, 0.0)
         grad_preact = torch.cat((grad_gate, grad_up), dim=-1).to(preact.dtype)
         scaled_act = act * row_scores.unsqueeze(1)
     else:
