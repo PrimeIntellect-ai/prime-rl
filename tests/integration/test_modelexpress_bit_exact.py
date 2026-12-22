@@ -55,9 +55,12 @@ ENGINE = {key: value for key, value in ENGINE_ARGS.items() if key not in ("load_
 # vLLM checks that a cold load fills every parameter, including the alignment padding of these models' fused linears
 # (Inkling 2's attention projection, Qwen3.8 Flash Next's hyper-connection projections), which no checkpoint holds
 UNCHECKED_COLD_LOAD = {"inkling2", "inkling2_loop", "qwen3_8_flash_next"}
-# Checkpoint tensors in fp32 that the trainer rounds to bf16 when it loads them, and publishes in fp32: the checkpoint
-# holds bf16 values, so that it equals the trainer's weights
-BF16_VALUES = dict.fromkeys(("inkling2", "inkling2_loop"), r"attn_res\.|middle_cycle_cross_pass_")
+# Tensors that vLLM keeps in fp32 and the trainer rounds to bf16, on load (Inkling 2) or on the wire (Nemotron-H): the
+# checkpoint holds bf16 values, so that it equals the trainer's weights
+BF16_VALUES = {
+    **dict.fromkeys(("inkling2", "inkling2_loop"), r"attn_res\.|middle_cycle_cross_pass_"),
+    "nemotron_h": r"mixer\.(A_log|D)$",
+}
 
 # These expectations belong to the fixtures, so changing a production dtype declaration cannot
 # also change the oracle. Unlisted tensors travel in BF16.
@@ -68,7 +71,7 @@ WIRE_FP32 = {
     "deepseek_v4": r"attn_hc|ffn_hc|hc_head|sinks|position_bias|selection_bias|norm",
     "glm5_next": rf"hc\.(fn|base|scale)$|self_attn\.decay\.(A_log|dt_bias)$|{ROUTER_BIAS}",
     "inkling2": rf"attn_res\.|middle_cycle_cross_pass_|{ROUTER_BIAS}",
-    "nemotron_h": rf"mamba\.(A_log|D)$|{ROUTER_BIAS}",
+    "nemotron_h": ROUTER_BIAS,
 }
 # Variants of a model, on other kernels or with another layer pattern, send the same tensors
 WIRE_FP32.update(
