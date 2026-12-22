@@ -100,12 +100,6 @@ class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     ``sft`` and ``pretrain`` take their replicas from ``deployment.num_infer_nodes`` instead."""
 
 
-NUM_REPLICAS_OF_A_RUN = (
-    "inference.deployment.num_replicas is for the inference entrypoint only. A run on several nodes takes its "
-    "inference replicas from deployment.num_infer_nodes, the total of all replicas."
-)
-
-
 # Disaggregated prefill/decode inference. Each replica is split into separate
 # prefill and decode node groups. Requires NIXL for KV transfer and a router for
 # request routing.

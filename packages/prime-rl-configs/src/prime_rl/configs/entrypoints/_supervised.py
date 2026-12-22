@@ -27,7 +27,6 @@ from prime_rl.configs.components.engine import (
     set_max_lora_rank,
     setup_dummy_load,
 )
-from prime_rl.configs.components.engine.deployment import NUM_REPLICAS_OF_A_RUN
 from prime_rl.configs.components.env_worker_pool import (
     ENV_WORKER_POOL_BASE_PORT,
     EnvWorkerPoolConfig,
@@ -357,6 +356,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             reject_derived_endpoints(
                 self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
             )
+            self.inference.reject_num_replicas()
+            if self.inference.deployment.type == "disaggregated":
+                raise ValueError("Online evals do not support a disaggregated inference.deployment.")
 
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,
@@ -368,10 +370,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 )
             if self.deployment.num_infer_nodes < 1:
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
-            if self.inference.deployment.type == "disaggregated":
-                raise ValueError("Online evals do not support a disaggregated inference.deployment.")
-            if self.inference.deployment.type == "multi_node" and self.inference.deployment.num_replicas != 1:
-                raise ValueError(NUM_REPLICAS_OF_A_RUN)
             if self.deployment.num_infer_nodes % self.inference.nodes_per_replica != 0:
                 raise ValueError(
                     f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must be divisible by the "
@@ -407,6 +405,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
             return self
 
+        if self.inference.nodes_per_replica > 1:
+            raise ValueError("inference.deployment.num_nodes > 1 needs deployment.type = 'multi_node'.")
         if self.deployment.num_infer_gpus < 1:
             raise ValueError(
                 "Online evals with an [inference] block need GPUs for it: set deployment.num_infer_gpus (for example 1)."

@@ -3014,16 +3014,23 @@ def test_inference_spans_an_expert_parallel_engine_over_the_nodes_of_its_replica
 
 @pytest.mark.parametrize("entrypoint", ["rl", "sft"])
 def test_runs_take_their_inference_replicas_from_the_inference_nodes(entrypoint):
-    deployment = {"type": "multi_node", "num_nodes": 1, "num_replicas": 2}
+    inference = {**EP, "deployment": {"type": "multi_node", "num_nodes": 1, "num_replicas": 2}}
     with pytest.raises(ValidationError, match="num_replicas is for the inference entrypoint only"):
-        four_infer_nodes(entrypoint, {**EP, "deployment": deployment})
+        four_infer_nodes(entrypoint, inference)
+    with pytest.raises(ValidationError, match="num_replicas is for the inference entrypoint only"):
+        if entrypoint == "rl":
+            rl_config(inference=inference)
+        else:
+            SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
 
 
-def test_sft_online_eval_replicas_must_divide_the_inference_nodes():
+def test_sft_online_eval_replicas_must_fit_the_inference_nodes():
     with pytest.raises(ValidationError, match=r"num_infer_nodes \(4\) must be divisible"):
         four_infer_nodes("sft", replica_inference(3, **EP))
     with pytest.raises(ValidationError, match="do not support a disaggregated inference.deployment"):
         four_infer_nodes("sft", {"deployment": {"type": "disaggregated"}})
+    with pytest.raises(ValidationError, match="num_nodes > 1 needs deployment.type = 'multi_node'"):
+        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": replica_inference(2)})
 
 
 def test_rl_validates_the_component_configs_it_builds():
