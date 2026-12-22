@@ -650,15 +650,21 @@ def test_linear_penalty_scales_with_pass_rate_not_mean_reward():
     assert _grpo(group, length_penalty=cfg) == pytest.approx([0.54375, -0.54375], abs=1e-6)
 
 
-def test_length_penalty_needs_a_verdict_unless_rewards_are_binary():
-    cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    partial = [_make_episode(0.7, 10), _make_episode(0.2, 40)]
-    binary = [_make_episode(1.0, 10), _make_episode(0.0, 40)]
-    for group in (partial, binary):
-        for episode in group:
-            episode.traces[0].passed = None
-    with pytest.raises(ValueError, match="Task.passed"):
-        _grpo(partial, length_penalty=cfg)
-    # rewards of 0 and 1 give the verdict: pass rate 1/2, as with explicit verdicts
-    explicit = [_make_episode(1.0, 10), _make_episode(0.0, 40)]
-    assert _grpo(binary, length_penalty=cfg) == pytest.approx(_grpo(explicit, length_penalty=cfg))
+@pytest.mark.parametrize(
+    "cfg",
+    [
+        LinearLengthPenaltyConfig(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0),
+        CostLengthPenaltyConfig(weight=1e-2, num_input_tokens_weight=0.0),
+    ],
+)
+@pytest.mark.parametrize("rewards", [[1.0, 0.0], [1.2, 0.7], [0.7, 0.2]])
+def test_length_penalty_without_a_verdict_counts_reward_at_least_one(cfg, rewards):
+    """A group without a verdict is shaped as if each reward >= 1 passed, rather than raising."""
+    unjudged = [_make_episode(reward, length) for reward, length in zip(rewards, [10, 40])]
+    judged = [_make_episode(reward, length) for reward, length in zip(rewards, [10, 40])]
+    for unjudged_episode, judged_episode, reward in zip(unjudged, judged, rewards):
+        unjudged_episode.traces[0].passed = None
+        judged_episode.traces[0].passed = reward >= 1.0
+    assert _shaped(_grpo_heads(unjudged, length_penalty=cfg)) == pytest.approx(
+        _shaped(_grpo_heads(judged, length_penalty=cfg))
+    )

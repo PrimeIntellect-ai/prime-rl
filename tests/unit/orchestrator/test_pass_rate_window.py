@@ -71,17 +71,19 @@ def test_window_counts_verdicts_not_rewards():
     assert reason_for(traces, window=(0.75, 1.0)) == "below min_pass_rate"
 
 
-def test_a_narrow_window_raises_without_a_verdict():
+def test_without_a_verdict_the_window_counts_reward_at_least_one():
+    # 1 of 3 rewards is >= 1: inside [0.2, 0.4], below [0.5, 1.0].
     traces = group(0.5, 0.25, 1.0)
-    assert reason_for(traces) is None
-    with pytest.raises(ValueError, match="Task.passed"):
-        reason_for(traces, window=(0.2, 0.8))
+    assert reason_for(traces, window=(0.2, 0.4)) is None
+    assert reason_for(traces, window=(0.5, 1.0)) == "below min_pass_rate"
 
 
 def test_pass_rate_reads_verdicts():
-    assert pass_rate(group(1.0, 0.0, 1.0, 0.0)) == 0.5  # inferred from 0/1 rewards
-    assert pass_rate(group(-0.1, -0.2, -0.3, -0.4, passed=(True, False, False, False))) == 0.25
-    assert pass_rate(group(1.5, 0.99)) is None
+    assert pass_rate(group(1.0, 0.0, 1.0, 0.0), "test") == 0.5  # inferred from 0/1 rewards
+    assert pass_rate(group(-0.1, -0.2, -0.3, -0.4, passed=(True, False, False, False)), "test") == 0.25
+    # no verdict: reward >= 1 passes, and a verdict the env gave still counts
+    assert pass_rate(group(1.5, 0.99), "test") == 0.5
+    assert pass_rate(group(1.5, 0.99, passed=(None, True)), "test") == 1.0
 
 
 def orchestrator(train: dict) -> OrchestratorConfig:

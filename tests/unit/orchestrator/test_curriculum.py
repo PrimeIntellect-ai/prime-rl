@@ -50,7 +50,6 @@ def make_rollout(
     *,
     env_name: str = "test",
     reward: float = 0.0,
-    passed: bool | None = None,
     advantage: float | None = None,
     sampled: bool = True,
 ) -> list[EpisodeHead]:
@@ -78,7 +77,6 @@ def make_rollout(
         agent=vf.AgentInfo(config=vf.AgentConfig()),
         nodes=nodes,
         rewards={"reward": vf.Reward(score=reward)},
-        passed=passed,
         ok=True,
     )
     episode = vf.Episode(
@@ -189,7 +187,7 @@ def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate(custom_
     )
     env = SimpleNamespace(name="test", tasks=tasks, num_tasks=len(tasks), config=config)
     source = TrainSource([env])
-    for task, rewards in zip(tasks, [(0,) * 4, (1, 0, 0, 0), (1,) * 4]):
+    for task, rewards in zip(tasks, [(0.5,) * 4, (1, 0, 0, 0), (1,) * 4]):
         group = [make_rollout(task, reward=r, advantage=0.0)[0] for r in rewards]
         dropped = make_rollout(task, reward=0, advantage=0.0)[0]
         dropped.traces[0].dropped = "excluded"
@@ -382,7 +380,7 @@ def test_difficulty_pool_sampler_drops_observations_of_removed_tasks() -> None:
     config = CurriculumConfig(sampler=DifficultyPoolSamplerConfig(pools=pools))
     curriculum = Curriculum(config, tasks)
     for task in tasks:
-        curriculum.on_result(make_rollout(task, reward=0.5, passed=False, advantage=0.0))
+        curriculum.on_result(make_rollout(task, reward=0.5, advantage=0.0))
     reloaded = reload_tasks([2, 0, 10])
     restored = Curriculum(config, reloaded)
     restored.load_state_dict(curriculum.state_dict())
@@ -543,8 +541,7 @@ def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhauste
         next(curriculum.sampler)
 
     # Same mean reward as [1, 1], but only half the traces passed.
-    rollouts = [(2.0, True), (0.0, False)]
-    curriculum.on_result([make_rollout(tasks[0], reward=r, passed=p, advantage=0.0)[0] for r, p in rollouts])
+    curriculum.on_result([make_rollout(tasks[0], reward=r, advantage=0.0)[0] for r in (2.0, 0.0)])
     assert next(curriculum.sampler).key == tasks[0].key
 
 

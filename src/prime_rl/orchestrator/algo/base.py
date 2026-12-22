@@ -11,6 +11,7 @@ import verifiers.v1 as vf
 from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 from prime_rl.orchestrator.utils import group_passed
+from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
@@ -45,11 +46,32 @@ def has_uniform_reward(traces: Iterable[TraceHead]) -> bool:
     return len({trace.reward for trace in traces}) == 1
 
 
-def pass_rate(traces: list[TraceHead]) -> float | None:
-    """Fraction of a nonempty group's trainable traces that passed (``group_passed``), or None
-    when the group has no verdict."""
+_WARNED_NO_VERDICT: set[str] = set()
+
+
+def shaping_passed(traces: Iterable[TraceHead], env_name: str) -> list[bool]:
+    """Whether each trace passed, for the length penalty, the pass-rate window and the difficulty pool.
+
+    A group without a verdict (``group_passed`` is None) counts ``reward >= 1`` as passed for the traces
+    the env did not judge, the rule these used before ``Task.passed``, and warns once per env."""
+    traces = list(traces)
     passed = group_passed([trace.passed for trace in traces], [trace.reward for trace in traces])
-    return None if passed is None else sum(passed) / len(passed)
+    if passed is not None:
+        return passed
+    if env_name not in _WARNED_NO_VERDICT:
+        _WARNED_NO_VERDICT.add(env_name)
+        get_logger().warning(
+            f"Env {env_name!r} gives no verdict (Task.passed) and its rewards are not all 0 or 1, so the length "
+            "penalty, pass-rate window and difficulty pool count reward >= 1 as passed. Define Task.passed for "
+            "its tasks."
+        )
+    return [trace.reward >= 1.0 if trace.passed is None else trace.passed for trace in traces]
+
+
+def pass_rate(traces: list[TraceHead], env_name: str) -> float:
+    """Fraction of a nonempty group's trainable traces that passed (``shaping_passed``)."""
+    passed = shaping_passed(traces, env_name)
+    return sum(passed) / len(passed)
 
 
 def pass_rate_skip_reason(

@@ -31,6 +31,7 @@ from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Prog
 from prime_rl.orchestrator.utils import (
     episode_env_name,
     episode_group_id,
+    group_passed,
     min_fresh_version,
     train_work,
 )
@@ -168,17 +169,13 @@ def skip_reason(
 ) -> str | None:
     """Why a group with trainable traces ``survivors`` is skipped, or None if it trains. The
     window ``[min_pass_rate, max_pass_rate]`` is inclusive on both ends and counts the rollouts
-    that passed; groups the uniform-reward skip drops count under that skip, not the window."""
+    that passed (``shaping_passed``); groups the uniform-reward skip drops count under that skip,
+    not the window."""
     if skip_uniform_reward and has_uniform_reward(survivors):
         return "uniform reward"
     if min_pass_rate <= 0.0 and max_pass_rate >= 1.0:
         return None
-    rate = pass_rate(survivors)
-    if rate is None:
-        raise ValueError(
-            f"A pass-rate window needs to know which rollouts passed, but env {env_name!r} gives no "
-            "verdict (Task.passed) and its rewards are not all 0 or 1. Define Task.passed for its tasks."
-        )
+    rate = pass_rate(survivors, env_name)
     return pass_rate_skip_reason(rate, min_pass_rate, max_pass_rate, skip_solved_all=False)
 
 
@@ -451,10 +448,13 @@ class TrainSink(Reconfigurable):
                 max_pass_rate=env.config.curriculum.max_pass_rate,
                 env_name=env_name,
             )
+            # Groups the length penalty, window and pool judge by reward >= 1 (see shaping_passed).
+            no_verdict = group_passed([t.passed for t in survivors], [t.reward for t in survivors]) is None
             for prefix in ("train/agg", f"train/{env_name}"):
                 for reason in SKIP_REASONS:
                     key = f"{prefix}/all/skipped_groups/{reason.replace(' ', '_')}"
                     self.rollout_window.metrics.count(key, float(reason == skipped_outcome))
+                self.rollout_window.metrics.count(f"{prefix}/all/groups_without_verdict", float(no_verdict))
         if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False

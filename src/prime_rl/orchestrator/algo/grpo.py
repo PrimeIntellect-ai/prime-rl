@@ -7,9 +7,8 @@ from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces, shaping_passed
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
-from prime_rl.orchestrator.utils import group_passed
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
@@ -77,13 +76,8 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        passed = group_passed([trace.passed for trace in traces], [trace.reward for trace in traces])
-        if length_penalty is not None and passed is None:
-            env = episodes[0].env
-            raise ValueError(
-                f"A length penalty needs to know which rollouts passed, but env {env.name or env.id!r} gives no "
-                "verdict (Task.passed) and its rewards are not all 0 or 1. Define Task.passed for its tasks."
-            )
+        env = episodes[0].env
+        passed = shaping_passed(traces, env.name or env.id) if length_penalty is not None else []
         if length_penalty is None or not any(passed):
             # Charging length when no rollout passed would teach the policy to give up early.
             shaped_rewards = rewards

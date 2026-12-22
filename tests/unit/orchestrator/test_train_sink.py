@@ -732,16 +732,20 @@ def test_pass_rate_window_counts_verdicts(passed, window, reason):
     asyncio.run(run())
 
 
-def test_a_narrow_window_needs_a_verdict():
+def test_a_group_without_a_verdict_falls_back_to_reward_at_least_one():
     async def run():
-        s = sink(algorithm=RecordingAlgorithm(), pass_rate_window=(0.2, 0.8))
+        s = sink(algorithm=RecordingAlgorithm(), pass_rate_window=(0.5, 1.0))
         traces = [trace(reward=0.3), trace(reward=0.7)]
         for t in traces:
             t.passed = None
         ep = episode(traces, group="g1")
         try:
-            with pytest.raises(ValueError, match="Task.passed"):
-                await s.add(ep)
+            await s.add(ep)
+            # No reward reaches 1, so the pass rate is 0: below the window, not an error.
+            assert not s.pending_batch
+            window = s.take_rollout_window(force=True)
+            assert _skipped_groups(window)["below_min_pass_rate"] == 1.0
+            assert window.metrics.to_dict()["train/test/all/groups_without_verdict"] == 1.0
         finally:
             HOOK.discard(ep)
             wait_for_deletes()

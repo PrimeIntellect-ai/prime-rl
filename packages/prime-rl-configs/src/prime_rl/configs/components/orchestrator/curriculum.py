@@ -99,7 +99,7 @@ class CurriculumConfig(BaseConfig):
     group outside the window is skipped like a uniform-reward group: not scored, not trained
     on, and not charged a length penalty. E.g. ``[0.2, 0.8]`` with 16 rollouts trains groups
     with 4-12 passes. The default ``[0, 1]`` filters nothing beyond the uniform-reward skip of
-    group-relative algorithms; a narrower window raises on a group with no verdict. The
+    group-relative algorithms. A group with no verdict counts ``reward >= 1`` as passed. The
     difficulty-pool sampler gives tasks outside the window, and tasks every rollout passed,
     zero weight based on their latest trainable group. A live change applies to future draws
     and groups finalized after it."""
