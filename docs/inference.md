@@ -345,7 +345,7 @@ The engine admin routes are `POST /update_draft_weights` with `{"weight_dir": "/
 
 ### Optimized P/D disaggregation deployment
 
-For optimal P/D disaggregation deployment, we automatically set the decode `all2all_backend` to `deepep_low_latency` and the prefill `all2all_backend` to `deepep_high_throughput`. We currently don't support customizing all2all backends for P/D disaggragation out of the box. You can do this by overriding the slurm template only.
+For optimal P/D disaggregation deployment, we automatically set the decode `all2all_backend` to `deepep_low_latency` and the prefill `all2all_backend` to `deepep_high_throughput`. To use another backend for a role, set `all2all_backend` in `inference.deployment.prefill_vllm_overrides` or `inference.deployment.decode_vllm_overrides`.
 
 For KV cache transfer, we utilize the NIXL connector. This is the default and only currently supported connector.
 
