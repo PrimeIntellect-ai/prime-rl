@@ -15,6 +15,7 @@ This page covers how to scale `prime-rl` from a single GPU to a 1000-GPU cluster
   - [Context Parallelism](#context-parallelism)
   - [Activation Checkpointing and Offloading](#activation-checkpointing-and-offloading)
   - [Optimizer Offloading](#optimizer-offloading)
+  - [Muon](#muon)
   - [LM Head Chunking](#lm-head-chunking)
 - [Memory-Tight Recipe](#memory-tight-recipe)
 - [Max Trainer Throughput Recipe](#max-trainer-throughput-recipe)
@@ -44,16 +45,17 @@ uv run rl @ rl.toml \
 
 The launcher allocates GPUs in order from `CUDA_VISIBLE_DEVICES` (or all visible GPUs): inference first, trainer next. To target a specific physical subset, pin `CUDA_VISIBLE_DEVICES` before launching.
 
-For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and a separate inference port, and track both in one dashboard:
+For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and its own ports, and track both in one dashboard:
 
 ```bash
-# shell 1, GPUs 0–1, default port 8000
+# shell 1, GPUs 0–1, default ports
 CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --run.name exp1
 
-# shell 2, GPUs 2–3, port 8001
+# shell 2, GPUs 2–3, its own inference, env worker pool and rollout ports
 CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
   --inference.server.port 8001 \
-  --orchestrator.model.client.base-url http://localhost:8001/v1 \
+  --env-worker-pool-port 7500 \
+  --rollout-transport.port 5556 \
   --run.name exp2
 
 # watch both side by side
@@ -135,7 +137,7 @@ chunk_tokens = 16384  # optional: tokens per rank per kernel call (long sequence
 
 ### Context Parallelism
 
-CP shards a single sequence across multiple GPUs along the token dimension, for long-context sequences. It uses Ulysses: an all-to-all turns sequence-sharded Q/K/V into head-sharded Q/K/V over the full sequence, attention runs locally, and a second all-to-all shards the output back. Hybrid linear-attention/Mamba models (Qwen3.5, NemotronH) redistribute their recurrent layers the same way. The sparse-attention models (DeepSeek-V4, GLM-5 DSA) keep queries sequence-sharded instead, which needs no head sharding. GLM-5 DSA all-gathers its keys. DeepSeek-V4 receives from the ranks before it only the tokens its sliding windows and compressors reach back into, pools the compressed entries that end in its own shard, and all-gathers those entries.
+CP shards a single sequence across multiple GPUs along the token dimension, for long-context sequences. It uses Ulysses: an all-to-all turns sequence-sharded Q/K/V into head-sharded Q/K/V over the full sequence, attention runs locally, and a second all-to-all shards the output back. Hybrid linear-attention/Mamba models (Qwen3.5, NemotronH) redistribute their recurrent layers the same way. Inkling 2 runs its relative-bias flex attention head-sharded like that, and its short convolutions read the three tokens before a shard from the rank that holds them. The sparse-attention models (DeepSeek-V4, DeepSeek-V4.1, GLM-5 DSA) keep queries sequence-sharded instead, which needs no head sharding. GLM-5 DSA and DeepSeek-V4.1 all-gather their keys. DeepSeek-V4 receives from the ranks before it only the tokens its sliding windows and compressors reach back into, pools the compressed entries that end in its own shard, and all-gathers those entries.
 
 Ulysses head-shards Q/K/V, so the CP degree must divide `num_attention_heads`. GQA models with fewer KV heads than the CP degree (e.g. NemotronH: 32 query heads, 2 KV heads) are supported via KV-head replication; the CP degree must then be a multiple of `num_key_value_heads`. Nemotron-H redistributes its Mamba activations between sequence- and head-parallel layouts in the model-owned Mamba path; the CP degree must divide `mamba_num_heads` and `n_groups`.
 
@@ -188,7 +190,21 @@ Every chunk runs the MoE's EP all-to-alls, so all ranks of an EP group must run 
 
 ### Optimizer Offloading
 
-State-only optimizer offload is enabled by default (`model.offload = "optimizer"`). For full offload, set `model.offload = "full"`; this keeps BF16 compute weights on GPU and runs CPU optimizer chunks as gradients become ready during backward. Full offload only supports AdamW and SignSGD (`optim.type = "sign_sgd"`) and disables gradient clipping. SignSGD is stateless, so it halves the host RAM footprint versus AdamW (8 instead of 16 bytes per parameter: FP32 master + FP32 accumulated gradient, no moments).
+State-only optimizer offload is enabled by default (`model.offload = "optimizer"`). For full offload, set `model.offload = "full"`; this keeps BF16 compute weights on GPU and runs CPU optimizer chunks as gradients become ready during backward. With AdamW and SignSGD (`optim.type = "sign_sgd"`), full offload disables gradient clipping. SignSGD is stateless, so it halves the host RAM footprint versus AdamW (8 instead of 16 bytes per parameter: FP32 master + FP32 accumulated gradient, no moments).
+
+With Muon, gradient clipping stays available. A Muon matrix takes 10 bytes per parameter of host RAM: each micro-batch's gradient goes straight into the FP32 momentum, next to the FP32 master and a BF16 sum of the step's gradients for the Nesterov term and clipping. Only the BF16 Newton-Schulz inputs and updates cross PCIe. The step runs during the final backward, bucket by bucket of Muon's plan (see below) as their gradients complete: the final gradient accumulation also forms each matrix's BF16 Newton-Schulz input, the backward launches each bucket's all-to-alls and Newton-Schulz on a side stream at fixed points, so that every rank issues them in the same order relative to FSDP's collectives, and a worker thread applies the updates to the masters on the CPU. The first step runs after backward, to compile and load every kernel of the step outside the backward. The step assumes that clipping leaves the gradients unscaled; when clipping does scale them, the step recomputes each update exactly, takes it back and applies the clipped one, and corrects the momentum with the BF16 sum. The non-matrix parameters (embeddings, norms) take AdamW's 16 bytes and step after backward.
+
+With expert parallelism, FSDP shards each rank's experts over the remaining data-parallel ranks. Under full offload, when the expert count does not divide evenly (e.g. 32 experts over 6 ranks would shard 6/6/6/6/6/2), the expert weights are sharded on their last dimension that does, other than a fused parameter's packing dimension, so every rank holds an even share of the host RAM. The other offload modes keep FSDP's dim-0 layout.
+
+### Muon
+
+`optim.type = "muon"` updates matrices with the orthogonalized (Newton-Schulz) Nesterov momentum and the remaining parameters with AdamW. Orthogonalization needs whole matrices, and the optimizer gets them without any setting:
+
+- Expert stacks sharded only along the expert dim (EP, or FSDP over the experts) already hold whole matrices on every rank and are orthogonalized in place, batched over the experts.
+- Matrices that FSDP shards along a row or column dim are gathered onto one rank of their shard group with uneven all-to-alls, orthogonalized there and scattered back. Ranks own matrices by Newton-Schulz FLOPs, matrices move in buckets of a few layers, and the next bucket gathers while the current one is orthogonalized. The all-to-alls run on Muon's own NCCL communicators, next to FSDP's.
+- Newton-Schulz runs in bf16, batched over all matrices of one shape, on QuACK's symmetric GEMM where available (`quack` extra, SM80+).
+
+Packed parameters (runtime fusions) are orthogonalized per logical matrix. `optim.newton_schulz_schedule` picks the Newton-Schulz coefficient schedule and `optim.update_rms` the RMS of each update (0.2, which matches AdamW's learning rates).
 
 ### LM Head Chunking
 
@@ -237,8 +253,7 @@ Then add nodes instead of CP (`cp = 1`) and run one full-length sequence per GPU
 
 Examples:
 
-- [`recipes/qwen3-235b-a22b/sft-max-perf.toml`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/qwen3-235b-a22b): Qwen3-235B-A22B SFT on 4 x 8 B300 at 16k, around 46% MFU.
-- [`recipes/glm-5.3/sft/h200/16k-12-node.toml`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3/sft/h200): the same recipe as an overlay for GLM-5.3 SFT on 12 H200 nodes.
+- [`recipes/qwen3-235b-a22b/gpu/sft/b300.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/qwen3-235b-a22b/gpu/sft/b300.toml): Qwen3-235B-A22B SFT on 4 x 8 B300 at 16k, around 46% MFU.
 
 ## SLURM
 
@@ -249,6 +264,8 @@ The `rl`, `sft`, and `inference` entrypoints all submit to SLURM when a `[slurm]
 The sync installs every extra and every environment package by default. Set `[slurm] sync_args` to narrow it, e.g. `sync_args = "--extra train"` for an SFT job without online evals.
 
 Compile and JIT caches are node-local by default: the launcher sets `TRITON_CACHE_DIR=/tmp/triton-<uid>` for every component, and `VLLM_CACHE_ROOT=/tmp/.vllm-cache-<uid>` and `FLASHINFER_WORKSPACE_BASE=/tmp/.flashinfer-cache-<uid>` for inference. Ranks writing one cache on a shared filesystem can crash or hang. Override them in `[env_vars]` or a component's `env_vars`.
+
+FlashInfer autotune results are the exception. They are small per-rank JSON files, written atomically, and re-tuning them takes minutes on every engine boot. So each engine node of a multi-node run keeps them on shared storage, by default in `<run_dir>/flashinfer-autotune/<engine>/node_<k>`, where `<engine>` is the engine component (`engine`, `engine-prefill` or `engine-decode`) and `k` is the node's index in it. A restart reuses them wherever that node index lands. Each file has one writer: a rank of the engine on that node index. Set `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` to move the base, e.g. to share results across runs; the engine still appends `<engine>/node_<k>`. Below that, prime-rl keeps one directory per FlashInfer environment: library versions, GPU, and the venv's location. FlashInfer neither loads nor overwrites a file from another environment, so without that directory an older environment's files would block a new one for good.
 
 ### Activation
 
@@ -266,10 +283,10 @@ Launch:
 
 ```bash
 uv run rl @ base_rl.toml @ my_slurm.toml             # submits via sbatch
-uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + resolved config, exits
+uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + launch files, exits
 ```
 
-Every SLURM entrypoint stores its generated scripts and coordination files under `<run_dir>/launcher/`. SLURM stdout and stderr go to `launcher/logs/`. Local launches do not create `launcher/`.
+Every launch writes its launch files (`launch.json` and the resolved configs) under `<run_dir>/launcher/`. SLURM launches also keep their generated script and coordination files there, with stdout and stderr in `launcher/logs/`.
 
 ### `[deployment]` Block
 
@@ -297,9 +314,8 @@ gpus_per_node = 8
 
 Full multi-node configs ship under [`recipes/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes):
 
-- [`nemotron-3-super/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3-super) — 2 trainer + 4 inference node RL on a 120B hybrid-Mamba MoE at 256k context.
-- [`glm-5.3/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — large-scale and P/D-disaggregated inference across the GLM-5 family.
-- [`glm-4.5-air/swe-2-node.toml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/recipes/glm-4.5-air/swe-2-node.toml) — train a 100B+ MoE on only two nodes: a single-node sign-SGD trainer (full optimizer offload) paired with one inference replica at batch size 64. An overlay on the shared `swe-budget.toml` base — launch with `uv run rl @ swe-budget.toml @ swe-2-node.toml`.
+- [`nemotron-3.5-super/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — 4 trainer + 4 inference node RL on a 120B hybrid-Mamba MoE at 256k context.
+- [`glm-5.3/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — RL, SFT and P/D-disaggregated FP8 inference for GLM-5.3.
 
 For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), fronted by a single global router on node 0. Point clients at the router URL the launcher prints.
 

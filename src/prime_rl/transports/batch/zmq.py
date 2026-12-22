@@ -7,10 +7,11 @@ import msgspec
 import zmq
 import zmq.asyncio
 
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch.log import BatchLog
 from prime_rl.transports.batch.types import StepBatch
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.wiring import Wiring
 
 POLL_INTERVAL_MS = 5
 """Milliseconds ``BatchReceiver.poll`` waits per call for a step that is not there yet."""
@@ -74,8 +75,10 @@ class BatchSender:
         self.socket: zmq.asyncio.Socket = self.context.socket(zmq.ROUTER)
         # Replying to a rank that went away raises instead of dropping silently
         self.socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        self.socket.bind(f"tcp://{transport.host}:{transport.port}")
-        self.logger.debug(f"Initialized ZMQ step sender (endpoint=tcp://{transport.host}:{transport.port})")
+        # The orchestrator binds its node; the trainer connects to it.
+        host = Wiring.from_env().bind_host
+        self.socket.bind(f"tcp://{host}:{transport.port}")
+        self.logger.debug(f"Initialized ZMQ step sender (endpoint=tcp://{host}:{transport.port})")
 
     async def send(self, batch: StepBatch) -> float:
         """Offer a step's samples to the trainer, and hand them over once every trainer rank
@@ -217,8 +220,9 @@ class BatchReceiver:
         self._log_checked: int | None = None
         self.context = zmq.Context.instance()
         self.socket: zmq.Socket = self.context.socket(zmq.DEALER)
-        self.socket.connect(f"tcp://{transport.host}:{transport.port}")
-        self.logger.debug(f"Initialized ZMQ step receiver (endpoint=tcp://{transport.host}:{transport.port})")
+        host = Wiring.from_env().host("orchestrator")
+        self.socket.connect(f"tcp://{host}:{transport.port}")
+        self.logger.debug(f"Initialized ZMQ step receiver (endpoint=tcp://{host}:{transport.port})")
 
     def request(self) -> BatchRequest:
         return BatchRequest(

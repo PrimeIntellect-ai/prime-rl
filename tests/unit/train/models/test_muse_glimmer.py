@@ -1,7 +1,8 @@
 import pytest
 
 from prime_rl.trainer.models import get_custom_vlm_cls, supports_custom_impl
-from prime_rl.trainer.models.muse_glimmer import MuseGlimmerConfig, MuseGlimmerForCausalLM, MuseGlimmerTextConfig
+from prime_rl.trainer.models.muse_glimmer import MuseGlimmerConfig, MuseGlimmerTextConfig
+from prime_rl.trainer.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerForCausalLM
 from prime_rl.trainer.vlm import get_language_model
 
 

@@ -1,9 +1,9 @@
 # Qwen3.8 Flash Next (512-expert MoE, hybrid Gated DeltaNet + sparse attention) RL at 256k context.
-# Model settings only: compose it with a compute overlay from `gpu/` and a data config from
-# `recipes/data/`:
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data config from
+# `recipes/data/rl/`:
 #
-#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/h200.toml @ recipes/data/swe.toml
-#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/h200.toml @ recipes/data/math.toml
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/qwen3.8-flash-next/rl.toml @ recipes/qwen3.8-flash-next/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 seq_len = 262144
 
@@ -17,9 +17,6 @@ type = "modelexpress"
 # Each inference GPU stages at most 2 x 4 GiB of an update instead of a full copy of its shard.
 staging_buffer_bytes = 4294967296
 staging_buffers_count = 2
-
-[trainer]
-enable_router_replay = true
 
 [trainer.optim]
 type = "muon"
@@ -50,3 +47,7 @@ cpu_offload = true
 [inference.vllm.limit_mm_per_prompt]
 image = 0
 video = 0
+
+[ckpt]
+interval = 10
+keep_last = 3

@@ -1,6 +1,8 @@
 import asyncio
+import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -11,12 +13,18 @@ import numpy as np
 import psutil
 import pytest
 
-from prime_rl.configs.env_worker_pool import EnvWorkerPoolConfig, ScoringConfig
-from prime_rl.entrypoints.env_worker_pool import start_sample_server, stop_sample_server
+from prime_rl.components.env_worker_pool import (
+    bind_address,
+    sample_server_hosts,
+    start_sample_server,
+    stop_sample_server,
+)
+from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig, ScoringConfig
 from prime_rl.env.sample_server import SampleServer
 from prime_rl.env.types import SampleToScore
 from prime_rl.transports.batch.types import SampleBody
 from prime_rl.transports.payload import PayloadServer, RolloutStore, StoreWriter
+from prime_rl.utils.utils import get_free_port
 
 
 @pytest.mark.parametrize("retained", [False, True], ids=["in-memory", "rollout-store"])
@@ -74,22 +82,23 @@ def test_a_stuck_sample_server_does_not_outlive_its_pool():
             process.kill()
 
 
+def port_open(port: int) -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
 @pytest.mark.slow
 def test_a_pool_whose_sample_server_crashes_exits_with_an_error(tmp_path):
-    address_file = tmp_path / "pool.address"
+    port = get_free_port()
     args = ["--env.taskset.id", "reverse-text", "--env.agent.harness.id", "null"]
-    args += [
-        "--env.agent.runtime.type",
-        "subprocess",
-        "--address-file",
-        str(address_file),
-        "--output-dir",
-        str(tmp_path),
-    ]
-    pool = subprocess.Popen([sys.executable, "-m", "prime_rl.entrypoints.env_worker_pool", *args])
+    args += ["--env.agent.runtime.type", "subprocess", "--port", str(port), "--output-dir", str(tmp_path)]
+    pool = subprocess.Popen([sys.executable, "-m", "prime_rl.components.env_worker_pool", *args])
     try:
         deadline = time.monotonic() + 120
-        while not address_file.exists():
+        while not port_open(port):
             assert pool.poll() is None and time.monotonic() < deadline, "the pool did not start"
             time.sleep(0.5)
         (sample_server,) = [
@@ -100,3 +109,41 @@ def test_a_pool_whose_sample_server_crashes_exits_with_an_error(tmp_path):
     finally:
         if pool.poll() is None:
             pool.kill()
+
+
+# A taskset that ships with verifiers, so these run wherever prime-rl does.
+BUILTIN_ENV = {"taskset": {"id": "harbor"}}
+
+
+def test_the_pool_binds_its_own_address_else_its_port(monkeypatch):
+    monkeypatch.delenv("PRL_HOSTS", raising=False)
+    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == "tcp://127.0.0.1:7400"
+    assert (
+        bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, serve={"address": "tcp://127.0.0.1:6000"}))
+        == "tcp://127.0.0.1:6000"
+    )
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"envs/train/harbor": ["node-0", "node-1"]}))
+    assert bind_address(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == "tcp://0.0.0.0:7400"
+
+
+def test_a_pool_bound_for_its_peers_serves_samples_where_trainer_ranks_reach_them(monkeypatch):
+    # A pool on a multi-node run must not serve its samples on loopback, which trainer ranks on other hosts can't
+    # reach.
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"envs/train/harbor": ["node-0"]}))
+    config = EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)
+    process, death_pipe, store_url, _ = start_sample_server(config, None)
+    try:
+        assert "127.0.0.1" not in store_url
+    finally:
+        death_pipe.close()
+        stop_sample_server(process)
+
+
+def test_a_pool_of_several_machines_gives_trainer_ranks_its_wired_address(monkeypatch):
+    # On a node with several interfaces, the address from the host name may be one that the trainer ranks cannot
+    # reach; the launcher's PRL_OWN_IP is the one they reach.
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"envs/train/harbor": ["node-0", "node-1"]}))
+    monkeypatch.setenv("PRL_OWN_IP", "10.9.8.7")
+    assert sample_server_hosts(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == ("0.0.0.0", "10.9.8.7")
+    monkeypatch.delenv("PRL_HOSTS")
+    assert sample_server_hosts(EnvWorkerPoolConfig(env=BUILTIN_ENV, port=7400)) == ("127.0.0.1", "127.0.0.1")

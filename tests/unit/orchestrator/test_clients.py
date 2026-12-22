@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
@@ -6,9 +7,10 @@ import httpx
 import pytest
 from verifiers.v1.configs.client import EvalClientConfig
 
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
     AdminPlane,
+    InferenceClient,
     _is_retryable_lora_error,
     _pause_engines,
     check_health,
@@ -57,6 +59,37 @@ def test_load_lora_adapter_succeeds_on_first_attempt():
         params={"weight_version": 3},
         timeout=httpx.Timeout(connect=10.0, read=30.0, write=60.0, pool=10.0),
     )
+
+
+def test_admin_plane_initializes_modelexpress_without_the_inference_layout():
+    from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
+
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.clients = [AsyncMock(), AsyncMock()]
+    for client in admin_plane.clients:
+        client.post.return_value = MagicMock()
+
+    asyncio.run(
+        admin_plane.initialize_modelexpress("trainer", 8001, 1200, staging_buffer_bytes=None, staging_buffers_count=2)
+    )
+
+    # Every engine gets the same request: each worker derives its own MX id.
+    payloads = [client.post.await_args.kwargs["json"] for client in admin_plane.clients]
+    assert (
+        payloads[0]
+        == payloads[1]
+        == {
+            "host": "trainer",
+            "port": 8001,
+            "timeout": 1200,
+            "session_id": payloads[0]["session_id"],
+            "staging_buffer_bytes": None,
+            "staging_buffers_count": 2,
+        }
+    )
+    # /init_broadcaster passes the body to the worker extension as keyword arguments.
+    inspect.signature(ModelExpressWeightUpdateWorker.init_broadcaster).bind(None, **payloads[0])
+    asyncio.run(admin_plane.aclose())
 
 
 def test_admin_plane_sends_the_admin_token_to_engines_only(monkeypatch):
@@ -126,6 +159,22 @@ def test_pause_engines_pauses_prefill_before_decode():
     asyncio.run(_pause_engines([engine("decode"), engine("prefill")], step=1, roles=["decode", "prefill"]))
 
     assert events == ["prefill start", "prefill done", "decode start", "decode done"]
+
+
+def test_resolve_client_roles_collapses_uniform_per_rank_roles_for_internal_dp():
+    from prime_rl.orchestrator.inference_metrics import resolve_client_roles
+
+    assert resolve_client_roles(3, ["prefill"] * 16 + ["decode"] * 8) == ["prefill", "prefill", "decode"]
+    assert resolve_client_roles(4, ["prefill"] * 4 + ["decode"] * 4 + ["prefill"] * 4 + ["decode"] * 4) == [
+        "prefill",
+        "decode",
+        "prefill",
+        "decode",
+    ]
+    with pytest.raises(ValueError, match="inference metric role"):
+        resolve_client_roles(2, ["prefill", "decode", "prefill", "decode"])
+    with pytest.raises(ValueError, match="inference metric role"):
+        resolve_client_roles(2, ["prefill", "prefill", "decode"])
 
 
 def test_setup_client_creates_renderer_client():
@@ -199,4 +248,40 @@ def test_setup_client_preserves_chat_client_defaults():
         api_key_var="PRIME_API_KEY",
         base_url="http://worker-a:8000/v1",
         headers={},
+        cache_retention="long",
     )
+
+
+@pytest.mark.parametrize(
+    ("train_client_type", "renderer_model_name", "expected_renderer_model_name"),
+    [
+        ("renderer", "/tmp/cache/step_5", "/tmp/cache/step_5"),
+        ("renderer", None, "s3://bucket/run/step_5"),
+        ("openai_chat_completions", "/tmp/cache/step_5", None),
+    ],
+)
+def test_inference_client_keeps_model_name_and_passes_renderer_model_name(
+    monkeypatch,
+    train_client_type: str,
+    renderer_model_name: str | None,
+    expected_renderer_model_name: str | None,
+):
+    calls: list[dict] = []
+
+    def fake_setup_client(client_config, **kwargs):
+        calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr("prime_rl.orchestrator.clients.setup_client", fake_setup_client)
+    client_config = ClientConfig(base_url="http://localhost:8000/v1")
+
+    client = InferenceClient(
+        client_config,
+        model_name="s3://bucket/run/step_5",
+        train_client_type=train_client_type,
+        renderer_model_name=renderer_model_name,
+    )
+
+    assert client.model_name == "s3://bucket/run/step_5"
+    assert calls[0]["client_type"] == train_client_type
+    assert calls[0]["renderer_model_name"] == expected_renderer_model_name

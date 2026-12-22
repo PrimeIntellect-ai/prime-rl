@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.configs.algorithm import AlgoConfig, FrozenModelConfig
+from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
 
 if TYPE_CHECKING:
@@ -38,6 +39,36 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 yield episode, trace
 
 
+def is_solved_all(traces: Iterable[TraceHead]) -> bool:
+    """Whether every trace in the group solved the task (``reward >= 1``)."""
+    items = list(traces)
+    return bool(items) and all(trace.reward >= 1.0 for trace in items)
+
+
+def is_solved_none(traces: Iterable[TraceHead]) -> bool:
+    """Whether no trace in the group achieved a positive reward (``reward <= 0``)."""
+    items = list(traces)
+    return bool(items) and all(trace.reward <= 0.0 for trace in items)
+
+
+def pass_rate(traces: list[TraceHead]) -> float:
+    """Fraction of a nonempty group's trainable traces with reward at least one."""
+    return sum(trace.reward >= 1.0 for trace in traces) / len(traces)
+
+
+def pass_rate_skip_reason(
+    rate: float, min_pass_rate: float, max_pass_rate: float, *, skip_solved_all: bool
+) -> str | None:
+    """Shared eligibility check for training groups and subsequent task draws."""
+    if skip_solved_all and rate == 1.0:
+        return "solved all"
+    if rate < min_pass_rate:
+        return "below min_pass_rate"
+    if rate > max_pass_rate:
+        return "above max_pass_rate"
+    return None
+
+
 class Algorithm:
     """An algorithm's training signal, computed where each part's data lives.
 
@@ -52,6 +83,11 @@ class Algorithm:
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
+
+    @property
+    def skip_solved_all_and_none(self) -> bool:
+        """Whether solved-all and solved-none groups are excluded from training."""
+        return self.action_loss_type == "rl"
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""
@@ -83,8 +119,9 @@ class Algorithm:
         finalized episode, in the env worker that ran it."""
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        """Credit a finalized cohort: one advantage (``assign_advantage``) and optionally one rl
-        weight (``assign_rl_weight``) per trace."""
+        """Credit a finalized cohort: one advantage (``assign_reward_advantage`` for a shaped reward
+        minus a baseline, else ``assign_advantage``) and optionally one rl weight
+        (``assign_rl_weight``) per trace."""
 
     def reconfigure(self, config: AlgoConfig) -> None:
         """Adopt a live config update, in which only fields marked LIVE can differ."""

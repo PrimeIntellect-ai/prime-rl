@@ -11,7 +11,7 @@ For a managed Model Factory run ID or dashboard link, use the [model-factory ski
 
 ### On launch
 
-1. Find the run dir and read the resolved configs at `{run_dir}/configs/latest/resolved/` (start with `rl.json`, or `orchestrator.json` on local runs). Read the launch command from `{run_dir}/configs/latest/command.txt`. The launch TOML is copied verbatim to `{run_dir}/configs/latest/rl.toml`. The run dir is `{output_dir}/{run_name}` — `run.name` auto-generates as `<envs>--<model>--<short-id>`, so if you only know the output dir, pick the most recently modified subdirectory (`ls -t {output_dir} | head -1`) or read `run.name` from the launch command.
+1. Find the run dir and read the resolved configs at `{run_dir}/configs/latest/resolved/` (start with `rl.json`). Read the launch command from `{run_dir}/configs/latest/command.txt`. The launch TOML is copied verbatim to `{run_dir}/configs/latest/rl.toml`. The run dir is `{output_dir}/{run_name}` — `run.name` auto-generates as `<envs>--<model>--<short-id>`, so if you only know the output dir, pick the most recently modified subdirectory (`ls -t {output_dir} | head -1`) or read `run.name` from the launch command.
 2. Confirm all processes are alive and the run is making progress.
 3. Write the initial summary into `{run_dir}/STATUS.md`.
 
@@ -84,25 +84,25 @@ Verify liveness with `curl -sf <url>/api/runs` and hand the researcher the `url`
 {run_dir}/logs/latest/
 ├── trainer.log                # rank 0 stdout
 ├── orchestrator.log           # orchestrator stdout
-├── eval.log                   # SFT online-eval process (also the `uv run eval` process — see the `eval` skill)
-├── inference.log              # vLLM stdout
+├── online-eval.log            # SFT online-eval process (`uv run eval` writes eval.log — see the `eval` skill)
+├── engine.log                 # vLLM stdout
+├── engine-{prefill,decode}.log # per-role engines (disaggregated only)
+├── router.log                 # the router in front of the engines
 ├── trainer/
 │   ├── node_*.log             # per-node (multi-node only)
 │   └── torchrun/              # per-rank stdout/stderr
-├── inference/
-│   ├── node_*.log             # per-node (multi-node only)
-│   └── router.log             # the single global router (multi-node only; single-node logs it in inference.log)
+├── engine/node_*.log           # per-node (multi-node only)
 └── envs/{train,eval}/{env_name}.log    # one log file per env
 ```
 
 SLURM batch logs are under `{run_dir}/launcher/logs/*job_*.log`.
 
-Usually tailing `trainer.log`, `orchestrator.log`, and `inference.log` is enough. Drop into per-node or per-rank logs only when debugging. All logs are loguru with `HH:mm:ss  LEVEL  message`; levels: `DEBUG`, `INFO`, `SUCCESS`, `WARNING`, `ERROR`.
+Usually tailing `trainer.log`, `orchestrator.log`, and `engine.log` is enough. Each file is named after its component key. Drop into per-node or per-rank logs only when debugging. All logs are loguru with `HH:mm:ss  LEVEL  message`; levels: `DEBUG`, `INFO`, `SUCCESS`, `WARNING`, `ERROR`.
 
 Scan for problems:
 
 ```bash
-grep -E "WARNING|ERROR" {run_dir}/logs/latest/{trainer,orchestrator,eval,inference}.log
+grep -E "WARNING|ERROR" {run_dir}/logs/latest/{trainer,orchestrator,online-eval,engine,router}.log
 grep -E "WARNING|ERROR" {run_dir}/logs/latest/envs/{train,eval}/*.log
 ```
 

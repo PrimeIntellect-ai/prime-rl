@@ -2,7 +2,7 @@ import asyncio
 import time
 from pathlib import Path
 
-from prime_rl.configs.shared import ZMQTransportConfig
+from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch import BatchReceiver, BatchSender
 from prime_rl.transports.batch.types import SampleRef, StepBatch
 from prime_rl.utils.utils import get_free_port
@@ -28,7 +28,7 @@ def _zmq_receivers(output_dir: Path, transport: ZMQTransportConfig) -> list[Batc
 
 
 def _zmq(output_dir: Path, retain: bool = False) -> tuple[BatchSender, list[BatchReceiver], ZMQTransportConfig]:
-    transport = ZMQTransportConfig(host="127.0.0.1", port=get_free_port(), retain=retain)
+    transport = ZMQTransportConfig(port=get_free_port(), retain=retain)
     sender = BatchSender(output_dir, current_step=0, transport=transport)
     return sender, _zmq_receivers(output_dir, transport), transport
 

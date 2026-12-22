@@ -4,7 +4,8 @@ from collections.abc import Callable
 import torch
 from torch import Tensor, nn
 
-from prime_rl.configs.trainer import TrainerConfig, rl_micro_batch_multiple
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.trainer.model import iter_moe_blocks
 from prime_rl.trainer.optim import OptimizerLike
 from prime_rl.trainer.rl.data import TensorMicroBatch
@@ -47,7 +48,8 @@ def warmup_routed_experts(model: nn.Module, num_tokens: int, generator: torch.Ge
     if not routers:
         return None
     num_experts = min(router.num_experts for router in routers)
-    num_layers = len(get_language_model(model).layers)
+    language_model = get_language_model(model)
+    num_layers = getattr(language_model.config, "num_layer_visits", len(language_model.layers))
     first = torch.randint(0, num_experts, (1, num_tokens, num_layers, 1), generator=generator, dtype=torch.int32)
     return (first + torch.arange(routers[0].top_k, dtype=torch.int32)) % num_experts
 
@@ -123,6 +125,7 @@ def warmup(
 
     peak_memory, _, _ = get_peak_memory_across_ranks()
     torch.cuda.empty_cache()
+    torch.accelerator.memory.empty_host_cache()
     torch.cuda.reset_peak_memory_stats()
     warmup_time = time.perf_counter() - start_time
     logger.info(f"Warmed up the trainer in {format_time(warmup_time)} (peak memory {peak_memory:.1f} GiB)")

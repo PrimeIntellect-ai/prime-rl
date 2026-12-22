@@ -7,13 +7,13 @@ import shutil
 import sys
 import tempfile
 import uuid
+from collections.abc import Iterable
 from pathlib import Path
 
 from pydantic import BaseModel
 
-from prime_rl.configs.orchestrator import EnvConfig
-from prime_rl.configs.shared import BaseCheckpointConfig, LogConfig
-from prime_rl.utils.config import BaseConfig, dump_resolved_config
+from prime_rl.configs.base import BaseConfig, dump_resolved_config
+from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.utils.logger import get_logger
 
 
@@ -62,10 +62,15 @@ def create_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
 
 def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
     """Reuse a launcher-pinned attempt or allocate a new one."""
+    return pinned_attempt_dirs() or create_attempt_dirs(run_dir)
+
+
+def pinned_attempt_dirs() -> tuple[Path, Path] | None:
+    """The config and log dir of the attempt this process is pinned to, if it is pinned."""
     config_dir = os.environ.get("PRL_ATTEMPT_CONFIG_DIR")
     log_dir = os.environ.get("PRL_ATTEMPT_LOG_DIR")
     if config_dir is None and log_dir is None:
-        return create_attempt_dirs(run_dir)
+        return None
     if config_dir is None or log_dir is None:
         raise RuntimeError("PRL_ATTEMPT_CONFIG_DIR and PRL_ATTEMPT_LOG_DIR must be set together")
     resolved_config_dir = Path(config_dir)
@@ -73,6 +78,22 @@ def prepare_attempt_dirs(run_dir: Path) -> tuple[Path, Path]:
     resolved_config_dir.mkdir(parents=True, exist_ok=True)
     attempt_log_dir.mkdir(parents=True, exist_ok=True)
     return resolved_config_dir, attempt_log_dir
+
+
+def attempt_run_dir() -> Path | None:
+    """The run dir of the attempt this process is pinned to (see ``prepare_attempt_dirs``), if it is pinned."""
+    config_dir = os.environ.get("PRL_ATTEMPT_CONFIG_DIR")
+    return Path(config_dir).parents[2] if config_dir else None
+
+
+def config_attempt(path: Path) -> tuple[Path, Path] | None:
+    """The config and log dir of the attempt that holds the config at ``path``, when it is in a run's
+    ``configs/<attempt>/resolved``. A ``latest`` attempt resolves to the one it points at now."""
+    for resolved in path.absolute().parents:
+        if resolved.name == "resolved" and resolved.parent.parent.name == "configs":
+            attempt = resolved.parent.resolve()
+            return attempt / "resolved", get_log_dir(attempt.parent.parent) / attempt.name
+    return None
 
 
 def launcher_attempt_env(config_dir: Path, log_dir: Path) -> dict[str, str]:
@@ -85,11 +106,20 @@ def shorten(name: str, max_len: int) -> str:
     return name if len(name) <= max_len else name[: max_len - 3] + "..."
 
 
+def component_log_path(log_dir: Path, key: str, node_rank: int, num_nodes: int) -> Path:
+    """The log of node ``node_rank`` of the component ``key`` in an attempt's ``log_dir``: ``<key>.log``, or
+    ``<key>/node_<rank>.log`` for a component on several nodes (``<key>.log`` then links to node 0)."""
+    if num_nodes == 1:
+        return log_dir / f"{key}.log"
+    return log_dir / key / f"node_{node_rank}.log"
+
+
 def format_log_message(
     log_dir: Path,
     trainer: bool = False,
     orchestrator: bool = False,
     eval: bool = False,
+    online_eval: bool = False,
     inference: bool = False,
     job_log: bool = False,
     env_names: dict[str, list[str]] | None = None,
@@ -115,10 +145,12 @@ def format_log_message(
         log_lines.append(f"{i1}{'Orchestrator:':<{col}}tail -F {log_dir}/orchestrator.log")
     if eval:
         log_lines.append(f"{i1}{'Eval:':<{col}}tail -F {log_dir}/eval.log")
+    if online_eval:
+        log_lines.append(f"{i1}{'Online eval:':<{col}}tail -F {log_dir}/online-eval.log")
     if inference:
-        log_lines.append(f"{i1}{'Inference:':<{col}}tail -F {log_dir}/inference.log")
+        log_lines.append(f"{i1}{'Engine:':<{col}}tail -F {log_dir}/engine*.log")
         if num_infer_nodes > 1:
-            log_lines.append(f"{i2}{'All nodes:':<{col - 1}}tail -F {log_dir}/inference/node_*.log")
+            log_lines.append(f"{i2}{'All nodes:':<{col - 1}}tail -F {log_dir}/engine*/node_*.log")
     # Env worker pools, by split (``envs/<split>/<name>.log``); one split lists its envs
     # directly, several list them under the split.
     splits = {split: names for split, names in (env_names or {}).items() if names}
@@ -229,40 +261,49 @@ def write_launch_artifacts(config_dir: Path, name: str) -> None:
     write_launch_toml(config_dir, name)
 
 
-def env_address_file(config_dir: Path, split: str, name: str, replica: int | None = None) -> Path:
-    """Where a launcher-managed env worker pool publishes the address it bound
-    (``envs/<split>/<name>.address``, next to its config, or ``<name>.<replica>.address``
-    for one of several replicas). The pool's broker binds an OS-assigned port, so two runs on one
-    host never race for the same one; a client waits for this file instead of assuming a
-    port."""
-    stem = name if replica is None else f"{name}.{replica}"
-    return config_dir / "envs" / split / f"{stem}.address"
-
-
-def write_env_worker_pool_config(
-    config_dir: Path, split: str, source: EnvConfig, log: LogConfig, output_dir: Path, store_dir: Path | None = None
-) -> Path:
-    """Write the ``EnvWorkerPoolConfig`` of a launcher-managed source
-    (``envs/<split>/<name>.json``) and return its path. The source's env and serve
-    blocks carry over; its other knobs (sampling, algo, name, ...) stay client-side. The
-    broker publishes the OS-assigned port it binds to the address file next to it.
-    ``output_dir`` is the run directory: the pool keeps checkpoint files only there. With
-    ``store_dir``, the pool keeps its training arrays in a rollout store under it."""
-    env_dir = config_dir / "envs" / split
-    env_dir.mkdir(parents=True, exist_ok=True)
-    source_dict = dump_resolved_config(source)
-    pool_config = {
-        "env": source_dict["env"],
-        "serve": source_dict.get("serve") or {},
-        "address_file": env_address_file(config_dir, split, source.resolved_name).as_posix(),
-        "log": {"level": log.level, "json_logging": log.json_logging},
-        "output_dir": output_dir.absolute().as_posix(),
-    }
-    if store_dir is not None:
-        pool_config["store_dir"] = store_dir.as_posix()
-    path = env_dir / f"{source.resolved_name}.json"
-    path.write_text(json.dumps(pool_config, indent=2))
+def write_config(path: Path, config: BaseModel) -> Path:
+    """Write a resolved config as JSON."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(dump_resolved_config(config), indent=2))
     return path
+
+
+def component_config_path(config_dir: Path, key: str) -> Path:
+    """Where ``write_component_configs`` writes the config of the component ``key``."""
+    return config_dir / f"{key}.json"
+
+
+def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
+    """Write each component config to ``<key>.json``."""
+    for key, component in components.items():
+        write_config(component_config_path(config_dir, key), component)
+
+
+def env_worker_pool_names(keys: Iterable[str], split: str) -> list[str]:
+    """The env worker pools of ``split`` among the ``components()`` keys, which name them ``envs/<split>/<name>``."""
+    prefix = f"envs/{split}/"
+    return [key.removeprefix(prefix) for key in keys if key.startswith(prefix)]
+
+
+def component_config_entries(config_dir: Path, keys: Iterable[str]) -> list[tuple[str, Path | str]]:
+    """The ``format_config_message`` entries for the configs of the ``components()`` keys. The env worker pools
+    are sub-entries under one ``envs`` entry."""
+    keys = list(keys)
+    entries: list[tuple[str, Path | str]] = [
+        (key, component_config_path(config_dir, key)) for key in keys if not key.startswith("envs/")
+    ]
+    env_keys = [key for key in keys if key.startswith("envs/")]
+    if env_keys:
+        entries.append(("envs", f"{config_dir}/envs/*/*.json"))
+        entries += [(f" {key.rsplit('/', 1)[-1]}", component_config_path(config_dir, key)) for key in env_keys]
+    return entries
+
+
+def env_worker_pool_command(config_dir: Path, split: str, name: str) -> list[str]:
+    """The command that starts the env worker pool of ``envs/<split>/<name>.json`` in ``config_dir``."""
+    from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
+
+    return ["env-worker-pool", "@", component_config_path(config_dir, env_worker_pool_key(split, name)).as_posix()]
 
 
 def get_launcher_dir(output_dir: Path) -> Path:
@@ -352,8 +393,19 @@ def confined(path: str | Path) -> Path:
 
 
 def is_checkpoint_step_dir(path: str | Path) -> bool:
-    """Whether ``path`` is a local trainer checkpoint step directory, whose ``trainer/`` holds the weights."""
+    """Whether ``path`` is a trainer checkpoint step directory, whose ``trainer/`` holds the weights: a local one, or
+    an object store URL named like one (``s3://bucket/.../step_<N>``), which is not listed to check."""
+    if is_remote_url(path):
+        return re.fullmatch(r"step_\d+", str(path).rstrip("/").rpartition("/")[2]) is not None
     return (Path(path) / "trainer").is_dir()
+
+
+def get_step_trainer_dir(step_dir: str | Path) -> str | Path:
+    """The ``trainer/`` checkpoint of a step directory. An object store URL stays a string, since ``Path`` would
+    collapse its ``://``."""
+    if is_remote_url(step_dir):
+        return f"{str(step_dir).rstrip('/')}/trainer"
+    return Path(step_dir) / "trainer"
 
 
 def has_step_dir_name(path: str | Path) -> bool:
@@ -374,11 +426,6 @@ def is_complete_rl_ckpt(ckpt_dir: Path, orchestrator_ckpt_dir: Path, step: int) 
     trainer = get_step_path(ckpt_dir, step) / "trainer" / ".metadata"
     orchestrator = get_step_path(orchestrator_ckpt_dir, step) / "orchestrator" / "progress.pt"
     return trainer.exists() and orchestrator.exists()
-
-
-def ckpt_output_dir(output_dir: Path, ckpt_config: BaseCheckpointConfig | None) -> Path:
-    """Where a run's checkpoints live: ``ckpt.output_dir`` when set, else the run's ``output_dir``."""
-    return (ckpt_config.output_dir if ckpt_config else None) or output_dir
 
 
 def resolve_latest_ckpt_step(ckpt_dir: Path, orchestrator_ckpt_dir: Path | None = None) -> int | None:
@@ -455,13 +502,15 @@ def validate_run_dir(
         if not run_dir.resolve().is_relative_to(output_dir.resolve()):
             raise ValueError(f"clean requires the run directory ({run_dir}) to remain under output_dir ({output_dir})")
         logger = get_logger()
-        dirs_to_clean = [run_dir]
-        if ckpt_output_dir is not None and ckpt_output_dir != run_dir:
-            dirs_to_clean.append(ckpt_output_dir)
-        for d in dirs_to_clean:
-            if d.exists():
-                logger.warning(f"Cleaning existing directory: {d}")
-                shutil.rmtree(d)
+        # The launcher dir holds the files of the launch that is cleaning: its launch files, script and job logs.
+        if run_dir.exists():
+            logger.warning(f"Cleaning existing directory: {run_dir}")
+            for entry in run_dir.iterdir():
+                if entry.name != get_launcher_dir(run_dir).name:
+                    shutil.rmtree(entry) if entry.is_dir() and not entry.is_symlink() else entry.unlink()
+        if ckpt_output_dir is not None and ckpt_output_dir != run_dir and ckpt_output_dir.exists():
+            logger.warning(f"Cleaning existing directory: {ckpt_output_dir}")
+            shutil.rmtree(ckpt_output_dir)
         return
     blocked = None
     if has_run_artifacts(run_dir):
@@ -477,27 +526,65 @@ def validate_run_dir(
         )
 
 
-def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
-    """Set the run identity and prepare the run directory of a launcher's ``config`` (``run``, ``run_dir``,
-    ``output_dir``, ``clean``, ``resume``): validate it (with ``clean``, unless ``$NEVER_CLEAN`` is set, delete it
-    first) and create it and ``ckpt_output_dir``.
+RUN_ID_FILE = "run_id"
+"""The file in the launcher dir with the ``$PRL_RUN_ID`` of the submission that last prepared the run dir."""
 
-    The run identity is runtime-only, never sub-config: ``$PRL_RUN_ID`` / ``$PRL_RUN_NAME`` carry it between
-    processes, and every spawned process inherits them. Components launched standalone have no run identity."""
-    os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
-    assert config.run.name is not None  # resolved at construction
-    os.environ["PRL_RUN_NAME"] = config.run.name
-    clean = config.clean and not os.environ.get("NEVER_CLEAN")
+
+RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+"""A run ID names a directory (``launcher/bundles/<run id>``), so it is one path component."""
+
+
+def ensure_run_id() -> str:
+    """The run's ID, ``$PRL_RUN_ID``: the one this process inherited (from the platform or the launcher that
+    submitted the run), else a new one that every process this one spawns inherits."""
+    run_id = os.environ.setdefault("PRL_RUN_ID", uuid.uuid4().hex)
+    if not RUN_ID_PATTERN.fullmatch(run_id):
+        raise ValueError(f"PRL_RUN_ID={run_id!r} is not a run ID: use letters, digits, '.', '_' and '-'")
+    return run_id
+
+
+def _clean_requested(config: BaseConfig) -> bool:
+    return bool(config.clean) and not os.environ.get("NEVER_CLEAN")
+
+
+def check_run_dir(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+    """Fail at submit if ``prepare_run`` would refuse the run dir of ``config``, so a queued job does not wait to
+    fail. Changes nothing."""
+    if _clean_requested(config):
+        return
     validate_run_dir(
         config.run_dir,
         output_dir=config.output_dir,
         resuming=config.resume is not None,
-        clean=clean,
+        clean=False,
+        ckpt_output_dir=ckpt_output_dir,
+    )
+
+
+def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+    """Prepare the run dir of ``config`` (``run_dir``, ``output_dir``, ``clean``, ``resume``) for a submission of
+    the run: validate it (with ``clean``, unless ``$NEVER_CLEAN`` is set, empty it first) and create it and
+    ``ckpt_output_dir``.
+
+    The init step calls it for every attempt, and it acts on the first attempt of each submission only: a restarted
+    attempt finds its own ``$PRL_RUN_ID`` in the run dir's ``launcher/run_id``."""
+    marker = get_launcher_dir(config.run_dir) / RUN_ID_FILE
+    run_id = os.environ.get("PRL_RUN_ID")
+    if run_id is not None and marker.is_file() and marker.read_text() == run_id:
+        return
+    validate_run_dir(
+        config.run_dir,
+        output_dir=config.output_dir,
+        resuming=config.resume is not None,
+        clean=_clean_requested(config),
         ckpt_output_dir=ckpt_output_dir,
     )
     config.run_dir.mkdir(parents=True, exist_ok=True)
     if ckpt_output_dir is not None:
         ckpt_output_dir.mkdir(parents=True, exist_ok=True)
+    if run_id is not None:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(run_id)
 
 
 def clean_future_steps(output_dir: Path, resume_step: int) -> None:
@@ -519,6 +606,28 @@ def clean_future_steps(output_dir: Path, resume_step: int) -> None:
         )
         for step in steps_to_delete:
             shutil.rmtree(get_step_path(directory, step))
+
+
+def try_rmtree(path: Path) -> None:
+    """Remove a directory tree, logging and skipping on failure."""
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        get_logger().warning(f"Failed to remove {path}: {error}, skipping cleanup")
+
+
+def marker_exists(marker: Path) -> bool:
+    """``marker.exists()`` that sees a marker the other host just created on a
+    shared NFS mount. NFS clients cache "not found" answers for the attribute
+    timeout (30 s by default); opening a directory forces the client to
+    revalidate it (close-to-open). The marker's directory may not exist yet,
+    so the one above it is opened too."""
+    for directory in (marker.parent.parent, marker.parent):
+        try:
+            os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
+        except FileNotFoundError:
+            pass
+    return marker.exists()
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:

@@ -3,7 +3,7 @@ import time
 
 import pytest
 
-from prime_rl.utils.worker_pool import WorkerPool
+from prime_rl.utils.worker_pool import WorkerPool, drain
 
 
 def _slowest_first(item: int) -> int:
@@ -19,8 +19,10 @@ def _fail_on_two(item: int) -> int:
 
 @pytest.mark.parametrize("num_workers", [0, 2])
 def test_worker_pool_preserves_order(num_workers: int):
+    items = list(range(6))
     with WorkerPool(num_workers) as workers:
-        assert list(workers(_slowest_first, range(6))) == list(range(6))
+        assert list(workers(_slowest_first, drain(items))) == list(range(6))
+    assert not items
 
 
 @pytest.mark.parametrize("num_workers", [0, 2])

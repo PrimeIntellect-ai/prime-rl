@@ -19,10 +19,12 @@ staging_buffers_count = 2          # overlap the next read with the current inst
 
 - `staging_mode`: `COPY_TO_HOST` (default) snapshots trainer shards into host memory. `COPY_TO_DEVICE` uses extra GPU memory. `IN_PLACE` copies nothing, but requires the trainer tensors to stay unchanged and already have the transfer dtype until inference has installed them.
 - `metadata_port` (default 5655): base port of the trainer's NIXL metadata listener. Each trainer GPU listens on this port plus its local device id.
-- `staging_buffer_bytes` × `staging_buffers_count` bounds the extra receiver memory per inference GPU. Without it, each GPU stages a full copy of its shard, which can OOM at high `gpu_memory_utilization`. Each buffer must hold the largest module of a GPU's shard; an update with a larger one fails.
+- `staging_buffer_bytes` × `staging_buffers_count` bounds the extra receiver memory per inference GPU. Without it, each GPU stages a full copy of its shard, which can OOM at high `gpu_memory_utilization`.
 
 ## Behavior
 
+- The trainer and inference layouts need not match. Each trainer rank publishes the region of each tensor it holds and each inference worker reads the slices its weight loaders take, so trainer FSDP, HSDP (`dp_replicate`), expert parallelism (`ep`, also below the FSDP size and with uneven shards) and context parallelism (`cp`) combine with tensor, data and expert parallelism in vLLM.
+- Each inference worker registers with MX under an id it derives itself, from the run's session, its GPU's UUID, its process id and a random nonce (containers that share a GPU can reuse process ids). The orchestrator sends every engine the same initialization and needs no knowledge of the inference layout: data-parallel engines, external-LB servers, P/D roles and replicas of any size each get their own ids.
 - The first update is slower while MX plans the transfer; later updates reuse the plan.
 - Inference is paused only after the trainer has published the version. A failed update leaves inference paused; restart the trainer and inference together, since there is no rollback.
 - Trainer rank 0 and the orchestrator (in SFT, the online-eval process) must share the broadcast directory, which holds only rendezvous markers, not weights.
@@ -33,6 +35,4 @@ staging_buffers_count = 2          # overlap the next read with the current inst
 
 ## Limitations
 
-LoRA is rejected at config validation. Pipeline parallelism is untested.
-
-NIXL needs a network device UCX can use. A sandbox without `/sys/class/net` (such as gVisor) has none. On hosts that also expose an RDMA device UCX cannot open, such as a bonded Ethernet port, pin `UCX_NET_DEVICES` to the GPU-attached NICs in `[trainer.env_vars]` and `[inference.env_vars]`.
+LoRA requires `model.lora.merge_for_inference = true` and a copying `staging_mode`. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) are rejected at config validation: the trainer leaves them out of every update, but an MX refit must write every vLLM parameter. Pipeline parallelism is untested.

@@ -41,7 +41,8 @@ class TrainSource(Reconfigurable):
             if env.tasks is None:
                 raise RuntimeError(f"env {env.name} not started")
             tasks = env.tasks if env.num_tasks is None else list(env.tasks)
-            self.curricula[env.name] = Curriculum(env.config.curriculum, tasks)
+            pool_by_default = getattr(getattr(env, "algorithm", None), "skip_solved_all_and_none", True)
+            self.curricula[env.name] = Curriculum(env.config.curriculum, tasks, pool_by_default=pool_by_default)
 
         self.streaming = {env.name for env in self.envs if env.num_tasks is None}
         self.env_names = [env.name for env in self.envs]
@@ -55,8 +56,10 @@ class TrainSource(Reconfigurable):
         self.reopened: deque[tuple[str, vf.Task, int]] = deque()
 
     def reconfigure(self, update: ConfigUpdate) -> None:
-        ratios = {source.resolved_name: source.ratio for source in update.config.train.source}
-        self.weights = [float(ratios[name]) for name in self.env_names]
+        sources = {source.resolved_name: source for source in update.config.train.source}
+        self.weights = [float(sources[name].ratio) for name in self.env_names]
+        for name, curriculum in self.curricula.items():
+            curriculum.reconfigure(sources[name].curriculum)
 
     def next_task(self, *, step: int) -> TaskRequest:
         # A reopened group was already counted by its sampler, and its env is fixed.

@@ -26,6 +26,7 @@ import re
 import sys
 import time
 import traceback
+from collections import defaultdict
 from collections.abc import Callable
 from pathlib import Path
 
@@ -35,8 +36,9 @@ import torch.distributed as dist
 from tiny_models import TOKENIZER, Case, compute_loss, load_rows, model_config, save_tiny_model
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.trainer import ModelConfig, TokenizerConfig
-from prime_rl.trainer.model import get_model, load_dcp_from_hf, setup_model, setup_tokenizer
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.trainer.model import freeze_engram_tables, get_model, load_dcp_from_hf, setup_model, setup_tokenizer
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
@@ -66,22 +68,61 @@ CASES = [
 # moves the loss by ~1e-5 (1.4e-5 measured for Qwen3.5 MoE with cp2 and identical routing). Attention CP moves it by
 # ~1e-8, which the default loss tolerance is calibrated on.
 GATED_DELTA_NET_CP_TOLERANCES = {"loss": 1e-4}
+# DeepSeek-V4.1 matches the unsharded reference bitwise through layer 0 and drifts from the first compressing layer
+# on, where later indexers pick other entries; the source of that first difference is not pinned down yet. Measured:
+# loss up to 5.4e-5, grad norm up to 5.4e-4, and 4.5% on the last layer's query projections (1.6% of the grad norm),
+# the layer whose picks the candidate filter narrows. Engram rows looked up from the wrong hash columns move the
+# engram projections' gradients by 140%.
+DEEPSEEK_V41_TOLERANCES = {"loss": 1e-4, "grad_norm": 3e-3, "grad": 1e-1}
 # Too slow to compile in a fresh process for the tiny subset: torch.compile of the MoE layers takes ~25 s, and the
 # newer archs' kernels take minutes (the cuDNN sparse-attention backward, DeepGEMM, TileLang, FLA's Triton autotuning)
 FULL_SUITE_CASES = [
     Case("qwen3_moe-ep2-compile", "qwen3_moe", ep=2, compile=True),
+    Case(
+        "qwen3_moe-ep2-per_rank-compile",
+        "qwen3_moe",
+        ep=2,
+        compile=True,
+        overrides={"moe": {"dispatch": {"type": "torch", "token_copies": "per_rank"}}},
+    ),
     Case("qwen3_5_moe-ep2", "qwen3_5_moe", ep=2),
     Case("qwen3_5_moe-cp2_ep2", "qwen3_5_moe", cp=2, ep=2, tolerances=GATED_DELTA_NET_CP_TOLERANCES),
     Case("qwen3_8_flash_next-ep2", "qwen3_8_flash_next", ep=2),
     Case("qwen3_8_flash_next-cp2_ep2", "qwen3_8_flash_next", cp=2, ep=2, tolerances=GATED_DELTA_NET_CP_TOLERANCES),
     Case("deepseek_v4-ep2", "deepseek_v4", ep=2),
     Case("deepseek_v4-cp2_ep2", "deepseek_v4", cp=2, ep=2),
+    # V4.1 trains only with frozen engram tables, which both ranks then look up row-sharded and deduplicated
+    Case(
+        "deepseek_v41-ep2",
+        "deepseek_v41",
+        ep=2,
+        overrides={"freeze_engram_tables": True},
+        tolerances=DEEPSEEK_V41_TOLERANCES,
+    ),
+    Case(
+        "deepseek_v41-cp2_ep2",
+        "deepseek_v41",
+        cp=2,
+        ep=2,
+        overrides={"freeze_engram_tables": True},
+        tolerances=DEEPSEEK_V41_TOLERANCES,
+    ),
     Case("glm_moe_dsa-ep2", "glm_moe_dsa", ep=2),
     Case("glm_moe_dsa-cp2_ep2", "glm_moe_dsa", cp=2, ep=2),
     Case("glm5_next-cp2_ep2", "glm5_next", cp=2, ep=2),
+    # Inkling 2's compiled flex attention does not run under activation offloading
+    Case("inkling2-ep2", "inkling2", ep=2, overrides={"ac_offloading": None}),
+    Case("inkling2-cp2_ep2", "inkling2", cp=2, ep=2, overrides={"ac_offloading": None}),
+    Case("inkling2-cp2_ep2-compile", "inkling2", cp=2, ep=2, compile=True, overrides={"ac_offloading": None}),
+    Case("inkling2_loop-ep2", "inkling2_loop", ep=2, overrides={"ac_offloading": None}),
+    Case("inkling2_loop-ep2-compile", "inkling2_loop", ep=2, compile=True, overrides={"ac_offloading": None}),
+    Case("inkling2_loop-cp2_ep2", "inkling2_loop", cp=2, ep=2, overrides={"ac_offloading": None}),
+    Case("inkling2_loop-cp2_ep2-compile", "inkling2_loop", cp=2, ep=2, compile=True, overrides={"ac_offloading": None}),
 ]
 SUITES = {"tiny": CASES, "full": FULL_SUITE_CASES}
-TIMEOUTS = {"tiny": 5 * 60, "full": 20 * 60}
+# The full suite takes about 10 min with warm compile caches; a compile stack change starts CI from cold caches, which
+# takes longer
+TIMEOUTS = {"tiny": 5 * 60, "full": 45 * 60}
 
 # Relative errors against the unsharded reference, about 5x the largest seen. "grad" is the worst parameter's.
 TOLERANCES = {"loss": 1e-5, "grad_norm": 1e-3, "grad": 2e-2}
@@ -90,22 +131,32 @@ COMPILE_TOLERANCES = {"loss": 1e-4, "grad_norm": 3e-3, "grad": 1e-1}
 
 
 def record_routing(model: torch.nn.Module) -> Callable[[], torch.Tensor | None]:
-    """Hooks every MoE router of `model`. The returned function gives the experts the routers picked in the last
-    forward, as the `[1, seq, layers, top_k]` tensor that `routed_experts` takes, or None for a dense model."""
+    """Return expert picks as `[1, seq, layer visits, top_k]`, including repeated loop visits."""
+    language_model = get_language_model(model)
+    visits_of_layer = getattr(language_model.config, "layer_visit_ids", lambda layer: (layer,))
+    num_visits = getattr(language_model.config, "num_layer_visits", len(language_model.layers))
     picked: dict[int, torch.Tensor] = {}
+    calls: dict[int, int] = defaultdict(int)
+
+    def record(layer: int):
+        def hook(module, args, output):
+            picked[visits_of_layer(layer)[calls[layer]]] = output[1]
+            calls[layer] += 1
+
+        return hook
+
     for name, module in model.named_modules():
         if isinstance(module, TokenChoiceTopKRouter):
-            layer = int(re.search(r"layers\.(\d+)\.", name).group(1))
-            module.register_forward_hook(lambda module, args, output, layer=layer: picked.__setitem__(layer, output[1]))
-    num_layers = len(get_language_model(model).layers)
+            module.register_forward_hook(record(int(re.search(r"layers\.(\d+)\.", name).group(1))))
 
     def routing() -> torch.Tensor | None:
+        calls.clear()
         if not picked:
             return None
         num_tokens, top_k = next(iter(picked.values())).shape
-        routed_experts = torch.zeros(1, num_tokens, num_layers, top_k, dtype=torch.long)
-        for layer, experts in picked.items():
-            routed_experts[0, :, layer] = experts.cpu()
+        routed_experts = torch.zeros(1, num_tokens, num_visits, top_k, dtype=torch.long)
+        for visit, experts in picked.items():
+            routed_experts[0, :, visit] = experts.cpu()
         return routed_experts
 
     return routing
@@ -115,7 +166,7 @@ def unwrapped_name(name: str) -> str:
     return name.replace("_checkpoint_wrapped_module.", "")
 
 
-def run_reference(config: ModelConfig, rows: list[dict]) -> dict:
+def run_reference(config: TrainerModelConfig, rows: list[dict]) -> dict:
     """All rows through an unsharded model in bf16 (FSDP's compute dtype), accumulating gradients in fp32. Parameters
     that get no gradient, like the indexers, which reach the loss only through top-k indices, have no entry. Also
     returns the experts each row routed to, which the cases replay."""
@@ -123,6 +174,8 @@ def run_reference(config: ModelConfig, rows: list[dict]) -> dict:
     if config.fusions.enabled:
         apply_model_fusions(model, config.fusions.enabled)
     inject_prime_lm_head(model, chunk_size=config.fused_lm_head_token_chunk_size)
+    if config.freeze_engram_tables:
+        freeze_engram_tables(model)
     # Moving off the meta device unties the embeddings, which FSDP keeps tied in the trainer
     model.to_empty(device="cuda")
     model.tie_weights()
@@ -150,7 +203,7 @@ def run_reference(config: ModelConfig, rows: list[dict]) -> dict:
     return {"loss": loss_sum / num_tokens, "grad_norm": grad_norm.item(), "grads": grads, "routes": routes}
 
 
-def run_case(config: ModelConfig, parallel_dims, rows: list[dict], routes: list[torch.Tensor | None]) -> dict:
+def run_case(config: TrainerModelConfig, parallel_dims, rows: list[dict], routes: list[torch.Tensor | None]) -> dict:
     """One SFT trainer step up to the optimizer: forward and backward over this rank's rows, then the gradient
     scaling and norm of the trainer loop. MoE models replay the reference's routing of each row."""
     model = setup_model(config, parallel_dims)
