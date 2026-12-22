@@ -37,6 +37,7 @@ from prime_rl.configs.components.engine import (
     set_max_lora_rank,
     setup_dummy_load,
 )
+from prime_rl.configs.components.engine.deployment import NUM_REPLICAS_OF_A_RUN
 from prime_rl.configs.components.env_worker_pool import (
     ENV_WORKER_POOL_BASE_PORT,
     ROLLOUT_STORE_DIR,
@@ -684,6 +685,8 @@ class RLConfig(EntrypointConfig):
         if self.inference is None:
             inferred_nodes = 0
         elif self.inference.deployment.type == "multi_node":
+            if self.inference.deployment.num_replicas != 1:
+                raise ValueError(NUM_REPLICAS_OF_A_RUN)
             inferred_nodes = self.inference.deployment.num_nodes
         elif self.inference.deployment.type == "disaggregated":
             inferred_nodes = self.inference.deployment.num_nodes

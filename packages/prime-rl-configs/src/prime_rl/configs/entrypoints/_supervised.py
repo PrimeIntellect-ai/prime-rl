@@ -27,6 +27,7 @@ from prime_rl.configs.components.engine import (
     set_max_lora_rank,
     setup_dummy_load,
 )
+from prime_rl.configs.components.engine.deployment import NUM_REPLICAS_OF_A_RUN
 from prime_rl.configs.components.env_worker_pool import (
     ENV_WORKER_POOL_BASE_PORT,
     EnvWorkerPoolConfig,
@@ -369,6 +370,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
             if self.inference.deployment.type == "disaggregated":
                 raise ValueError("Online evals do not support a disaggregated inference.deployment.")
+            if self.inference.deployment.type == "multi_node" and self.inference.deployment.num_replicas != 1:
+                raise ValueError(NUM_REPLICAS_OF_A_RUN)
             if self.deployment.num_infer_nodes % self.inference.nodes_per_replica != 0:
                 raise ValueError(
                     f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must be divisible by the "

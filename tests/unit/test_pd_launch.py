@@ -222,6 +222,22 @@ def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path:
             assert engine.vllm.data_parallel_size > 1
 
 
+def test_each_inference_replica_roots_its_expert_group_on_its_own_node(tmp_path: Path):
+    """With 2 replicas of 1 node, each node runs an EP-8 group of its own, and the job reserves both nodes."""
+    config = InferenceConfig(
+        deployment={"type": "multi_node", "num_nodes": 1, "num_replicas": 2},
+        vllm={"enable_expert_parallel": True},
+        slurm={},
+        output_dir=tmp_path,
+    )
+    hosts = {"engine": ["node-0", "node-1"]}
+    servers = rank_servers(config.components()["engine"], Wiring(hosts, "engine", 1), list(range(8)))
+    assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8))
+    assert "node-0" not in {server.config.vllm.data_parallel_address for server in servers}
+    assert {server.config.vllm.data_parallel_size for server in servers} == {8}
+    assert "#SBATCH --nodes=2\n" in write_slurm_script(config).read_text()
+
+
 def test_an_expert_parallel_inference_engine_roots_its_group_on_the_first_node():
     """On 2 nodes, the second node serves ranks 8-15 of one 16-rank group, rooted on the first node."""
     config = InferenceConfig(

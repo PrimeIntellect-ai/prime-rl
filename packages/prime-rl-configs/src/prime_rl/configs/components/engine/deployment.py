@@ -86,14 +86,24 @@ class SingleNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
 
 
 class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
-    """Inference on several nodes. An expert-parallel engine spans them all; otherwise each node runs an engine of
-    its own."""
+    """Inference on several nodes, in replicas of ``num_nodes`` nodes. An expert-parallel engine spans the nodes of
+    its replica; otherwise each node runs an engine of its own."""
 
     type: Literal["multi_node"] = "multi_node"
 
     num_nodes: int = Field(2, ge=1)
     """Inference nodes of one replica. ``rl``, ``sft`` and ``pretrain`` run ``deployment.num_infer_nodes / num_nodes``
     replicas."""
+
+    num_replicas: int = Field(1, ge=1)
+    """Replicas of the standalone ``inference`` entrypoint, which runs on ``num_nodes * num_replicas`` nodes. ``rl``,
+    ``sft`` and ``pretrain`` take their replicas from ``deployment.num_infer_nodes`` instead."""
+
+
+NUM_REPLICAS_OF_A_RUN = (
+    "inference.deployment.num_replicas is for the inference entrypoint only. A run on several nodes takes its "
+    "inference replicas from deployment.num_infer_nodes, the total of all replicas."
+)
 
 
 # Disaggregated prefill/decode inference. Each replica is split into separate

@@ -3000,14 +3000,23 @@ def test_an_expert_parallel_engine_spans_the_nodes_of_its_replica(entrypoint, no
     assert (placement.replicas, placement.nodes) == (4 // nodes, nodes)
 
 
-def test_inference_spans_an_expert_parallel_engine_over_its_nodes():
-    """The inference entrypoint runs one replica of deployment.num_nodes nodes. Only an expert-parallel engine
-    spans them; otherwise each node runs an engine of its own."""
-    for inference, size in ((EP, 16), ({}, 8)):
-        config = InferenceConfig.model_validate({**replica_inference(2, **inference), "slurm": {}})
+@pytest.mark.parametrize(("nodes", "replicas"), [(2, 1), (1, 2), (2, 2)])
+def test_inference_spans_an_expert_parallel_engine_over_the_nodes_of_its_replica(nodes, replicas):
+    """The inference entrypoint runs deployment.num_replicas replicas of deployment.num_nodes nodes. Only an
+    expert-parallel engine spans the nodes of its replica; otherwise each node runs an engine of its own."""
+    deployment = {"type": "multi_node", "num_nodes": nodes, "num_replicas": replicas}
+    for inference, size in ((EP, nodes * 8), ({}, 8)):
+        config = InferenceConfig.model_validate({**inference, "deployment": deployment, "slurm": {}})
         vllm = config.components()["engine"].vllm
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local) == (size, 8)
-        assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (1, 2)
+        assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (replicas, nodes)
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+def test_runs_take_their_inference_replicas_from_the_inference_nodes(entrypoint):
+    deployment = {"type": "multi_node", "num_nodes": 1, "num_replicas": 2}
+    with pytest.raises(ValidationError, match="num_replicas is for the inference entrypoint only"):
+        four_infer_nodes(entrypoint, {**EP, "deployment": deployment})
 
 
 def test_sft_online_eval_replicas_must_divide_the_inference_nodes():

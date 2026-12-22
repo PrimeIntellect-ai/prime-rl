@@ -359,7 +359,8 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * vllm.pipeline_parallel_size
             placement = self.engine_placement(1, 1, gpus)
         else:
-            placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
+            replicas = deployment.num_replicas if deployment.type == "multi_node" else 1
+            placement = self.engine_placement(replicas, deployment.num_nodes, deployment.gpus_per_node)
         first = next(iter(placement))
         if self.mooncake_master_config() is not None:
             placement["mooncake"] = Placement(colocate=[first])
