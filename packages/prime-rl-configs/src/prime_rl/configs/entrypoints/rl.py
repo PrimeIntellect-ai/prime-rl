@@ -940,6 +940,16 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
+    def auto_setup_kv_precision(self):
+        if self.trainer.model.kv_precision == "auto":
+            dtypes = {
+                (engine.vllm.model_extra or {}).get("kv_cache_dtype") for engine in self.engine_configs().values()
+            }
+            if dtypes == {"bfloat16"}:
+                self.trainer.model.kv_precision = "bf16"
+        return self
+
+    @model_validator(mode="after")
     def validate_components(self):
         """Build every component config, so a config that resolves can always launch. Settings that must agree
         across processes are checked on the configs the processes read."""

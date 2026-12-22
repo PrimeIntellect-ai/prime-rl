@@ -6,6 +6,7 @@ from torch import nn
 
 from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
+from prime_rl.trainer.models.kernels.fp8_utils import e4m3_round_trip
 from prime_rl.trainer.models.layers.norms import LayerNorm, RMSNorm, RMSNormConfig
 from prime_rl.utils.cp import CPContext, gather_for_cp
 
@@ -207,6 +208,7 @@ class SparseMlaAttention(nn.Module):
         index_token_budget: int,
         index_pool_size: int,
         dsa_backend: DSABackend,
+        fp8_kv: bool,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -215,6 +217,7 @@ class SparseMlaAttention(nn.Module):
         self.v_head_dim = v_head_dim
         self.scaling = qk_head_dim**-0.5
         self.dsa_backend = dsa_backend
+        self.fp8_kv = fp8_kv
 
         self.q_a_proj = nn.Linear(hidden_size, q_lora_rank, bias=False)
         self.q_a_layernorm = RMSNorm(RMSNormConfig(hidden_size=q_lora_rank, eps=norm_eps))
@@ -247,6 +250,9 @@ class SparseMlaAttention(nn.Module):
         key_weight, value_weight = kv_b_weight.split((self.qk_head_dim, self.v_head_dim), dim=1)
         query = self.q_b_proj(q_latent).view(batch_size, local_tokens, self.num_heads, self.qk_head_dim)
         query = torch.einsum("bshd,hdk->bshk", query, key_weight).contiguous()
+        if self.fp8_kv:
+            # vLLM's SM10x FP8 cache and attention hold the latents and queries as unscaled e4m3.
+            query, kv_latent = e4m3_round_trip(query, query.dtype), e4m3_round_trip(kv_latent, kv_latent.dtype)
         # The zero row past the last token is the indexer's sentinel.
         kv_latent = F.pad(kv_latent, (0, 0, 0, 1)).unsqueeze(2)
 

@@ -398,7 +398,7 @@ class DeepseekV41Attention(nn.Module):
         ):
             raise NotImplementedError(
                 "On SM100, vLLM stores V4.1's compressed KV entries as NVFP4 (`nvfp4_ds_mla`), which the trainer "
-                'does not model yet. Set `model.dsv4_kv_precision = "bf16"` to train without KV rounding.'
+                'does not model yet. Set `model.kv_precision = "bf16"` to train without KV rounding.'
             )
         self.compressor = (
             DeepseekV41Compressor(config, self.compress_ratio, rotary_emb)
