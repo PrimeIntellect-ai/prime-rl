@@ -555,3 +555,15 @@ def test_deepseek_v41_vision_weights_may_stay_out_of_an_update():
     model.language_model.gate = torch.nn.Linear(2, 2)
     model.language_model.gate.bias_vl = torch.nn.Parameter(torch.zeros(2))
     assert untrained_groups(model) == [{"image_start", "vision.weight", "language_model.gate.bias_vl"}]
+
+
+def test_parameters_without_storage_are_dropped():
+    import torch
+
+    from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters
+
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Linear(2, 2)
+    model.image_start = torch.nn.Parameter(torch.empty(2, device="meta"))
+    drop_unbuilt_parameters(model)
+    assert [name for name, _ in model.named_parameters()] == ["language_model.weight", "language_model.bias"]

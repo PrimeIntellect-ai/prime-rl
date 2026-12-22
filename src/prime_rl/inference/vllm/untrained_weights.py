@@ -23,6 +23,14 @@ def untrained_groups(model: nn.Module) -> list[set[str]]:
     return groups
 
 
+def drop_unbuilt_parameters(model: nn.Module) -> None:
+    """Remove the parameters that vLLM never gave storage, such as DeepSeek-V4.1's image vectors when it serves text
+    only. The engine does not read them, and ModelExpress takes a parameter without storage for a failed update."""
+    for module in model.modules():
+        for name in [name for name, parameter in module.named_parameters(recurse=False) if parameter.is_meta]:
+            delattr(module, name)
+
+
 def patch_untrained_weight_capture() -> None:
     """Let a ModelExpress update leave weights out that the trainer does not train: the engine keeps the ones it
     loaded. ModelExpress otherwise requires a write to every parameter. A group of which only a part is written still

@@ -77,7 +77,7 @@ class WeightRPCMixin:
         tensors = {
             name: ("parameter", parameter)
             for name, parameter in model.named_parameters(remove_duplicate=not buffers)
-            if parameter.untyped_storage().data_ptr() not in shared_storage
+            if not parameter.is_meta and parameter.untyped_storage().data_ptr() not in shared_storage
         }
         tensors.update(
             (f"@{module_name}.{name}", ("attribute", value))
