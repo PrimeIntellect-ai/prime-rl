@@ -19,6 +19,7 @@ from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
+    ModelExpressWeightBroadcastSection,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -39,7 +40,6 @@ from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
 
 
@@ -340,14 +340,15 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
 
         if self.weight_broadcast is None:
-            self.weight_broadcast = FileSystemWeightBroadcastConfig()
+            if sends_adapter or self.inference is None:
+                self.weight_broadcast = FileSystemWeightBroadcastConfig()
+            else:
+                self.weight_broadcast = ModelExpressWeightBroadcastSection()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
                 "Set weight_broadcast.type = 'filesystem', or model.lora.merge_for_inference = true."
             )
-        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
-            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.inference is not None:
             reject_derived_endpoints(

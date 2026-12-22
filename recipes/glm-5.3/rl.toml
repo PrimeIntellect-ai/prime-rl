@@ -16,13 +16,9 @@ seq_len = 131072
 name = "zai-org/GLM-5.3-BF16"
 
 [weight_broadcast]
-type = "modelexpress"
-# Each inference GPU stages at most 2 x 4 GiB of an update instead of a full copy of its shard.
-staging_buffer_bytes = 4294967296
-staging_buffers_count = 2
 timeout = 12000
-
 # The GLM-5 family is pretrained with Muon, which also keeps less optimizer state than AdamW.
+
 [trainer.optim]
 type = "muon"
 lr = 1e-6

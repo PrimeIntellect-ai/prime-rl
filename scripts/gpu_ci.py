@@ -91,6 +91,7 @@ class Suite:
 
 
 UNIT_MODELS = "tests/unit/train/models"
+MODELEXPRESS = "tests/integration/test_modelexpress_bit_exact.py"
 RL = dict(gpus=2, timeout=30, vram=14, models=("qwen3",))
 SUITES = {
     "tiny": Suite(
@@ -108,9 +109,6 @@ SUITES = {
         ignore=(
             # The full suite's RL runs cover it
             "tests/integration/test_reverse_text_tiny.py",
-            # Skip on Modal, whose containers have no network interface UCX can use
-            "tests/integration/test_reverse_text_modelexpress.py",
-            "tests/integration/test_modelexpress_bit_exact.py",
         ),
         groups=(
             # The longest first: a run takes as long as its last job
@@ -147,6 +145,8 @@ SUITES = {
                 paths=(f"{UNIT_MODELS}/test_deepseek_v4_kernels.py", f"{UNIT_MODELS}/test_deepseek_v4.py"),
                 models=("deepseek_v4",),
             ),
+            # From one trainer GPU to one engine GPU. The `modelexpress` suite runs the other layouts.
+            Group("modelexpress", gpus=2, timeout=60, shards=4, paths=(MODELEXPRESS,)),
             Group("rest", gpus=2, timeout=40, shards=3),
             # Kernels that only run on Blackwell, or run other code there than on Hopper. B200s cost more, so these groups
             # list what they run and have no rest group.
@@ -158,6 +158,7 @@ SUITES = {
                 shards=3,
                 paths=(f"{UNIT_MODELS}/test_vllm_parity.py",),
             ),
+            Group("b200-modelexpress", gpus=2, timeout=60, gpu="B200", shards=4, paths=(MODELEXPRESS,)),
             Group(
                 "b200-kernels",
                 gpus=1,
@@ -186,6 +187,14 @@ SUITES = {
     "parallel": Suite(
         marker="gpu",
         groups=(Group("invariance", gpus=4, paths=("tests/regression/test_parallel_invariance.py",)),),
+    ),
+    # Every architecture from four trainer GPUs to four engine GPUs, in several layouts
+    "modelexpress": Suite(
+        marker="gpu",
+        groups=(
+            Group("hopper", gpus=8, timeout=120, shards=6, paths=(MODELEXPRESS,)),
+            Group("blackwell", gpus=8, timeout=120, gpu="B200", shards=6, paths=(MODELEXPRESS,)),
+        ),
     ),
 }
 

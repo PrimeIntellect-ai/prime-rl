@@ -10,12 +10,6 @@ seq_len = 196608
 [model]
 name = "PrimeIntellect/MiniMax-M2.5-bf16"
 
-[weight_broadcast]
-type = "modelexpress"
-# Each inference GPU stages at most 2 x 4 GiB of an update instead of a full copy of its shard.
-staging_buffer_bytes = 4294967296
-staging_buffers_count = 2
-
 [trainer.optim]
 type = "adamw"
 lr = 1e-6

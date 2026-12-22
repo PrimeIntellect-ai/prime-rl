@@ -440,3 +440,50 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
     table.weight.shared_host_file = object()
     table.load_weights([(name, torch.ones(shape)) for name, _, shape in shards])
     assert table.weight.sum() == (16 if rank == 0 else 0) and barriers == ["replicas", "replicas"]
+
+
+@pytest.mark.parametrize(
+    ("written", "kept"),
+    [
+        (["proj.weight"], ["proj.weight"]),
+        (["proj.weight", "embed.weight"], ["proj.weight", "embed.weight", "embed.weight_scale_inv"]),
+    ],
+    ids=["frozen", "partly-written"],
+)
+def test_untouched_engram_tables_leave_the_captured_layout(monkeypatch, written, kept):
+    import torch
+    from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+    from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
+
+    from prime_rl.inference.vllm.engram_weight_loading import patch_frozen_engram_capture
+
+    model = torch.nn.Module()
+    model.proj = torch.nn.Linear(2, 2, bias=False)
+    model.embed = ParallelEngramEmbedding.__new__(ParallelEngramEmbedding)
+    torch.nn.Module.__init__(model.embed)
+    model.embed.weight = torch.nn.Parameter(torch.zeros(2))
+    model.embed.weight_scale_inv = torch.nn.Parameter(torch.zeros(2))
+    layout = {name: object() for name, _ in model.named_parameters()}
+    capture = SimpleNamespace(copies=[SimpleNamespace(param_name=name) for name in written])
+    monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: (capture, layout))
+    patch_frozen_engram_capture()
+
+    result, parameter_layout = _VllmInstaller.capture(SimpleNamespace(_model=model), None)
+    assert result is capture and list(parameter_layout) == kept
+    assert len(layout) == 3
+
+
+@pytest.mark.parametrize("has_network", [False, True])
+def test_ucx_starts_without_peer_failure_detection_only_without_a_network(monkeypatch, tmp_path, has_network):
+    from nixl._api import nixl_agent
+
+    from prime_rl.utils import nixl
+
+    calls = []
+    monkeypatch.setattr(nixl_agent, "create_backend", lambda self, backend, initParams=None: calls.append(initParams))
+    monkeypatch.setattr(nixl, "SYSFS_NET", tmp_path if has_network else tmp_path / "missing")
+    nixl.allow_transfers_without_network()
+    nixl_agent.create_backend(None, "UCX", {"num_threads": "2"})
+    nixl_agent.create_backend(None, "POSIX")
+    mode = {} if has_network else {"ucx_error_handling_mode": "none"}
+    assert calls == [{"num_threads": "2", **mode}, None if has_network else {}]

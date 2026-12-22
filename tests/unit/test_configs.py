@@ -3181,6 +3181,33 @@ def test_component_dumps_parse_back_into_their_configs(build):
         assert cls.model_validate(json.loads(json.dumps(data))) == components[name], name
 
 
+def test_weight_broadcast_defaults_to_modelexpress():
+    sections = [
+        rl_config(inference={}).weight_broadcast,
+        # A section without a type sets fields of the default transport.
+        rl_config(inference={}, weight_broadcast={"timeout": 99}).weight_broadcast,
+        rl_config(inference={}, trainer={"model": {"lora": {"merge_for_inference": True}}}).weight_broadcast,
+        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}).weight_broadcast,
+    ]
+    assert [section.type for section in sections] == ["modelexpress"] * 4
+    assert sections[1].timeout == 99
+    assert (sections[0].staging_buffer_bytes, sections[0].staging_buffers_count) == (4 * 1024**3, 2)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        lambda: rl_config(inference={}, trainer={"model": {"lora": {}}}),
+        lambda: rl_config(),
+        lambda: rl_config(inference={}, ckpt={"interval": 1}, rollout_transport={"retain": True}),
+        lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "model": {"lora": {}}}),
+    ],
+    ids=["rl-adapter", "rl-external-inference", "rl-retain", "sft-adapter"],
+)
+def test_weight_broadcast_defaults_to_the_filesystem_where_modelexpress_does_not_work(config):
+    assert config().weight_broadcast.type == "filesystem"
+
+
 def test_sft_in_memory_weight_broadcast_requires_inference():
     with pytest.raises(ValidationError, match="requires launcher-managed inference"):
         SFTConfig.model_validate({"weight_broadcast": {"type": "modelexpress"}})

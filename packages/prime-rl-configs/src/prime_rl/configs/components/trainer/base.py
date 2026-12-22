@@ -183,9 +183,8 @@ class SupervisedTrainerSection(TrainerRunConfig):
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
     weight_broadcast: WeightBroadcastSection | None = None
-    """Trainer-to-inference weight transport for online evals. Defaults to filesystem; set
-    ``type = "modelexpress"`` to send weights through ModelExpress. LoRA and external
-    inference use filesystem broadcast."""
+    """Trainer-to-inference weight transport for online evals. Defaults to ModelExpress. LoRA that sends only its
+    adapter and external inference use filesystem broadcast."""
 
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config. If None, does not resume."""

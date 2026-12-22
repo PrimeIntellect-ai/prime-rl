@@ -605,6 +605,7 @@ def test_rl_components_carry_their_launch_settings():
         "engine": ("engine", "service"),
         "router": ("router", "service"),
         "envs/train/reverse-text": ("env_worker_pool", "service"),
+        "modelexpress-server": ("modelexpress", "service"),
     }
     token = "PRIME_RL_ADMIN_TOKEN"
     assert {key: component["admin_token"] for key, component in launch["components"].items()} == {
@@ -613,6 +614,7 @@ def test_rl_components_carry_their_launch_settings():
         "engine": {"sends": None, "checks": token, "optional": True},
         "router": {"sends": None, "checks": None, "optional": False},
         "envs/train/reverse-text": {"sends": None, "checks": None, "optional": False},
+        "modelexpress-server": {"sends": None, "checks": None, "optional": False},
     }
     # The pools run the environments, which the orchestrator's env vars configure.
     assert components["envs/train/reverse-text"].env_vars["ORCH"] == "1"

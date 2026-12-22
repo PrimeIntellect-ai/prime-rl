@@ -40,11 +40,20 @@ def free_port_range(count: int = 1) -> int:
                 listener.close()
 
 
-def write_version(model_dir: Path, destination: Path, version: int, bf16_values: str | None = None) -> None:
+def link_config_files(model_dir: Path, destination: Path) -> None:
+    for path in model_dir.iterdir():
+        if path.is_file() and path.suffix != ".safetensors" and not path.name.endswith(".index.json"):
+            (destination / path.name).symlink_to(path)
+
+
+def write_version(
+    model_dir: Path, destination: Path, version: int, bf16_values: str | None = None, frozen: str | None = None
+) -> None:
     """Perturb whole checkpoint tensors before loading or sharding them on either side.
 
     Tied embeddings share one perturbation. vLLM unties them when the checkpoint holds two different tensors.
-    Tensors matching ``bf16_values`` keep their dtype, but hold only values that BF16 can represent.
+    Tensors matching ``bf16_values`` keep their dtype, but hold only values that BF16 can represent. Those matching
+    ``frozen`` keep their values.
     """
     import torch
     from safetensors import safe_open
@@ -64,7 +73,8 @@ def write_version(model_dir: Path, destination: Path, version: int, bf16_values:
             tensors = {}
             for name in source.keys():
                 tensor = source.get_tensor(name)
-                if tensor.is_floating_point() and tensor.numel():
+                is_frozen = frozen is not None and re.search(frozen, name)
+                if tensor.is_floating_point() and tensor.numel() and not is_frozen:
                     is_embedding = name.endswith(("lm_head.weight", "embed_tokens.weight"))
                     source_name = "tied_embeddings" if tied and is_embedding else name
                     seed = hashlib.sha256(f"{version}:{source_name}".encode()).digest()[:8]
@@ -92,13 +102,14 @@ def checkpoint_mismatches(model, model_dir: Path) -> dict:
     import torch.distributed as dist
     from safetensors import safe_open
 
+    from prime_rl.trainer.lora import policy_state_dict
     from prime_rl.utils.weights import convert_state_dict_to_hf, gather_weights_parallel
 
     location = {}
     for path in sorted(model_dir.glob("*.safetensors")):
         with safe_open(path, framework="pt") as f:
             location.update(dict.fromkeys(f.keys(), path))
-    ours = convert_state_dict_to_hf(model, gather_weights_parallel(model, model.state_dict()))
+    ours = convert_state_dict_to_hf(model, gather_weights_parallel(model, policy_state_dict(model)))
     differ, cast = [], []
     for name, tensor in ours.items():
         if name not in location:
@@ -127,9 +138,12 @@ def expected_wire_shards(model, fp32_pattern: str | None) -> dict:
     from torch.distributed.tensor import DTensor
     from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
+    from prime_rl.trainer.lora import policy_state_dict
+    from prime_rl.utils.weights import drop_frozen_ngram_tables
+
     keep_fp32 = re.compile(fp32_pattern).search if fp32_pattern is not None else model.keep_in_fp32_for_weight_transfer
     expected = {}
-    for name, tensor in model.state_dict().items():
+    for name, tensor in drop_frozen_ngram_tables(model, policy_state_dict(model)).items():
         if not tensor.numel():
             continue
         shape = tuple(tensor.shape)
@@ -208,6 +222,48 @@ def wire_mismatches(expected: list[dict], actual: list[dict]) -> dict:
     }
 
 
+def set_adapters(model, version: int) -> None:
+    """Give every LoRA adapter the values of a version, the same ones for any sharding."""
+    import torch
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
+
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if "lora_A" not in name and "lora_B" not in name:
+                continue
+            seed = hashlib.sha256(f"{version}:{name}".encode()).digest()[:8]
+            generator = torch.Generator().manual_seed(int.from_bytes(seed, "little"))
+            values = 0.05 * torch.randn(tuple(param.shape), generator=generator)
+            local = param
+            if isinstance(param, DTensor):
+                shape, offset = compute_local_shape_and_global_offset(
+                    tuple(param.shape), param.device_mesh, param.placements
+                )
+                values = values[tuple(slice(start, start + size) for start, size in zip(offset, shape))]
+                local = param.to_local()
+            local.copy_(values)
+
+
+def export_versions(model, plan: dict) -> None:
+    """Write the merged weights of every version as the filesystem transport sends them, for the cold loads."""
+    import torch.distributed as dist
+
+    from prime_rl.trainer.lora import policy_state_dict
+    from prime_rl.trainer.world import get_world
+    from prime_rl.utils.weights import convert_state_dict_to_hf, gather_weights_parallel, save_state_dict_parallel
+
+    for version, path in enumerate(plan["checkpoints"]):
+        set_adapters(model, version)
+        if get_world().is_master:
+            Path(path).mkdir()
+            link_config_files(Path(plan["base_model"]), Path(path))
+        dist.barrier()
+        state_dict = gather_weights_parallel(model, policy_state_dict(model))
+        save_state_dict_parallel(convert_state_dict_to_hf(model, state_dict), Path(path))
+        dist.barrier()
+
+
 def train(plan: dict) -> None:
     """One trainer rank under torchrun. Load each version into the same sharded model."""
     import torch.distributed as dist
@@ -224,12 +280,21 @@ def train(plan: dict) -> None:
     setup_torch_distributed()
     world = get_world()
     output_dir = Path(plan["output_dir"])
+    has_lora = plan["base_model"] is not None
     configs = [
-        TrainerModelConfig(name=path, **{"compile": None, "ac": None, **plan["model"]}) for path in plan["checkpoints"]
+        TrainerModelConfig(name=path, **{"compile": None, "ac": None, **plan["model"]})
+        for path in ([plan["base_model"]] if has_lora else plan["checkpoints"])
     ]
     resolve_ep(configs[0])
     model = setup_model(configs[0], get_parallel_dims(configs[0]))
-    check = checkpoint_mismatches(model, Path(configs[0].name))
+    if plan["export"]:
+        export_versions(model, plan)
+        dist.barrier()
+        dist.destroy_process_group()
+        return
+    if has_lora:
+        set_adapters(model, 0)
+    check = checkpoint_mismatches(model, Path(plan["checkpoints"][0]))
     if world.is_master:
         (output_dir / "trainer_checkpoint_check.json").write_text(json.dumps(check, indent=2))
 
@@ -240,7 +305,9 @@ def train(plan: dict) -> None:
             (output_dir / "expected_wire.json").write_text(json.dumps(shards))
     sender = setup_weight_sender(output_dir, transport_config(plan), model_name=plan["served_model"])
     for step, version in enumerate(plan["steps"]):
-        if step:
+        if has_lora:
+            set_adapters(model, version)
+        elif step:
             load_dcp_from_hf(model, configs[version], materialize=False)
         sender.broadcast(model, step)
     dist.barrier()
@@ -255,7 +322,7 @@ def transport_config(plan: dict):
 
     if plan["transport"] == "modelexpress":
         return ModelExpressWeightBroadcastConfig(
-            host="localhost",
+            host=plan["modelexpress_host"],
             port=plan["modelexpress_port"],
             metadata_port=plan["metadata_port"],
             inference_world_size=plan["inference_world_size"],
@@ -296,6 +363,19 @@ async def fingerprint(engine_url: str, expected_workers: int) -> dict:
     return {f"worker{index}/{name}": entry for index, worker in enumerate(workers) for name, entry in worker.items()}
 
 
+async def fingerprint_all(engines: list[dict]) -> dict:
+    """The fingerprints of every engine's workers. The names of several engines' tensors start with the engine."""
+    workers = await asyncio.gather(*(fingerprint(engine["url"], len(engine["gpus"])) for engine in engines))
+    if len(workers) == 1:
+        return workers[0]
+    return {f"engine{index}/{name}": entry for index, engine in enumerate(workers) for name, entry in engine.items()}
+
+
+async def probe_all(engines: list[dict], model: str) -> list[dict]:
+    outputs = await asyncio.gather(*(probe(engine["url"], model, engine["dp"]) for engine in engines))
+    return [output for engine in outputs for output in engine]
+
+
 async def probe(engine_url: str, model: str, dp_size: int) -> list[dict]:
     """Greedy decode through each DP engine, including the single-token graph path."""
     api_key = os.environ.get("VLLM_API_KEY")
@@ -331,7 +411,41 @@ async def wait_healthy(engine_url: str) -> None:
             await asyncio.sleep(2)
 
 
-async def consume(plan: dict, processes, engine_url: str, fingerprints: dict, probes: dict, wire: dict, env: dict):
+def start_trainer(plan: dict, processes, env: dict) -> list[str]:
+    """Start the trainer's torchrun on each of its nodes. Returns the process names."""
+    output_dir, hosts = Path(plan["output_dir"]), plan["trainer_hosts"]
+    name = "exporter" if plan["export"] else "trainer"
+    plan_path = output_dir / f"{name}_plan.json"
+    plan_path.write_text(json.dumps(plan, indent=2))
+    rendezvous = [f"--master-addr={hosts[0] or 'localhost'}", f"--master-port={free_port_range()}"]
+    ranks = len(plan["trainer_gpus"])
+    env = {**env, "MX_WORKER_GRPC_PORT": str(free_port_range(ranks))}
+    names = []
+    for index, host in enumerate(hosts):
+        names.append(name if len(hosts) == 1 else f"{name}{index}")
+        command = [
+            plan["torchrun"],
+            f"--nproc-per-node={ranks}",
+            f"--nnodes={len(hosts)}",
+            f"--node-rank={index}",
+            *rendezvous,
+            __file__,
+            "--trainer",
+            str(plan_path),
+        ]
+        command = on_host(plan, host, command, plan["trainer_gpus"])
+        processes.start(names[-1], command, env=env, log_path=output_dir / "logs" / f"{names[-1]}.log")
+    return names
+
+
+def on_host(plan: dict, host: str | None, command: list[str], gpus: list[str]) -> list[str]:
+    """The command on these GPUs, through the remote launcher for another host. ``env`` runs last because Slurm sets
+    CUDA_VISIBLE_DEVICES in every step."""
+    prefix = [part.format(host=host) for part in plan["remote_launcher"].split()] if host else []
+    return [*prefix, "env", f"CUDA_VISIBLE_DEVICES={','.join(gpus)}", *command]
+
+
+async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):
     from prime_rl.configs.blocks.client import VLLMClientConfig
     from prime_rl.orchestrator.clients import AdminPlane
     from prime_rl.transports.weights.receiver import setup_weight_receiver
@@ -354,31 +468,20 @@ async def consume(plan: dict, processes, engine_url: str, fingerprints: dict, pr
                 (output_dir / f"actual_wire_step_{step}.json").write_text(json.dumps(actual))
             await super().update_modelexpress_weights(version_uid=version_uid, step=step, on_paused=on_paused)
 
-    plan["metadata_port"] = free_port_range(plan["trainer_world_size"])
-    plan_path = output_dir / "plan.json"
-    plan_path.write_text(json.dumps(plan, indent=2))
-    processes.start(
-        "trainer",
-        [*plan["trainer_cmd"], f"--master-port={free_port_range()}", __file__, "--trainer", str(plan_path)],
-        env={**env, "MX_WORKER_GRPC_PORT": str(free_port_range(plan["trainer_world_size"]))},
-        log_path=output_dir / "logs" / "trainer.log",
-    )
-    admin_plane = AuditedAdminPlane(VLLMClientConfig(admin_base_url=[f"{engine_url}/v1"]))
+    plan["metadata_port"] = free_port_range(len(plan["trainer_gpus"]))
+    start_trainer(plan, processes, env)
+    admin_plane = AuditedAdminPlane(VLLMClientConfig(admin_base_url=[f"{engine['url']}/v1" for engine in engines]))
     try:
         receiver = setup_weight_receiver(
             get_broadcast_dir(output_dir), transport_config(plan), admin_plane, plan["model_dir"]
         )
         await watched(receiver.initialize(), processes, timeout)
-        fingerprints[-1] = await watched(fingerprint(engine_url, plan["inference_world_size"]), processes, timeout)
+        fingerprints[-1] = await watched(fingerprint_all(engines), processes, timeout)
         for step in range(len(plan["steps"])):
             await watched(receiver.sync_startup(step, timeout), processes, timeout)
-            fingerprints[step] = await watched(
-                fingerprint(engine_url, plan["inference_world_size"]), processes, timeout
-            )
+            fingerprints[step] = await watched(fingerprint_all(engines), processes, timeout)
             if plan["forward"]:
-                probes[step] = await watched(
-                    probe(engine_url, plan["served_model"], plan["data_parallel_size"]), processes, timeout
-                )
+                probes[step] = await watched(probe_all(engines, plan["served_model"]), processes, timeout)
             print(f"step {step}: installed and fingerprinted", flush=True)
     finally:
         await admin_plane.aclose()
@@ -388,7 +491,7 @@ def storage_groups(tensors: dict) -> dict:
     groups = defaultdict(list)
     for name, entry in tensors.items():
         if entry["storage_ptr"] is not None:
-            worker = name.partition("/")[0] if "/" in name else ""
+            worker = name.rpartition("/")[0]
             groups[worker, entry["device"], entry["storage_ptr"]].append(name)
     return {name: sorted(group) for group in groups.values() for name in group if len(group) > 1}
 
@@ -510,107 +613,132 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
 
     setup_logger("info")
     output_dir, model_dir = args.output_dir.resolve(), args.model_dir.resolve()
-    checkpoints = [model_dir, checkpoint_dir / "w1", checkpoint_dir / "w2"]
+    model = json.loads(args.model)
+    has_lora = model.get("lora") is not None
+    checkpoints = [checkpoint_dir / "w0" if has_lora else model_dir, checkpoint_dir / "w1", checkpoint_dir / "w2"]
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     visible = visible.split(",") if visible else None
-    trainer_gpus, inference_gpus = (
-        [visible[int(gpu)] if visible else gpu for gpu in gpus.split(",")]
-        for gpus in (args.trainer_gpus, args.inference_gpus)
-    )
-    if len(set(trainer_gpus + inference_gpus)) != len(trainer_gpus) + len(inference_gpus):
-        raise ValueError("Trainer and inference GPUs must be distinct")
+    trainer_hosts = args.trainer_hosts.split(",") if args.trainer_hosts else [None]
+    engines = [json.loads(engine) for engine in args.engine] or [
+        {"gpus": args.inference_gpus, "vllm": json.loads(args.vllm)}
+    ]
+
+    def physical(gpus: str, host: str | None) -> list[str]:
+        return [visible[int(gpu)] if visible and host is None else gpu for gpu in gpus.split(",")]
+
+    trainer_gpus = physical(args.trainer_gpus, trainer_hosts[0])
+    used = [(host, gpu) for host in trainer_hosts for gpu in trainer_gpus]
+    for engine in engines:
+        engine["gpus"] = physical(engine["gpus"], engine.get("host"))
+        used += [(engine.get("host"), gpu) for gpu in engine["gpus"]]
+        engine_args = engine["vllm"]
+        engine["dp"] = dp = engine_args.get("data_parallel_size", 1)
+        tp = engine_args.setdefault("tensor_parallel_size", len(engine["gpus"]) // dp)
+        if dp * tp * engine_args.get("pipeline_parallel_size", 1) != len(engine["gpus"]):
+            raise ValueError("Inference TP × DP × PP must match the inference GPU count")
+        engine_args.update(served_model_name=["mx-check"], enable_prefix_caching=False)
+    if len(set(used)) != len(used):
+        raise ValueError("The trainer and the engines must use distinct GPUs")
+    is_remote = any(host is not None for host, _ in used)
     bin_dir = Path(sysconfig.get_path("scripts"))
-    engine_args = json.loads(args.vllm)
-    dp = engine_args.get("data_parallel_size", 1)
-    tp = engine_args.setdefault("tensor_parallel_size", len(inference_gpus) // dp)
-    pp = engine_args.get("pipeline_parallel_size", 1)
-    if dp * tp * pp != len(inference_gpus):
-        raise ValueError("Inference TP × DP × PP must match the inference GPU count")
-    engine_args.update(served_model_name=["mx-check"], enable_prefix_caching=False)
     plan = {
         "model_dir": model_dir.as_posix(),
         "output_dir": output_dir.as_posix(),
         "checkpoints": [str(path) for path in checkpoints],
         "transport": args.transport,
-        "model": json.loads(args.model),
+        "model": model,
+        "base_model": model_dir.as_posix() if has_lora else None,
+        "export": False,
         "steps": VERSIONS,
         "timeout": args.timeout,
+        "modelexpress_host": socket.gethostname() if is_remote else "localhost",
         "modelexpress_port": free_port_range(),
-        "trainer_world_size": len(trainer_gpus),
-        "inference_world_size": len(inference_gpus),
-        "data_parallel_size": dp,
+        "trainer_gpus": trainer_gpus,
+        "trainer_hosts": trainer_hosts,
+        "remote_launcher": args.remote_launcher,
+        "inference_world_size": sum(len(engine["gpus"]) for engine in engines),
         "served_model": "mx-check",
         "staging": {
             "staging_buffer_bytes": args.staging_buffer_bytes,
             "staging_buffers_count": args.staging_buffers_count,
         },
         "wire_fp32": args.wire_fp32,
-        "trainer_cmd": [str(bin_dir / "torchrun"), f"--nproc-per-node={len(trainer_gpus)}"],
+        "torchrun": str(bin_dir / "torchrun"),
         "forward": args.forward,
     }
     base_env = {**common_env(), "UCX_NET_DEVICES": rdma_net_devices(), **os.environ}
-    trainer_env = {**trainer_defaults(), **base_env, "CUDA_VISIBLE_DEVICES": ",".join(trainer_gpus)}
-    inference_env = {
-        **base_env,
-        "CUDA_VISIBLE_DEVICES": ",".join(inference_gpus),
-    }
+    trainer_env = {**trainer_defaults(), **base_env}
 
-    # Each cold load starts a new process on the same devices used by the live engine.
-    def start_engine(processes, path: Path, name: str) -> str:
-        engine_port = free_port_range()
-        config_path = output_dir / f"{name}.json"
-        config_path.write_text(
-            json.dumps(
-                {
-                    "server": {"host": "127.0.0.1", "port": engine_port},
-                    "weight_broadcast": {"type": args.transport},
-                    "vllm": {**engine_args, "model": str(path), "data_parallel_rpc_port": free_port_range()},
-                },
-                indent=2,
+    # Each cold load starts new processes on the same devices used by the live engines.
+    def start_engines(processes, path: Path, name: str) -> list[dict]:
+        started = []
+        for index, engine in enumerate(engines):
+            label = name if len(engines) == 1 else f"{name}_engine{index}"
+            host, port = engine.get("host"), free_port_range()
+            config = {
+                **engine.get("config", {}),
+                "server": {"host": "0.0.0.0" if host else "127.0.0.1", "port": port},
+                "weight_broadcast": {"type": args.transport},
+                "vllm": {**engine["vllm"], "model": str(path), "data_parallel_rpc_port": free_port_range()},
+            }
+            config_path = output_dir / f"{label}.json"
+            config_path.write_text(json.dumps(config, indent=2))
+            processes.start(
+                label,
+                on_host(plan, host, [str(bin_dir / "engine"), "@", str(config_path)], engine["gpus"]),
+                env=base_env,
+                log_path=output_dir / "logs" / f"{label}.log",
             )
-        )
-        processes.start(
-            name,
-            [str(bin_dir / "engine"), "@", str(config_path)],
-            env=inference_env,
-            log_path=output_dir / "logs" / f"{name}.log",
-        )
-        return f"http://127.0.0.1:{engine_port}"
+            started.append({**engine, "url": f"http://{host or '127.0.0.1'}:{port}"})
+        return started
 
-    async def cold_reference(engine_url: str, processes) -> dict:
-        await watched(wait_healthy(engine_url), processes, READY_TIMEOUT_S)
-        result = {
-            "tensors": await watched(fingerprint(engine_url, len(inference_gpus)), processes, args.timeout),
-        }
+    async def wait_all_healthy(started: list[dict]) -> None:
+        await asyncio.gather(*(wait_healthy(engine["url"]) for engine in started))
+
+    async def cold_reference(started: list[dict], processes) -> dict:
+        await watched(wait_all_healthy(started), processes, READY_TIMEOUT_S)
+        result = {"tensors": await watched(fingerprint_all(started), processes, args.timeout)}
         if args.forward:
-            result["forward"] = await watched(probe(engine_url, plan["served_model"], dp), processes, args.timeout)
+            result["forward"] = await watched(probe_all(started, plan["served_model"]), processes, args.timeout)
         return result
 
     references, installed, probes, wire = {}, {}, {}, {}
     error = None
     try:
-        for version in (1, 2):
-            write_version(model_dir, checkpoints[version], version, args.bf16_values)
-        for version, checkpoint in enumerate(checkpoints):
+        if has_lora:
             with ProcessGroup() as processes:
-                engine_url = start_engine(processes, checkpoint, f"reference_w{version}")
-                references[version] = asyncio.run(cold_reference(engine_url, processes))
+                processes.wait(*start_trainer({**plan, "export": True}, processes, trainer_env))
+        else:
+            for version in (1, 2):
+                write_version(model_dir, checkpoints[version], version, args.bf16_values, args.frozen)
+        groups = [range(3)] if args.parallel_cold_loads else [[version] for version in range(3)]
+        for versions in groups:
+            with ProcessGroup() as processes:
+                started = [
+                    start_engines(processes, checkpoints[version], f"reference_w{version}") for version in versions
+                ]
+
+                async def cold_references(started=started, processes=processes) -> list[dict]:
+                    return await asyncio.gather(*(cold_reference(engines, processes) for engines in started))
+
+                references.update(zip(versions, asyncio.run(cold_references())))
+            for version in versions:
                 print(
                     f"cold W{version}: fingerprinted {len(references[version]['tensors'])} engine tensors", flush=True
                 )
         with ProcessGroup() as processes:
             if args.transport == "modelexpress":
                 start_modelexpress(processes, plan["modelexpress_port"], output_dir / "logs", base_env)
-            engine_url = start_engine(processes, model_dir, "inference")
+            started = start_engines(processes, checkpoints[0], "inference")
 
             async def run() -> None:
-                await watched(wait_healthy(engine_url), processes, READY_TIMEOUT_S)
+                await watched(wait_all_healthy(started), processes, READY_TIMEOUT_S)
                 if args.forward:
-                    probes[-1] = await watched(probe(engine_url, plan["served_model"], dp), processes, args.timeout)
-                await consume(plan, processes, engine_url, installed, probes, wire, trainer_env)
+                    probes[-1] = await watched(probe_all(started, plan["served_model"]), processes, args.timeout)
+                await consume(plan, processes, started, installed, probes, wire, trainer_env)
 
             asyncio.run(run())
-            processes.wait("trainer")
+            processes.wait(*(name for name in processes.stop_events if name.startswith("trainer")))
     except (Exception, SystemExit) as exc:
         error = f"{type(exc).__name__}: {exc}"
 
@@ -670,6 +798,20 @@ def main() -> None:
         "--trainer-gpus", default="0", help="Comma-separated visible GPU indices, one trainer rank each"
     )
     parser.add_argument("--inference-gpus", default="1", help="Comma-separated visible GPU indices of the engine")
+    parser.add_argument(
+        "--engine",
+        action="append",
+        default=[],
+        help="One engine as JSON, instead of --vllm and --inference-gpus: `gpus`, its `vllm` arguments, other "
+        "`config` fields of the engine, and the `host` it runs on. Repeat it for engines that differ, such as P/D",
+    )
+    parser.add_argument("--trainer-hosts", help="Comma-separated hosts, each with --trainer-gpus. Default: this one")
+    parser.add_argument(
+        "--remote-launcher",
+        default="srun --overlap --nodes=1 --ntasks=1 --nodelist={host}",
+        help="Command prefix that starts a process on another host. OUTPUT_DIR must be on a shared filesystem",
+    )
+    parser.add_argument("--frozen", help="Regex of checkpoint tensors that the trainer never changes nor sends")
     parser.add_argument("--ignore", help="Regex of engine tensor names to leave out of the checks")
     parser.add_argument("--wire-fp32", help="Regex specifying FP32 wire tensors by native trainer name")
     parser.add_argument(
@@ -677,6 +819,11 @@ def main() -> None:
     )
     parser.add_argument("--staging-buffer-bytes", type=int)
     parser.add_argument("--staging-buffers-count", type=int, default=1)
+    parser.add_argument(
+        "--parallel-cold-loads",
+        action="store_true",
+        help="Run the three cold loads at the same time. For models that fit the GPUs three times",
+    )
     parser.add_argument("--forward", action="store_true", help="Compare deterministic generation on every DP engine")
     parser.add_argument("--timeout", type=int, default=900, help="Seconds per handshake, install or fingerprint")
     args = parser.parse_args()

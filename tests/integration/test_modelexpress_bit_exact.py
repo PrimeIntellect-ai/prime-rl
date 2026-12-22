@@ -6,6 +6,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,20 +26,11 @@ from tests.unit.train.models.test_vllm_parity import (
 pytestmark = [
     pytest.mark.gpu,
     pytest.mark.slow,
-    # NIXL's UCX backend needs a network transport, and UCX finds TCP interfaces only under /sys/class/net, which
-    # sandboxed containers such as Modal's gVisor lack
-    pytest.mark.skipif(not Path("/sys/class/net").exists(), reason="UCX finds no TCP interface: no /sys/class/net"),
     pytest.mark.skipif(torch.cuda.device_count() < 2, reason="needs a trainer GPU and an inference GPU"),
 ]
 
 TOOL = Path(__file__).parents[2] / "tools" / "check_weight_update_bit_exact.py"
 TIMEOUT = 4800
-
-KNOWN_FAILURES = {
-    "deepseek_v41": "ModelExpress support for frozen engram tables, which the trainer leaves out of every update",
-}
-"""Cases that fail today, with what fixes them. They run as strict xfails, so a fix shows up as a failure until its
-entry is removed."""
 
 # The engine cold-loads the checkpoint, so the parity test's dummy load and tokenizer-free engine do not apply
 ENGINE = {key: value for key, value in ENGINE_ARGS.items() if key not in ("load_format", "skip_tokenizer_init")}
@@ -52,6 +44,9 @@ BF16_VALUES = {
     "nemotron_h": r"mixer\.(A_log|D)$",
 }
 
+# Checkpoint tensors that the trainer never changes nor sends: the engine keeps the ones it loaded
+FROZEN = {"deepseek_v41": r"\.engram\.embed\."}
+
 # These expectations belong to the fixtures, so changing a production dtype declaration cannot
 # also change the oracle. Unlisted tensors travel in BF16.
 ROUTER_BIAS = r"mlp\.router\.selection_bias$"
@@ -59,6 +54,7 @@ WIRE_FP32 = {
     **dict.fromkeys(("afmoe", "glm4_moe", "glm_moe_dsa", "laguna", "minimax_m2"), ROUTER_BIAS),
     **dict.fromkeys(("qwen3_5", "qwen3_5_moe"), r"linear_attn\.A_log$"),
     "deepseek_v4": r"attn_hc|ffn_hc|hc_head|sinks|position_bias|selection_bias|norm",
+    "deepseek_v41": r"attn_hc|ffn_hc|sinks|selection_bias",
     "glm5_next": rf"hc\.(fn|base|scale)$|self_attn\.decay\.(A_log|dt_bias)$|{ROUTER_BIAS}",
     "inkling2": rf"attn_res\.|middle_cycle_cross_pass_|{ROUTER_BIAS}",
     "nemotron_h": ROUTER_BIAS,
@@ -119,6 +115,12 @@ EAGER_TP = {"muse_glimmer"}
 NO_MXFP8 = {"gpt_oss", "inkling2", "inkling2_loop"}
 
 
+# The trainer cannot merge adapters into these models
+NO_LORA: set[str] = set()
+MERGED_LORA = {"lora": {"rank": 8, "alpha": 16, "merge_for_inference": True}}
+STAGING = ["--staging-buffer-bytes", str(256 * 2**20), "--staging-buffers-count", "2"]
+
+
 def on_sm100() -> bool:
     return torch.cuda.get_device_capability()[0] == 10
 
@@ -146,6 +148,8 @@ def engine_args(case: Case, config: PretrainedConfig) -> dict:
 def write_checkpoint(case: Case, config: PretrainedConfig, model_dir: Path) -> None:
     """Write the reference input with fixture-defined wire precision."""
     config.save_pretrained(model_dir)
+    # Before the model, which DeepSeek-V4.1 builds with a map of the tokenizer's ids
+    AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(model_dir)
     model = build_trainer_model(model_dir, case)
     keep_fp32 = re.compile(WIRE_FP32.get(case.name, r"(?!)")).search
     parameters = {
@@ -163,21 +167,20 @@ def write_checkpoint(case: Case, config: PretrainedConfig, model_dir: Path) -> N
         if case.name in BF16_VALUES and re.search(BF16_VALUES[case.name], name):
             state_dict[name] = tensor.bfloat16().float()
     save_file(state_dict, model_dir / "model.safetensors", metadata={"format": "pt"})
-    AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(model_dir)
     del model, state_dict
     torch.cuda.empty_cache()
 
 
-def case_param(case: Case):
-    marks = []
-    if case.name in KNOWN_FAILURES:
-        marks.append(pytest.mark.xfail(reason=f"Needs {KNOWN_FAILURES[case.name]}", strict=True))
-    return pytest.param(case, id=case.name, marks=marks)
-
-
-@pytest.mark.parametrize("case", [case_param(case) for case in CASES])
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 def test_modelexpress_update_is_bit_exact(case: Case, tmp_path: Path):
-    run_check(case, tmp_path, trainer_gpus="0", inference_gpus="1")
+    run_check(case, tmp_path, trainer_gpus="0", engines=[("1", {})])
+
+
+@pytest.mark.parametrize("case", [case for case in CASES if case.name not in NO_LORA], ids=lambda case: case.name)
+def test_modelexpress_merged_lora_update_is_bit_exact(case: Case, tmp_path: Path):
+    """Every version has other adapters on the same base weights. The cold loads read the merged weights as the
+    filesystem transport writes them."""
+    run_check(case, tmp_path, trainer_gpus="0", engines=[("1", {})], model_override=MERGED_LORA)
 
 
 def layout_params():
@@ -189,7 +192,7 @@ def layout_params():
             if case.name.split("-")[0] in MAX_TP2 and engine.get("tensor_parallel_size") == 4:
                 layout = layout.replace("tp4", "tp2_dp2")
                 engine = {**engine, "tensor_parallel_size": 2, "data_parallel_size": 2}
-            yield pytest.param(case, model, engine, id=f"{case.name}-{layout}", marks=case_param(case).marks)
+            yield pytest.param(case, model, engine, id=f"{case.name}-{layout}")
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
@@ -205,11 +208,53 @@ def test_modelexpress_update_is_bit_exact_across_layouts(case: Case, model: dict
         case,
         tmp_path,
         trainer_gpus="0,1,2,3",
-        inference_gpus="4,5,6,7",
+        engines=[("4,5,6,7", {"enforce_eager": has_tp and case.name in EAGER_TP, **engine})],
         model_override=model,
-        engine_override={"enforce_eager": has_tp and case.name in EAGER_TP, **engine},
-        extra_args=["--staging-buffer-bytes", str(256 * 2**20), "--staging-buffers-count", "2"]
-        + ([] if has_tp and case.name in UNSTABLE_TP_FORWARD else ["--forward"]),
+        extra_args=STAGING + ([] if has_tp and case.name in UNSTABLE_TP_FORWARD else ["--forward"]),
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
+@pytest.mark.parametrize("name", ["llama", "qwen3_moe", "gpt_oss"])
+def test_modelexpress_merged_lora_update_is_bit_exact_across_layouts(name: str, tmp_path: Path):
+    is_moe = name != "llama"
+    run_check(
+        next(case for case in CASES if case.name == name),
+        tmp_path,
+        trainer_gpus="0,1,2,3",
+        engines=[
+            (
+                "4,5,6,7",
+                {
+                    "enforce_eager": False,
+                    "tensor_parallel_size": 2,
+                    "data_parallel_size": 2,
+                    **({"enable_expert_parallel": True} if is_moe else {}),
+                },
+            )
+        ],
+        model_override={**MERGED_LORA, **({"ep": 2} if is_moe else {})},
+        extra_args=[*STAGING, "--forward"],
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
+@pytest.mark.parametrize("name", ["llama", "qwen3_moe", "deepseek_v4", "glm_moe_dsa"])
+def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_path: Path):
+    """One update installs into a prefill and a decode engine with different layouts and NIXL connectors."""
+    is_moe = name != "llama"
+    prefill = {"enforce_eager": False, "tensor_parallel_size": 2}
+    decode = {"enforce_eager": False, "data_parallel_size": 2}
+    if is_moe:
+        decode["enable_expert_parallel"] = True
+    run_check(
+        next(case for case in CASES if case.name == name),
+        tmp_path,
+        trainer_gpus="0,1,2,3",
+        engines=[("4,5", prefill), ("6,7", decode)],
+        engine_config={"pd_kv_transfer": {}},
+        model_override={"ep": 2} if is_moe else {},
+        extra_args=[*STAGING, "--forward"],
     )
 
 
@@ -221,18 +266,22 @@ def test_modelexpress_distributed_quantized_update_is_bit_exact(tmp_path: Path, 
         case,
         tmp_path,
         trainer_gpus="0,1",
-        inference_gpus="2,3",
+        engines=[
+            (
+                "2,3",
+                {
+                    "enforce_eager": False,
+                    "data_parallel_size": 2,
+                    "enable_expert_parallel": True,
+                    "quantization": "mxfp8",
+                    "quantization_config": {"ignore": ["*.wo_a", "*.indexer.*"]},
+                    "kv_cache_dtype": "fp8",
+                    "block_size": 256,
+                },
+            )
+        ],
         model_override={"ep": 2},
-        engine_override={
-            "enforce_eager": False,
-            "data_parallel_size": 2,
-            "enable_expert_parallel": True,
-            "quantization": "mxfp8",
-            "quantization_config": {"ignore": ["*.wo_a", "*.indexer.*"]},
-            "kv_cache_dtype": "fp8",
-            "block_size": 256,
-        },
-        extra_args=["--staging-buffer-bytes", str(256 * 2**20), "--staging-buffers-count", "2", "--forward"],
+        extra_args=[*STAGING, "--forward"],
     )
 
 
@@ -241,13 +290,17 @@ def run_check(
     tmp_path: Path,
     *,
     trainer_gpus: str,
-    inference_gpus: str,
+    engines: list[tuple[str, dict]],
+    engine_config: dict | None = None,
     model_override: dict | None = None,
-    engine_override: dict | None = None,
     extra_args: list[str] | None = None,
 ):
+    """``engines``: the GPUs and the vLLM arguments of each engine. ``engine_config``: their other config fields."""
     model_dir, run_dir = tmp_path / "model", tmp_path / "run"
     config = serveable_config(case.config)
+    if on_sm100() and case.name == "deepseek_v41":
+        # The trainer does not model the NVFP4 KV cache that vLLM serves V4.1 with on SM100
+        case = replace(case, model={**case.model, "dsv4_kv_precision": "bf16"})
     write_checkpoint(case, config, model_dir)
     command = [
         sys.executable,
@@ -256,14 +309,17 @@ def run_check(
         run_dir.as_posix(),
         "--transport",
         "modelexpress",
-        "--vllm",
-        json.dumps({**engine_args(case, config), **(engine_override or {})}),
+        *(
+            f"--engine={json.dumps({'gpus': gpus, 'vllm': engine_args(case, config) | engine, 'config': engine_config or {}})}"
+            for gpus, engine in engines
+        ),
+        "--parallel-cold-loads",
+        "--frozen",
+        FROZEN.get(case.name, r"(?!)"),
         "--model",
         json.dumps({**case.model, **(model_override or {})}),
         "--trainer-gpus",
         trainer_gpus,
-        "--inference-gpus",
-        inference_gpus,
         "--ignore",
         SCRATCH,
         "--wire-fp32",

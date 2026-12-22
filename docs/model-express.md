@@ -1,6 +1,6 @@
 # ModelExpress
 
-`[weight_broadcast] type = "modelexpress"` sends full FSDP weight updates from the trainer to vLLM through [ModelExpress](https://github.com/ai-dynamo/modelexpress) (MX). Inference GPUs pull their shards over RDMA (NIXL) from a host snapshot of the trainer shards, so the trainer does not run a collective with inference.
+By default the trainer sends its weights to vLLM through [ModelExpress](https://github.com/ai-dynamo/modelexpress) (MX): `[weight_broadcast] type = "modelexpress"`. Inference GPUs pull their shards over RDMA (NIXL) from a host snapshot of the trainer shards, so the trainer does not run a collective with inference.
 
 ## Setup
 
@@ -12,14 +12,16 @@ The `inference` extra installs the MX client (`modelexpress==0.10.0.dev20261221`
 
 ```toml
 [weight_broadcast]
-type = "modelexpress"
-staging_buffer_bytes = 4294967296  # bounded staging; omit to stage the full update
-staging_buffers_count = 2          # overlap the next read with the current install
+type = "modelexpress"              # the default
+staging_buffer_bytes = 4294967296  # the default; "None" stages the full update
+staging_buffers_count = 2          # the default; overlaps the next read with the current install
 ```
+
+A run without a `[weight_broadcast]` section uses MX, or the filesystem where MX does not work (see [Limitations](#limitations)).
 
 - `staging_mode`: `COPY_TO_HOST` (default) snapshots trainer shards into host memory. `COPY_TO_DEVICE` uses extra GPU memory. `IN_PLACE` copies nothing, but requires the trainer tensors to stay unchanged and already have the transfer dtype until inference has installed them.
 - `metadata_port` (default 5655): base port of the trainer's NIXL metadata listener. Each trainer GPU listens on this port plus its local device id.
-- `staging_buffer_bytes` × `staging_buffers_count` bounds the extra receiver memory per inference GPU. Without it, each GPU stages a full copy of its shard, which can OOM at high `gpu_memory_utilization`.
+- `staging_buffer_bytes` × `staging_buffers_count` bounds the extra receiver memory per inference GPU. A buffer is never larger than the GPU's shard, and it must hold the largest tensor. With `staging_buffer_bytes = "None"` each GPU stages a full copy of its shard, which can OOM at high `gpu_memory_utilization`.
 
 ## Behavior
 
@@ -47,8 +49,10 @@ uv run python tools/check_weight_update_bit_exact.py MODEL_DIR OUTPUT_DIR \
 
 `--trainer-gpus` selects the FSDP ranks. `--inference-gpus` selects the engine devices, and `--vllm` can set the TP and DP layout explicitly. `--transport filesystem` exercises filesystem installs. Use an empty output directory for `report.json`, per-worker fingerprints, and logs. The temporary checkpoints need disk space for two additional copies of the model.
 
-In GitHub Actions, dispatch **GPU Tests** with `mx-architecture` for the two-GPU sweep, `mx-distributed` for the four-Blackwell DeepSeek V4 MXFP8 check, `mx-layouts` for every architecture from four trainer GPUs to four inference GPUs in several layouts, or `mx-all` for all of them. These jobs upload reports and logs. They require a native Linux runner with CUDA, a UCX-visible network interface and the requested GPUs. Choose its label with `mx_runner` or the repository variable `PRIME_RL_MX_GPU_RUNNER`. The fallback label is `mx-gpu`.
+For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": "2,3", "vllm": {...}, "config": {"pd_kv_transfer": {}}}'` instead of `--inference-gpus` and `--vllm`. With `--trainer-hosts` and a `host` in each `--engine`, the processes run on other nodes through `--remote-launcher` (`srun` by default). `--model '{"lora": {"merge_for_inference": true}}'` checks updates of merged LoRA adapters.
+
+The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run every architecture from one trainer GPU to one engine GPU, on H100 and B200. The nightly `modelexpress` suite in `regression.yml` runs them from four trainer GPUs to four engine GPUs in several layouts.
 
 ## Limitations
 
-LoRA requires `model.lora.merge_for_inference = true` and a copying `staging_mode`. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) are rejected at config validation: the trainer leaves them out of every update, but an MX refit must write every vLLM parameter. Pipeline parallelism is untested.
+MX does not send bare LoRA adapters. It needs `model.lora.merge_for_inference = true` and a copying `staging_mode`. It also does not work with external inference or with `rollout_transport.retain`. Those runs use the filesystem by default. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. Pipeline parallelism is untested.

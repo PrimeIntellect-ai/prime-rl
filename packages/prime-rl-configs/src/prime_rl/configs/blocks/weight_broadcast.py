@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import Field
+from pydantic import BeforeValidator, Field
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
@@ -37,18 +37,27 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     staging_mode: Literal["COPY_TO_HOST", "COPY_TO_DEVICE", "IN_PLACE"] = "COPY_TO_HOST"
     """Trainer storage policy passed to ModelExpress."""
 
-    staging_buffer_bytes: int | None = Field(None, gt=0)
-    """Receiver staging capacity per buffer. None stages a complete update."""
+    staging_buffer_bytes: int | None = Field(4 * 1024**3, gt=0)
+    """Capacity of each buffer that an inference GPU stages an update in, at most the size of its shard. It must hold
+    the largest tensor. None stages a complete update."""
 
-    staging_buffers_count: int = Field(1, ge=1)
+    staging_buffers_count: int = Field(2, ge=1)
     """Number of receiver buffers. Two overlap the next read with installation."""
 
 
+def default_to_modelexpress(section: Any) -> Any:
+    return {"type": "modelexpress", **section} if isinstance(section, dict) else section
+
+
 WeightBroadcastSection: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastSection,
-    Field(discriminator="type"),
+    Annotated[
+        FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastSection,
+        Field(discriminator="type"),
+    ],
+    BeforeValidator(default_to_modelexpress),
 ]
-"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it."""
+"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it. A section without a ``type`` uses
+ModelExpress."""
 
 
 class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):

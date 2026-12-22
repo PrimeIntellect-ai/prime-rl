@@ -28,6 +28,7 @@ from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     FileSystemWeightBroadcastConfig,
+    ModelExpressWeightBroadcastSection,
     WeightBroadcastSection,
     weight_broadcast_config,
 )
@@ -53,7 +54,7 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
+from prime_rl.configs.components.trainer.model import InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
 
@@ -632,7 +633,8 @@ class RLConfig(EntrypointConfig):
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses the filesystem."""
+    uses ModelExpress, or the filesystem where ModelExpress does not work: LoRA that sends only its adapter, a run
+    without ``[inference]``, and ``rollout_transport.retain``."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
@@ -816,15 +818,19 @@ class RLConfig(EntrypointConfig):
     def auto_setup_weight_broadcast(self):
         """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
 
-        Defaults to filesystem broadcast when no ``weight_broadcast`` is configured. In-memory
-        transfer (``modelexpress``) supports neither LoRA that sends only its adapter nor
-        ``rollout_transport.retain`` (a restarted trainer cannot rejoin its transfer group).
+        Defaults to ModelExpress when no ``weight_broadcast`` is configured. Falls back to the
+        filesystem where ModelExpress does not work: LoRA that sends only its adapter, a run that
+        starts no inference, and ``rollout_transport.retain`` (a restarted trainer cannot rejoin
+        its transfer group).
         """
         retain = self.rollout_transport.retain
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
         if self.weight_broadcast is None:
-            self.weight_broadcast = FileSystemWeightBroadcastConfig()
+            if sends_adapter or self.inference is None or retain:
+                self.weight_broadcast = FileSystemWeightBroadcastConfig()
+            else:
+                self.weight_broadcast = ModelExpressWeightBroadcastSection()
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -832,8 +838,6 @@ class RLConfig(EntrypointConfig):
                 "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
                 "send merged weights instead."
             )
-        if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
-            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
         if self.weight_broadcast.type != "filesystem" and retain:
             raise ValueError(
                 f"rollout_transport.retain is not yet supported with weight_broadcast.type = "

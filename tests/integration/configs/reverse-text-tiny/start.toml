@@ -2,9 +2,6 @@
 max_steps = 5
 seq_len = 2048
 
-[weight_broadcast]
-type = "filesystem"
-
 [model]
 name = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"
 

@@ -15,7 +15,9 @@ from modelexpress_rl import (
 )
 from torch import nn
 
+from prime_rl.inference.vllm.engram_weight_loading import patch_frozen_engram_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
+from prime_rl.utils.nixl import allow_transfers_without_network
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -56,6 +58,8 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         from prime_rl.trainer.models import get_custom_causal_lm_cls
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
+        allow_transfers_without_network()
+        patch_frozen_engram_capture()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
         # PrimeRL config class registered on import above, not vLLM's own config class.
         model_config = self.model_runner.model_config

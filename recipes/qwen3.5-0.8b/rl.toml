@@ -12,9 +12,6 @@ seq_len = 65536
 [model]
 name = "Qwen/Qwen3.5-0.8B"
 
-[weight_broadcast]
-type = "modelexpress"
-
 [trainer.optim]
 type = "adamw"
 lr = 1e-6

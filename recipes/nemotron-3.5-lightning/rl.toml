@@ -12,12 +12,6 @@ seq_len = 262144
 [model]
 name = "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
 
-[weight_broadcast]
-type = "modelexpress"
-# Each inference GPU stages at most 2 x 4 GiB of an update instead of a full copy of its shard.
-staging_buffer_bytes = 4294967296
-staging_buffers_count = 2
-
 [trainer.optim]
 type = "adamw"
 lr = 1e-6
