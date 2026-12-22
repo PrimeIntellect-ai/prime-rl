@@ -4,6 +4,7 @@ from typing import Any, Literal
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.components.trainer.system_one import SystemOneConfig
 
 
 class FakeDataLoaderConfig(BaseConfig):
@@ -249,6 +250,9 @@ class SFTDataConfig(BaseDataConfig):
 
     loss_mask: LossMaskConfig = LossMaskConfig()
     """Which message types contribute to the loss."""
+
+    system_one: SystemOneConfig | None = None
+    """Read the sources as System One records, rendered by the model's System One strategy and trained with the decision loss. Needs no renderer."""
 
     @model_validator(mode="after")
     def validate_sources(self):
