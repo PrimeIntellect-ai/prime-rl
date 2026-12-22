@@ -764,6 +764,9 @@ def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str
 class CheckpointManager:
     """Saves and loads trainer checkpoints. Every step directory also holds the ``ModelFiles``."""
 
+    _stopping = False
+    _closed = False
+
     def __init__(
         self,
         output_dir: Path,
@@ -788,8 +791,10 @@ class CheckpointManager:
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
         self.busy = 0
-        """How many saves and waits are running; a stop signal waits for them."""
+        """How many saves, waits, and closes are running; a stop signal waits for them."""
         self.stop_signal: int | None = None
+        self._stopping = False
+        self._closed = False
         # The master deletes past checkpoints in its own thread
         self.deleter: ThreadPoolExecutor | None = None
         # The deleter runs in order, so the last deletion's future covers all earlier ones
@@ -862,6 +867,12 @@ class CheckpointManager:
     def close(self) -> None:
         """Wait for the pending save and the deletions, then for the sync process to run its queued commands and
         exit."""
+        if self._closed:
+            return
+        with self._finishing():
+            self._close()
+
+    def _close(self) -> None:
         self.wait()
         if self.deleter is not None:
             self.deleter.shutdown(wait=True)
@@ -872,6 +883,7 @@ class CheckpointManager:
         if self.remote is not None:
             # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
             torch.distributed.barrier(group=get_dcp_group())
+        self._closed = True
 
     def _stop_sync(self) -> None:
         if self.sync is None:
@@ -1347,13 +1359,18 @@ class CheckpointManager:
         signal.signal(signal.SIGTERM, self._on_stop_signal)
 
     def _on_stop_signal(self, signum: int, frame: Any) -> None:
+        if self._stopping:
+            return
         if self.busy:
-            # The save or wait that runs stops the process when it finishes
+            # The save, wait, or close that runs stops the process when it finishes
             self.stop_signal = signum
             return
         self._stop(signum)
 
     def _stop(self, signum: int) -> None:
+        self._stopping = True
+        if signal.getsignal(signal.SIGTERM) == self._on_stop_signal:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if self.pending is not None:
             self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
         if self.sync is not None:
@@ -1367,7 +1384,7 @@ class CheckpointManager:
 
     @contextmanager
     def _finishing(self):
-        """Run a save or wait to its end, even when a stop signal arrives during it."""
+        """Run a save, wait, or close to its end, even when a stop signal arrives during it."""
         self.busy += 1
         try:
             yield
