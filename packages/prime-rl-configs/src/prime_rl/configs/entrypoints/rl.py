@@ -325,9 +325,7 @@ class RLConfig(EntrypointConfig):
     def infer_nodes_per_replica(self) -> int:
         if self.deployment.type != "multi_node" or self.deployment.total_infer_nodes == 0 or self.inference is None:
             return 0
-        if self.inference.deployment.type in ("multi_node", "disaggregated"):
-            return self.inference.deployment.num_nodes
-        return 1
+        return self.inference.nodes_per_replica
 
     @property
     def num_infer_replicas(self) -> int:
@@ -404,17 +402,14 @@ class RLConfig(EntrypointConfig):
         if self.captures_sampling_masks:
             inference.enable_return_sampling_mask = True
         inference = copy_validated(inference)
-        # On a single node, one engine fills the inference GPUs. On several nodes, an expert-parallel engine spans
-        # the inference nodes of a replica, and otherwise each node runs an engine of its own. A disaggregated
-        # deployment sizes its role engines itself.
+        # On a single node, one engine fills the inference GPUs. A disaggregated deployment sizes its role engines
+        # itself.
         if inference.deployment.type == "disaggregated":
             return inference
         if self.deployment.type == "single_node":
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
-        elif inference.vllm.enable_expert_parallel:
-            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.infer_nodes_per_replica)
         else:
-            inference.fit_engines(self.deployment.gpus_per_node)
+            inference.fit_replica_engines(self.deployment.gpus_per_node)
         return inference
 
     def _run_fields(self) -> dict[str, Any]:
@@ -683,7 +678,11 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_infer_nodes(self):
+        if self.inference is not None:
+            self.inference.reject_num_replicas()
         if self.deployment.type != "multi_node":
+            if self.inference is not None and self.inference.nodes_per_replica > 1:
+                raise ValueError("inference.deployment.num_nodes > 1 needs deployment.type = 'multi_node'.")
             return self
 
         if self.inference is None:
