@@ -111,7 +111,7 @@ class DifficultyPoolSampler(TaskSampler):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         """Restore observations for tasks still in the taskset."""
         self.rng.setstate(state_dict["rng"])
-        # TODO(0.19.0): read `state_dict["task_pass_rates"]`. The default reads checkpoints saved before it.
+        # TODO(0.16.0): read `state_dict["task_pass_rates"]`. The default reads checkpoints saved before it.
         self.task_pass_rates = {
             key: rate for key, rate in state_dict.get("task_pass_rates", {}).items() if key in self.tasks_by_key
         }

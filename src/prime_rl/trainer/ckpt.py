@@ -313,7 +313,7 @@ def architecture_changes(saved: dict, current: dict, config: PretrainedConfig, p
 
 def check_model_config_dict(model_config: PretrainedConfig, saved: dict | None, source: Path | str) -> None:
     """Fail when ``saved`` was produced by another model architecture than ``model_config``."""
-    # TODO(0.17.0): require ``saved``, here and in its callers. It lets steps saved without a config.json resume.
+    # TODO(0.14.0): require ``saved``, here and in its callers. It lets steps saved without a config.json resume.
     if saved is None:
         if get_world().is_master:
             get_logger().warning(

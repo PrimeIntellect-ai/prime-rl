@@ -120,7 +120,7 @@ class RestoreRef(BaseModel):
     path: str
     snapshots: list[dict]
 
-    # TODO(0.18.0): remove the two legacy readers. They read the restore references of
+    # TODO(0.15.0): remove the two legacy readers. They read the restore references of
     # checkpoints saved before `snapshots` and `episode_id`.
     @model_validator(mode="before")
     @classmethod

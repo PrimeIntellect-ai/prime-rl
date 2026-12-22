@@ -26,7 +26,7 @@ SemVer (`MAJOR.MINOR.PATCH`). Confirm with the user before continuing.
 
 ## 2. Remove the due back-compat shims
 
-Checkpoint shims live for about three months (see the back-compat rules in `AGENTS.md`). Each one has a `TODO(<version>)` note that names the release six minor versions after the first release that ships it. List the notes:
+Checkpoint shims live for three release cycles (see the back-compat rules in `AGENTS.md`). Each one has a `TODO(<version>)` note that names the release three minor versions after the first release that ships it. List the notes:
 
 ```bash
 grep -rnE 'TODO\([0-9]+\.[0-9]+\.[0-9]+\)' src packages tools scripts tests
