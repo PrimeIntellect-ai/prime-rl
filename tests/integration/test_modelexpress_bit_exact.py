@@ -114,6 +114,9 @@ UNSTABLE_TP_FORWARD = {"minimax_m2"}
 # vLLM 0.35 cannot start this model compiled with tensor parallelism on Blackwell: its fused all-reduce and RMS norm
 # requires a norm weight, which this model lacks
 EAGER_TP = {"muse_glimmer"}
+# vLLM 0.35 serves the MXFP8 experts of these models with Marlin on Blackwell, whose kernels fail to load there with
+# CUDA 13.0 ("PTX was compiled with an unsupported toolchain")
+NO_MXFP8 = {"gpt_oss", "inkling2", "inkling2_loop"}
 
 
 def on_sm100() -> bool:
@@ -192,6 +195,8 @@ def layout_params():
 def test_modelexpress_update_is_bit_exact_across_layouts(case: Case, model: dict, engine: dict, tmp_path: Path):
     """Bounded staging and compiled engines, as in production, and a forward pass after every update."""
     if engine.get("quantization") == "online":
+        if on_sm100() and case.name in NO_MXFP8:
+            pytest.skip("vLLM cannot load this model's MXFP8 experts")
         engine = {**engine, "quantization_config": {"moe": "mxfp8" if on_sm100() else "fp8_per_block"}}
     has_tp = engine.get("tensor_parallel_size", 1) > 1
     run_check(
