@@ -25,14 +25,30 @@ PUBLISH_TIMEOUT_S = 60
 TENSOR_FIELDS = ("dtype", "shape", "stride", "storage_offset", "hashed_shape", "device", "sha256")
 
 
+# Below the range that outgoing connections take theirs from
+PORTS = range(20000, 32768)
+PORTS_PER_CI_JOB = 256
+_drawn_ports: set[int] = set()
+
+
 def free_port_range(count: int = 1) -> int:
-    """The first of ``count`` free consecutive ports, below the range that outgoing connections take theirs from."""
+    """The first of ``count`` free consecutive ports.
+
+    An engine binds its ports minutes after they are drawn, so a drawn port still looks free: no port is drawn twice,
+    and CI jobs that share a machine (``TEST_PORT_OFFSET``) each have their own slice."""
+    ports = PORTS
+    if "TEST_PORT_OFFSET" in os.environ:
+        job = int(os.environ["TEST_PORT_OFFSET"]) // 2 % (len(PORTS) // PORTS_PER_CI_JOB)
+        ports = PORTS[job * PORTS_PER_CI_JOB :][:PORTS_PER_CI_JOB]
     while True:
-        base = random.randrange(20000, 32768 - count)
+        base = random.choice(ports[: len(ports) - count + 1])
+        if not _drawn_ports.isdisjoint(range(base, base + count)):
+            continue
         sockets = [socket.socket() for _ in range(count)]
         try:
             for offset, listener in enumerate(sockets):
                 listener.bind(("", base + offset))
+            _drawn_ports.update(range(base, base + count))
             return base
         except OSError:
             continue

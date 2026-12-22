@@ -4,7 +4,14 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from tools.check_weight_update_bit_exact import compare, compare_tensors, failures, wire_mismatches, write_version
+from tools.check_weight_update_bit_exact import (
+    compare,
+    compare_tensors,
+    failures,
+    free_port_range,
+    wire_mismatches,
+    write_version,
+)
 
 
 def entry(**changes):
@@ -119,3 +126,14 @@ def test_a_forward_probe_that_is_not_finite_fails_even_when_both_sides_agree():
         "Step 0 reference forward probe is not finite",
         "Step 0 installed forward probe is not finite",
     ]
+
+
+def test_checks_that_share_a_machine_draw_different_ports(monkeypatch):
+    ports = set()
+    for offset in ("0", "2", "96"):
+        monkeypatch.setenv("TEST_PORT_OFFSET", offset)
+        for _ in range(20):
+            base = free_port_range(4)
+            assert ports.isdisjoint(range(base, base + 4))
+            ports.update(range(base, base + 4))
+    assert len(ports) == 240 and min(ports) >= 20000 and max(ports) < 32768
