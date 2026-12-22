@@ -32,6 +32,7 @@ from prime_rl.configs.components.env_worker_pool import (
     EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
+    env_worker_pool_placement,
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
@@ -300,26 +301,27 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         deployment = self.deployment
         if deployment.type == "single_node":
             placement = {"trainer": Placement(gpus_per_node=deployment.num_train_gpus)}
-            engine = Placement(gpus_per_node=deployment.num_infer_gpus)
         else:
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
-            nodes = self.inference.nodes_per_replica if self.inference is not None else 1
-            replicas = max(deployment.num_infer_nodes // nodes, 1)
-            engine = Placement(replicas=replicas, nodes=nodes, gpus_per_node=deployment.gpus_per_node)
         if self.eval is None:
             return placement
-        first = "engine" if self.inference is not None else "trainer"
+        if self.inference is None:
+            engines = {}
+        elif deployment.type == "single_node":
+            engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
+        else:
+            engines = self.inference.replica_placement(deployment.num_infer_nodes, deployment.gpus_per_node)
+        first = next(iter(engines), "trainer")
         placement["online-eval"] = Placement(colocate=[first])
         if self.modelexpress_server_config() is not None:
             placement["modelexpress-server"] = Placement(colocate=["trainer"])
-        if self.inference is not None:
-            placement["engine"] = engine
+        placement.update(engines)
         if self.mooncake_master_config() is not None:
             placement["mooncake"] = Placement(colocate=[first])
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(colocate=[first])
+            placement[name] = env_worker_pool_placement(engines, first)
         return placement
 
     @model_validator(mode="after")
