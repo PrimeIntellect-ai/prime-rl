@@ -46,7 +46,7 @@ BF16_VALUES = {
 }
 
 # Checkpoint tensors that the trainer never changes nor sends: the engine keeps the ones it loaded
-FROZEN = {"deepseek_v41": r"\.engram\.embed\."}
+FROZEN = {"deepseek_v41": r"\.engram\.embed\.|^(vision|aligner|image_)|\.bias_vl$"}
 
 # These expectations belong to the fixtures, so changing a production dtype declaration cannot
 # also change the oracle. Unlisted tensors travel in BF16.
@@ -189,6 +189,59 @@ def test_modelexpress_merged_lora_update_is_bit_exact(case: Case, tmp_path: Path
     """Every version has other adapters on the same base weights. The cold loads read the merged weights as the
     filesystem transport writes them."""
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], model_override=MERGED_LORA)
+
+
+def with_vision_tower(case: Case) -> Case:
+    """DeepSeek-V4.1 as its recipe serves it, with the vision weights of the published checkpoint."""
+    config = copy.deepcopy(case.config)
+    width, inner, merge = 64, 128, 3
+    config.vision_config = {
+        "num_hidden_layers": 1,
+        "hidden_size": width,
+        "num_attention_heads": 4,
+        "intermediate_size": inner,
+        "patch_size": 14,
+        "downsample_ratio": merge,
+    }
+    hidden = config.text_config.hidden_size
+    shapes = {
+        "vision.patch_embed.proj.weight": (width, 3 * 14**2),
+        "vision.patch_embed.proj.bias": (width,),
+        "vision.blocks.0.norm1.weight": (width,),
+        "vision.blocks.0.attn.wqkv.weight": (3 * width, width),
+        "vision.blocks.0.attn.wqkv.bias": (3 * width,),
+        "vision.blocks.0.attn.wo.weight": (width, width),
+        "vision.blocks.0.attn.wo.bias": (width,),
+        "vision.blocks.0.norm2.weight": (width,),
+        "vision.blocks.0.mlp.w1.weight": (2 * inner, width),
+        "vision.blocks.0.mlp.w2.weight": (width, inner),
+        "vision.norm.weight": (width,),
+        "aligner.w1.weight": (hidden, width * merge**2),
+        "aligner.w1.bias": (hidden,),
+        "aligner.w2.weight": (hidden, hidden),
+        "aligner.w2.bias": (hidden,),
+        **{f"image_{name}": (hidden,) for name in ("start", "end", "newline")},
+    }
+
+    def serve_format(state_dict: dict) -> dict:
+        state_dict = case.serve_format(state_dict)
+        gates = [name for name in state_dict if name.endswith(".gate.bias")]
+        assert gates
+        vision = shapes | {f"{name}_vl": tuple(state_dict[name].shape) for name in gates}
+        generator = torch.Generator().manual_seed(0)
+        for name, shape in vision.items():
+            is_fp32 = name.startswith("image_") or name.endswith("bias_vl")
+            state_dict[name] = torch.randn(shape, generator=generator).to(torch.float32 if is_fp32 else torch.bfloat16)
+        return state_dict
+
+    engine = {"limit_mm_per_prompt": {"image": 1}, "skip_mm_profiling": True}
+    return replace(case, config=config, engine=engine, serve_format=serve_format)
+
+
+def test_modelexpress_update_keeps_the_vision_weights(tmp_path: Path):
+    """The trainer drops the vision weights of DeepSeek-V4.1, so no update has them."""
+    case = with_vision_tower(next(case for case in CASES if case.name == "deepseek_v41"))
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}])
 
 
 def layout_params():

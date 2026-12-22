@@ -1,3 +1,4 @@
+from collections import defaultdict
 from functools import wraps
 
 from torch import nn
@@ -5,22 +6,30 @@ from torch import nn
 
 def untrained_groups(model: nn.Module) -> list[set[str]]:
     """The parameters that the trainer may leave out of an update, in groups that it sends whole or not at all: n-gram
-    tables, which it freezes on request and for LoRA, and the vision parts of DeepSeek-V4.1, which it drops."""
+    tables, which it freezes on request and for LoRA, and the vision parts of DeepSeek-V4.1, which it drops. A parameter
+    that several modules hold is in its group under each of its names."""
     from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
     from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
     from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding
 
+    names = defaultdict(set)
+    for name, parameter in model.named_parameters(remove_duplicate=False):
+        names[id(parameter)].add(name)
     groups = [
-        {f"{prefix}.{name}" for name, _ in module.named_parameters()}
-        for prefix, module in model.named_modules()
+        list(module.parameters())
+        for module in model.modules()
         if isinstance(module, (ParallelEngramEmbedding, Qwen4ExpPLEEmbedding))
     ]
     if isinstance(model, DeepseekV41ForCausalLM):
         vision = ("vision.", "aligner.", "image_")
         groups.append(
-            {name for name, _ in model.named_parameters() if name.startswith(vision) or name.endswith(".gate.bias_vl")}
+            [
+                parameter
+                for name, parameter in model.named_parameters()
+                if name.startswith(vision) or name.endswith(".gate.bias_vl")
+            ]
         )
-    return groups
+    return [set().union(*(names[id(parameter)] for parameter in group)) for group in groups]
 
 
 def drop_unbuilt_parameters(model: nn.Module) -> None:

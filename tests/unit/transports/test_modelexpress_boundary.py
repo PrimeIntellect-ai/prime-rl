@@ -554,7 +554,11 @@ def test_deepseek_v41_vision_weights_may_stay_out_of_an_update():
     model.language_model = torch.nn.Module()
     model.language_model.gate = torch.nn.Linear(2, 2)
     model.language_model.gate.bias_vl = torch.nn.Parameter(torch.zeros(2))
-    assert untrained_groups(model) == [{"image_start", "vision.weight", "language_model.gate.bias_vl"}]
+    # vLLM's router holds the bias too
+    model.language_model.router = torch.nn.Module()
+    model.language_model.router.bias_vl = model.language_model.gate.bias_vl
+    bias = {"language_model.gate.bias_vl", "language_model.router.bias_vl"}
+    assert untrained_groups(model) == [{"image_start", "vision.weight", *bias}]
 
 
 def test_parameters_without_storage_are_dropped():
