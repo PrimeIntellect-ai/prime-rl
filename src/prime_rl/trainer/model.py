@@ -68,7 +68,11 @@ from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
-from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
+from prime_rl.trainer.models.layers.quantized_weights import (
+    cache_casts_per_optimizer_step,
+    num_masters,
+    state_dict_holds_masters,
+)
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
@@ -1195,6 +1199,8 @@ def setup_model(
 
     setup_fsdp(model, config, parallel_dims)
     state_dict_holds_masters(model, num_wrapped)
+    if config.cache_quantized_casts:
+        cache_casts_per_optimizer_step(model)
 
     if loading_from_checkpoint_later:
         logger.warning(
