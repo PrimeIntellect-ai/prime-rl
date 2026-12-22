@@ -119,10 +119,11 @@ def setup_single_process_env() -> None:
 def save_model_assets(model, model_config: ModelConfig, tokenizer_config: TokenizerConfig, output_dir: Path) -> None:
     """Save model config, generation config, processor and tokenizer next to the weights."""
     model.config.save_pretrained(output_dir)
-    if model.generation_config:
+    generation_config = getattr(model, "generation_config", None)
+    if generation_config is not None:
         # training sets use_cache=False which can conflict with cache_implementation —
         # save with use_cache=True without mutating the model's config
-        gen_config = deepcopy(model.generation_config)
+        gen_config = deepcopy(generation_config)
         gen_config.use_cache = True
         gen_config.save_pretrained(output_dir)
     # Processor first: it saves its own (unmodified) tokenizer, which the configured
