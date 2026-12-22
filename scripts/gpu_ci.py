@@ -26,6 +26,7 @@ SOURCE_ROOTS = ("src", "packages/prime-rl-configs/src", "")
 COMMON_FILES = (
     "uv.lock",
     "pyproject.toml",
+    "packages/*/pyproject.toml",
     "scripts/gpu_ci.py",
     "scripts/modal_ci.py",
     ".github/workflows/gpu*.yml",
@@ -299,13 +300,16 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str], frozenset[str], b
                 else r"\w+"
                 for part in node.values
             ]
-            pattern = "".join(parts)
-            if pattern.startswith(r"prime_rl\."):
-                found |= {name for name in modules() if re.fullmatch(pattern, name)}
+            pattern = re.compile("".join(parts))
+            if pattern.pattern.startswith(r"prime_rl\."):
+                found |= {name for name in modules() if pattern.fullmatch(name)}
             elif is_path:
-                other |= {file for file in tracked_files() if re.fullmatch(pattern, file)}
+                other |= {file for file in tracked_files() if pattern.fullmatch(file)}
+            if pattern.pattern.startswith(r"prime_rl\.") or is_path:
+                # Kept to select the groups when a change deletes a file the pattern names
+                other.add(pattern)
     # pytest puts a test's folder on the path, for imports such as `from tiny_models import ...`
-    found |= {f"{package}.{name}" for name in other}
+    found |= {f"{package}.{name}" for name in other if isinstance(name, str)}
     other |= {name for name in found - modules().keys() if re.fullmatch(r"[\w.]+", name)}
     return frozenset(found & modules().keys()), frozenset(other), frozenset(launched & modules().keys()), starts_run
 
@@ -343,6 +347,10 @@ def affects(changed: str, files: set[str], other: set[str]) -> bool:
         return False
     if changed in files or changed in other or (module_name(changed) or "") in other.difference(modules()):
         return True
+    if not (REPO / changed).exists():
+        names = {changed, module_name(changed)} - {None}
+        if any(isinstance(item, re.Pattern) and any(item.fullmatch(name) for name in names) for item in other):
+            return True
     for submodule, package in SUBMODULES.items():
         if changed == submodule or changed.startswith(f"{submodule}/"):
             return package in other
