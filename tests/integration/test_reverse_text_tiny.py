@@ -6,7 +6,13 @@ import pytest
 
 from prime_rl.monitors.file.traces import get_index_path, get_trace_stream
 from tests.conftest import ProcessResult
-from tests.utils import check_avg_mismatch_kl_in_range, check_avg_reward_in_range, check_no_error, strip_escape_codes
+from tests.utils import (
+    check_avg_mismatch_kl_in_range,
+    check_avg_reward_in_range,
+    check_no_error,
+    shared_gpu_args,
+    strip_escape_codes,
+)
 
 pytestmark = [pytest.mark.gpu, pytest.mark.tiny]
 
@@ -42,6 +48,7 @@ def rl_process(
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 
