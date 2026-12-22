@@ -26,7 +26,6 @@ from prime_rl.configs.components.engine.deployment import (
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.router import LlmdRouterConfig, RouterBackendConfig, RouterConfig, VllmRouterConfig
-from prime_rl.utils.config import find_package_resource
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
 
@@ -340,13 +339,9 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
+    def auto_setup_slurm_job_name(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = "inference"
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                self.slurm.template_path = templates_dir / "inference.sbatch.j2"
         return self
 
     @model_validator(mode="after")

@@ -1345,7 +1345,7 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, mon
         }
     )
     monkeypatch.setenv("PRL_RUN_ID", "run-id")
-    script = write_slurm_script(config)[0].read_text()
+    script = write_slurm_script(config).read_text()
 
     # A job-scoped server is a component of the launch, on the trainer's first node (after the engine node).
     launch_path = config.run_dir / "launcher" / "bundles" / "run-id" / "resolved" / "launch.json"
