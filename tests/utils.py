@@ -20,10 +20,10 @@ def shared_gpu_args() -> list[str]:
     return [
         "--inference.server.port",
         str(8000 + PORT_OFFSET),
-        "--orchestrator.model.client.base-url",
-        f"http://localhost:{8000 + PORT_OFFSET}/v1",
         "--rollout-transport.port",
         str(5555 + PORT_OFFSET),
+        "--env-worker-pool-port",
+        str(7400 + PORT_OFFSET),
         "--inference.vllm.max-model-len",
         "2048",
         "--inference.vllm.gpu-memory-utilization",
