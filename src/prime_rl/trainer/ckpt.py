@@ -63,7 +63,6 @@ from prime_rl.trainer.models.fusions import (
     split_packed_optimizer_state_for_checkpoint,
     write_back_loaded_packed_optimizer_state,
 )
-from prime_rl.trainer.models.layers.lora import LoRAGroupedExperts, LoRALinear, LoRAModule
 from prime_rl.trainer.optim import OffloadOptimizer, OptimizerLike
 from prime_rl.trainer.pretrain.data import saved_data_state_from_loader_state
 from prime_rl.trainer.sync_replies import SyncReplies
@@ -107,7 +106,6 @@ from prime_rl.utils.pathing import (
     try_rmtree,
 )
 from prime_rl.utils.utils import register_exit_callback
-from prime_rl.utils.weights import resolve_fqn
 
 EXIT_WAIT_TIMEOUT_SECONDS = 600
 """How long an exiting trainer waits for a pending async checkpoint write."""
@@ -147,32 +145,6 @@ class ModelFiles:
 MAX_CHECKPOINT_FILE_BYTES = 2 * 1024**3
 MODEL_STATE_PREFIX = "app.model."
 _LAYER_INDEX = re.compile(r"\.(?:layers|blocks)\.(\d+)\.")
-
-
-def _lora_adapters(model: nn.Module, shapes: dict[str, torch.Size]) -> dict[str, tuple[str, str, float]] | None:
-    """Map each adapted base weight key to ``(lora_a_key, lora_b_key, scale)``, or ``None`` if unsupported."""
-    adapters: dict[str, tuple[str, str, float]] = {}
-    for name, module in model.named_modules():
-        if not isinstance(module, LoRAModule):
-            continue
-        if isinstance(module, LoRALinear):
-            pairs = [("weight", "lora_A", "lora_B")]
-        elif isinstance(module, LoRAGroupedExperts):
-            pairs = [(proj, f"{proj}_lora_A", f"{proj}_lora_B") for proj in module.projections]
-        else:
-            return None
-        for base_attr, a_attr, b_attr in pairs:
-            lora_a = resolve_fqn(model, f"{name}.{a_attr}" if name else a_attr)
-            lora_b = resolve_fqn(model, f"{name}.{b_attr}" if name else b_attr)
-            if not lora_a.endswith(a_attr):
-                return None
-            base = f"{lora_a[: -len(a_attr)]}{base_attr}"
-            if base not in shapes or lora_a not in shapes or lora_b not in shapes:
-                return None
-            adapters[base] = (lora_a, lora_b, float(module.scaling))
-    if getattr(getattr(model, "config", None), "tie_word_embeddings", False) and "lm_head.weight" in adapters:
-        return None
-    return adapters
 
 
 def _model_item_sort_key(item: WriteItem) -> tuple[int, int, str]:
@@ -1136,15 +1108,9 @@ class CheckpointManager:
             self.logger.info("Not writing mapping.json: only PrimeRL models declare their HF conversion")
             return
         shapes = {key: value.shape for key, value in get_model_state_dict(model).items()}
-        loras = _lora_adapters(model, shapes)
-        if loras is None:
-            self.logger.info("Not writing mapping.json: model uses an unsupported LoRA layout")
-            return
-        tensors = view_mapping(model.conversion_chain(model.config), shapes, loras=loras or None)
+        tensors = view_mapping(model.conversion_chain(model.config), shapes)
         if tensors is None:
-            self.logger.info(
-                "Not writing mapping.json: the conversion to HF is more than views, concats, and LoRA merges"
-            )
+            self.logger.info("Not writing mapping.json: the conversion to HF is more than views and concats")
             return
         self.mapping = {"prefix": "app.model.", "tensors": tensors}
 

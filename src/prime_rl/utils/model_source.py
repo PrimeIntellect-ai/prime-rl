@@ -67,6 +67,16 @@ def read_step_manifest(step_dir: str | Path) -> dict[str, Any] | None:
     return parse_step_manifest(lambda name: read_step_file(step_dir, name))
 
 
+def is_step_name(name: str) -> bool:
+    """Whether ``name`` names a checkpoint step rather than an HF model: an object store URL or a missing path named
+    like a step (``.../step_<N>``), or a local step directory, which holds ``trainer/``. A local HF model directory
+    named like a step, such as a filesystem weight broadcast, is an HF model."""
+    if not has_step_dir_name(name):
+        return False
+    path = Path(name)
+    return is_remote_url(name) or not path.exists() or (path / "trainer").is_dir()
+
+
 def portable_name(name: str) -> str:
     """``name`` as a manifest records it: a local path made absolute, so that a run started elsewhere finds it."""
     return name if is_remote_url(name) or not Path(name).exists() else str(Path(name).resolve())
@@ -108,7 +118,7 @@ def base_identity(name: str) -> dict[str, Any]:
     of the step changes, and an HF model (a Hub id or a local directory) by the SHA-256 of each safetensors file that
     its weights load from, which only a change of the weights changes. Cached, since hashing a local directory reads
     the whole base."""
-    if has_step_dir_name(name):
+    if is_step_name(name):
         manifest = read_step_manifest(name)
         return {"type": "step", "name": name, "id": None if manifest is None else manifest["id"]}
     model_dir = _hf_model_dir(name)
@@ -118,6 +128,12 @@ def base_identity(name: str) -> dict[str, Any]:
 
 def check_base(recorded: dict[str, Any], name: str, source: str) -> None:
     """Raise unless ``name`` is the base that ``source`` was trained on, which its manifest records as ``recorded``."""
+    # TODO(0.20.0): remove; a previous-format manifest identifies a Hub base by its commit, which is not checked, so
+    # only its name is
+    if recorded["type"] == "hf" and recorded["files"] is None:
+        if recorded["name"] != name:
+            raise ValueError(f"{source} was trained on {recorded['name']}, but the base is {name}")
+        return
     current = base_identity(name)
     if recorded["type"] != current["type"]:
         kinds = {"step": "the checkpoint step", "hf": "the HF model"}
@@ -130,8 +146,7 @@ def check_base(recorded: dict[str, Any], name: str, source: str) -> None:
             f"{source} was trained on the checkpoint step {recorded['name']} with id {recorded['id']}, but {name} has "
             f"id {current['id']}: it is another step, or the step was saved again"
         )
-    # TODO(0.20.0): drop the files None case; a previous-format manifest identifies a Hub base by its commit instead
-    if recorded["type"] == "hf" and recorded["files"] is not None and recorded["files"] != current["files"]:
+    if recorded["type"] == "hf" and recorded["files"] != current["files"]:
         raise ValueError(
             f"{source} was trained on {recorded['name']}, but the safetensors files of {name} differ from it: it is "
             "another model, or its Hub repository has new weights"
@@ -159,7 +174,7 @@ class ModelSource:
 def resolve_model_source(name: str) -> ModelSource:
     """The source of the weights of ``name`` (a configured ``model.name``). It checks that every LoRA step's base is
     still the one the step was trained on."""
-    if not has_step_dir_name(name):
+    if not is_step_name(name):
         return ModelSource(name, root_is_step=False)
     manifest = read_step_manifest(name)
     if manifest is None or manifest["kind"] == "full":
@@ -173,6 +188,6 @@ def resolve_model_source(name: str) -> ModelSource:
 
 def model_root(name: str) -> str:
     """The HF model or full checkpoint step at the root of ``name``'s source, without checking the bases on the way."""
-    while has_step_dir_name(name) and (manifest := read_step_manifest(name)) is not None and manifest["kind"] == "lora":
+    while is_step_name(name) and (manifest := read_step_manifest(name)) is not None and manifest["kind"] == "lora":
         name = manifest["base"]["name"]
     return name
