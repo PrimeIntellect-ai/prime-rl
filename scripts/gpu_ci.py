@@ -245,9 +245,10 @@ def imports(tree: ast.AST, lazy: bool) -> Iterator[ast.Import | ast.ImportFrom]:
 
 
 @cache
-def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
+def uses(module: str) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
     """The repo's modules that `module` imports or launches, and the other things it names: files, third-party
-    packages, and modules that do not exist, such as one a change deletes."""
+    packages, and modules that do not exist, such as one a change deletes. Then the modules of the `python -m`
+    commands it holds, such as a component config's, and whether it starts a run with one of the repo's scripts."""
     path = REPO / modules()[module]
     tree = ast.parse(path.read_text())
     package = module if path.name == "__init__.py" else module.rpartition(".")[0]
@@ -265,12 +266,21 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
     scripts, plugins = entry_points()
     if "vllm.plugins" in other:
         found |= plugins
+    launched, starts_run, commands = set(), False, set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.List) and [getattr(item, "value", None) for item in node.elts[:2]] == ["uv", "run"]:
+        head = [getattr(item, "value", None) for item in node.elts[:2]] if isinstance(node, ast.List) else []
+        if head == ["uv", "run"]:
             # A test's command: its script starts the component processes, and vLLM loads the plugins
             script = scripts.get(getattr(node.elts[2], "value", None))
             if script is not None:
                 found |= {script, *plugins, *(name for name in scripts.values() if is_under(name, (COMPONENTS,)))}
+                starts_run = True
+        elif head == ["python", "-m"]:
+            # A process a run starts. Only the tests that start a run use its modules.
+            commands |= {id(item) for item in node.elts}
+            launched |= {item.value for item in node.elts if isinstance(item, ast.Constant)}
+        elif id(node) in commands:
+            continue
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             # A module or a class by its path, or a file of the repo, such as a script a test runs
             found |= {node.value, node.value.rpartition(".")[0], module_name(node.value)} - {None}
@@ -297,7 +307,7 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str]]:
     # pytest puts a test's folder on the path, for imports such as `from tiny_models import ...`
     found |= {f"{package}.{name}" for name in other}
     other |= {name for name in found - modules().keys() if re.fullmatch(r"[\w.]+", name)}
-    return frozenset(found & modules().keys()), frozenset(other)
+    return frozenset(found & modules().keys()), frozenset(other), frozenset(launched & modules().keys()), starts_run
 
 
 def used_by(test_files: set[str], models: tuple[str, ...] | None) -> tuple[set[str], set[str]]:
@@ -307,14 +317,18 @@ def used_by(test_files: set[str], models: tuple[str, ...] | None) -> tuple[set[s
         (parent / "conftest.py").as_posix() for file in test_files for parent in Path(file).parents
     } & names.keys()
     todo = [names[file] for file in test_files | conftests]
-    seen, other = set(), set()
-    while todo:
+    seen, other, launched, starts_run = set(), set(), set(), False
+    while todo or (starts_run and launched - seen):
+        if not todo:
+            todo, launched = list(launched - seen), set()
         module = todo.pop()
         if module in seen:
             continue
         seen.add(module)
-        used, named = uses(module)
+        used, named, launches, starts = uses(module)
         other |= named
+        launched |= launches
+        starts_run |= starts
         if module == MODELS and models is not None:
             # It names every family's modeling code and loads one
             used = {name for name in used if ".modeling_" not in name or name.split(".")[3] in models}
