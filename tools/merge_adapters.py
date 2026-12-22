@@ -1,7 +1,8 @@
 """Merge multiple LoRA adapters trained on the same base model into a single PEFT adapter.
 
 Reads exported PEFT adapter directories (``adapter_model.safetensors`` + ``adapter_config.json``)
-and validates ``prime-rl`` checkpoint manifests when present. Supports:
+and validates ``prime-rl`` checkpoint manifests when present (both ``adapter/manifest.json`` and
+step-level ``manifest.json`` layouts). Supports:
 - Standard 2D linear adapters (``LoRALinear``)
 - Per-expert 2D MoE adapters (``LoRAGroupedExperts``)
 - vLLM 3D stacked MoE adapters (``LoRAGptOssGroupedExperts``, where ``lora_A`` is
@@ -14,6 +15,19 @@ Merge methods:
 - ``ties``: Trimmed-sign majority-vote merging.
 - ``task_arithmetic``: Weighted sum scaled by ``--lam``.
 - ``linear``: Convex weighted average.
+
+Collecting calibration block Hessians for ``--hessians`` (streaming, O(num_blocks * k^2) memory)::
+
+    from pathlib import Path
+    import torch
+    from tools.merge_adapters import BlockHessianCollector, save_block_hessians
+
+    with BlockHessianCollector(model, target_modules=["q_proj", "o_proj", "down_proj"]) as collector:
+        for batch in calibration_batches:
+            collector.set_mask(batch.get("attention_mask"))
+            with torch.no_grad():
+                model(**batch)
+    save_block_hessians(collector.finalize(), Path("hessians_env1.safetensors"))
 """
 
 from __future__ import annotations
@@ -21,15 +35,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import torch
 from safetensors.torch import load_file, save_file
-from torch import Tensor
+from torch import Tensor, nn
 
 MergeMethod = Literal["block_spd", "ties", "task_arithmetic", "linear"]
+_PEFT_MODEL_PREFIX = "base_model.model."
+_REGEX_METACHARS = frozenset({".", "*", "+", "?", "^", "$", "[", "]", "{", "}", "|", "(", ")", "\\"})
 
 
 @dataclass(frozen=True)
@@ -60,6 +78,17 @@ def load_adapter_dir(path: Path, *, weight: float = 1.0) -> LoadedAdapter:
     return LoadedAdapter(path=path, state_dict=state_dict, config=config, manifest=manifest, weight=weight)
 
 
+def _manifest_identity(manifest: dict[str, Any], path: Path) -> tuple[Any, Any]:
+    """Extract ``(base_identity, layout)`` from either ``adapter/manifest.json`` or step ``manifest.json``."""
+    kind = manifest.get("kind")
+    if kind is not None and kind != "lora":
+        raise ValueError(f"Expected a LoRA adapter manifest for {path}, got kind={kind!r}")
+    base = manifest["base"] if "base" in manifest else manifest.get("base_model")
+    lora_section = manifest.get("lora")
+    layout = lora_section.get("layout") if isinstance(lora_section, dict) else manifest.get("layout")
+    return base, layout
+
+
 def validate_compatible_adapters(adapters: list[LoadedAdapter]) -> dict[str, Any]:
     """Ensure all adapters share the same base model, target modules, key set, and manifest layout."""
     if len(adapters) < 2:
@@ -69,6 +98,7 @@ def validate_compatible_adapters(adapters: list[LoadedAdapter]) -> dict[str, Any
     ref_base = ref.config.get("base_model_name_or_path")
     ref_targets = sorted(ref.config.get("target_modules", []))
     ref_keys = set(ref.state_dict.keys())
+    ref_manifest_id = _manifest_identity(ref.manifest, ref.path) if ref.manifest is not None else None
 
     for other in adapters[1:]:
         if other.config.get("base_model_name_or_path") != ref_base:
@@ -87,13 +117,12 @@ def validate_compatible_adapters(adapters: list[LoadedAdapter]) -> dict[str, Any
             raise ValueError(
                 f"Adapter key mismatch between {ref.path} and {other.path}: missing={missing[:3]}, extra={extra[:3]}"
             )
-        if ref.manifest is not None and other.manifest is not None:
-            if ref.manifest.get("base_model") != other.manifest.get("base_model"):
+        other_manifest_id = _manifest_identity(other.manifest, other.path) if other.manifest is not None else None
+        if ref_manifest_id is not None and other_manifest_id is not None:
+            if ref_manifest_id[0] != other_manifest_id[0]:
                 raise ValueError(f"Manifest base_model identity mismatch between {ref.path} and {other.path}")
-            if ref.manifest.get("layout") != other.manifest.get("layout"):
-                raise ValueError(
-                    f"Manifest layout mismatch: {ref.manifest.get('layout')!r} vs {other.manifest.get('layout')!r}"
-                )
+            if ref_manifest_id[1] != other_manifest_id[1]:
+                raise ValueError(f"Manifest layout mismatch: {ref_manifest_id[1]!r} vs {other_manifest_id[1]!r}")
 
     return dict(ref.config)
 
@@ -119,23 +148,190 @@ def _pair_lora_keys(state_dict: dict[str, Tensor]) -> list[tuple[str, str, str]]
     return pairs
 
 
+def select_block_size(in_dim: int, *, max_block_size: int = 128) -> int:
+    """Return the largest power-of-two ``<= max_block_size`` that evenly divides ``in_dim``."""
+    if in_dim <= 0:
+        raise ValueError(f"in_dim must be positive, got {in_dim}")
+    if max_block_size <= 0:
+        raise ValueError(f"max_block_size must be positive, got {max_block_size}")
+    k = 1 << (max_block_size.bit_length() - 1)
+    while k > 1 and (k > in_dim or in_dim % k != 0):
+        k >>= 1
+    return k
+
+
 def compute_block_hessian(
     activations: Tensor,
     *,
-    block_size: int = 128,
+    block_size: int | None = None,
+    max_block_size: int = 128,
     dtype: torch.dtype = torch.bfloat16,
 ) -> Tensor:
     """Estimate block-diagonal input covariance ``(num_blocks, k, k)`` from calibration activations ``(..., in_dim)``."""
-    x = activations.reshape(-1, activations.shape[-1]).to(torch.float64)
+    x = (
+        activations.detach().to(device="cpu", dtype=torch.float64)
+        if activations.device.type == "mps"
+        else activations.detach().to(torch.float64)
+    )
+    x = x.reshape(-1, x.shape[-1])
     n, in_dim = x.shape
     if n == 0:
         raise ValueError("activations must be non-empty")
-    if in_dim % block_size != 0:
-        raise ValueError(f"in_dim={in_dim} is not divisible by block_size={block_size}")
-    num_blocks = in_dim // block_size
-    xb = x.reshape(n, num_blocks, block_size)
+    k = select_block_size(in_dim, max_block_size=max_block_size) if block_size is None else block_size
+    if k <= 0 or in_dim % k != 0:
+        raise ValueError(f"in_dim={in_dim} is not divisible by block_size={k}")
+    num_blocks = in_dim // k
+    xb = x.reshape(n, num_blocks, k)
     cov = torch.einsum("nbi,nbj->bij", xb, xb) / float(n)
-    return cov.to(dtype=dtype)
+    return cov.to(device="cpu", dtype=dtype)
+
+
+def _matches_module_pattern(name: str, pattern: str) -> bool:
+    if any(ch in _REGEX_METACHARS for ch in pattern):
+        return re.search(pattern, name) is not None
+    return pattern in name.split(".")
+
+
+def _is_lora_linear_wrapper(module: nn.Module) -> bool:
+    base = getattr(module, "base_layer", None)
+    return isinstance(base, nn.Linear) and hasattr(module, "lora_A")
+
+
+class BlockHessianCollector:
+    """Streaming forward-pre-hook collector for per-layer block-diagonal input Hessians.
+
+    Accumulates ``X^T X`` in ``float64`` on CPU across calibration batches so peak memory stays
+    ``O(num_blocks * k^2)`` per adapted linear layer regardless of calibration token count.
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        target_modules: Iterable[str] | None = None,
+        prefixes: Iterable[str] | None = None,
+        block_size: int | None = None,
+        max_block_size: int = 128,
+    ) -> None:
+        self._model = model
+        self._target_modules = list(target_modules) if target_modules is not None else None
+        self._prefixes = set(prefixes) if prefixes is not None else None
+        self._block_size = block_size
+        self._max_block_size = max_block_size
+        self._handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._grams: dict[str, Tensor] = {}
+        self._counts: dict[str, int] = {}
+        self._mask: Tensor | None = None
+
+    def set_mask(self, mask: Tensor | None) -> None:
+        """Set an optional boolean/binary token mask ``(B, S)`` or ``(T,)`` for the next forward pass."""
+        self._mask = mask
+
+    def _should_hook(self, name: str, module: nn.Module, wrapped_prefixes: list[str]) -> bool:
+        if any(name.startswith(f"{p}.") for p in wrapped_prefixes):
+            return False
+        if _is_lora_linear_wrapper(module):
+            wrapped_prefixes.append(name)
+        elif not isinstance(module, nn.Linear):
+            return False
+
+        if self._prefixes is not None:
+            bare = name.removeprefix(_PEFT_MODEL_PREFIX)
+            return name in self._prefixes or bare in self._prefixes or f"{_PEFT_MODEL_PREFIX}{bare}" in self._prefixes
+        if self._target_modules is not None:
+            return any(_matches_module_pattern(name, pat) for pat in self._target_modules)
+        return True
+
+    def _make_hook(self, name: str):
+        def _hook(_module: nn.Module, args: tuple[Any, ...]) -> None:
+            if not args or not isinstance(args[0], Tensor):
+                return
+            x = args[0].detach()
+            if self._mask is not None:
+                m = self._mask.bool()
+                if x.ndim >= 2 and tuple(m.shape) == tuple(x.shape[:-1]):
+                    x = x[m.to(device=x.device)]
+                elif x.ndim == 2 and m.numel() == x.shape[0]:
+                    x = x[m.reshape(-1).to(device=x.device)]
+                else:
+                    raise ValueError(
+                        f"Mask shape {tuple(m.shape)} is incompatible with activation shape {tuple(x.shape)} at {name}"
+                    )
+            x2d = x.reshape(-1, x.shape[-1])
+            n, in_dim = x2d.shape
+            if n == 0:
+                return
+            k = (
+                select_block_size(in_dim, max_block_size=self._max_block_size)
+                if self._block_size is None
+                else self._block_size
+            )
+            if k <= 0 or in_dim % k != 0:
+                raise ValueError(f"Layer {name}: in_dim={in_dim} is not divisible by block_size={k}")
+            num_blocks = in_dim // k
+            if x2d.device.type == "mps":
+                xb = x2d.to(device="cpu", dtype=torch.float64).reshape(n, num_blocks, k)
+            else:
+                xb = x2d.to(torch.float64).reshape(n, num_blocks, k)
+            gram = torch.einsum("nbi,nbj->bij", xb, xb).to(device="cpu", dtype=torch.float64)
+            if name not in self._grams:
+                self._grams[name] = gram
+                self._counts[name] = n
+            else:
+                self._grams[name] = self._grams[name] + gram
+                self._counts[name] += n
+
+        return _hook
+
+    def __enter__(self) -> BlockHessianCollector:
+        wrapped_prefixes: list[str] = []
+        for name, module in self._model.named_modules():
+            if not name:
+                continue
+            if self._should_hook(name, module, wrapped_prefixes):
+                self._handles.append(module.register_forward_pre_hook(self._make_hook(name)))
+        if not self._handles:
+            raise ValueError("BlockHessianCollector matched zero target linear modules on the model")
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+        self._mask = None
+
+    def finalize(self, *, dtype: torch.dtype = torch.bfloat16) -> dict[str, Tensor]:
+        """Return normalized per-layer block Hessians ``(num_blocks, k, k)`` cast to ``dtype``."""
+        if not self._grams:
+            raise RuntimeError("No activations were recorded; run at least one forward pass before finalize()")
+        return {
+            name: (gram / float(self._counts[name])).to(device="cpu", dtype=dtype).contiguous()
+            for name, gram in self._grams.items()
+        }
+
+
+def save_block_hessians(hessians: dict[str, Tensor], path: Path) -> None:
+    """Save collected block Hessians to a safetensors file compatible with ``--hessians``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    save_file(
+        {k: v.detach().to(device="cpu").contiguous() for k, v in hessians.items()},
+        str(path),
+        metadata={"format": "pt"},
+    )
+
+
+def _lookup_hessian(hessian_map: dict[str, Tensor], prefix: str) -> Tensor | None:
+    if prefix in hessian_map:
+        return hessian_map[prefix]
+    if prefix.startswith(_PEFT_MODEL_PREFIX):
+        bare = prefix.removeprefix(_PEFT_MODEL_PREFIX)
+        if bare in hessian_map:
+            return hessian_map[bare]
+    else:
+        prefixed = f"{_PEFT_MODEL_PREFIX}{prefix}"
+        if prefixed in hessian_map:
+            return hessian_map[prefixed]
+    return None
 
 
 def _sanitize_block_hessian(
@@ -235,6 +431,8 @@ def merge_deltas_ties(
     lam: float = 1.0,
 ) -> Tensor:
     """TIES merging (trim small magnitudes, elect majority sign, disjoint mean)."""
+    if not math.isfinite(density) or density <= 0.0 or density > 1.0:
+        raise ValueError(f"ties density must be in (0, 1], got {density}")
     m = len(deltas)
     w = [1.0 / m] * m if weights is None else list(weights)
     w_sum = sum(w)
@@ -344,12 +542,19 @@ def merge_adapters(
     out_config = validate_compatible_adapters(adapters)
     out_rank = int(rank if rank is not None else out_config["r"])
     out_alpha = float(alpha if alpha is not None else out_config["lora_alpha"])
+    if out_rank <= 0:
+        raise ValueError(f"rank must be positive, got {out_rank}")
+    if not math.isfinite(out_alpha) or out_alpha <= 0.0:
+        raise ValueError(f"alpha must be finite and > 0, got {out_alpha}")
+    if hessians is not None and len(hessians) != len(adapters):
+        raise ValueError(f"Expected {len(adapters)} Hessian maps, got {len(hessians)}")
     out_config["r"] = out_rank
     out_config["lora_alpha"] = out_alpha
 
     weights = [a.weight for a in adapters]
     ref_pairs = _pair_lora_keys(adapters[0].state_dict)
     merged_state: dict[str, Tensor] = {}
+    matched_hessian_layers = 0
 
     for prefix, a_key, b_key in ref_pairs:
         a0 = adapters[0].state_dict[a_key]
@@ -360,6 +565,11 @@ def merge_adapters(
         is_vllm_3d_moe = a0.ndim == 2 and a0.shape[0] > r0 and a0.shape[0] % r0 == 0 and b0.shape[1] == a0.shape[0]
         is_raw_3d_moe = a0.ndim == 3
 
+        resolved_h = [_lookup_hessian(h, prefix) for h in hessians] if hessians is not None else None
+        has_layer_h = resolved_h is not None and all(h is not None for h in resolved_h)
+        if has_layer_h:
+            matched_hessian_layers += 1
+
         if not is_vllm_3d_moe and not is_raw_3d_moe:
             deltas = []
             for a in adapters:
@@ -368,9 +578,7 @@ def merge_adapters(
                 B_i = a.state_dict[b_key].to(torch.float64)
                 deltas.append((scale_i * (B_i @ A_i)).to(a0.dtype))
 
-            layer_h = (
-                [h[prefix] for h in hessians] if (hessians is not None and all(prefix in h for h in hessians)) else None
-            )
+            layer_h = [h for h in resolved_h if h is not None] if has_layer_h and resolved_h is not None else None
             merged_delta = _dispatch_merge_2d(
                 deltas,
                 method=method,
@@ -406,9 +614,7 @@ def merge_adapters(
                     for a_3d, b_3d, scale_i in unpacked
                 ]
                 layer_h = (
-                    [h[prefix][e] for h in hessians]
-                    if (hessians is not None and all(prefix in h for h in hessians))
-                    else None
+                    [h[e] for h in resolved_h if h is not None] if has_layer_h and resolved_h is not None else None
                 )
                 merged_delta = _dispatch_merge_2d(
                     deltas,
@@ -431,6 +637,14 @@ def merge_adapters(
             else:
                 merged_state[a_key] = out_a_3d.contiguous()
                 merged_state[b_key] = out_b_3d.contiguous()
+
+    if hessians is not None and ref_pairs and matched_hessian_layers == 0:
+        sample_prefix = ref_pairs[0][0]
+        sample_keys = sorted(hessians[0].keys())[:3]
+        raise ValueError(
+            f"No adapter module prefixes matched keys in --hessians "
+            f"(expected e.g. {sample_prefix!r}, found {sample_keys!r})"
+        )
 
     return merged_state, out_config
 

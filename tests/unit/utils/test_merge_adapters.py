@@ -232,3 +232,129 @@ def test_delta_norm_balance_opt_in_and_m2_geometric_mean():
     bal_out = merge_mod.merge_deltas_block_spd([d_small, d_large], delta_norm_balance=True)
     expected_geom = (0.05 * 0.50) ** 0.5
     assert abs(float(torch.linalg.norm(bal_out)) - expected_geom) < 1e-12
+
+
+def test_select_block_size_handles_non_128_multiples():
+    assert merge_mod.select_block_size(3584) == 128
+    assert merge_mod.select_block_size(1728) == 64
+    assert merge_mod.select_block_size(96) == 32
+    assert merge_mod.select_block_size(10) == 2
+    assert merge_mod.select_block_size(15) == 1
+
+
+def test_block_hessian_collector_streaming_mask_and_lora_wrapper(tmp_path: Path):
+    torch.manual_seed(11)
+
+    class _FakeLoRALinear(torch.nn.Module):
+        def __init__(self, in_f: int, out_f: int, rank: int = 4):
+            super().__init__()
+            self.base_layer = torch.nn.Linear(in_f, out_f, bias=False)
+            self.lora_A = torch.nn.ModuleDict({"default": torch.nn.Linear(in_f, rank, bias=False)})
+            self.lora_B = torch.nn.ModuleDict({"default": torch.nn.Linear(rank, out_f, bias=False)})
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base_layer(x) + self.lora_B["default"](self.lora_A["default"](x))
+
+    class _ToyModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = _FakeLoRALinear(96, 32)
+            self.o_proj = torch.nn.Linear(32, 32, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.o_proj(self.q_proj(x))
+
+    model = _ToyModel()
+    b1 = torch.randn(2, 6, 96)
+    m1 = torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 1, 0, 0, 0]])
+    b1[m1 == 0] = 1e5  # extreme padding values must be excluded by mask
+
+    b2 = torch.randn(2, 4, 96)
+    m2 = torch.tensor([[1, 1, 0, 0], [1, 1, 1, 1]])
+    b2[m2 == 0] = -1e5
+
+    with merge_mod.BlockHessianCollector(model, target_modules=["q_proj", "o_proj"]) as collector:
+        collector.set_mask(m1)
+        with torch.no_grad():
+            h1 = model.q_proj(b1)
+            _ = model.o_proj(h1)
+        collector.set_mask(m2)
+        with torch.no_grad():
+            h2 = model.q_proj(b2)
+            _ = model.o_proj(h2)
+
+    collected_f64 = collector.finalize(dtype=torch.float64)
+    assert set(collected_f64.keys()) == {"q_proj", "o_proj"}  # base_layer must not be double-hooked
+    assert collected_f64["q_proj"].shape == (3, 32, 32)  # auto-selected block size 32 for in_dim=96
+
+    expected_q = merge_mod.compute_block_hessian(torch.cat([b1[m1.bool()], b2[m2.bool()]], dim=0), dtype=torch.float64)
+    torch.testing.assert_close(collected_f64["q_proj"], expected_q, rtol=1e-12, atol=1e-12)
+
+    out_path = tmp_path / "h.safetensors"
+    merge_mod.save_block_hessians(collector.finalize(dtype=torch.bfloat16), out_path)
+    with safe_open(str(out_path), framework="pt") as f:
+        assert f.metadata() == {"format": "pt"}
+    reloaded = load_file(str(out_path))
+    assert reloaded["q_proj"].dtype == torch.bfloat16
+
+
+def test_hessian_peft_prefix_matching_and_unmatched_rejected(tmp_path: Path):
+    torch.manual_seed(12)
+    sd1 = {
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(4, 64),
+        "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn(32, 4),
+    }
+    sd2 = {k: v * 0.8 + 0.02 for k, v in sd1.items()}
+    d1 = _write_peft_dir(tmp_path / "p1", sd1, rank=4, alpha=8.0)
+    d2 = _write_peft_dir(tmp_path / "p2", sd2, rank=4, alpha=8.0)
+
+    # Collector keys lack the PEFT "base_model.model." prefix; lookup must still match.
+    h1 = {"model.layers.0.self_attn.q_proj": _make_spd_blocks(2, 32, seed=31).to(torch.bfloat16)}
+    h2 = {"model.layers.0.self_attn.q_proj": _make_spd_blocks(2, 32, seed=32).to(torch.bfloat16)}
+    merged_sd, _ = merge_mod.merge_adapters(
+        [merge_mod.load_adapter_dir(d1), merge_mod.load_adapter_dir(d2)],
+        method="block_spd",
+        hessians=[h1, h2],
+    )
+    assert set(merged_sd.keys()) == set(sd1.keys())
+
+    # Completely mismatched Hessian keys must raise instead of silently falling back.
+    bad_h = {"unrelated.layer": _make_spd_blocks(2, 32, seed=33).to(torch.bfloat16)}
+    with pytest.raises(ValueError, match="No adapter module prefixes matched keys in --hessians"):
+        merge_mod.merge_adapters(
+            [merge_mod.load_adapter_dir(d1), merge_mod.load_adapter_dir(d2)],
+            method="block_spd",
+            hessians=[bad_h, bad_h],
+        )
+
+
+def test_step_manifest_v2_schema_validation(tmp_path: Path):
+    sd = {
+        "model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(4, 32),
+        "model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn(32, 4),
+    }
+    m_ok = {
+        "format_version": 2,
+        "kind": "lora",
+        "base": {"type": "hf", "name": "Qwen/Qwen2.5-7B-Instruct", "files": None},
+        "lora": {"rank": 4, "alpha": 8.0, "target_modules": ["q_proj"], "layout": "peft"},
+    }
+    m_diff_base = {
+        **m_ok,
+        "base": {"type": "step", "id": "abc123", "name": "/ckpts/step_10"},
+    }
+    m_full = {"format_version": 2, "kind": "full", "step": 10}
+
+    a = _write_peft_dir(tmp_path / "a", sd, rank=4, alpha=8.0, manifest=m_ok)
+    b = _write_peft_dir(tmp_path / "b", sd, rank=4, alpha=8.0, manifest=m_ok)
+    c = _write_peft_dir(tmp_path / "c", sd, rank=4, alpha=8.0, manifest=m_diff_base)
+    d = _write_peft_dir(tmp_path / "d", sd, rank=4, alpha=8.0, manifest=m_full)
+
+    merged_sd, _ = merge_mod.merge_adapters([merge_mod.load_adapter_dir(a), merge_mod.load_adapter_dir(b)])
+    assert set(merged_sd.keys()) == set(sd.keys())
+
+    with pytest.raises(ValueError, match="Manifest base_model identity mismatch"):
+        merge_mod.merge_adapters([merge_mod.load_adapter_dir(a), merge_mod.load_adapter_dir(c)])
+
+    with pytest.raises(ValueError, match="Expected a LoRA adapter manifest"):
+        merge_mod.merge_adapters([merge_mod.load_adapter_dir(a), merge_mod.load_adapter_dir(d)])
