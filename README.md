@@ -100,7 +100,7 @@ source $HOME/.local/bin/env
 uv sync --all-extras
 ```
 
-> *NOTE*: Environments are opt-in uv workspace members — `uv sync --all-extras` does not install them. To train on them, install all with `uv sync --all-extras --all-packages`, or a subset with `uv sync --package prime-rl --package <env>`.
+> *NOTE*: Environments are opt-in uv workspace members — `uv sync --all-extras` does not install them. To train on them, install all with `uv sync --all-extras --all-packages`, or a subset with `uv sync --all-extras --package prime-rl --package <env>`.
 
 > *NOTE*: The `gpu` extra is the union of `train` (the trainer stack) and `inference` (vLLM and the transports that broadcast weights to it). SFT and pretraining without online evals only need `uv sync --extra train`; RL and online evals need both. FP8 training, MegaMoE and the `cudnn_flashmla` sparse-attention backend use kernels bundled in the vLLM wheel, so they need `inference` as well.
 
@@ -139,6 +139,7 @@ uv run inference --vllm.model Qwen/Qwen3-0.6B
 5. Check that the full RL stack (inference + orchestrator + trainer) runs end-to-end (*this requires 2 GPUs*)
 
 ```bash
+uv sync --all-extras --package prime-rl --package reverse-text  # adds the environment
 uv run rl @ dev/examples/reverse-text/rl.toml
 ```
 
