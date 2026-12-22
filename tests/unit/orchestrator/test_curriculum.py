@@ -413,7 +413,12 @@ def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
 
 def test_difficulty_pool_sampler_moves_tasks_between_pools_and_resumes_exactly() -> None:
     tasks = [make_task(i) for i in range(4)]
-    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(seed=3), tasks)
+    pools = {
+        "hard": DifficultyPoolConfig(threshold=0.25, weight=1.0),
+        "normal": DifficultyPoolConfig(threshold=0.75, weight=1.0),
+        "easy": DifficultyPoolConfig(threshold=1.0, weight=0.0),
+    }
+    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(seed=3, pools=pools), tasks)
     # hard (weight 1), normal (weight 1), easy (weight 0), one unseen (weight 1).
     sampler.observe(make_rollout(tasks[0], reward=0.1))
     sampler.observe(make_rollout(tasks[1], reward=0.5))
@@ -436,7 +441,7 @@ def test_difficulty_pool_sampler_moves_tasks_between_pools_and_resumes_exactly()
     assert sampler.metrics()["pool/easy"] == 0.0
     state = sampler.state_dict()
     expected = [next(sampler).key for _ in range(20)]
-    restored = DifficultyPoolSampler(DifficultyPoolSamplerConfig(seed=99), tasks)
+    restored = DifficultyPoolSampler(DifficultyPoolSamplerConfig(seed=99, pools=pools), tasks)
     restored.load_state_dict(state)
     assert [next(restored).key for _ in range(20)] == expected
 
