@@ -890,10 +890,6 @@ class CheckpointManager:
         """Get the path to write the trainer checkpoint for a given step."""
         return get_step_path(self.ckpt_dir, step) / "trainer"
 
-    # TODO(0.19.0): remove. It keeps callers working that blocked on disk-staged remote pulls.
-    def finish_pull(self) -> None:
-        """Does nothing: remote checkpoints stream on ``load``."""
-
     def _all_ranks_have_local_step(self, step: int) -> bool:
         """True only when every rank sees ``step_<step>/trainer/.metadata`` on disk, preventing split local/remote loads."""
         if (cached := self._local_step_ready.get(step)) is not None:
