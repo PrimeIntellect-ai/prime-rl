@@ -9,6 +9,7 @@ from modelexpress_rl import ModelExpressControlClient, WeightVersionState
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
     INSTALLED_MARKER,
+    MARKER_POLL_INTERVAL,
     RECEIVER_READY_MARKER,
     SENDER_READY_MARKER,
     VERSION_MARKER,
@@ -48,7 +49,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
                     pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
                     pending.write_text(uid)
                     pending.replace(step_dir / INSTALLED_MARKER)
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(MARKER_POLL_INTERVAL)
         if installed is None:
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"

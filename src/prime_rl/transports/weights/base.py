@@ -22,6 +22,10 @@ FINISHED_MARKER = ".finished"
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
 
+# Seconds between two looks for a marker. The trainer is blocked during a broadcast, and an update waits for several
+# markers in a row.
+MARKER_POLL_INTERVAL = 0.01
+
 
 def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:
     """The host of the ModelExpress server: the configured one, else the run's own."""
