@@ -403,7 +403,7 @@ def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
+def test_only_the_first_replica_writes_a_shared_ngram_table(monkeypatch, rank):
     """Data-parallel replicas map one Qwen3.8 n-gram table, and vLLM loads it on the first replica only."""
     import torch
     from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
@@ -432,8 +432,16 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
         for index, (_, weight) in enumerate(weights)
     ]
     shards = [(f"shard_{index}", torch.float32, (4, 2)) for index in range(2)]
-    capture = capture_weights(table, build_lazy_weights(shards), source_replay=True)
-    assert [copy.param_name for copy in capture.copies] == ["weight", "weight"]
+
+    def captured():
+        return [
+            copy.param_name for copy in capture_weights(table, build_lazy_weights(shards), source_replay=True).copies
+        ]
+
+    assert captured() == ["weight", "weight"] * (rank == 0)
+    # Replicas that could not share the table each hold their own
+    del table.weight.shared_host_file
+    assert captured() == ["weight", "weight"]
     assert not barriers
 
     # A load from disk keeps vLLM's behavior
@@ -441,6 +449,35 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
     table.weight.shared_host_file = object()
     table.load_weights([(name, torch.ones(shape)) for name, _, shape in shards])
     assert table.weight.sum() == (16 if rank == 0 else 0) and barriers == ["replicas", "replicas"]
+
+
+def test_host_ngram_table_stays_live_during_an_update():
+    import torch
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEDeviceEmbedding, Qwen4ExpPLEPinnedHostEmbedding
+
+    from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
+
+    model = torch.nn.Module()
+    for name, table_cls, leaves in (
+        ("host", Qwen4ExpPLEPinnedHostEmbedding, ["weight"]),
+        ("quantized", Qwen4ExpPLEPinnedHostEmbedding, ["weight", "weight_scale"]),
+        ("device", Qwen4ExpPLEDeviceEmbedding, ["weight"]),
+    ):
+        table = table_cls.__new__(table_cls)
+        torch.nn.Module.__init__(table)
+        for leaf in leaves:
+            table.register_parameter(leaf, torch.nn.Parameter(torch.ones(2)))
+        model.add_module(name, table)
+    live = model.host.weight
+    record_metadata_for_reloading(model)
+    install_host_tables_in_place(model)
+    initialize_layerwise_reload(model)
+    assert model.host.weight is live
+    assert model.quantized.weight.is_meta and model.device.weight.is_meta
 
 
 @pytest.mark.parametrize(

@@ -15,6 +15,7 @@ from modelexpress_rl import (
 )
 from torch import nn
 
+from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
 from prime_rl.inference.vllm.slice_reads import patch_slice_reads
 from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
@@ -69,6 +70,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
         model = cast(nn.Module, self.model_runner.get_model())
         drop_unbuilt_parameters(model)
+        install_host_tables_in_place(model)
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(
