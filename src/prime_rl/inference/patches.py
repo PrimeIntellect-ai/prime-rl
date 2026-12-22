@@ -1261,7 +1261,8 @@ def monkey_patch_moe_runner_loads_score_correction_bias():
 
         yield from original_load_weights(self, experts(weights))
         if loaded:
-            yield f"routed_experts.{name}"
+            # The router holds the same parameter, and vLLM's startup check knows it by the first name it finds.
+            yield from (alias for alias, param in self.named_parameters(remove_duplicate=False) if param is bias)
 
     load_weights._prime_loads_bias = True
     MoERunner.load_weights = load_weights
