@@ -1,15 +1,25 @@
-//! The router over HTTP, in front of mock engines.
+//! The `prl-router` binary over HTTP, in front of mock engines.
 
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
-use std::sync::Mutex;
+use std::convert::Infallible;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::header::{HeaderName, HeaderValue, CONTENT_TYPE};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode, Uri};
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::{TokioExecutor, TokioIo};
 use serde_json::{json, Value};
-
-use super::*;
+use tokio::net::TcpListener;
 
 /// What a mock engine answers: a status, a JSON body and a delay.
 type Answer = (u16, Value, Duration);
@@ -62,13 +72,65 @@ fn ok(body: Value) -> Answer {
     (200, body, Duration::ZERO)
 }
 
-async fn start_router(args: &[&str]) -> String {
-    let args = Args::parse_from(std::iter::once("prl-router").chain(args.iter().copied()));
-    let router = Arc::new(Router::new(&args).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(serve(router, listener, false));
-    url
+/// A running `prl-router` binary. Killed on drop.
+struct RouterProcess {
+    url: String,
+    child: Child,
+}
+
+impl Drop for RouterProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl std::fmt::Display for RouterProcess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.url)
+    }
+}
+
+/// A port that was free a moment ago. Another process can take it before the router binds it,
+/// so `start_router` retries on a new port when the router exits.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// Start the router on loopback with `args` and wait until it accepts requests.
+async fn start_router(args: &[&str]) -> RouterProcess {
+    for _ in 0..5 {
+        let port = free_port().to_string();
+        let child = Command::new(env!("CARGO_BIN_EXE_prl-router"))
+            .args(["--host", "127.0.0.1", "--port", &port, "--threads", "2"])
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut router = RouterProcess {
+            url: format!("http://127.0.0.1:{port}"),
+            child,
+        };
+        // `/router/stats` answers without a call to the engines.
+        let stats = format!("{router}/router/stats").parse().unwrap();
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
+        for _ in 0..500 {
+            if client.get(Uri::clone(&stats)).await.is_ok() {
+                return router;
+            }
+            if router.child.try_wait().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    panic!("prl-router did not start");
 }
 
 async fn call(
@@ -273,21 +335,6 @@ async fn sessions_stick_and_finish_with_their_sub_agents() {
     assert_eq!(pinned, 0);
 }
 
-#[test]
-fn finds_query_params() {
-    let uri: Uri = "/finish_session?a=1&session_id=abc".parse().unwrap();
-    assert_eq!(query_param(&uri, "session_id").as_deref(), Some("abc"));
-    assert_eq!(query_param(&uri, "missing"), None);
-    let uri: Uri = "/finish_session?session_id=trace%3Aagent+1%2"
-        .parse()
-        .unwrap();
-    assert_eq!(
-        query_param(&uri, "session_id").as_deref(),
-        Some("trace:agent 1%2")
-    );
-}
-
-/// What a raw engine does on a connection once it has read a request.
 #[derive(Clone, Copy)]
 enum Then {
     KeepOpen,
@@ -347,7 +394,7 @@ async fn engine_connections_are_reused_until_they_idle_or_close() {
     let (url, opened, closed) = raw_engine(Then::KeepOpen).await;
     let router = start_router(&["--worker-urls", &url]).await;
     for _ in 0..5 {
-        let body = completion(&router).await.into_body().collect().await;
+        let body = completion(&router.url).await.into_body().collect().await;
         assert_eq!(body.unwrap().to_bytes(), "onetwo");
     }
     assert_eq!(opened.load(Ordering::SeqCst), 1);
@@ -359,7 +406,7 @@ async fn engine_connections_are_reused_until_they_idle_or_close() {
     let (url, opened, _) = raw_engine(Then::Close).await;
     let router = start_router(&["--worker-urls", &url]).await;
     for _ in 0..5 {
-        let response = completion(&router).await;
+        let response = completion(&router.url).await;
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(body, "onetwo");
@@ -371,7 +418,7 @@ async fn engine_connections_are_reused_until_they_idle_or_close() {
 async fn a_client_that_leaves_mid_stream_aborts_the_engine_request() {
     let (url, _, closed) = raw_engine(Then::Hang).await;
     let router = start_router(&["--worker-urls", &url]).await;
-    let mut body = completion(&router).await.into_body();
+    let mut body = completion(&router.url).await.into_body();
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first, "one");
     assert_eq!(closed.load(Ordering::SeqCst), 0);
@@ -389,7 +436,7 @@ async fn a_client_that_leaves_mid_stream_aborts_the_engine_request() {
 async fn a_stream_the_engine_breaks_off_fails_for_the_client() {
     let (url, _, _) = raw_engine(Then::Break).await;
     let router = start_router(&["--worker-urls", &url]).await;
-    let mut body = completion(&router).await.into_body();
+    let mut body = completion(&router.url).await.into_body();
     let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
     assert_eq!(first, "one");
     assert!(body.frame().await.unwrap().is_err());
@@ -399,14 +446,17 @@ async fn a_stream_the_engine_breaks_off_fails_for_the_client() {
 async fn metrics_count_inference_requests_errors_and_load_per_worker() {
     let healthy = mock_engine(|_, _| ok(json!({"ok": true}))).await;
     let failing = mock_engine(|_, _| (500, json!({}), Duration::ZERO)).await;
-    let args = Args::parse_from(["prl-router", "--worker-urls", &healthy.url, &failing.url]);
-    let router = Arc::new(Router::new(&args).unwrap());
-    let api = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let prometheus = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", api.local_addr().unwrap());
-    let metrics_url = format!("http://{}/metrics", prometheus.local_addr().unwrap());
-    tokio::spawn(serve(Arc::clone(&router), api, false));
-    tokio::spawn(serve(router, prometheus, true));
+    let metrics_port = free_port();
+    let router = start_router(&[
+        "--worker-urls",
+        &healthy.url,
+        &failing.url,
+        "--prometheus-port",
+        &metrics_port.to_string(),
+    ])
+    .await;
+    let url = &router.url;
+    let metrics_url = format!("http://127.0.0.1:{metrics_port}/metrics");
 
     // Without a session, ties go round-robin: one request to each engine.
     for _ in 0..2 {
@@ -461,17 +511,4 @@ async fn metrics_count_inference_requests_errors_and_load_per_worker() {
         );
     }
     assert!(!text.contains("bidirectional"));
-}
-
-#[test]
-fn the_host_can_be_an_address_or_a_name() {
-    for (host, expected) in [
-        ("0.0.0.0", "0.0.0.0:8000"),
-        ("::", "[::]:8000"),
-        ("[::1]", "[::1]:8000"),
-    ] {
-        assert_eq!(resolve(host, 8000).unwrap().to_string(), expected);
-    }
-    assert!(resolve("localhost", 8000).unwrap().ip().is_loopback());
-    assert!(resolve("no-such-host.invalid", 8000).is_err());
 }

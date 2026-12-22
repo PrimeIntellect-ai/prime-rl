@@ -28,7 +28,7 @@ jobs:
         run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - name: Lint and test
         working-directory: packages/prl-router
-        run: cargo clippy --release -- -D warnings && cargo test --release
+        run: cargo clippy --release --all-targets -- -D warnings && cargo test --release
       - name: Build the manylinux wheel
         run: >
           uvx --from 'maturin[zig]>=1.9,<2' maturin build --release --zig

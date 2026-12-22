@@ -1060,4 +1060,33 @@ async fn serve(router: Arc<Router>, listener: TcpListener, metrics_only: bool) {
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_query_params() {
+        let uri: Uri = "/finish_session?a=1&session_id=abc".parse().unwrap();
+        assert_eq!(query_param(&uri, "session_id").as_deref(), Some("abc"));
+        assert_eq!(query_param(&uri, "missing"), None);
+        let uri: Uri = "/finish_session?session_id=trace%3Aagent+1%2"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            query_param(&uri, "session_id").as_deref(),
+            Some("trace:agent 1%2")
+        );
+    }
+
+    #[test]
+    fn the_host_can_be_an_address_or_a_name() {
+        for (host, expected) in [
+            ("0.0.0.0", "0.0.0.0:8000"),
+            ("::", "[::]:8000"),
+            ("[::1]", "[::1]:8000"),
+        ] {
+            assert_eq!(resolve(host, 8000).unwrap().to_string(), expected);
+        }
+        assert!(resolve("localhost", 8000).unwrap().ip().is_loopback());
+        assert!(resolve("no-such-host.invalid", 8000).is_err());
+    }
+}
