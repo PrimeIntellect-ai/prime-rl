@@ -102,6 +102,19 @@ MOE_LAYOUTS = {
         {"data_parallel_size": 4, "enable_expert_parallel": True, "quantization": "online"},
     ),
 }
+# vLLM cannot split these tiny configs over four ranks: some layers have only two heads
+MAX_TP2 = {
+    "glm5_next",
+    "gpt_oss",
+    "inkling2",
+    "inkling2_loop",
+    "qwen3_5",
+    "qwen3_5_moe",
+    "qwen3_8_flash_next",
+    "nemotron_h",
+}
+# Forward passes write their sparse attention indices here, and the live engine has run more of them than a cold load
+SCRATCH = r"\.topk_indices_buffer$"
 
 
 def on_sm100() -> bool:
@@ -170,6 +183,9 @@ def layout_params():
     for case in CASES:
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
         for layout, (model, engine) in (MOE_LAYOUTS if is_moe else DENSE_LAYOUTS).items():
+            if case.name in MAX_TP2 and engine.get("tensor_parallel_size") == 4:
+                layout = layout.replace("tp4", "tp2_dp2")
+                engine = {**engine, "tensor_parallel_size": 2, "data_parallel_size": 2}
             yield pytest.param(case, model, engine, id=f"{case.name}-{layout}", marks=case_param(case).marks)
 
 
@@ -241,6 +257,8 @@ def run_check(
         trainer_gpus,
         "--inference-gpus",
         inference_gpus,
+        "--ignore",
+        SCRATCH,
         "--wire-fp32",
         WIRE_FP32.get(case.name, r"(?!)"),
         *(extra_args or []),

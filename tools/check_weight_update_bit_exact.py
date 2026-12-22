@@ -6,7 +6,9 @@ import hashlib
 import json
 import math
 import os
+import random
 import re
+import socket
 import sys
 import sysconfig
 import tempfile
@@ -24,6 +26,22 @@ def free_port() -> int:
     from prime_rl.utils.utils import get_free_port
 
     return get_free_port()
+
+
+def free_port_range(count: int) -> int:
+    """The first of ``count`` free consecutive ports, below the range that outgoing connections take theirs from."""
+    while True:
+        base = random.randrange(20000, 32768 - count)
+        sockets = [socket.socket() for _ in range(count)]
+        try:
+            for offset, listener in enumerate(sockets):
+                listener.bind(("", base + offset))
+            return base
+        except OSError:
+            continue
+        finally:
+            for listener in sockets:
+                listener.close()
 
 
 def write_version(model_dir: Path, destination: Path, version: int) -> None:
@@ -73,7 +91,7 @@ def checkpoint_mismatches(model, model_dir: Path) -> dict:
     for path in sorted(model_dir.glob("*.safetensors")):
         with safe_open(path, framework="pt") as f:
             location.update(dict.fromkeys(f.keys(), path))
-    ours = convert_state_dict_to_hf(model, gather_weights_parallel(model))
+    ours = convert_state_dict_to_hf(model, gather_weights_parallel(model, model.state_dict()))
     differ, cast = [], []
     for name, tensor in ours.items():
         if name not in location:
@@ -210,7 +228,7 @@ def train(plan: dict) -> None:
         dist.all_gather_object(shards, expected_wire_shards(model, plan["wire_fp32"]))
         if world.is_master:
             (output_dir / "expected_wire.json").write_text(json.dumps(shards))
-    sender = setup_weight_sender(output_dir, transport_config(plan), model_name=plan["model_dir"])
+    sender = setup_weight_sender(output_dir, transport_config(plan), model_name=plan["served_model"])
     for step, version in enumerate(plan["steps"]):
         if step:
             load_dcp_from_hf(model, configs[version], materialize=False)
@@ -320,7 +338,7 @@ async def consume(plan: dict, processes, engine_url: str, fingerprints: dict, pr
                 (output_dir / f"actual_wire_step_{step}.json").write_text(json.dumps(actual))
             await super().update_modelexpress_weights(version_uid=version_uid, step=step, on_paused=on_paused)
 
-    plan["metadata_port"] = free_port()
+    plan["metadata_port"] = free_port_range(plan["trainer_world_size"])
     plan_path = output_dir / "plan.json"
     plan_path.write_text(json.dumps(plan, indent=2))
     processes.start(
@@ -488,6 +506,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "steps": VERSIONS,
         "timeout": args.timeout,
         "modelexpress_port": free_port(),
+        "trainer_world_size": len(trainer_gpus),
         "inference_world_size": len(inference_gpus),
         "data_parallel_size": dp,
         "served_model": "mx-check",
