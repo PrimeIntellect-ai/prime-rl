@@ -72,6 +72,7 @@ source "${UV_PROJECT_ENVIRONMENT:-.venv}/bin/activate"
 {{ init_command }}
 export CONFIG_DIR=$(cat $PRL_ATTEMPT_FILE)
 
+{% if not local_hosts %}
 # Cleanup stale node-local state from prior jobs. Orphan python/torchrun/vllm
 # processes and vLLM/torch IPC files under /dev/shm and /tmp can survive SLURM
 # termination and cause the next launch to hang (e.g. decode engines stuck at
@@ -108,6 +109,7 @@ srun bash -s <<'CLEANUP_SH'
     gpu=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | awk "{s+=\$1} END {print s}")
     echo "[node-cleanup] $(hostname) procs=$procs gpu_mem=${gpu}MiB"
 CLEANUP_SH
+{% endif %}
 
 # Run {{ entrypoint }}: one node agent per node starts that node's processes from $CONFIG_DIR/launch.json.
 # A failure on any node stops every node through the agents, not srun, so a trainer gets
@@ -115,15 +117,16 @@ CLEANUP_SH
 # OOM kill), srun ends them {{ agent_wait_s }}s later.
 #
 # The body goes to bash on stdin through a quoted heredoc: srun broadcasts stdin to
-# every task, and the quoted delimiter passes the script through verbatim.
+# every task, and the quoted delimiter passes the script through verbatim. `exec` keeps the batch script alive
+# until the step ends: SLURM ends the job's steps with it.
 {% if prl_run_id %}
 #
 # The run owner registers the Prime run around the step and fails it when the
 # step fails; every component attaches through the $PRL_RUN_ID it exports.
-python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json \
+exec python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json \
     srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
 {% else %}
-srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
+exec srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
 {% endif %}
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

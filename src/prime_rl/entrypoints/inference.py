@@ -18,7 +18,7 @@ from prime_rl.utils.process import (
 
 def write_slurm_script(config: InferenceConfig) -> Path:
     """Write the SLURM script of ``config`` and the launch files its job reads. Return the script."""
-    return slurm.write_slurm_script(config, config.output_dir, router_port=config.server.port)
+    return slurm.write_slurm_script(config, config.output_dir, serves_clients=True, router_port=config.server.port)
 
 
 def inference_slurm(config: InferenceConfig):

@@ -47,9 +47,15 @@ def job_nodes(config: EntrypointConfig) -> int:
     return sum(where.replicas * where.nodes for where in config.placement().values() if not where.colocate)
 
 
-def write_slurm_script(config: EntrypointConfig, run_dir: Path, **template_vars: Any) -> Path:
+def write_slurm_script(
+    config: EntrypointConfig, run_dir: Path, serves_clients: bool = False, **template_vars: Any
+) -> Path:
     """Write the SLURM script of ``config`` and the launch files its job reads under ``run_dir``. Return the
-    script. ``template_vars`` adds the entrypoint's own template variables."""
+    script. ``template_vars`` adds the entrypoint's own template variables.
+
+    A job on one node runs its processes on ``localhost``, so they bind loopback, and it skips the node cleanup,
+    which kills every process of the user on the node. A job whose servers take clients from outside the job
+    (``serves_clients``) runs on its node's host name instead, so they bind every interface."""
     assert config.slurm is not None
     logger = get_logger()
     entrypoint = config.entrypoint
@@ -66,6 +72,7 @@ def write_slurm_script(config: EntrypointConfig, run_dir: Path, **template_vars:
         launcher_log_dir=get_launcher_log_dir(run_dir),
         gpus_per_node=config.deployment.gpus_per_node,
         num_nodes=num_nodes,
+        local_hosts=num_nodes == 1 and not serves_clients,
         entrypoint=entrypoint,
         **template_vars,
     )

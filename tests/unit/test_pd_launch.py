@@ -1,5 +1,6 @@
 import os
 import signal
+import subprocess
 import sys
 import threading
 import types
@@ -330,13 +331,21 @@ def test_every_entrypoint_writes_one_job_on_the_nodes_of_its_placement(
     tmp_path, monkeypatch, entrypoint, deployment, nodes
 ):
     """Every entrypoint renders the same template. The job reserves the nodes that the placement uses, so the node
-    agents of every node agree with it, and only runs with a Prime run (rl, sft) start a run owner."""
+    agents of every node agree with it, and only runs with a Prime run (rl, sft) start a run owner. A run on one
+    node stays on localhost and skips the node cleanup, unless it serves clients outside the job (inference)."""
     monkeypatch.setenv("PRL_RUN_ID", "run-1")
     script = job_script(entrypoint, deployment, tmp_path)
     assert f"#SBATCH --nodes={nodes}\n" in script
     assert script.count("--node $SLURM_PROCID") == 1
-    assert ("prime_rl.entrypoints.run_owner" in script) == (entrypoint != "inference")
+    launch = "exec srun --wait=" if entrypoint == "inference" else "exec python -m prime_rl.entrypoints.run_owner"
+    assert f"\n{launch}" in script
     assert ("INFER_URLS=" in script) == (entrypoint == "inference")
+    local = nodes == 1 and entrypoint != "inference"
+    assert ("--hosts localhost" in script) == local
+    assert ("CLEANUP_SH" in script) == (not local)
+    script_path = tmp_path / "job.sbatch"
+    script_path.write_text(script)
+    assert subprocess.run(["bash", "-n", str(script_path)]).returncode == 0
 
 
 @pytest.mark.parametrize("entrypoint", ["inference", "rl"])
