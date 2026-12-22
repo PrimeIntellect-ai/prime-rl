@@ -62,6 +62,8 @@ class Group:
     """Processes the group's tests are split across, to run at the same time."""
     models: tuple[str, ...] | None = None
     """The model families the group trains. None: any."""
+    own_container: bool = False
+    """Run apart from the other groups, whose CPU use would slow this one down, and the other way round."""
 
 
 @dataclass(frozen=True)
@@ -70,17 +72,21 @@ class Suite:
     groups: tuple[Group, ...]
     ignore: tuple[str, ...] = ()
 
+    def claimed_files(self, gpu: str) -> list[str]:
+        """The files that the groups on this GPU type name, which their rest group leaves out."""
+        paths = (path.split("::")[0] for group in self.groups if group.gpu == gpu for path in group.paths)
+        return list(dict.fromkeys(paths))
+
     def pytest_args(self, group: Group) -> list[str]:
         if group.paths:
             return [*group.paths, "-m", self.marker]
-        claimed = [path for other in self.groups if other.gpu == group.gpu for path in other.paths]
-        ignored = [f"--ignore={path}" for path in (*claimed, *self.ignore)]
+        ignored = [f"--ignore={path}" for path in (*self.claimed_files(group.gpu), *self.ignore)]
         return ["tests/unit", "tests/integration", "-m", self.marker, *ignored]
 
     def test_files(self, group: Group) -> set[str]:
         if group.paths:
             return {path.split("::")[0] for path in group.paths}
-        claimed = {path for other in self.groups if other.gpu == group.gpu for path in other.paths}
+        claimed = set(self.claimed_files(group.gpu))
         files = {path.relative_to(REPO).as_posix() for path in (REPO / "tests").glob("*/**/test_*.py")}
         return {
             file
@@ -92,6 +98,11 @@ class Suite:
 
 UNIT_MODELS = "tests/unit/train/models"
 MODELEXPRESS = "tests/integration/test_modelexpress_bit_exact.py"
+MODELEXPRESS_LORA = f"{MODELEXPRESS}::test_modelexpress_merged_lora_update_is_bit_exact"
+MODELEXPRESS_FULL = tuple(
+    f"{MODELEXPRESS}::test_modelexpress_update_{name}"
+    for name in ("is_bit_exact", "keeps_the_vision_weights", "is_bit_exact_from_a_restarted_trainer")
+)
 RL = dict(gpus=2, timeout=30, vram=14, models=("qwen3",))
 SUITES = {
     "tiny": Suite(
@@ -146,7 +157,9 @@ SUITES = {
                 models=("deepseek_v4",),
             ),
             # From one trainer GPU to one engine GPU. The `modelexpress` suite runs the other layouts.
-            Group("modelexpress", gpus=2, timeout=60, shards=4, paths=(MODELEXPRESS,)),
+            # Every case starts five processes that compile, so more cases at once are not faster.
+            Group("modelexpress", gpus=2, timeout=75, shards=4, paths=MODELEXPRESS_FULL, own_container=True),
+            Group("modelexpress-lora", gpus=2, timeout=75, shards=4, paths=(MODELEXPRESS_LORA,), own_container=True),
             Group("rest", gpus=2, timeout=40, shards=3),
             # Kernels that only run on Blackwell, or run other code there than on Hopper. B200s cost more, so these groups
             # list what they run and have no rest group.
@@ -158,7 +171,7 @@ SUITES = {
                 shards=3,
                 paths=(f"{UNIT_MODELS}/test_vllm_parity.py",),
             ),
-            Group("b200-modelexpress", gpus=2, timeout=60, gpu="B200", shards=4, paths=(MODELEXPRESS,)),
+            Group("b200-modelexpress", gpus=2, timeout=75, gpu="B200", shards=4, paths=(MODELEXPRESS,)),
             Group(
                 "b200-kernels",
                 gpus=1,

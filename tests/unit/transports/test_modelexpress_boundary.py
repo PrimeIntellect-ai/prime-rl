@@ -266,6 +266,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     monkeypatch.setattr(sender_module.dist, "barrier", lambda: None)
     monkeypatch.setattr(sender_module.atexit, "register", lambda *args: None)
     monkeypatch.delenv("MX_METADATA_PORT", raising=False)
+    monkeypatch.delenv("MX_WORKER_GRPC_PORT", raising=False)
 
     sender = sender_module.ModelExpressWeightSender(
         tmp_path, ModelExpressWeightBroadcastConfig(timeout=5), model_name="model-a"

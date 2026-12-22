@@ -58,6 +58,7 @@ class ModelExpressWeightSender(WeightSender):
         host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
+        os.environ["MX_WORKER_GRPC_PORT"] = str(self.config.manifest_port)
         wait_for_port(host, self.config.port)
         allow_transfers_without_network()
         self._trainer = ModelExpressTrainerClient.initialize(
