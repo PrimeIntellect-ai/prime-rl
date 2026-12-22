@@ -113,14 +113,6 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
 
     @model_validator(mode="after")
     def validate_retain(self):
-        if not self.rollout_transport.retain:
-            return self
-        if not (self.ckpt and self.ckpt.interval):
+        if self.rollout_transport.retain and not (self.ckpt and self.ckpt.interval):
             raise ValueError("rollout_transport.retain needs ckpt.interval: only a checkpoint releases a retained step")
-        if self.weight_broadcast.type != "filesystem":
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': updates from a restarted trainer are untested. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
         return self

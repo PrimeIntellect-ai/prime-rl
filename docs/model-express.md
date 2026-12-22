@@ -17,10 +17,11 @@ staging_buffer_bytes = 4294967296  # the default; "None" stages the full update
 staging_buffers_count = 2          # the default; overlaps the next read with the current install
 ```
 
-A run without a `[weight_broadcast]` section uses MX, or the filesystem in three cases (see [Limitations](#limitations)).
+A run without a `[weight_broadcast]` section uses MX, or the filesystem in two cases (see [Limitations](#limitations)).
 
 - `staging_mode`: `COPY_TO_HOST` (default) snapshots trainer shards into host memory. `COPY_TO_DEVICE` uses extra GPU memory. `IN_PLACE` copies nothing, but requires the trainer tensors to stay unchanged and already have the transfer dtype until inference has installed them.
 - `metadata_port` (default 5655): base port of the trainer's NIXL metadata listener. Each trainer GPU listens on this port plus its local device id.
+- `manifest_port` (default 6555): base port of the trainer's gRPC server that describes its shards. Each trainer GPU serves on this port plus its local device id.
 - `staging_buffer_bytes` × `staging_buffers_count` bounds the extra receiver memory per inference GPU. A buffer is never larger than the GPU's shard, and it must hold the largest tensor. With `staging_buffer_bytes = "None"` each GPU stages a full copy of its shard, which can OOM at high `gpu_memory_utilization`.
 
 ## Behavior
@@ -52,6 +53,10 @@ For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": 
 
 The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run every architecture from one trainer GPU to one engine GPU, on H100 and B200. The nightly `modelexpress` suite in `regression.yml` runs them from four trainer GPUs to four engine GPUs in several layouts.
 
+## Trainer restarts
+
+With `rollout_transport.retain`, a restarted trainer registers new shards, and the engines plan their updates again from them. If the trainer dies in a broadcast before it has published the version, the new one offers the version again. If it dies while the engines read its memory, the update fails and leaves inference paused, so the run stops and must be resumed. `--trainer-dies-at 2` makes the checker kill the trainer in its third broadcast and start another one.
+
 ## Limitations
 
-MX does not send bare LoRA adapters, because vLLM loads adapters only from disk. With `model.lora.merge_for_inference = true` and a copying `staging_mode`, it sends the merged weights. MX is untested with external inference and with `rollout_transport.retain`, which the config rejects with MX. By default, runs of these three kinds use the filesystem. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
+MX does not send bare LoRA adapters, because vLLM loads adapters only from disk. With `model.lora.merge_for_inference = true` and a copying `staging_mode`, it sends the merged weights. MX is untested with external inference. By default, runs of these two kinds use the filesystem. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.

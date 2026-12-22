@@ -2,13 +2,20 @@
 
 import asyncio
 import atexit
-import time
+import contextlib
 
 from modelexpress_rl import ModelExpressControlClient, WeightVersionState
 
-from prime_rl.transports.weights.base import INSTALLED_MARKER, VERSION_MARKER, modelexpress_host
+from prime_rl.transports.weights.base import (
+    FINISHED_MARKER,
+    INSTALLED_MARKER,
+    RECEIVER_READY_MARKER,
+    SENDER_READY_MARKER,
+    VERSION_MARKER,
+    modelexpress_host,
+)
 from prime_rl.transports.weights.receiver.base import WeightReceiver
-from prime_rl.utils.pathing import wait_for_path
+from prime_rl.utils.pathing import marker_exists
 from prime_rl.utils.process import wait_for_port
 
 
@@ -27,23 +34,41 @@ class ModelExpressWeightReceiver(WeightReceiver):
         )
 
     async def receive(self, step: int) -> None:
-        self._ack(step)
-        marker = self.step_dir(step) / VERSION_MARKER
-        await asyncio.wait_for(wait_for_path(marker, interval=0.01), timeout=self.config.timeout)
-        uid = marker.read_text()
-        deadline = time.monotonic() + self.config.timeout
-        while True:
-            version = await asyncio.to_thread(self._control.get_weight_version, uid)
-            if version.state is WeightVersionState.READY:
-                break
-            if version.state is WeightVersionState.RELEASING:
-                raise RuntimeError(f"Weight version {uid} was retired before installation")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"Weight version {uid} was not ready within {self.config.timeout}s")
-            await asyncio.sleep(0.1)
-        await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-        await asyncio.to_thread(self._control.delete_weight_version, uid)
-        installed = self.step_dir(step) / INSTALLED_MARKER
-        pending = installed.with_suffix(".pending")
-        pending.write_text(uid)
-        pending.replace(installed)
+        step_dir = self.step_dir(step)
+        installed = None
+        # A trainer restarted mid-broadcast offers the version again under a new id: serve every offer. Only a trainer
+        # that outlived the transfer finishes it, so weights read from a dying one never count as installed.
+        while not marker_exists(step_dir / FINISHED_MARKER):
+            uid = self._announced(step)
+            if uid is not None and uid != installed and await self._is_ready(uid):
+                await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
+                await asyncio.to_thread(self._control.delete_weight_version, uid)
+                installed = uid
+                with contextlib.suppress(FileNotFoundError):
+                    pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
+                    pending.write_text(uid)
+                    pending.replace(step_dir / INSTALLED_MARKER)
+            await asyncio.sleep(0.05)
+        if installed is None:
+            raise RuntimeError(
+                f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"
+            )
+
+    def _announced(self, step: int) -> str | None:
+        """The id of the version that the trainer currently offers as v{step}, acknowledging the offer first."""
+        step_dir = self.step_dir(step)
+        # The trainer resets the directory for a new offer; the next pass sees it.
+        with contextlib.suppress(FileNotFoundError):
+            if not marker_exists(step_dir / SENDER_READY_MARKER):
+                return None
+            if not marker_exists(step_dir / RECEIVER_READY_MARKER):
+                self._ack(step)
+            return (step_dir / VERSION_MARKER).read_text()
+        return None
+
+    async def _is_ready(self, uid: str) -> bool:
+        """Whether every trainer rank has published its shards of the version."""
+        version = await asyncio.to_thread(self._control.get_weight_version, uid)
+        if version.state is WeightVersionState.RELEASING:
+            raise RuntimeError(f"Weight version {uid} was retired before installation")
+        return version.state is WeightVersionState.READY

@@ -814,13 +814,12 @@ class RLConfig(EntrypointConfig):
 
         Defaults to ModelExpress when no ``weight_broadcast`` is configured. Falls back to the
         filesystem for LoRA that sends only its adapter (vLLM loads adapters from disk), and for a run
-        that starts no inference or sets ``rollout_transport.retain`` (both untested over ModelExpress).
+        that starts no inference (untested over ModelExpress).
         """
-        retain = self.rollout_transport.retain
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
         if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None or retain:
+            if sends_adapter or self.inference is None:
                 self.weight_broadcast = FileSystemWeightBroadcastConfig()
             else:
                 self.weight_broadcast = ModelExpressWeightBroadcastSection()
@@ -830,12 +829,6 @@ class RLConfig(EntrypointConfig):
                 "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
                 "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
                 "send merged weights instead."
-            )
-        if self.weight_broadcast.type != "filesystem" and retain:
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': updates from a restarted trainer are untested. "
-                "Use weight_broadcast.type = 'filesystem'."
             )
         return self
 

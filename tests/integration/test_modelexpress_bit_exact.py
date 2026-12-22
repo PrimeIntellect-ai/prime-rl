@@ -244,6 +244,14 @@ def test_modelexpress_update_keeps_the_vision_weights(tmp_path: Path):
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}])
 
 
+def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Path):
+    """The trainer dies between announcing a version and publishing it. Another one takes over and offers the version
+    again, to engines that have planned their updates from the first one's shards."""
+    case = next(case for case in CASES if case.name == "qwen3_moe")
+    args = [*STAGING, "--forward", "--trainer-dies-at", "2"]
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
+
+
 def layout_params():
     for case in CASES:
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
@@ -296,6 +304,21 @@ def test_modelexpress_merged_lora_update_is_bit_exact_across_layouts(name: str, 
         ],
         model_override={**MERGED_LORA, **({"ep": 2} if is_moe else {})},
         extra_args=[*STAGING, "--forward"],
+    )
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
+@pytest.mark.parametrize("name", ["llama", "qwen3_moe"])
+def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer_across_layouts(name: str, tmp_path: Path):
+    is_moe = name != "llama"
+    engine = {"enforce_eager": False, "tensor_parallel_size": 2, "data_parallel_size": 2}
+    run_check(
+        next(case for case in CASES if case.name == name),
+        tmp_path,
+        trainer_gpus="0,1,2,3",
+        engines=[{"gpus": "4,5,6,7", "vllm": {**engine, **({"enable_expert_parallel": True} if is_moe else {})}}],
+        model_override={"ep": 2} if is_moe else {},
+        extra_args=[*STAGING, "--forward", "--trainer-dies-at", "2"],
     )
 
 

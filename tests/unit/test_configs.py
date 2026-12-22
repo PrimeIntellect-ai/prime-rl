@@ -3005,9 +3005,10 @@ def test_weight_broadcast_defaults_to_modelexpress():
         # A section without a type sets fields of the default transport.
         rl_config(inference={}, weight_broadcast={"timeout": 99}).weight_broadcast,
         rl_config(inference={}, trainer={"model": {"lora": {"merge_for_inference": True}}}).weight_broadcast,
+        rl_config(inference={}, ckpt={"interval": 1}, rollout_transport={"retain": True}).weight_broadcast,
         SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}).weight_broadcast,
     ]
-    assert [section.type for section in sections] == ["modelexpress"] * 4
+    assert [section.type for section in sections] == ["modelexpress"] * 5
     assert sections[1].timeout == 99
     assert (sections[0].staging_buffer_bytes, sections[0].staging_buffers_count) == (4 * 1024**3, 2)
 
@@ -3017,10 +3018,9 @@ def test_weight_broadcast_defaults_to_modelexpress():
     [
         lambda: rl_config(inference={}, trainer={"model": {"lora": {}}}),
         lambda: rl_config(),
-        lambda: rl_config(inference={}, ckpt={"interval": 1}, rollout_transport={"retain": True}),
         lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "model": {"lora": {}}}),
     ],
-    ids=["rl-adapter", "rl-external-inference", "rl-retain", "sft-adapter"],
+    ids=["rl-adapter", "rl-external-inference", "sft-adapter"],
 )
 def test_weight_broadcast_defaults_to_the_filesystem_where_modelexpress_does_not_work(config):
     assert config().weight_broadcast.type == "filesystem"
@@ -3262,6 +3262,7 @@ def test_launch_lists_the_ports_that_peers_reach():
     trainer = components["trainer"]
     assert ports["orchestrator"]["rollouts"].port == trainer.rollout_transport.port
     assert ports["trainer"]["nixl-metadata"].port == trainer.weight_broadcast.metadata_port
+    assert ports["trainer"]["mx-manifest"].port == trainer.weight_broadcast.manifest_port
     assert ports["modelexpress-server"]["grpc"].port == trainer.weight_broadcast.port
     assert ports["trainer"]["control"].port == trainer.control.port
     assert ports["trainer"]["rendezvous"].nodes == "first"

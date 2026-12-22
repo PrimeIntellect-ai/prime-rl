@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import signal
 import socket
 import sys
 import sysconfig
@@ -304,11 +305,14 @@ def train(plan: dict) -> None:
         if world.is_master:
             (output_dir / "expected_wire.json").write_text(json.dumps(shards))
     sender = setup_weight_sender(output_dir, transport_config(plan), model_name=plan["served_model"])
-    for step, version in enumerate(plan["steps"]):
+    for step, version in list(enumerate(plan["steps"]))[plan["first_step"] :]:
         if has_lora:
             set_adapters(model, version)
         elif step:
             load_dcp_from_hf(model, configs[version], materialize=False)
+        if step == plan["dies_at"]:
+            # The engine side has acknowledged the offer and knows the version, whose shards never come
+            sender._trainer.publish_version = lambda version: os.kill(os.getpid(), signal.SIGKILL)
         sender.broadcast(model, step)
     dist.barrier()
     dist.destroy_process_group()
@@ -325,6 +329,7 @@ def transport_config(plan: dict):
             host=plan["modelexpress_host"],
             port=plan["modelexpress_port"],
             metadata_port=plan["metadata_port"],
+            manifest_port=plan["manifest_port"],
             inference_world_size=plan["inference_world_size"],
             timeout=plan["timeout"],
             **plan["staging"],
@@ -414,12 +419,11 @@ async def wait_healthy(engine_url: str) -> None:
 def start_trainer(plan: dict, processes, env: dict) -> list[str]:
     """Start the trainer's torchrun on each of its nodes. Returns the process names."""
     output_dir, hosts = Path(plan["output_dir"]), plan["trainer_hosts"]
-    name = "exporter" if plan["export"] else "trainer"
+    name = "exporter" if plan["export"] else "trainer_restarted" if plan["first_step"] else "trainer"
     plan_path = output_dir / f"{name}_plan.json"
     plan_path.write_text(json.dumps(plan, indent=2))
     rendezvous = [f"--master-addr={hosts[0] or 'localhost'}", f"--master-port={free_port_range()}"]
     ranks = len(plan["trainer_gpus"])
-    env = {**env, "MX_WORKER_GRPC_PORT": str(free_port_range(ranks))}
     names = []
     for index, host in enumerate(hosts):
         names.append(name if len(hosts) == 1 else f"{name}{index}")
@@ -434,6 +438,9 @@ def start_trainer(plan: dict, processes, env: dict) -> list[str]:
             str(plan_path),
         ]
         command = on_host(plan, host, command, plan["trainer_gpus"])
+        if plan["dies_at"] is not None:
+            # ``restart_trainer`` checks how this one ends; any other exit code would stop the engines
+            command = ["/bin/sh", "-c", '"$@" || true', "sh", *command]
         processes.start(names[-1], command, env=env, log_path=output_dir / "logs" / f"{names[-1]}.log")
     return names
 
@@ -444,6 +451,21 @@ def on_host(plan: dict, host: str | None, command: list[str], gpus: list[str], *
     variables = [f"{name}={value}" for name, value in env.items()]
     prefix = [part.format(host=host) for part in plan["remote_launcher"].split()] if host else []
     return [*prefix, "/usr/bin/env", f"CUDA_VISIBLE_DEVICES={','.join(gpus)}", *variables, *command]
+
+
+async def restart_trainer(plan: dict, processes, env: dict) -> None:
+    """Start the trainer again, at the step it dies in, once it is dead."""
+    from prime_rl.transports.weights.base import FINISHED_MARKER, VERSION_MARKER
+    from prime_rl.utils.pathing import get_broadcast_dir, get_step_path
+
+    dead = [name for name in processes.stop_events if name.startswith("trainer")]
+    while not all(processes.stop_events[name].is_set() for name in dead):
+        await asyncio.sleep(0.2)
+    step_dir = get_step_path(get_broadcast_dir(Path(plan["output_dir"])), plan["dies_at"])
+    if not (step_dir / VERSION_MARKER).exists() or (step_dir / FINISHED_MARKER).exists():
+        raise RuntimeError(f"The trainer did not die in the broadcast of step {plan['dies_at']}")
+    print(f"step {plan['dies_at']}: the trainer died in its broadcast, starting another one", flush=True)
+    start_trainer({**plan, "first_step": plan["dies_at"], "dies_at": None}, processes, env)
 
 
 async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):
@@ -472,6 +494,7 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
             await super().update_modelexpress_weights(version_uid=version_uid, step=step, on_paused=on_paused)
 
     plan["metadata_port"] = free_port_range(len(plan["trainer_gpus"]))
+    plan["manifest_port"] = free_port_range(len(plan["trainer_gpus"]))
     start_trainer(plan, processes, env)
     urls = defaultdict(list)
     for engine in engines:
@@ -487,7 +510,10 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
         await watched(receiver.initialize(), processes, timeout)
         fingerprints[-1] = await watched(fingerprint_all(engines), processes, timeout)
         for step in range(len(plan["steps"])):
-            await watched(receiver.sync_startup(step, timeout), processes, timeout)
+            install = receiver.sync_startup(step, timeout)
+            if step == plan["dies_at"]:
+                install = asyncio.gather(install, restart_trainer(plan, processes, env))
+            await watched(install, processes, timeout)
             fingerprints[step] = await watched(fingerprint_all(engines), processes, timeout)
             if plan["forward"]:
                 probes[step] = await watched(probe_all(engines, plan["served_model"]), processes, timeout)
@@ -666,6 +692,8 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "base_model": model_dir.as_posix() if has_lora else None,
         "export": False,
         "steps": VERSIONS,
+        "first_step": 0,
+        "dies_at": args.trainer_dies_at,
         "timeout": args.timeout,
         "modelexpress_host": socket.gethostname() if is_remote else "localhost",
         "modelexpress_port": free_port_range(),
@@ -735,7 +763,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
     try:
         if has_lora:
             with ProcessGroup() as processes:
-                processes.wait(*start_trainer({**plan, "export": True}, processes, trainer_env))
+                processes.wait(*start_trainer({**plan, "export": True, "dies_at": None}, processes, trainer_env))
         else:
             for version in (1, 2):
                 write_version(model_dir, checkpoints[version], version, args.bf16_values, args.frozen)
@@ -852,6 +880,12 @@ def main() -> None:
         "--parallel-cold-loads",
         action="store_true",
         help="Run the three cold loads at the same time. For models that fit the GPUs three times",
+    )
+    parser.add_argument(
+        "--trainer-dies-at",
+        type=int,
+        choices=range(1, len(VERSIONS)),
+        help="Kill the trainer in the broadcast of this step (0 is the first) and let a new one take over",
     )
     parser.add_argument("--forward", action="store_true", help="Compare deterministic generation on every DP engine")
     parser.add_argument("--timeout", type=int, default=900, help="Seconds per handshake, install or fingerprint")
