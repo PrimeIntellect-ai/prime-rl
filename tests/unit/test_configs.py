@@ -709,22 +709,26 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert config.orchestrator.model.client.admin_base_url == ["http://localhost:8101/v1"]
 
 
-def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
+@pytest.mark.parametrize("transport", ["nccl", "nixl"])
+@pytest.mark.parametrize("managed_inference", [True, False], ids=["managed", "external"])
+def test_in_memory_weight_broadcast_resolved_json_roundtrips(tmp_path, transport, managed_inference):
     """The resolved rl.json re-parses (as a SLURM launch does) to the same config."""
-    import json
+    from prime_rl.entrypoints.rl import write_config
 
     config = RLConfig.model_validate(
         {
             "trainer": {},
             "orchestrator": {},
-            "inference": {"vllm": {"tensor_parallel_size": 1}},
+            "inference": {"vllm": {"tensor_parallel_size": 1}} if managed_inference else None,
+            "weight_broadcast": {"type": transport, "inference_world_size": 1 if managed_inference else 4},
             "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
         }
     )
-    path = tmp_path / "rl.json"
-    path.write_text(json.dumps(dump_resolved_config(config, exclude={"slurm", "dry_run", "clean"})))
-    reloaded = cli(RLConfig, args=["@", str(path)])
-    assert reloaded.trainer.weight_broadcast.inference_world_size == 2
+    write_config(config, tmp_path, exclude={"slurm", "dry_run", "clean"})
+    reloaded = cli(RLConfig, args=["@", str(tmp_path / "rl.json")])
+    expected_workers = 2 if managed_inference else 4
+    assert reloaded.trainer.weight_broadcast.inference_world_size == expected_workers
+    assert reloaded.orchestrator.weight_broadcast.inference_world_size == expected_workers
     assert reloaded == config
 
 
