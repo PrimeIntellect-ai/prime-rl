@@ -27,6 +27,9 @@ class HierarchicalGRPOAlgorithm(Algorithm):
     within one episode. Other roles are compared across the full rollout group.
     A comparison group with one trace produces zero advantage."""
 
+    skip_uniform_reward = True
+    pool_by_default = True
+
     def __init__(self, config: HierarchicalGRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.episode_agents = set(config.episode_agents)
