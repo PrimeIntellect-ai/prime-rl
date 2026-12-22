@@ -26,9 +26,13 @@ def untrained_groups(model: nn.Module) -> list[set[str]]:
 def drop_unbuilt_parameters(model: nn.Module) -> None:
     """Remove the parameters that vLLM never gave storage, such as DeepSeek-V4.1's image vectors when it serves text
     only. The engine does not read them, and ModelExpress takes a parameter without storage for a failed update."""
+    from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO
+
     for module in model.modules():
         for name in [name for name, parameter in module.named_parameters(recurse=False) if parameter.is_meta]:
             delattr(module, name)
+            # A reload would restore the parameter from here
+            LAYERWISE_INFO[module].restore_metadata[0].pop(name)
 
 
 def patch_untrained_weight_capture() -> None:

@@ -559,11 +559,19 @@ def test_deepseek_v41_vision_weights_may_stay_out_of_an_update():
 
 def test_parameters_without_storage_are_dropped():
     import torch
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
 
     from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters
 
     model = torch.nn.Module()
     model.language_model = torch.nn.Linear(2, 2)
     model.image_start = torch.nn.Parameter(torch.empty(2, device="meta"))
+    record_metadata_for_reloading(model)
     drop_unbuilt_parameters(model)
-    assert [name for name, _ in model.named_parameters()] == ["language_model.weight", "language_model.bias"]
+    names = {"language_model.weight", "language_model.bias"}
+    assert {name for name, _ in model.named_parameters()} == names
+    initialize_layerwise_reload(model)
+    assert {name for name, _ in model.named_parameters()} == names
