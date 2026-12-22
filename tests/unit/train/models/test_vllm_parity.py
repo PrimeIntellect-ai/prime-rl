@@ -14,6 +14,7 @@ prime-rl, so any difference becomes trainer/inference mismatch.
 - Adding an arch is one `Case`: a tiny config with every layer kind of the arch and the architecture vLLM serves it as.
 """
 
+import dataclasses
 import gc
 import re
 from collections.abc import Callable, Iterator
@@ -127,6 +128,7 @@ class Case:
     sm100_tolerance: tuple[float, float] | None = None
     """`(max_abs, mismatch_kl)` on SM100, at least 2x the largest measured over 5 seeds. There vLLM keeps the KV cache in
     FP8, which the trainer rounds from inputs that differ in their last bits, so some values round the other way."""
+    sm100_only: bool = False
     conversations_per_row: int = 2
 
 
@@ -714,6 +716,24 @@ CASES = [
 ]
 
 
+def with_bf16_kv(name: str) -> Case:
+    """The case `name` on SM100 with vLLM's KV cache and the trainer in bf16, at the tolerances of other GPUs. FP8 KV
+    rounding widens `sm100_tolerance` past what a regression elsewhere in the model moves."""
+    case = next(case for case in CASES if case.name == name)
+    return dataclasses.replace(
+        case,
+        name=f"{name}-bf16_kv",
+        model={**case.model, "kv_precision": "bf16"},
+        engine={**case.engine, "kv_cache_dtype": "bfloat16"},
+        tiny=False,
+        sm100_tolerance=None,
+        sm100_only=True,
+    )
+
+
+CASES += [with_bf16_kv("glm_moe_dsa"), with_bf16_kv("glm5_next")]
+
+
 @torch.no_grad()
 def randomize(model: torch.nn.Module) -> None:
     """Seeded random weights. Norm gains, biases and other vectors are drawn away from their usual 1 or 0, so that a
@@ -923,6 +943,8 @@ def rows(case: Case, conversations: list[list[int]]) -> list[list[int]]:
 
 def case_param(case: Case):
     marks = [pytest.mark.tiny] if case.tiny else []
+    if case.sm100_only:
+        marks.append(pytest.mark.skipif(not IS_SM100, reason="runs the kernels vLLM picks on SM100"))
     known_bug = case.known_bug or (case.known_bug_sm100 if IS_SM100 else None)
     if known_bug is not None:
         marks.append(pytest.mark.xfail(reason=known_bug, strict=True))

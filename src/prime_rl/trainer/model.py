@@ -85,6 +85,15 @@ DTYPE_MAP = {
     "float32": torch.float32,
 }
 
+KV_ROUNDING_MODEL_TYPES = (
+    "deepseek_v4",
+    "deepseek_v41",
+    "deepseek_v41_text",
+    "glm_moe_dsa",
+    "glm5_next",
+    "glm5_next_text",
+)
+
 # We increase the torch.compile recompile limit and cache size as we found this
 # necessary for training INTELLECT-3 with Muon.
 torch._dynamo.config.recompile_limit = 16  # default: 8
@@ -361,17 +370,21 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         if subconfig is not None and hasattr(subconfig, "use_cache"):
             subconfig.use_cache = False
     model_config.dsa_backend = config.dsa_backend
+    if config.kv_precision == "fp8" and model_config.model_type not in KV_ROUNDING_MODEL_TYPES:
+        raise ValueError(f"model.kv_precision = 'fp8' has no effect on {model_config.model_type!r}; leave it at auto")
     if model_config.model_type == "deepseek_v4":
-        model_config.kv_precision = config.kv_precision
+        model_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
     if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
         text_config = model_config.get_text_config()
-        text_config.kv_precision = config.kv_precision
+        text_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         text_config.dsa_backend = config.dsa_backend
     if model_config.model_type in ("glm_moe_dsa", "glm5_next", "glm5_next_text"):
-        # vLLM defaults these models to an FP8 KV cache on SM10x only.
-        is_sm10x = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
-        model_config.kv_precision = config.kv_precision if is_sm10x else "bf16"
+        model_config.kv_precision = config.kv_precision
+        if config.kv_precision == "auto":
+            # vLLM defaults these models to an FP8 KV cache on SM10x only.
+            is_sm10x = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+            model_config.kv_precision = "fp8" if is_sm10x else "bf16"
     # Auto-enable IndexShare from the model's own indexer schedule (e.g. GLM-5.2). The model
     # reads `indexer_types` directly: shared layers reuse cached indices and carry no indexer weights.
     indexer_types = getattr(model_config, "indexer_types", None)

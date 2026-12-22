@@ -2375,6 +2375,23 @@ def test_rl_nvfp4_experts_set_up_matching_engines():
         rl(nvfp4, {"FLASHINFER_NVFP4_4OVER6": "0"})
 
 
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "kv_precision", "resolved"),
+    [(None, "auto", "auto"), ("bfloat16", "auto", "bf16"), ("fp8", "auto", "auto"), ("bfloat16", "fp8", "fp8")],
+)
+def test_rl_kv_precision_follows_a_bf16_kv_cache(kv_cache_dtype, kv_precision, resolved):
+    vllm = {"tensor_parallel_size": 1} | ({"kv_cache_dtype": kv_cache_dtype} if kv_cache_dtype else {})
+    config = RLConfig.model_validate(
+        {
+            "trainer": {"model": {"kv_precision": kv_precision}},
+            "orchestrator": {},
+            "inference": {"vllm": vllm},
+            "deployment": {"type": "single_node", "gpus_per_node": 2, "num_train_gpus": 1, "num_infer_gpus": 1},
+        }
+    )
+    assert config.trainer.model.kv_precision == resolved
+
+
 @pytest.mark.parametrize("rollouts", [False, True])
 def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
     config = RLConfig.model_validate(
