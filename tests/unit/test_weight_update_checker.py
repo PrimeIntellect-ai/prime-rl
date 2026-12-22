@@ -1,3 +1,6 @@
+import json
+
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -75,6 +78,7 @@ def test_checkpoint_versions_are_reproducible_and_preserve_fp32_mantissa(tmp_pat
     name = "weights.safetensors"
     source = {"bias": torch.tensor([1.001, 1.002], dtype=torch.float32), "table": torch.tensor([7, 9])}
     save_file(source, checkpoint / name)
+    (checkpoint / "config.json").write_text("{}")
     versions = [tmp_path / f"version{i}" for i in range(3)]
     for version, seed in zip(versions, (1, 2, 1)):
         write_version(checkpoint, version, seed)
@@ -83,3 +87,16 @@ def test_checkpoint_versions_are_reproducible_and_preserve_fp32_mantissa(tmp_pat
     assert not torch.equal(first["bias"], second["bias"])
     assert not torch.equal(first["bias"], first["bias"].bfloat16().float())
     assert torch.equal(first["table"], source["table"])
+
+
+@pytest.mark.parametrize("tied", [True, False])
+def test_checkpoint_versions_keep_tied_embeddings_equal(tmp_path, tied):
+    checkpoint, version = tmp_path / "w0", tmp_path / "w1"
+    checkpoint.mkdir()
+    embedding = torch.ones(4, 2)
+    source = {"model.embed_tokens.weight": embedding, "lm_head.weight": embedding.clone()}
+    save_file(source, checkpoint / "weights.safetensors")
+    (checkpoint / "config.json").write_text(json.dumps({"tie_word_embeddings": tied}))
+    write_version(checkpoint, version, 1)
+    result = load_file(version / "weights.safetensors")
+    assert torch.equal(result["model.embed_tokens.weight"], result["lm_head.weight"]) is tied

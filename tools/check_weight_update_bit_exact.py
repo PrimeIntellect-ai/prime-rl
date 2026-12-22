@@ -45,7 +45,10 @@ def free_port_range(count: int) -> int:
 
 
 def write_version(model_dir: Path, destination: Path, version: int) -> None:
-    """Perturb whole checkpoint tensors before loading or sharding them on either side."""
+    """Perturb whole checkpoint tensors before loading or sharding them on either side.
+
+    Tied embeddings share one perturbation. vLLM unties them when the checkpoint holds two different tensors.
+    """
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -54,6 +57,8 @@ def write_version(model_dir: Path, destination: Path, version: int) -> None:
     shards = sorted(model_dir.glob("*.safetensors"))
     if not shards:
         raise ValueError(f"No safetensors weights in {model_dir}")
+    config = json.loads((model_dir / "config.json").read_text())
+    tied = config.get("tie_word_embeddings") or config.get("text_config", {}).get("tie_word_embeddings")
     for path in model_dir.iterdir():
         if path.is_file() and path.suffix != ".safetensors":
             (destination / path.name).symlink_to(path)
@@ -63,7 +68,9 @@ def write_version(model_dir: Path, destination: Path, version: int) -> None:
             for name in source.keys():
                 tensor = source.get_tensor(name)
                 if tensor.is_floating_point() and tensor.numel():
-                    seed = hashlib.sha256(f"{version}:{name}".encode()).digest()[:8]
+                    is_embedding = name.endswith(("lm_head.weight", "embed_tokens.weight"))
+                    source_name = "tied_embeddings" if tied and is_embedding else name
+                    seed = hashlib.sha256(f"{version}:{source_name}".encode()).digest()[:8]
                     generator = torch.Generator().manual_seed(int.from_bytes(seed, "little"))
                     work = tensor.to(torch.float64 if tensor.dtype == torch.float64 else torch.float32)
                     noise = torch.randn(work.shape, generator=generator, dtype=work.dtype)
@@ -438,6 +445,8 @@ def compare(plan: dict, references: dict, installed: dict, probes: dict, wire: d
         result.update(version=version, wire=wire.get(step))
         if plan["forward"]:
             result["forward_matches"] = step in probes and probe_matches(references[version]["forward"], probes[step])
+            if not result["forward_matches"]:
+                result["forward"] = {"reference": references[version]["forward"], "installed": probes.get(step)}
         results[step] = result
     return results
 
