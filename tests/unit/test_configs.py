@@ -3029,8 +3029,15 @@ def test_sft_online_eval_replicas_must_fit_the_inference_nodes():
         four_infer_nodes("sft", replica_inference(3, **EP))
     with pytest.raises(ValidationError, match="do not support a disaggregated inference.deployment"):
         four_infer_nodes("sft", {"deployment": {"type": "disaggregated"}})
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+def test_a_single_node_run_rejects_an_inference_replica_of_several_nodes(entrypoint):
     with pytest.raises(ValidationError, match="num_nodes > 1 needs deployment.type = 'multi_node'"):
-        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": replica_inference(2)})
+        if entrypoint == "rl":
+            rl_config(inference=replica_inference(2))
+        else:
+            SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": replica_inference(2)})
 
 
 def test_rl_validates_the_component_configs_it_builds():

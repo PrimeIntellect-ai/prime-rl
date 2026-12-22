@@ -681,6 +681,8 @@ class RLConfig(EntrypointConfig):
         if self.inference is not None:
             self.inference.reject_num_replicas()
         if self.deployment.type != "multi_node":
+            if self.inference is not None and self.inference.nodes_per_replica > 1:
+                raise ValueError("inference.deployment.num_nodes > 1 needs deployment.type = 'multi_node'.")
             return self
 
         if self.inference is None:
