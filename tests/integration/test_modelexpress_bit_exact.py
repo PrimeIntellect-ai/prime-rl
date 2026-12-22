@@ -140,6 +140,9 @@ def engine_args(case: Case, config: PretrainedConfig) -> dict:
         # vLLM serves GLM-5 with an fp8 KV cache on SM100, which only FlashInfer's sparse MLA kernel takes, and only at
         # the production head dims
         engine.setdefault("kv_cache_dtype", "bfloat16")
+    if on_sm100() and case.name == "deepseek_v41":
+        # vLLM's default there, FlashMLA's mega attention, only takes quantized weights
+        engine["attention_backend"] = "FLASHMLA_SPARSE_DSV41"
     if case.name in UNCHECKED_COLD_LOAD:
         engine["model_loader_extra_config"] = {"enable_weights_track": False}
     return engine

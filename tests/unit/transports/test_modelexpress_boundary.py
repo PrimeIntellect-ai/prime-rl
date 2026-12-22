@@ -443,6 +443,13 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
 
 
 @pytest.mark.parametrize(
+    "table",
+    [
+        "vllm.models.deepseek_v41.common.engram.ParallelEngramEmbedding",
+        "vllm.models.qwen4_exp.common.ngram_embedding.Qwen4ExpPLESharedHostEmbedding",
+    ],
+)
+@pytest.mark.parametrize(
     ("written", "kept"),
     [
         (["proj.weight"], ["proj.weight"]),
@@ -450,23 +457,24 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
     ],
     ids=["frozen", "partly-written"],
 )
-def test_untouched_engram_tables_leave_the_captured_layout(monkeypatch, written, kept):
+def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, written, kept):
     import torch
     from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
-    from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
+    from vllm.utils.import_utils import resolve_obj_by_qualname
 
-    from prime_rl.inference.vllm.engram_weight_loading import patch_frozen_engram_capture
+    from prime_rl.inference.vllm.frozen_ngram_tables import patch_frozen_ngram_capture
 
     model = torch.nn.Module()
     model.proj = torch.nn.Linear(2, 2, bias=False)
-    model.embed = ParallelEngramEmbedding.__new__(ParallelEngramEmbedding)
+    table_cls = resolve_obj_by_qualname(table)
+    model.embed = table_cls.__new__(table_cls)
     torch.nn.Module.__init__(model.embed)
     model.embed.weight = torch.nn.Parameter(torch.zeros(2))
     model.embed.weight_scale_inv = torch.nn.Parameter(torch.zeros(2))
     layout = {name: object() for name, _ in model.named_parameters()}
     capture = SimpleNamespace(copies=[SimpleNamespace(param_name=name) for name in written])
     monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: (capture, layout))
-    patch_frozen_engram_capture()
+    patch_frozen_ngram_capture()
 
     result, parameter_layout = _VllmInstaller.capture(SimpleNamespace(_model=model), None)
     assert result is capture and list(parameter_layout) == kept
