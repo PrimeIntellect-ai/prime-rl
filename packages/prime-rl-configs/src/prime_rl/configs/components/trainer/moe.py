@@ -134,6 +134,50 @@ MoEComputeConfig: TypeAlias = Annotated[
 ]
 
 
+class LLEPConfig(BaseConfig):
+    """Least-loaded expert parallelism (https://arxiv.org/abs/2601.17111): a rank whose experts are overloaded hands
+    part of their routes, with a copy of the experts' weights, to the least-loaded ranks. The computation stays exact."""
+
+    alpha: float = Field(1.05, ge=1.0)
+    """A rank counts as full at ``alpha`` times the mean routes per rank."""
+
+    min_chunk: int = Field(1024, ge=1)
+    """Fewest routes worth copying an expert's weights to another rank."""
+
+    lam: float = Field(1.1, ge=0.0)
+    """Below this busiest-rank over mean-rank load, every expert stays on its own rank (standard EP)."""
+
+    max_foreign: int = Field(8, ge=1)
+    """Experts a rank can compute for other ranks; each costs one expert's weights (and gradients) of memory."""
+
+
+class GatheredLLEPConfig(LLEPConfig):
+    """`LLEPConfig` on the gathered dispatch, whose GEMMs on the busiest rank set the layer time: each rank is full at
+    the mean load."""
+
+    alpha: float = Field(1.0, ge=1.0)
+    """A rank counts as full at ``alpha`` times the mean routes per rank."""
+
+
+class MegaMoeLLEPConfig(LLEPConfig):
+    """`LLEPConfig` in the Mega MoE kernels, whose symmetric buffers hold a fixed number of routes."""
+
+    chunk_tokens: int | None = Field(None, ge=1)
+    """Tokens per rank per kernel call. A larger batch runs as several calls, so the symmetric buffers hold one chunk
+    instead of the whole batch (for long sequences). ``None``: one call per layer."""
+
+    max_recv: float = Field(1.3, gt=0.0)
+    """Routes a rank's buffers hold, as a multiple of its own routes (``max_tokens_per_rank * top_k``). The plan keeps
+    every rank within about ``max(alpha, lam)`` of the mean, so this can be far below the ``ep`` multiple plain Mega MoE
+    reserves. A plan that would exceed it (only when helpers run out of foreign slots) stops the kernel with an error."""
+
+    @model_validator(mode="after")
+    def validate_max_recv(self):
+        if self.max_recv < max(self.alpha, self.lam):
+            raise ValueError("model.moe.dispatch.llep.max_recv must be at least max(alpha, lam).")
+        return self
+
+
 class TorchMoEDispatchConfig(BaseConfig):
     """Dispatch and combine routed tokens with torch all-to-all collectives."""
 
@@ -158,6 +202,14 @@ class TorchMoEDispatchConfig(BaseConfig):
     two send buffers of the largest transfer in symmetric memory (8 ranks x 8,192 tokens of a 1,792-wide model:
     2 x 243 MB). Needs a CUDA 13.0 driver."""
 
+    llep: GatheredLLEPConfig | None = None
+    """With the BF16 gathered expert compute and expert parallelism inside one node, balance imbalanced routing with
+    least-loaded expert parallelism: a rank whose experts get more routes than the mean hands part of them to less
+    loaded ranks, which compute them on copies of the experts' weights, pushed on copy engines as the layer starts. The
+    outputs and gradients are those of the same routes on the experts' own ranks, and a split expert's weight gradient
+    is summed in fp32 and rounded once. Every GPU holds ``max_foreign`` experts' weights in bf16 and their gradients in
+    fp32 in symmetric memory. Needs a prime-mega-moe ``deep_gemm`` build with LLEP and a CUDA 13.0 driver."""
+
     @model_validator(mode="after")
     def per_rank_requires_bf16_transport(self):
         if self.token_copies == "per_rank" and self.transport != "bf16":
@@ -173,38 +225,6 @@ class DeepEPMoEDispatchConfig(BaseConfig):
     type: Literal["deepep"] = "deepep"
     num_sms: int = Field(32, ge=1)
     """SMs allocated to DeepEP communication kernels."""
-
-
-class LLEPConfig(BaseConfig):
-    """Least-loaded expert parallelism (https://arxiv.org/abs/2601.17111): a rank whose experts are overloaded hands
-    part of their routes, with a copy of the experts' weights, to the least-loaded ranks. The computation stays exact."""
-
-    alpha: float = Field(1.05, ge=1.0)
-    """A rank counts as full at ``alpha`` times the mean routes per rank."""
-
-    min_chunk: int = Field(1024, ge=1)
-    """Fewest routes worth copying an expert's weights to another rank."""
-
-    lam: float = Field(1.1, ge=0.0)
-    """Below this busiest-rank over mean-rank load, every expert stays on its own rank (standard EP)."""
-
-    max_foreign: int = Field(8, ge=1)
-    """Experts a rank can compute for other ranks; each costs one expert's weights (and gradients) of memory."""
-
-    chunk_tokens: int | None = Field(None, ge=1)
-    """Tokens per rank per kernel call. A larger batch runs as several calls, so the symmetric buffers hold one chunk
-    instead of the whole batch (for long sequences). ``None``: one call per layer."""
-
-    max_recv: float = Field(1.3, gt=0.0)
-    """Routes a rank's buffers hold, as a multiple of its own routes (``max_tokens_per_rank * top_k``). The plan keeps
-    every rank within about ``max(alpha, lam)`` of the mean, so this can be far below the ``ep`` multiple plain Mega MoE
-    reserves. A plan that would exceed it (only when helpers run out of foreign slots) stops the kernel with an error."""
-
-    @model_validator(mode="after")
-    def validate_max_recv(self):
-        if self.max_recv < max(self.alpha, self.lam):
-            raise ValueError("model.moe.dispatch.llep.max_recv must be at least max(alpha, lam).")
-        return self
 
 
 class MegaMoeMoEDispatchConfig(BaseConfig):
@@ -234,7 +254,7 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     this value divided by 2 (3 under HSDP) when it is unset and requires it to be at most that. ``auto`` is 32 with
     ``llep``, whose weight copies run next to the grid, and 16 without."""
 
-    llep: LLEPConfig | None = None
+    llep: MegaMoeLLEPConfig | None = None
     """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90),
     ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
@@ -327,5 +347,12 @@ class MoERuntimeConfig(BaseConfig):
         if copy_engine and not (gathered and self.compute.apply_to == "all"):
             raise ValueError(
                 'model.moe.dispatch.copy_engine requires model.moe.compute.backend = "gathered" on every layer.'
+            )
+        llep = isinstance(self.dispatch, TorchMoEDispatchConfig) and self.dispatch.llep is not None
+        if llep and not (
+            isinstance(self.compute, BF16MoEComputeConfig) and gathered and self.compute.apply_to == "all"
+        ):
+            raise ValueError(
+                'model.moe.dispatch.llep requires the bf16 model.moe.compute.backend = "gathered" on every layer.'
             )
         return self
