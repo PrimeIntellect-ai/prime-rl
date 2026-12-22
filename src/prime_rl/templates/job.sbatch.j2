@@ -1,7 +1,7 @@
 #!/bin/bash
 
 #SBATCH --job-name={{ job_name }}
-#SBATCH --nodes={{ num_train_nodes + num_infer_nodes }}
+#SBATCH --nodes={{ num_nodes }}
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:{{ gpus_per_node }}
 {%- if partition %}
@@ -23,7 +23,7 @@
 #SBATCH --output={{ launcher_log_dir }}/job_%j.log
 #SBATCH --error={{ launcher_log_dir }}/job_%j.log
 
-# Exit immediately on any failed command so a crash on any node releases the
+# Exit immediately on any failed command so a crash anywhere releases the
 # allocation instead of leaving zombie processes holding nodes.
 set -e
 
@@ -32,8 +32,13 @@ export PROJECT_DIR={{ project_dir }}
 export OUTPUT_DIR={{ output_dir }}
 # prepare-attempt (below) writes the config dir of the attempt it allocates for this job to this file.
 export PRL_ATTEMPT_FILE=$OUTPUT_DIR/launcher/attempt-$SLURM_JOB_ID
+{% if router_port %}
+echo "INFER_URLS=http://$(scontrol show hostnames $SLURM_JOB_NODELIST | head -1):{{ router_port }}/v1"
+{% endif %}
+{% if prl_run_id %}
 
 export PRL_RUN_ID={{ prl_run_id }}
+{% endif %}
 
 # Setup environment
 cd $PROJECT_DIR
@@ -104,11 +109,21 @@ srun bash -s <<'CLEANUP_SH'
     echo "[node-cleanup] $(hostname) procs=$procs gpu_mem=${gpu}MiB"
 CLEANUP_SH
 
-# Run the trainer and its online evals: one node agent per node starts that node's
-# processes from $CONFIG_DIR/launch.json. A failure on any node stops every node through
-# the agents, so the trainer gets its stop grace to finish a checkpoint. The run owner
-# registers the Prime run around the step and fails it when the step fails.
-# If an agent dies without telling the others (an OOM kill), srun ends them {{ agent_wait_s }}s later.
-python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
+# Run {{ entrypoint }}: one node agent per node starts that node's processes from $CONFIG_DIR/launch.json.
+# A failure on any node stops every node through the agents, not srun, so a trainer gets
+# its stop grace to finish a checkpoint. If an agent dies without telling the others (an
+# OOM kill), srun ends them {{ agent_wait_s }}s later.
+#
+# The body goes to bash on stdin through a quoted heredoc: srun broadcasts stdin to
+# every task, and the quoted delimiter passes the script through verbatim.
+{% if prl_run_id %}
+#
+# The run owner registers the Prime run around the step and fails it when the
+# step fails; every component attaches through the $PRL_RUN_ID it exports.
+python -m prime_rl.entrypoints.run_owner {{ entrypoint }} $CONFIG_DIR/{{ entrypoint }}.json \
+    srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
+{% else %}
+srun --wait={{ agent_wait_s }} bash -s <<'LAUNCH_SH'
+{% endif %}
 {% include "_node_agent.sh.j2" %}
 LAUNCH_SH

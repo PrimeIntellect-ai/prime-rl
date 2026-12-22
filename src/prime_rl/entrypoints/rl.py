@@ -5,10 +5,11 @@ from pathlib import Path
 
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.entrypoints import slurm
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.node_agent import local_agent
-from prime_rl.entrypoints.slurm import load_slurm_template, node_agent_template_vars, submit_sbatch
+from prime_rl.entrypoints.slurm import submit_sbatch
 from prime_rl.scripts.resume_cleanup import clean_resume_state, resolve_resume_step
 from prime_rl.utils.config import check_mode, cli
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -20,14 +21,11 @@ from prime_rl.utils.pathing import (
     format_config_message,
     format_log_message,
     get_ckpt_dir,
-    get_launcher_dir,
-    get_launcher_log_dir,
     get_log_dir,
 )
 from prime_rl.utils.process import set_proc_title
 
 RL_CONFIG = "rl.json"
-RL_SBATCH = "rl.sbatch"
 
 SPLITS = ("train", "eval")
 
@@ -68,41 +66,9 @@ def rl_local(config: RLConfig):
     logger.success("Training finished!")
 
 
-def write_slurm_script(config: RLConfig) -> tuple[Path, Path]:
-    """Write the SLURM script of ``config`` and the files its job reads. Return the script and the job's log dir."""
-    assert config.slurm is not None
-    logger = get_logger()
-    template = load_slurm_template(config.slurm)
-    common = dict(
-        **config.slurm.template_vars,
-        output_dir=config.run_dir,
-        launcher_log_dir=get_launcher_log_dir(config.run_dir),
-        gpus_per_node=config.deployment.gpus_per_node,
-    )
-    # The job allocates its attempt from the launch files (prepare-attempt), so a requeued job gets a new one.
-    bundle = write_bundle(config, config.run_dir)
-    components = [("rl", bundle / RL_CONFIG), *component_config_entries(bundle, list(config.components()))]
-    logger.info(f"Launch files:\n{format_config_message(bundle, 'rl', components)}")
-    nodes: dict[str, int] = {}
-    if config.deployment.type == "multi_node":
-        nodes = dict(
-            num_train_nodes=config.deployment.num_train_nodes, num_infer_nodes=config.deployment.total_infer_nodes
-        )
-    script = template.render(
-        **common,
-        **node_agent_template_vars(bundle, sum(nodes.values()) or 1),
-        **nodes,
-        entrypoint="rl",
-        prl_run_id=os.environ["PRL_RUN_ID"],
-    )
-    log_dir = get_log_dir(config.run_dir) / "latest"
-
-    script_path = get_launcher_dir(config.run_dir) / RL_SBATCH
-    script_path.parent.mkdir(parents=True, exist_ok=True)
-    get_launcher_log_dir(config.run_dir).mkdir(parents=True, exist_ok=True)
-    script_path.write_text(script)
-    logger.info(f"Wrote SLURM script to {script_path}")
-    return script_path, log_dir
+def write_slurm_script(config: RLConfig) -> Path:
+    """Write the SLURM script of ``config`` and the files its job reads. Return the script."""
+    return slurm.write_slurm_script(config, config.run_dir, prl_run_id=os.environ["PRL_RUN_ID"])
 
 
 def rl_slurm(config: RLConfig):
@@ -111,7 +77,8 @@ def rl_slurm(config: RLConfig):
     logger = setup_logger(
         config.log.level or os.environ.get("PRIME_LOG_LEVEL", "info"), json_logging=config.log.json_logging
     )
-    script_path, log_dir = write_slurm_script(config)
+    script_path = write_slurm_script(config)
+    log_dir = get_log_dir(config.run_dir) / "latest"
     keys = list(config.components())
     env_names = {split: env_worker_pool_names(keys, split) for split in SPLITS}
     if config.deployment.type == "single_node":

@@ -332,7 +332,7 @@ For unusual partitions, module loads, or environment setup, supply your own Jinj
 uv run rl @ my_config.toml --slurm.template-path path/to/my_template.sbatch.j2
 ```
 
-The default templates live under [`src/prime_rl/templates/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates) — copy one as a starting point.
+Every entrypoint renders the default template, [`src/prime_rl/templates/job.sbatch.j2`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates/job.sbatch.j2). Copy it as a starting point. A template gets `num_nodes`, the nodes of the job, and `entrypoint`. `rl`, `sft` and `pretrain` also pass `prl_run_id`, and `inference` passes `router_port`.
 
 ## Benchmarking
 

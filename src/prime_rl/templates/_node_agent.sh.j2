@@ -1,4 +1,4 @@
-{#- The body of the srun step of a multi-node job, on every node: the environment, then the node agent
+{#- The body of the srun step of a job, on every node: the environment, then the node agent
     (prime_rl.entrypoints.node_agent), which starts this node's processes from $CONFIG_DIR/launch.json. Each process
     sets up its node itself. Included inside a quoted heredoc, so it needs no escaping. -#}
     cd $PROJECT_DIR

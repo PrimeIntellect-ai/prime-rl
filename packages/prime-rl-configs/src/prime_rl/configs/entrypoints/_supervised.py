@@ -41,7 +41,6 @@ from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
 from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
-from prime_rl.utils.config import find_package_resource
 
 
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
@@ -429,16 +428,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     ### Auto-setup and validate shared configs
 
     @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
+    def auto_setup_slurm_job_name(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = self.run.name
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                if self.deployment.type == "single_node":
-                    self.slurm.template_path = templates_dir / "single_node_sft.sbatch.j2"
-                else:
-                    self.slurm.template_path = templates_dir / "multi_node_sft.sbatch.j2"
         return self
 
     @model_validator(mode="after")
