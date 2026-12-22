@@ -10,7 +10,7 @@ and validates ``prime-rl`` checkpoint manifests when present. Supports:
 Merge methods:
 - ``block_spd`` (default): Conformal determinant-normalized Block-SPD K-FAC normal equations with
   optional update-norm balancing (``--delta-norm-balance``). Without ``--hessians``, reduces to
-  norm-balanced averaging scaled by ``--lam``.
+  weighted averaging scaled by ``--lam`` (optionally norm-balanced).
 - ``ties``: Trimmed-sign majority-vote merging.
 - ``task_arithmetic``: Weighted sum scaled by ``--lam``.
 - ``linear``: Convex weighted average.
@@ -176,7 +176,7 @@ def merge_deltas_block_spd(
     weights: list[float] | None = None,
     block_hessians: list[Tensor] | None = None,
     lam: float = 1.0,
-    delta_norm_balance: bool = True,
+    delta_norm_balance: bool = False,
     rel_cond_floor: float = 1e-4,
 ) -> Tensor:
     """Merge 2D weight deltas ``[out, in]`` via conformal ``SL_+`` Block-SPD normal equations."""
@@ -197,7 +197,7 @@ def merge_deltas_block_spd(
         norms = torch.tensor([float(torch.linalg.norm(d)) for d in d_list], dtype=torch.float64)
         nz = norms[norms > 1e-12]
         if nz.numel() > 0:
-            target_norm = float(torch.median(nz).item())
+            target_norm = float(torch.exp(torch.log(nz).mean()).item())
             d_list = [d * (target_norm / float(n)) if float(n) > 1e-12 else d for d, n in zip(d_list, norms)]
 
     out_dim, in_dim = d_list[0].shape
@@ -335,7 +335,7 @@ def merge_adapters(
     rank: int | None = None,
     alpha: float | None = None,
     lam: float = 1.0,
-    delta_norm_balance: bool = True,
+    delta_norm_balance: bool = False,
     ties_density: float = 0.5,
     hessians: list[dict[str, Tensor]] | None = None,
     rel_cond_floor: float = 1e-4,
@@ -459,9 +459,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--lam", type=float, default=1.0, help="Post-merge step multiplier (default: 1.0).")
     parser.add_argument(
-        "--no-delta-norm-balance",
+        "--delta-norm-balance",
         action="store_true",
-        help="Disable Frobenius update-norm balancing in block_spd mode.",
+        help="Rescale each adapter delta to the group geometric-mean Frobenius norm before block_spd solving.",
     )
     parser.add_argument("--ties-density", type=float, default=0.5, help="Top-k density for TIES merging.")
     return parser.parse_args(argv)
@@ -480,7 +480,7 @@ def main(argv: list[str] | None = None) -> None:
         rank=args.rank,
         alpha=args.alpha,
         lam=args.lam,
-        delta_norm_balance=not args.no_delta_norm_balance,
+        delta_norm_balance=args.delta_norm_balance,
         ties_density=args.ties_density,
         hessians=loaded_h,
     )

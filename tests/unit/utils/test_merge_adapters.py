@@ -215,3 +215,20 @@ def test_cli_end_to_end_writes_pt_safetensors_metadata(tmp_path: Path):
     assert set(merged.keys()) == set(sd.keys())
     for k, v in sd.items():
         assert merged[k].shape == v.shape and merged[k].dtype == v.dtype
+
+
+def test_delta_norm_balance_opt_in_and_m2_geometric_mean():
+    torch.manual_seed(5)
+    u = torch.randn(16, 32, dtype=torch.float64)
+    u = u / torch.linalg.norm(u)
+    d_small = 0.05 * u
+    d_large = 0.50 * u  # 10x larger, same direction
+
+    # Default (delta_norm_balance=False) preserves true arithmetic mean without amplifying small layers
+    default_out = merge_mod.merge_deltas_block_spd([d_small, d_large])
+    assert abs(float(torch.linalg.norm(default_out)) - 0.275) < 1e-12
+
+    # Opt-in (delta_norm_balance=True) meets at geometric mean sqrt(0.05 * 0.50), not lower median 0.05
+    bal_out = merge_mod.merge_deltas_block_spd([d_small, d_large], delta_norm_balance=True)
+    expected_geom = (0.05 * 0.50) ** 0.5
+    assert abs(float(torch.linalg.norm(bal_out)) - expected_geom) < 1e-12
