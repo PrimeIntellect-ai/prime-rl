@@ -12,11 +12,9 @@ from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.endpoints import WILDCARD_HOSTS
 from prime_rl.configs.components.engine import NIXL_SIDE_CHANNEL_BASE_PORT, EngineConfig
 from prime_rl.utils.config import cli
-from prime_rl.utils.llmd import LLMD_POOL, llmd_env
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import attempt_run_dir
 from prime_rl.utils.process import (
-    companion,
     get_physical_gpu_ids,
     set_proc_title,
     stop_process_groups,
@@ -185,26 +183,6 @@ def setup_engine_process(config: EngineConfig) -> None:
     setup_vllm_env(config)
 
 
-def pd_sidecar_command(config: EngineConfig) -> list[str]:
-    """The llm-d pd-sidecar command line for the engine of ``config``."""
-    assert config.pd_sidecar is not None
-    return [
-        "pd-sidecar",
-        "--port",
-        str(config.server.port + config.pd_sidecar.port_offset),
-        "--vllm-port",
-        str(config.server.port),
-        "--kv-connector",
-        "nixlv2",
-        "--secure-proxy=false",
-        "--enable-ssrf-protection=false",
-        "--inference-pool",
-        LLMD_POOL,
-        "--data-parallel-size",
-        "1",
-    ]
-
-
 def wire_engine(config: EngineConfig, wiring: Wiring) -> EngineConfig:
     """``config`` bound to every interface when the run spans several machines: its peers dial its host from
     ``PRL_HOSTS``, and one config serves every node, so it cannot name one node's address."""
@@ -236,19 +214,13 @@ def rank_server(config: EngineConfig) -> None:
 
 
 def serve(config: EngineConfig) -> None:
-    """Serve the API server of ``config`` in this process, next to its pd-sidecar if it has one."""
+    """Serve the API server of ``config`` in this process."""
     logger = get_logger()
     logger.info(f"Starting inference on http://{config.server.host or '0.0.0.0'}:{config.server.port}/v1\n")
 
     from prime_rl.inference.vllm.server import server  # pyright: ignore
 
-    if config.pd_sidecar is None:
-        server(config)
-        return
-    cmd = pd_sidecar_command(config)
-    logger.info(f"Starting pd-sidecar: {' '.join(cmd)}")
-    with companion(subprocess.Popen(cmd, env=llmd_env()), "pd-sidecar"):
-        server(config)
+    server(config)
 
 
 def main():

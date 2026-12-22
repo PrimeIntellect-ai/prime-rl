@@ -1,14 +1,11 @@
 import json
-import socket
-import time
 from pathlib import Path
 
 import pytest
-import yaml
 
 from prime_rl.components import router as router_module
-from prime_rl.components.router import llmd_commands, router_command, run_llmd, wire_router
-from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
+from prime_rl.components.router import router_command, wire_router
+from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.utils.config import cli
@@ -23,86 +20,51 @@ def test_the_slurm_template_starts_the_router_from_its_config():
     assert type(InferenceConfig(slurm={}).components()["router"]).command == ["router"]
 
 
-def test_llmd_router_runs_epp_and_envoy_from_its_config(tmp_path):
+def test_router_command_runs_the_prl_router(monkeypatch):
+    monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
     config = RouterConfig(
-        router=LlmdRouterConfig(scorers={"prefix-cache-scorer": 3.0}),
-        port=8000,
-        worker_urls=["http://localhost:8100", "http://127.0.0.1:8101"],
-        prometheus_port=29000,
+        worker_urls=["http://w0:8100", "http://w1:8100"], intra_node_data_parallel_size=4, prometheus_port=29000
     )
-    epp, envoy = llmd_commands(config, tmp_path)
-
-    endpoints = yaml.safe_load((tmp_path / "endpoints.yaml").read_text())["endpoints"]
-    assert [(e["name"], e["address"], e["port"]) for e in endpoints] == [
-        ("backend-0", "127.0.0.1", "8100"),
-        ("backend-1", "127.0.0.1", "8101"),
+    assert router_command(config) == [
+        "/opt/prl-router",
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8000",
+        "--intra-node-data-parallel-size",
+        "4",
+        "--session-ttl-secs",
+        "7200",
+        "--pd-turn-retries",
+        "2",
+        "--threads",
+        "0",
+        "--prometheus-port",
+        "29000",
+        "--worker-urls",
+        "http://w0:8100",
+        "http://w1:8100",
     ]
-    picker = yaml.safe_load((tmp_path / "epp.yaml").read_text())
-    assert picker["plugins"][0]["parameters"]["path"] == str(tmp_path / "endpoints.yaml")
-    assert picker["schedulingProfiles"] == [
-        {
-            "name": "default",
-            "plugins": [{"pluginRef": "prefix-cache-scorer", "weight": 3.0}, {"pluginRef": "max-score-picker"}],
-        }
-    ]
-    listener = yaml.safe_load((tmp_path / "envoy.yaml").read_text())["static_resources"]["listeners"][0]
-    assert listener["address"]["socket_address"]["port_value"] == 8000
-    assert epp[0] == "epp" and epp[epp.index("--metrics-port") + 1] == "29000"
-    assert envoy == ["envoy", "-c", str(tmp_path / "envoy.yaml")]
 
 
-def test_llmd_pd_router_sends_decode_requests_to_the_sidecar(tmp_path):
-    inference = InferenceConfig(
-        router={"type": "llm-d", "decode_sidecar_port": 8300}, deployment={"type": "disaggregated"}, slurm={}
-    )
-    config = inference.components()["router"].model_copy(
-        update={"prefill_urls": ["http://127.0.0.1:8100"], "decode_urls": ["http://127.0.0.1:8201"]}
-    )
-    llmd_commands(config, tmp_path)
-    endpoints = yaml.safe_load((tmp_path / "endpoints.yaml").read_text())["endpoints"]
-    assert [(e["name"], e["port"], e["labels"]["llm-d.ai/role"]) for e in endpoints] == [
-        ("prefill-0", "8100", "prefill"),
-        ("decode-0", "8301", "decode"),
-    ]
-    profiles = yaml.safe_load((tmp_path / "epp.yaml").read_text())["schedulingProfiles"]
-    assert [profile["name"] for profile in profiles] == ["prefill", "decode"]
-
-    with pytest.raises(ValueError, match="needs decode_port"):
-        llmd_commands(config.model_copy(update={"decode_port": None}), tmp_path)
-
-
-@pytest.mark.parametrize("exiting", [["false"], ["true"]])
-def test_llmd_router_fails_when_epp_or_envoy_exits(monkeypatch, tmp_path, exiting):
-    monkeypatch.setattr(router_module, "llmd_commands", lambda config, config_dir: [["sleep", "60"], exiting])
-    start = time.monotonic()
-    assert run_llmd(RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://127.0.0.1:1"])) == 1
-    assert time.monotonic() - start < 10
-
-
-def test_pd_router_retries_turns_on_connection_errors():
-    pd = RouterConfig(prefill_urls=["http://p:1"], decode_urls=["http://d:1"])
-    command = router_command(pd)
-    assert command[command.index("--pd-turn-retries") + 1] == "2"
-    pd.router.pd_turn_retries = 0
-    command = router_command(pd)
-    assert command[command.index("--pd-turn-retries") + 1] == "0"
-    # The regular (non-P/D) router does not take the flag.
-    assert "--pd-turn-retries" not in router_command(RouterConfig(worker_urls=["http://w:1"]))
+@pytest.mark.parametrize(
+    "urls",
+    [{}, {"prefill_urls": ["http://p:1"]}, {"worker_urls": ["http://w:1"], "decode_urls": ["http://d:1"]}],
+)
+def test_router_command_rejects_incomplete_engine_urls(monkeypatch, urls: dict):
+    monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
+    with pytest.raises(ValueError):
+        router_command(RouterConfig(**urls))
 
 
 def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeypatch):
+    monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
     config = RLConfig.model_validate(
         {
             "trainer": {},
             "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
             "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
-            "inference": {
-                "deployment": {
-                    "type": "disaggregated",
-                    "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 300},
-                },
-                "router": {"type": "vllm-router", "policy": "consistent_hash"},
-            },
+            "inference": {"deployment": {"type": "disaggregated"}, "router": {"pd_turn_retries": 0}},
             "slurm": {},
         }
     )
@@ -114,21 +76,14 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
     command = router_command(config)
     prefill_urls = [f"http://p:{8100 + k}" for k in range(8)]
     decode_urls = [f"http://d:{8200 + k}" for k in range(8)]
-    assert command[command.index("--prefill") + 1] == prefill_urls[0]
-
-    assert command[command.index("--vllm-pd-disaggregation") :] == [
-        "--vllm-pd-disaggregation",
-        *[arg for url in prefill_urls for arg in ("--prefill", url)],
-        *[arg for url in decode_urls for arg in ("--decode", url)],
-        "--pd-turn-retries",
-        "2",
-        "--pd-bidirectional-kv",
-        "--pd-bidirectional-ttl-secs",
-        "270",
+    assert command[command.index("--prefill-urls") :] == [
+        "--prefill-urls",
+        *prefill_urls,
+        "--decode-urls",
+        *decode_urls,
     ]
-    for flag, value in [("--host", "0.0.0.0"), ("--port", "8000"), ("--policy", "consistent_hash")]:
+    for flag, value in [("--host", "0.0.0.0"), ("--port", "8000"), ("--pd-turn-retries", "0")]:
         assert command[command.index(flag) + 1] == value
-    assert command[command.index("--prometheus-port") + 1] == "29000"
 
 
 @pytest.mark.parametrize("exit_code", [0, 1])
@@ -170,57 +125,27 @@ def test_the_router_of_an_inference_deployment_gets_its_env_vars():
     assert config.components()["router"].env_vars == {"HTTPS_PROXY": "http://proxy"}
 
 
-def test_the_router_waits_for_the_name_of_an_engine_host_to_resolve(monkeypatch):
-    lookups = []
-
-    def getaddrinfo(host, port, family):
-        lookups.append(host)
-        if len(lookups) < 3:
-            raise socket.gaierror("Name or service not known")
-        return [(family, None, None, "", ("10.0.0.7", 0))]
-
-    monkeypatch.setattr(router_module.socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(router_module, "RESOLVE_INTERVAL_S", 0)
-    config = RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://engine-0.run:8100"])
-    assert [endpoint["address"] for endpoint in router_module.llmd_endpoints(config)] == ["10.0.0.7"]
-    assert lookups == ["engine-0.run"] * 3
-
-
-def test_the_router_fails_when_an_engine_host_never_resolves(monkeypatch):
-    def getaddrinfo(host, port, family):
-        raise socket.gaierror("Name or service not known")
-
-    monkeypatch.setattr(router_module.socket, "getaddrinfo", getaddrinfo)
-    monkeypatch.setattr(router_module, "RESOLVE_INTERVAL_S", 0)
-    monkeypatch.setattr(router_module, "RESOLVE_TIMEOUT_S", 0)
-    config = RouterConfig(router=LlmdRouterConfig(), worker_urls=["http://engine-0.run:8100"])
-    with pytest.raises(ValueError, match="Cannot resolve the host of engine URL"):
-        router_module.llmd_endpoints(config)
-
-
 def test_a_run_on_one_machine_dials_the_address_its_servers_bind():
     """A server bound to one interface does not answer on loopback, so a run on one machine dials that address."""
     from prime_rl.components.engine import wire_engine
     from prime_rl.configs.base import Placement
-    from prime_rl.configs.blocks.client import PolicyClientConfig
-    from prime_rl.configs.blocks.endpoints import EngineEndpoints, InferenceEndpoints
+    from prime_rl.configs.blocks.client import VLLMClientConfig
+    from prime_rl.configs.blocks.endpoints import InferenceEndpoints
     from prime_rl.configs.components.engine import EngineConfig
     from prime_rl.orchestrator.clients import wire_inference_client
 
-    inference = InferenceEndpoints(
-        router_port=8000,
-        router_host="10.0.0.5",
-        engines=[EngineEndpoints(component="engine", port=8100, host="10.0.0.5")],
-    )
+    inference = InferenceEndpoints(router_port=8000, router_host="10.0.0.5")
     local = Wiring.local({"engine": Placement(), "router": Placement()})
-    client, _ = wire_inference_client(PolicyClientConfig(), None, inference, local)
-    assert client.base_url == "http://10.0.0.5:8000/v1"
-    assert client.admin_base_url == ["http://10.0.0.5:8100/v1"]
+    assert wire_inference_client(VLLMClientConfig(), inference, local).base_url == "http://10.0.0.5:8000/v1"
     # On several machines, peers dial each node's host, and the engine binds every interface whatever it names.
     remote = Wiring({"engine": ["n0"], "router": ["n1"]}, "engine", 0)
-    client, _ = wire_inference_client(PolicyClientConfig(), None, inference, remote)
-    assert client.base_url == "http://n1:8000/v1"
-    assert client.admin_base_url == ["http://n0:8100/v1"]
+    assert wire_inference_client(VLLMClientConfig(), inference, remote).base_url == "http://n1:8000/v1"
     engine = EngineConfig(server={"host": "127.0.0.1"})
     assert wire_engine(engine, remote).server.host == "0.0.0.0"
     assert wire_engine(engine, local).server.host == "127.0.0.1"
+
+
+@pytest.mark.parametrize(("port", "prometheus_port"), [(8000, 29000), (9000, 30000), (50000, None)])
+def test_router_metrics_port_follows_the_server_port(port: int, prometheus_port: int | None):
+    config = InferenceConfig.model_validate({"server": {"port": port}})
+    assert config.components()["router"].prometheus_port == prometheus_port

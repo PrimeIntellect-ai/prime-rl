@@ -1,4 +1,3 @@
-import httpx
 import pytest
 
 from prime_rl.orchestrator.inference_metrics import (
@@ -11,8 +10,14 @@ from prime_rl.orchestrator.inference_metrics import (
 )
 
 
+def one_engine_collector() -> InferenceMetricsCollector:
+    collector = InferenceMetricsCollector(admin_plane=None)
+    collector.bind_endpoints([{"url": "http://localhost:8100", "role": "worker"}])
+    return collector
+
+
 def test_speculative_ratios_pool_counts_and_skip_resets():
-    collector = InferenceMetricsCollector([httpx.AsyncClient(base_url="http://localhost:8000")])
+    collector = one_engine_collector()
     endpoint = collector.endpoints[0]
     names = (
         "spec_decode_num_accepted_tokens_total",
@@ -34,7 +39,7 @@ def test_speculative_ratios_pool_counts_and_skip_resets():
 
 @pytest.mark.parametrize("previous_counts", [None, {}, {"spec_decode_num_drafts_total": 10}])
 def test_speculative_ratios_require_two_complete_scrapes(previous_counts):
-    collector = InferenceMetricsCollector([httpx.AsyncClient(base_url="http://localhost:8000")])
+    collector = one_engine_collector()
     snapshot = EngineSnapshot(
         counters={"spec_decode_num_drafts_total": 20, "spec_decode_num_accepted_tokens_total": 40}
     )
@@ -45,7 +50,7 @@ def test_speculative_ratios_require_two_complete_scrapes(previous_counts):
 
 
 def test_speculative_zero_acceptance_includes_bonus_token():
-    collector = InferenceMetricsCollector([httpx.AsyncClient(base_url="http://localhost:8000")])
+    collector = one_engine_collector()
     snapshot = EngineSnapshot(counters={"spec_decode_num_drafts": 10, "spec_decode_num_accepted_tokens": 0})
     sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
     previous = TimedSnapshot(5.0, EngineSnapshot(counters=dict.fromkeys(snapshot.counters, 0)))

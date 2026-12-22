@@ -1,0 +1,31 @@
+[package]
+name = "prl-router"
+version = "0.1.4"
+edition = "2021"
+description = "Minimal sticky least-loaded router fronting prime-rl vLLM engines"
+license = "Apache-2.0"
+
+[dependencies]
+base64 = "0.22"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libc = "0.2"
+mimalloc = { version = "0.1", default-features = false }
+parking_lot = "0.12"
+rustc-hash = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
+
+[dev-dependencies]
+hyper-util = { version = "0.1", features = ["client-legacy", "http1"] }
+tokio = { version = "1", features = ["io-util"] }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"

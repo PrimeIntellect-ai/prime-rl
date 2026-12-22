@@ -109,10 +109,6 @@ enable_return_routed_experts = true
 [inference.vllm.engram_config]
 cpu_offload = true
 
-[inference.router]
-type = "vllm-router"
-policy = "sticky_least_loaded"
-
 [inference.env_vars]
 VLLM_ENGINE_READY_TIMEOUT_S = "7200"
 

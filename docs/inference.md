@@ -11,7 +11,10 @@ This page covers the inference configuration and the supported features/deployme
     - [Wide-EP](#wide-ep)
 - [P/D Disaggregation](#pd-disaggregation)
 - [Router](#router)
-    - [Routing policies](#routing-policies)
+    - [Routing](#routing)
+    - [P/D turns](#pd-turns)
+    - [Admin fan-out](#admin-fan-out)
+    - [Routes](#routes)
 - [Admin Routes](#admin-routes)
 - [Adaptive Concurrency](#adaptive-concurrency)
 - [Advanced Configuration](#advanced-configuration)
@@ -62,7 +65,7 @@ The single-node deployment is the default deployment shape. It runs the inferenc
 type = "single_node"
 ```
 
-The launcher starts a `vllm-router` on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL; admin operations (weight updates, health checks) bypass the router and hit the engine port directly. The orchestrator derives both URLs at start from the run's hosts (`PRL_HOSTS`). A run with `[inference]` rejects a hand-set `orchestrator.model.client.base_url`, `admin_base_url` or `inference_metrics_roles`; set them only for a server that the run does not start.
+The launcher starts the [router](#router) on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL. The orchestrator also sends its admin operations (weight updates, pause, resume) to the router, which fans them out to the engine. The orchestrator derives the router URL at start from the run's hosts (`PRL_HOSTS`). A run with `[inference]` rejects a hand-set `orchestrator.model.client.base_url`; set it only for a server that the run does not start.
 
 This deployment shape runs the inference server on a single node, if configured with NVLink enabled, it allows you more freedom in terms of parallelism configurations.
 
@@ -106,7 +109,7 @@ tensor_parallel_size = 2
 data_parallel_size = 4
 ```
 
-This configuration will run 2 independent vLLM replicas, each with `tensor_parallel_size=2` and `data_parallel_size=4`. Routing is handled by a single global router running on the first inference node, fronting the per-rank endpoints of all replicas — either `vllm-router` (default) or the upstream `llm-d` EPP+Envoy, selected via the `[inference.router]` block. You can read more about the supported routing options in the [router](#router) section.
+This configuration will run 2 independent vLLM replicas, each with `tensor_parallel_size=2` and `data_parallel_size=4`. Routing is handled by a single global router running on the first inference node, fronting the per-rank endpoints of all replicas. You can read more about routing in the [router](#router) section.
 
 ### Wide-EP
 
@@ -124,7 +127,7 @@ tensor_parallel_size = 2
 data_parallel_size = 8
 ```
 
-This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`. In multi-node `rl`, `sft` and `pretrain` runs, `[inference.deployment]` sets the per-replica node count (default `1` if omitted), while `[deployment]` `num_infer_nodes` sets the total inference nodes — so multi-node EP in these runs requires setting `[inference.deployment]` with `type = "multi_node"` and `num_nodes = 2` (and `deployment.num_infer_nodes` to a multiple of `2`).
+This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the router. In multi-node `rl`, `sft` and `pretrain` runs, `[inference.deployment]` sets the per-replica node count (default `1` if omitted), while `[deployment]` `num_infer_nodes` sets the total inference nodes — so multi-node EP in these runs requires setting `[inference.deployment]` with `type = "multi_node"` and `num_nodes = 2` (and `deployment.num_infer_nodes` to a multiple of `2`).
 
 A standalone `inference` job runs `deployment.num_replicas` replicas of `deployment.num_nodes` nodes. For example, two EP-8 engines on two nodes behind one router:
 
@@ -180,45 +183,82 @@ This will run 3 inference islands, each running on 6 nodes (18 inference nodes t
 
 ## Router
 
-Every deployment fronts its vLLM engines with a single global router — it listens on `inference.server.port` and is the one URL clients connect to. The backend is configured via a discriminated `[inference.router]` block (`type = "vllm-router" | "llm-d"`):
+Every deployment fronts its vLLM engines with one global router, `prl-router`. It listens on `inference.server.port` and is the only URL that clients and the orchestrator connect to. Nothing else needs the engine addresses.
+
+`prl-router` is a small Rust binary in `packages/prl-router`. `uv sync` installs it from a prebuilt wheel into the environment. `uv run router` runs the binary from `$PRL_ROUTER_BIN`, else the environment's `prl-router`, else `prl-router` on the `PATH`.
 
 ```toml
-[inference.router]              # or [router] for the standalone inference entrypoint
-type = "llm-d"                  # "vllm-router" (default) or "llm-d"
-non_cached_tokens = 16          # llm-d only: below this many non-cached prompt tokens, skip remote prefill (P/D)
-
-# llm-d only: base scorer weights, applied to every profile
-[inference.router.scorers]
-"prefix-cache-scorer" = 3.0
-"active-request-scorer" = 2.0
-
-# llm-d only: merged onto the P/D prefill profile (decode_scorer_overrides for decode)
-[inference.router.prefill_scorer_overrides]
-"queue-scorer" = 2.0
-"kv-cache-utilization-scorer" = 2.0
+[inference.router]      # or [router] for the standalone inference entrypoint
+session_ttl_s = 7200    # unpin a session after this many seconds without a request in flight
+pd_turn_retries = 2     # P/D only: how often a turn reruns after a connection error
+threads = 4             # serving threads; 0 uses one per core
 ```
 
-- **`vllm-router`** (default) — our fork of [vllm-router](https://github.com/PrimeIntellect-ai/router). Knob: `policy`.
-- **`llm-d`** — the upstream [llm-d](https://llm-d.ai) Endpoint Picker (EPP) + Envoy proxy. `uv run router @ router.json` renders their configs and runs both, so it works on one node, on several nodes and under P/D. With in-engine data parallelism on one node, vLLM balances the ranks behind the one engine URL. Routing combines **prefix-cache affinity** (grouped rollouts reuse a cached prefix and skip prefill) with the **`active-request-scorer`** — an in-flight load balancer that spreads requests across ranks immediately, unlike the metrics-scraped `queue-scorer` / `kv-cache-utilization-scorer` / `load-aware-scorer` (which lag and concentrate bursts of same-prefix requests). The scorer weights follow the upstream llm-d P/D guide; tune via `scorers` (base) + `prefill_scorer_overrides` / `decode_scorer_overrides` (per-profile, P/D). Does not support `enable_return_routed_experts` (router replay).
+The router needs two open files per request in flight. It raises its own soft limit to the hard limit and warns at startup when that is below 65,536. Past the limit, requests fail with 502, so raise the hard limit (`ulimit -Hn`) on hosts and containers that set it low.
 
-Both backends support the 2 most important things:
-- Request routing - KV cache re-use and balanced routing
-- P/D disaggregation - handling the prefill and decode stages separately
+### Routing
 
-### Routing policies
-The policies you might want to configure are:
-- `sticky_least_loaded` - the default policy. A new `X-Session-ID` is assigned to the least-loaded replica, then every later turn in that rollout remains on the same replica for KV cache reuse. The orchestrator releases sessions when rollouts complete, fail, or are cancelled, including traces discarded during retries. Releases run with bounded concurrency; a release that waits too long for a slot, or fails, is dropped, and the router expires the session after its TTL. Failed releases are logged as a warning and counted in the cumulative `sessions/released` and `sessions/release_failed` metrics.
+The router places requests with sticky least-loaded routing on the `x-session-id` header. The verifiers clients send one session ID per rollout.
 
-- `consistent_hash` - hashes the `X-Session-ID` request header (sent per rollout by the verifiers clients) to pick a replica, preserving KV cache reuse without considering current load.
+- The first request of a session pins it to the engine with the fewest pinned sessions. Ties go to the highest rendezvous hash of the session and the engine.
+- Every later turn of the session goes to the same engine, so it reuses that engine's prefix cache.
+- A request without a session goes to the engine with the fewest requests in flight and pins nothing.
+- `POST /finish_session?session_id=<id>` unpins a session and its sub-agent sessions (`<id>:<agent>`). The router also unpins a session after `session_ttl_s` without a request in flight.
 
-- `round_robin` - this policy will round-robin the requests between the available replicas. This is useful if you want to balance the load between the replicas. This might give you better results if you don't have enough rollouts to make `consistent_hash` hashing saturated.
+The orchestrator releases sessions when rollouts complete, fail, or are cancelled, including traces discarded during retries. Releases run with bounded concurrency. A release that waits too long for a slot, or fails, is dropped, and the router expires the session after its TTL. Failed releases are logged as a warning and counted in the cumulative `sessions/released` and `sessions/release_failed` metrics.
+
+When one engine URL serves several data parallel ranks (`intra_node_data_parallel_size > 1`), the router balances the ranks as separate engines and addresses each with the `x-data-parallel-rank` header.
+
+### P/D turns
+
+Under a [disaggregated](#pd-disaggregation) deployment, the router runs each `/v1/chat/completions`, `/v1/completions` and `/inference/v1/generate` request in two stages:
+
+1. The router sends the request to a prefill engine, capped at one output token, not streamed, and with NIXL `kv_transfer_params` that keep the KV for a remote decode.
+2. The router sends the original request to a decode engine, with the `kv_transfer_params` that prefill returned. The decode engine pulls the KV over NIXL and streams the response back.
+
+Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns the prompt's routed experts, which decode does not compute, and the router adds them to decode's response (see [router replay](#router-replay)). Some requests skip prefill and run whole on a decode engine: a request for `prompt_logprobs` (vLLM scores a prompt only by running it, so transferred KV would go unused), a `/v1/completions` batch of several prompts and a request with `n` > 1 (prefill returns one KV handle, which decode would apply to every prompt or sample), and every `/v1/responses` and `/v1/messages` request. With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
+
+### Admin fan-out
+
+A request to `/admin/<path>` goes to every engine at `<path>`, with the same method, headers and body. The router answers `{"results": [{"index", "url", "role", "status", "elapsed_s", "body"}, ...]}`, one result per engine in `/engines` order. The status is `200` when every engine succeeded. Otherwise it is the status of the first failure (`502` for an engine the router cannot reach, `504` for one that takes longer than the `x-prl-timeout-s` header allows), and the results come with it. Three headers shape a fan-out:
+
+- `x-prl-fanout: per-engine`: the body is a JSON array with one request body per engine, in `/engines` order.
+- `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
+- `x-prl-timeout-s: <seconds>`: how long each engine may take.
+
+The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries a ModelExpress weight transfer: a failed one leaves inference paused. A metrics scrape keeps the engines that answered.
+
+The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
+
+### Routes
+
+| Route | Purpose |
+|---|---|
+| `GET /health` | `200` once every engine answers its `/health`, else `503` with the count of healthy engines |
+| `GET /engines` | The engines as `{"url", "role"}`, in fan-out order. The role is `worker`, `prefill` or `decode`. |
+| `GET /router/stats` | Per engine and data parallel rank: requests in flight and pinned sessions. With bidirectional KV transfer, also `bidirectional`: live handles, token-in turns by outcome (`decode_blocks`, `none`, `expired`, `prefix_mismatch`) and handles kept or not kept |
+| `POST /finish_session?session_id=<id>` | Unpin a session |
+| `/admin/<path>` | Fan the request out to every engine |
+| Any other path | Proxy to the engine of the session |
+
+The router also serves Prometheus metrics at `GET /metrics` on a separate port, `server.port + 21000` (29000 for the default port 8000). A `server.port` above 44535 disables the metrics. Each metric means the same as vllm-router's metric with the `vllm_router_` prefix, so a dashboard moves over by renaming the prefix:
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `prl_router_requests_total` | `route` | Inference requests. Router endpoints and `/admin/*` do not count. |
+| `prl_router_request_errors_total` | `route`, `status` | Inference requests answered with a 4xx or 5xx status |
+| `prl_router_generate_duration_seconds` | `route` | Histogram of the time until the response head (the first byte of a stream) |
+| `prl_router_running_requests` | `worker`, `role`, `dp_rank` | Requests in flight per engine and data parallel rank |
+| `prl_router_processed_requests_total` | `worker`, `role`, `dp_rank` | Requests routed per engine and data parallel rank |
+| `prl_router_active_workers` | | Engines and data parallel ranks the router routes to |
+| `prl_router_pd_bidirectional_turns_total` | `source` | With bidirectional KV transfer: token-in turns by outcome, as in `/router/stats` |
 
 
 ## Admin Routes
 
 On top of vLLM's API, each engine serves the routes the orchestrator drives it with: `/pause`, `/resume`, `/update_weights`, `/update_weights_from_modelexpress`, `/update_draft_weights`, `/weight_fingerprint/{target}`, `/load_lora_adapter` and `/init_broadcaster`. They sit at the root of the engine port, outside the paths vLLM's `--api-key` protects, so they have their own token. The same token guards the control APIs of the trainer, orchestrator and eval ([Training](training.md), [Eval](eval.md)).
 
-A request to a guarded route must carry the token in the `X-Prime-Admin-Token` header, or it gets a `401`. A process that sends the token reads it from `PRIME_RL_ADMIN_TOKEN`. A process that only checks it can instead be given its SHA-256 digest in `PRIME_RL_ADMIN_TOKEN_SHA256`, so it cannot make the calls it guards. The orchestrator sends the header on its engine admin clients only — never to the router. `/liveness` and vLLM's own health routes stay open for probes.
+A request to a guarded route must carry the token in the `X-Prime-Admin-Token` header, or it gets a `401`. A process that sends the token reads it from `PRIME_RL_ADMIN_TOKEN`. A process that only checks it can instead be given its SHA-256 digest in `PRIME_RL_ADMIN_TOKEN_SHA256`, so it cannot make the calls it guards. The orchestrator sends the header on its admin requests to the router's `/admin/<path>` fan-out, and the router forwards it to the engines. The router checks no token itself. `/liveness` and vLLM's own health routes stay open for probes.
 
 The `rl` and `sft` launchers handle the token themselves, locally and on SLURM: they generate a fresh one per run (or reuse `PRIME_RL_ADMIN_TOKEN` when the launching environment or `.env` sets it). The process that calls the engines' admin routes gets the token: the orchestrator, or an `sft` run's online evals. The engines, whose configs set `server.require_admin_token`, and the control APIs get its digest. The env worker pools and the router get neither, and neither is written to a config or to the SLURM script. To call a run's control API yourself, set `PRIME_RL_ADMIN_TOKEN` before launching and send it in the header.
 
@@ -365,7 +405,7 @@ decode_blocks_ttl_s = 480   # how long decode keeps a finished turn's blocks
 # router_ttl_s = 450        # how long the router keeps the handle; must be shorter, defaults to TTL - 30 s
 ```
 
-A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Requires the `vllm-router` router. HiSparse decode instances are not supported.
+A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Handles need token-in requests (`/inference/v1/generate`) of a session (`x-session-id`): the router checks that the next prompt starts with exactly the tokens a handle covers, under the same model and cache salt. Multimodal turns never use a handle. HiSparse decode instances are not supported.
 
 ##### Spilling idle turns to a store
 
@@ -427,7 +467,7 @@ On the CLI the same keys are available as `--inference.vllm.max-num-seqs 256` (o
 
 Router replay works by capturing the expert routing decisions into a buffer. This buffer then gets sent to the trainer, which can use it instead of re-computing the routing. This lowers the trainer↔inference mismatch by an order of magnitude, resulting in more stable training.
 
-To enable router replay, you can set `inference.vllm.enable_return_routed_experts = true`. Under disaggregated P/D the prefill instance returns the prompt routing up to the last token it forwards, the router asks the decode instance for routing from that position on (`routed_experts_prompt_start`), so the decode instance uses the transferred KV instead of recomputing the prompt, and the router concatenates the two parts. This needs a vllm-router that sets that start for the decode request.
+To enable router replay, you can set `inference.vllm.enable_return_routed_experts = true`. Under disaggregated P/D, the prefill instance returns the prompt routing up to the last token it forwards. The router asks the decode instance for routing from that position on (`routed_experts_prompt_start`), so the decode instance uses the transferred KV instead of recomputing the prompt. The router then joins the two parts. Routed experts under P/D need non-streaming requests.
 
 ```toml
 [trainer]

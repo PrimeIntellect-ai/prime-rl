@@ -1,15 +1,11 @@
 import os
-import signal
 import subprocess
 import sys
-import threading
-import types
 from pathlib import Path
 
 import pytest
 
-import prime_rl.components.engine as engine_module
-from prime_rl.components.engine import pd_sidecar_command, rank_servers
+from prime_rl.components.engine import rank_servers
 from prime_rl.components.router import router_command, wire_router
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
@@ -64,7 +60,7 @@ def test_pd_ranks_take_their_role_settings_from_the_engine_configs(tmp_path: Pat
     "deployment",
     [
         {"type": "multi_node", "num_nodes": 2},
-        {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
+        {"type": "disaggregated"},
     ],
 )
 def test_slurm_ranks_serve_the_engine_configs_the_entrypoint_builds(tmp_path: Path, deployment: dict):
@@ -91,11 +87,12 @@ def test_unknown_keys_fail(config_cls: type):
         config_cls(backend_prot=8100)
 
 
-def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
+def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("PRL_ROUTER_BIN", "prl-router")
     inference = InferenceConfig(
         vllm={"tensor_parallel_size": 1},
-        router={"type": "vllm-router", "policy": "consistent_hash", "request_timeout_secs": 900, "pd_turn_retries": 3},
-        deployment={"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
+        router={"session_ttl_s": 900, "pd_turn_retries": 3},
+        deployment={"type": "disaggregated"},
         slurm={},
     )
     router_json = tmp_path / "router.json"
@@ -113,46 +110,43 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
         ],
     )
     assert router_command(parsed) == [
-        "vllm-router",
-        "--policy",
-        "consistent_hash",
+        "prl-router",
         "--host",
         "0.0.0.0",
         "--port",
         "8000",
-        "--request-id-headers",
-        "x-session-id",
-        "--request-timeout-secs",
-        "900",
-        "--worker-startup-timeout-secs",
-        "4200",
-        "--worker-startup-check-interval",
+        "--intra-node-data-parallel-size",
         "1",
-        "--prometheus-port",
-        "29000",
-        "--vllm-pd-disaggregation",
-        "--prefill",
-        "http://p0:8100",
-        "--prefill",
-        "http://p1:8100",
-        "--decode",
-        "http://d0:8200",
+        "--session-ttl-secs",
+        "900",
         "--pd-turn-retries",
         "3",
-        "--pd-bidirectional-kv",
-        "--pd-bidirectional-ttl-secs",
-        "450",
+        "--threads",
+        "0",
+        "--prometheus-port",
+        "29000",
+        "--prefill-urls",
+        "http://p0:8100",
+        "http://p1:8100",
+        "--decode-urls",
+        "http://d0:8200",
     ]
 
     local = InferenceConfig(vllm={"data_parallel_size": 2}).components()["router"]
     cmd = router_command(wire_router(local, Wiring()))
     assert cmd[cmd.index("--intra-node-data-parallel-size") + 1] == "2"
     assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
-    assert cmd[cmd.index("--policy") + 1] == "sticky_least_loaded"
-    assert cmd[cmd.index("--request-timeout-secs") + 1] == "14400"
 
-    llmd = InferenceConfig(router={"type": "llm-d"}, deployment={"type": "multi_node"}, slurm={})
-    assert llmd.components()["router"].router.type == "llm-d"
+
+def test_pd_router_keeps_decode_handles_for_bidirectional_kv_transfer(monkeypatch):
+    monkeypatch.setenv("PRL_ROUTER_BIN", "prl-router")
+    bidirectional = {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 300}}
+    config = InferenceConfig(slurm={}, deployment=bidirectional, vllm={"enable_return_routed_experts": True})
+    router = config.components()["router"]
+    cmd = router_command(router.model_copy(update={"prefill_urls": ["p"], "decode_urls": ["d"]}))
+    assert cmd[cmd.index("--pd-bidirectional-ttl-secs") + 1] == "270"
+    one_way = InferenceConfig(slurm={}, deployment={"type": "disaggregated"}).components()["router"]
+    assert "--pd-bidirectional-ttl-secs" not in router_command(one_way.model_copy(update={"worker_urls": ["w"]}))
 
 
 def test_a_group_spanning_nodes_runs_a_server_per_rank_rooted_on_its_first_node():
@@ -172,29 +166,6 @@ def test_a_group_spanning_nodes_runs_a_server_per_rank_rooted_on_its_first_node(
     dense = EngineConfig(server_per_rank=True, vllm={"data_parallel_size": 8, "data_parallel_size_local": 8})
     for server in rank_servers(dense, Wiring({"engine": ["node-0"]}, "engine", 0), list(range(8))):
         assert (server.config.vllm.data_parallel_size, server.config.vllm.data_parallel_rank) == (1, None)
-
-
-def test_llmd_decode_engines_start_a_pd_sidecar_on_the_sidecar_port():
-    def engines(router: str) -> dict:
-        config = InferenceConfig(router={"type": router}, deployment={"type": "disaggregated"}, slurm={})
-        return {role: config.engine_config(role=role) for role in ("prefill", "decode")}
-
-    llmd = engines("llm-d")
-    assert llmd["prefill"].pd_sidecar is None
-    decode = llmd["decode"]
-    assert decode.pd_sidecar.port_offset == 100
-    cmd = pd_sidecar_command(decode)
-    assert cmd[cmd.index("--port") + 1] == "8300"
-    assert cmd[cmd.index("--vllm-port") + 1] == "8200"
-    assert cmd[cmd.index("--data-parallel-size") + 1] == "1"
-    assert all(engine.pd_sidecar is None for engine in engines("vllm-router").values())
-
-
-def test_pd_sidecar_ports_must_not_overlap_the_decode_ranks():
-    with pytest.raises(ValueError, match="decode_sidecar_port"):
-        InferenceConfig(
-            router={"type": "llm-d", "decode_sidecar_port": 8207}, deployment={"type": "disaggregated"}, slurm={}
-        )
 
 
 @pytest.mark.parametrize("expert_parallel", [False, True])
@@ -251,15 +222,6 @@ def test_an_expert_parallel_inference_engine_roots_its_group_on_the_first_node()
     assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8, 16))
     assert {server.config.vllm.data_parallel_address for server in servers} == {"node-0"}
     assert {server.config.vllm.data_parallel_size for server in servers} == {16}
-
-
-def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path):
-    config = InferenceConfig(
-        router={"type": "llm-d"}, deployment={"type": "disaggregated"}, slurm={}, output_dir=tmp_path
-    )
-    script = write_slurm_script(config).read_text()
-    assert "DECODE_SIDECAR_PORT" not in script
-    assert "pd-sidecar --" not in script
 
 
 def slurm_script(entrypoint: str, output_dir: Path) -> str:
@@ -364,33 +326,6 @@ def test_slurm_scripts_pin_their_attempt_and_run_in_the_synced_env(tmp_path: Pat
         assert "srun --wait=" in script
 
 
-@pytest.mark.parametrize(("sidecar", "exit_code"), [(["false"], 1), (["sleep", "60"], None)])
-def test_engine_fails_when_its_pd_sidecar_exits(monkeypatch, sidecar: list[str], exit_code: int | None):
-    """A sidecar that exits stops the engine with a non-zero exit; the engine stops its sidecar when it shuts down."""
-    stopped = threading.Event()
-    sidecar_failed = exit_code is not None
-
-    def server(config):
-        signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-        if sidecar_failed:
-            assert stopped.wait(10)
-
-    previous = signal.getsignal(signal.SIGTERM)
-    monkeypatch.setitem(sys.modules, "prime_rl.inference.vllm.server", types.SimpleNamespace(server=server))
-    monkeypatch.setattr(engine_module, "setup_engine_process", lambda config: None)
-    monkeypatch.setattr(engine_module, "pd_sidecar_command", lambda config: sidecar)
-    config = EngineConfig(pd_sidecar={"port_offset": 100})
-    try:
-        if sidecar_failed:
-            with pytest.raises(SystemExit) as exc:
-                engine_module.engine(config)
-            assert exc.value.code == exit_code
-        else:
-            engine_module.engine(config)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
-
-
 def test_pd_servers_take_their_own_gpus_and_nixl_ports():
     vllm = {
         "data_parallel_size": 4,
@@ -412,7 +347,6 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     import json
     import socket
     import subprocess
-    import sys
 
     from prime_rl.components.engine import engine
     from prime_rl.components.mooncake import (
@@ -493,7 +427,7 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     )
     assert resolve_mooncake_master_config(parsed_roles) == MooncakeMasterConfig(lease_ttl_s=75.0, disk_path=None)
 
-    # Strict EngineConfig JSON (with weight_broadcast, pd_kv_transfer, pd_sidecar) also resolves cleanly.
+    # Strict EngineConfig JSON (with weight_broadcast, pd_kv_transfer) also resolves cleanly.
     from prime_rl.configs.components.engine import EngineConfig as StrictEngineConfig
 
     strict_prefill_path = tmp_path / "strict-prefill.json"
@@ -508,7 +442,6 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
         StrictEngineConfig(
             kv_cache_offload={"type": "mooncake", "cpu": {"num_bytes": 256}, "lease_ttl_s": 40.0},
             pd_kv_transfer={},
-            pd_sidecar={"port_offset": 100},
         ).model_dump_json()
     )
     resolved_strict = resolve_mooncake_master_config(

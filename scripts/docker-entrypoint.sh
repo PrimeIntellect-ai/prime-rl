@@ -75,7 +75,7 @@ import sys
 import tomllib
 
 HEAVY = {
-    "torch", "torchvision", "torchaudio", "triton", "vllm", "vllm-router",
+    "torch", "torchvision", "torchaudio", "triton", "vllm",
     "flash-attn", "flash-attn-3", "flashinfer-python", "tilelang",
     "deep-ep", "mamba-ssm", "nixl", "prime-kernels", "quack-kernels",
 }

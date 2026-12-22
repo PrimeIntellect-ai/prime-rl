@@ -56,7 +56,7 @@ from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
-from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
+from prime_rl.configs.entrypoints.inference import InferenceSection
 
 
 def propagate_shared_fields(data: Any) -> Any:
@@ -365,8 +365,7 @@ class RLConfig(EntrypointConfig):
     @property
     def launch_draft(self) -> str | None:
         """The draft model that the engines launch with, when the orchestrator swaps drafts on them."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
+        if self.inference is None:
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
@@ -455,13 +454,8 @@ class RLConfig(EntrypointConfig):
                     sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
                 )
             )
-        engines = self.engine_configs()
         inference = (
-            InferenceEndpoints(
-                router_port=self.inference.server.port,
-                router_host=self.inference.server.host,
-                engines=engine_endpoints(engines),
-            )
+            InferenceEndpoints(router_port=self.inference.server.port, router_host=self.inference.server.host)
             if self.inference is not None
             else None
         )
@@ -850,12 +844,7 @@ class RLConfig(EntrypointConfig):
     def validate_client_endpoints(self):
         if self.inference is not None:
             orchestrator = self.orchestrator
-            reject_derived_endpoints(
-                orchestrator.model.client,
-                orchestrator.inference_metrics_roles,
-                "orchestrator.model.client",
-                "orchestrator.inference_metrics_roles",
-            )
+            reject_derived_endpoints(orchestrator.model.client, "orchestrator.model.client")
         return self
 
     @model_validator(mode="after")
