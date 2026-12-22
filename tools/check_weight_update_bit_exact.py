@@ -438,15 +438,18 @@ def start_trainer(plan: dict, processes, env: dict) -> list[str]:
     return names
 
 
-def on_host(plan: dict, host: str | None, command: list[str], gpus: list[str]) -> list[str]:
+def on_host(plan: dict, host: str | None, command: list[str], gpus: list[str], **env: object) -> list[str]:
     """The command on these GPUs, through the remote launcher for another host. ``env`` runs last because Slurm sets
     CUDA_VISIBLE_DEVICES in every step."""
+    variables = [f"{name}={value}" for name, value in env.items()]
     prefix = [part.format(host=host) for part in plan["remote_launcher"].split()] if host else []
-    return [*prefix, "env", f"CUDA_VISIBLE_DEVICES={','.join(gpus)}", *command]
+    return [*prefix, "env", f"CUDA_VISIBLE_DEVICES={','.join(gpus)}", *variables, *command]
 
 
 async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):
+    from prime_rl.components.router import router_command
     from prime_rl.configs.blocks.client import VLLMClientConfig
+    from prime_rl.configs.components.router import RouterConfig
     from prime_rl.orchestrator.clients import AdminPlane
     from prime_rl.transports.weights.receiver import setup_weight_receiver
     from prime_rl.utils.pathing import get_broadcast_dir
@@ -470,11 +473,17 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
 
     plan["metadata_port"] = free_port_range(len(plan["trainer_gpus"]))
     start_trainer(plan, processes, env)
-    admin_plane = AuditedAdminPlane(VLLMClientConfig(admin_base_url=[f"{engine['url']}/v1" for engine in engines]))
+    urls = defaultdict(list)
+    for engine in engines:
+        urls[f"{engine.get('role', 'worker')}_urls"].append(engine["url"])
+    router = RouterConfig(host="127.0.0.1", port=free_port_range(), **urls)
+    processes.start("router", router_command(router), env=env, log_path=output_dir / "logs" / "router.log")
+    admin_plane = AuditedAdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router.port}/v1"))
     try:
         receiver = setup_weight_receiver(
             get_broadcast_dir(output_dir), transport_config(plan), admin_plane, plan["model_dir"]
         )
+        await watched(admin_plane.wait_for_ready(plan["served_model"]), processes, timeout)
         await watched(receiver.initialize(), processes, timeout)
         fingerprints[-1] = await watched(fingerprint_all(engines), processes, timeout)
         for step in range(len(plan["steps"])):
@@ -685,7 +694,14 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
             config_path.write_text(json.dumps(config, indent=2))
             processes.start(
                 label,
-                on_host(plan, host, [str(bin_dir / "engine"), "@", str(config_path)], engine["gpus"]),
+                on_host(
+                    plan,
+                    host,
+                    [str(bin_dir / "engine"), "@", str(config_path)],
+                    engine["gpus"],
+                    # The KV transfer ports of the engine's ranks (P/D)
+                    VLLM_NIXL_SIDE_CHANNEL_PORT=free_port_range(len(engine["gpus"])),
+                ),
                 env=base_env,
                 log_path=output_dir / "logs" / f"{label}.log",
             )
@@ -803,7 +819,8 @@ def main() -> None:
         action="append",
         default=[],
         help="One engine as JSON, instead of --vllm and --inference-gpus: `gpus`, its `vllm` arguments, other "
-        "`config` fields of the engine, and the `host` it runs on. Repeat it for engines that differ, such as P/D",
+        "`config` fields of the engine, its `role` (`prefill` or `decode`) and the `host` it runs on. Repeat it for "
+        "engines that differ, such as P/D",
     )
     parser.add_argument("--trainer-hosts", help="Comma-separated hosts, each with --trainer-gpus. Default: this one")
     parser.add_argument(

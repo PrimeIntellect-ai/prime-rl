@@ -35,8 +35,9 @@ TIMEOUT = 4800
 # The engine cold-loads the checkpoint, so the parity test's dummy load and tokenizer-free engine do not apply
 ENGINE = {key: value for key, value in ENGINE_ARGS.items() if key not in ("load_format", "skip_tokenizer_init")}
 # vLLM checks that a cold load fills every parameter, including the alignment padding of these models' fused linears
-# (Inkling 2's attention projection, Qwen3.8 Flash Next's hyper-connection projections), which no checkpoint holds
-UNCHECKED_COLD_LOAD = {"inkling2", "inkling2_loop", "qwen3_8_flash_next"}
+# (Inkling 2's attention projection, Qwen3.8 Flash Next's hyper-connection projections), which no checkpoint holds, and
+# DeepSeek-V4.1's image tokens, which its text-only checkpoint lacks
+UNCHECKED_COLD_LOAD = {"inkling2", "inkling2_loop", "qwen3_8_flash_next", "deepseek_v41"}
 # Tensors that vLLM keeps in fp32 and the trainer rounds to bf16, on load (Inkling 2) or on the wire (Nemotron-H): the
 # checkpoint holds bf16 values, so that it equals the trainer's weights
 BF16_VALUES = {
@@ -176,14 +177,14 @@ def write_checkpoint(case: Case, config: PretrainedConfig, model_dir: Path) -> N
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
 def test_modelexpress_update_is_bit_exact(case: Case, tmp_path: Path):
-    run_check(case, tmp_path, trainer_gpus="0", engines=[("1", {})])
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}])
 
 
 @pytest.mark.parametrize("case", [case for case in CASES if case.name not in NO_LORA], ids=lambda case: case.name)
 def test_modelexpress_merged_lora_update_is_bit_exact(case: Case, tmp_path: Path):
     """Every version has other adapters on the same base weights. The cold loads read the merged weights as the
     filesystem transport writes them."""
-    run_check(case, tmp_path, trainer_gpus="0", engines=[("1", {})], model_override=MERGED_LORA)
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], model_override=MERGED_LORA)
 
 
 def layout_params():
@@ -211,7 +212,7 @@ def test_modelexpress_update_is_bit_exact_across_layouts(case: Case, model: dict
         case,
         tmp_path,
         trainer_gpus="0,1,2,3",
-        engines=[("4,5,6,7", {"enforce_eager": has_tp and case.name in EAGER_TP, **engine})],
+        engines=[{"gpus": "4,5,6,7", "vllm": {"enforce_eager": has_tp and case.name in EAGER_TP, **engine}}],
         model_override=model,
         extra_args=STAGING + ([] if has_tp and case.name in UNSTABLE_TP_FORWARD else ["--forward"]),
     )
@@ -226,15 +227,15 @@ def test_modelexpress_merged_lora_update_is_bit_exact_across_layouts(name: str, 
         tmp_path,
         trainer_gpus="0,1,2,3",
         engines=[
-            (
-                "4,5,6,7",
-                {
+            {
+                "gpus": "4,5,6,7",
+                "vllm": {
                     "enforce_eager": False,
                     "tensor_parallel_size": 2,
                     "data_parallel_size": 2,
                     **({"enable_expert_parallel": True} if is_moe else {}),
                 },
-            )
+            }
         ],
         model_override={**MERGED_LORA, **({"ep": 2} if is_moe else {})},
         extra_args=[*STAGING, "--forward"],
@@ -254,8 +255,10 @@ def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_p
         next(case for case in CASES if case.name == name),
         tmp_path,
         trainer_gpus="0,1,2,3",
-        engines=[("4,5", prefill), ("6,7", decode)],
-        engine_config={"pd_kv_transfer": {}},
+        engines=[
+            {"gpus": "4,5", "role": "prefill", "vllm": prefill, "config": {"pd_kv_transfer": {}}},
+            {"gpus": "6,7", "role": "decode", "vllm": decode, "config": {"pd_kv_transfer": {}}},
+        ],
         model_override={"ep": 2} if is_moe else {},
         extra_args=[*STAGING, "--forward"],
     )
@@ -270,9 +273,9 @@ def test_modelexpress_distributed_quantized_update_is_bit_exact(tmp_path: Path, 
         tmp_path,
         trainer_gpus="0,1",
         engines=[
-            (
-                "2,3",
-                {
+            {
+                "gpus": "2,3",
+                "vllm": {
                     "enforce_eager": False,
                     "data_parallel_size": 2,
                     "enable_expert_parallel": True,
@@ -281,7 +284,7 @@ def test_modelexpress_distributed_quantized_update_is_bit_exact(tmp_path: Path, 
                     "kv_cache_dtype": "fp8",
                     "block_size": 256,
                 },
-            )
+            }
         ],
         model_override={"ep": 2},
         extra_args=[*STAGING, "--forward"],
@@ -293,17 +296,26 @@ def run_check(
     tmp_path: Path,
     *,
     trainer_gpus: str,
-    engines: list[tuple[str, dict]],
-    engine_config: dict | None = None,
+    engines: list[dict],
     model_override: dict | None = None,
     extra_args: list[str] | None = None,
 ):
-    """``engines``: the GPUs and the vLLM arguments of each engine. ``engine_config``: their other config fields."""
+    """``engines``: the checker's ``--engine`` values. Their ``vllm`` arguments extend the case's."""
     model_dir, run_dir = tmp_path / "model", tmp_path / "run"
     config = serveable_config(case.config)
     if on_sm100() and case.name == "deepseek_v41":
         # The trainer does not model the NVFP4 KV cache that vLLM serves V4.1 with on SM100
         case = replace(case, model={**case.model, "dsv4_kv_precision": "bf16"})
+    # As in its recipe: at this model's size, vLLM's fallback for DeepGEMM's hyper-connection kernel does not run
+    use_deep_gemm = case.name == "deepseek_v41"
+    engines = [
+        {
+            **engine,
+            "vllm": {**engine_args(case, config), **engine.get("vllm", {})},
+            "config": {"use_deep_gemm": use_deep_gemm, **engine.get("config", {})},
+        }
+        for engine in engines
+    ]
     write_checkpoint(case, config, model_dir)
     command = [
         sys.executable,
@@ -312,10 +324,7 @@ def run_check(
         run_dir.as_posix(),
         "--transport",
         "modelexpress",
-        *(
-            f"--engine={json.dumps({'gpus': gpus, 'vllm': engine_args(case, config) | engine, 'config': engine_config or {}})}"
-            for gpus, engine in engines
-        ),
+        *(f"--engine={json.dumps(engine)}" for engine in engines),
         "--parallel-cold-loads",
         "--frozen",
         FROZEN.get(case.name, r"(?!)"),

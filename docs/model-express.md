@@ -48,7 +48,7 @@ uv run python tools/check_weight_update_bit_exact.py MODEL_DIR OUTPUT_DIR \
 
 `--trainer-gpus` selects the FSDP ranks. `--inference-gpus` selects the engine devices, and `--vllm` can set the TP and DP layout explicitly. `--transport filesystem` exercises filesystem installs. Use an empty output directory for `report.json`, per-worker fingerprints, and logs. The temporary checkpoints need disk space for two additional copies of the model.
 
-For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": "2,3", "vllm": {...}, "config": {"pd_kv_transfer": {}}}'` instead of `--inference-gpus` and `--vllm`. With `--trainer-hosts` and a `host` in each `--engine`, the processes run on other nodes through `--remote-launcher` (`srun` by default). `--model '{"lora": {"merge_for_inference": true}}'` checks updates of merged LoRA adapters.
+For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": "2,3", "role": "prefill", "vllm": {...}, "config": {"pd_kv_transfer": {}}}'` instead of `--inference-gpus` and `--vllm`. With `--trainer-hosts` and a `host` in each `--engine`, the processes run on other nodes through `--remote-launcher` (`srun` by default). `--model '{"lora": {"merge_for_inference": true}}'` checks updates of merged LoRA adapters.
 
 The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run every architecture from one trainer GPU to one engine GPU, on H100 and B200. The nightly `modelexpress` suite in `regression.yml` runs them from four trainer GPUs to four engine GPUs in several layouts.
 

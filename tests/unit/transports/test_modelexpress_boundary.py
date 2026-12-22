@@ -462,7 +462,7 @@ def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, wr
     from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
     from vllm.utils.import_utils import resolve_obj_by_qualname
 
-    from prime_rl.inference.vllm.frozen_ngram_tables import patch_frozen_ngram_capture
+    from prime_rl.inference.vllm.untrained_weights import patch_untrained_weight_capture
 
     model = torch.nn.Module()
     model.proj = torch.nn.Linear(2, 2, bias=False)
@@ -474,7 +474,7 @@ def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, wr
     layout = {name: object() for name, _ in model.named_parameters()}
     capture = SimpleNamespace(copies=[SimpleNamespace(param_name=name) for name in written])
     monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: (capture, layout))
-    patch_frozen_ngram_capture()
+    patch_untrained_weight_capture()
 
     result, parameter_layout = _VllmInstaller.capture(SimpleNamespace(_model=model), None)
     assert result is capture and list(parameter_layout) == kept
@@ -495,3 +495,19 @@ def test_ucx_starts_without_peer_failure_detection_only_without_a_network(monkey
     nixl_agent.create_backend(None, "POSIX")
     mode = {} if has_network else {"ucx_error_handling_mode": "none"}
     assert calls == [{"num_threads": "2", **mode}, None if has_network else {}]
+
+
+def test_deepseek_v41_vision_weights_may_stay_out_of_an_update():
+    import torch
+    from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
+
+    from prime_rl.inference.vllm.untrained_weights import untrained_groups
+
+    model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.image_start = torch.nn.Parameter(torch.zeros(2))
+    model.vision = torch.nn.Linear(2, 2, bias=False)
+    model.language_model = torch.nn.Module()
+    model.language_model.gate = torch.nn.Linear(2, 2)
+    model.language_model.gate.bias_vl = torch.nn.Parameter(torch.zeros(2))
+    assert untrained_groups(model) == [{"image_start", "vision.weight", "language_model.gate.bias_vl"}]
