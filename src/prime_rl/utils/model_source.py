@@ -23,7 +23,7 @@ from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.utils.pathing import has_step_dir_name
 
 STEP_MANIFEST = "manifest.json"
-# TODO(0.20.0): remove with the LoRA steps of the previous format, which kept their manifest in adapter/
+# TODO(0.17.0): remove with the LoRA steps of the previous format, which kept their manifest in adapter/
 ADAPTER_MANIFEST = "adapter/manifest.json"
 
 
@@ -43,11 +43,11 @@ def parse_step_manifest(read: Callable[[str], bytes | None]) -> dict[str, Any] |
     """The manifest of a checkpoint step whose files ``read`` returns by name, or None for a step saved before steps
     had one. A LoRA step of the previous format (``adapter/manifest.json``) reads as one of this format, without an
     ``id``, and with ``holds_base`` when its trainer checkpoint holds the base."""
-    # TODO(0.20.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
+    # TODO(0.17.0): fail on a missing manifest, and drop the None cases in base_identity, resolve_model_source and
     # model_root
     if (raw := read(STEP_MANIFEST)) is not None:
         return json.loads(raw)
-    # TODO(0.20.0): remove with the LoRA steps of the previous format
+    # TODO(0.17.0): remove with the LoRA steps of the previous format
     if (raw := read(ADAPTER_MANIFEST)) is None:
         return None
     previous = json.loads(raw)
@@ -128,7 +128,7 @@ def base_identity(name: str) -> dict[str, Any]:
 
 def check_base(recorded: dict[str, Any], name: str, source: str) -> None:
     """Raise unless ``name`` is the base that ``source`` was trained on, which its manifest records as ``recorded``."""
-    # TODO(0.20.0): remove; a previous-format manifest identifies a Hub base by its commit, which is not checked, so
+    # TODO(0.17.0): remove; a previous-format manifest identifies a Hub base by its commit, which is not checked, so
     # only its name is
     if recorded["type"] == "hf" and recorded["files"] is None:
         if recorded["name"] != name:
