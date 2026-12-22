@@ -220,9 +220,8 @@ Both stages stick to the session on their own pool. If prefill or decode fails w
 
 ### Admin fan-out
 
-A request to `/admin/<path>` goes to every engine at `<path>`, with the same method, headers and body. The router answers `{"results": [{"index", "url", "role", "status", "elapsed_s", "body"}, ...]}`, one result per engine in `/engines` order. The status is `200` when every engine succeeded. Otherwise it is the status of the first failure (`502` for an engine the router cannot reach, `504` for one that takes longer than the `x-prl-timeout-s` header allows), and the results come with it. Three headers shape a fan-out:
+A request to `/admin/<path>` goes to every engine at `<path>`, with the same method, headers and body. The router answers `{"results": [{"index", "url", "role", "status", "elapsed_s", "body"}, ...]}`, one result per engine in `/engines` order. The status is `200` when every engine succeeded. Otherwise it is the status of the first failure (`502` for an engine the router cannot reach, `504` for one that takes longer than the `x-prl-timeout-s` header allows), and the results come with it. Two headers shape a fan-out:
 
-- `x-prl-fanout: per-engine`: the body is a JSON array with one request body per engine, in `/engines` order.
 - `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
 - `x-prl-timeout-s: <seconds>`: how long each engine may take.
 

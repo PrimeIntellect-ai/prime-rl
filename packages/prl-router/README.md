@@ -62,7 +62,6 @@ a fan-out:
 |---|---|
 | `x-prl-engines: 1,3` | Send to these `/engines` indices only, e.g. to retry the ones that failed. |
 | `x-prl-timeout-s: 30` | Give each engine this many seconds; a slower one is a 504. |
-| `x-prl-fanout: per-engine` | The body is a JSON array with one request body per engine. |
 
 `/admin/pause` pauses the prefill engines before the decode engines.
 
