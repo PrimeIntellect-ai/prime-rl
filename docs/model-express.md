@@ -54,4 +54,4 @@ The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run ever
 
 ## Limitations
 
-MX does not send bare LoRA adapters. It needs `model.lora.merge_for_inference = true` and a copying `staging_mode`. It also does not work with external inference or with `rollout_transport.retain`. Those runs use the filesystem by default. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. Pipeline parallelism is untested.
+MX does not send bare LoRA adapters. It needs `model.lora.merge_for_inference = true` and a copying `staging_mode`. It also does not work with external inference or with `rollout_transport.retain`. Those runs use the filesystem by default. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
