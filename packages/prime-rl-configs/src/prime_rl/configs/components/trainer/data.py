@@ -265,6 +265,11 @@ class SFTValConfig(BaseValConfig):
     data: SFTDataConfig
     """The held-out sources to validate on. Fake data is not allowed."""
 
+    shuffle_images: bool = False
+    """Also score the held-out rows with each image swapped for another image of the same size from the same micro
+    batch, and log the loss of the rows that had an image moved, with their own and with shuffled images
+    (``val/loss_images``, ``val/loss_shuffled_images``): how much the model's predictions use the images."""
+
     @model_validator(mode="after")
     def validate_sources(self):
         if self.data.fake is not None:
