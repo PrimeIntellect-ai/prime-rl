@@ -13,6 +13,7 @@ import math
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+from torch.profiler import record_function
 
 from prime_rl.trainer.models import get_custom_causal_lm_cls
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, count_active_params
@@ -79,9 +80,22 @@ class StitchedInnerModel:
                 dummy = dummy + projector.image_start.sum() + projector.image_end.sum()
             return inputs_embeds + 0.0 * dummy
 
-        with torch.no_grad():
+        with torch.no_grad(), record_function("vlm/vision_tower"):
             features = self.visual(pixel_values, image_grid_thw)
-        image_embeds = projector(features)
+        with record_function("vlm/projector"):
+            image_embeds = projector(features)
+        with record_function("vlm/infill"):
+            return self._infill(input_ids, inputs_embeds, image_embeds, image_grid_thw, mm_token_type_ids)
+
+    def _infill(
+        self,
+        input_ids: Tensor,
+        inputs_embeds: Tensor,
+        image_embeds: Tensor,
+        image_grid_thw: Tensor,
+        mm_token_type_ids: Tensor | None,
+    ) -> Tensor:
+        projector = self.multi_modal_projector
         image_token, start_token, end_token = self.image_token_ids
         ids = input_ids.flatten()
         num_tokens, num_images = image_embeds.shape[0], image_grid_thw.shape[0]
@@ -152,9 +166,26 @@ class StitchedCausalLM:
         if torch.empty(0).device.type != "meta":
             inner.multi_modal_projector.reset_parameters()
 
+    def non_token_parameters(self) -> list[nn.Parameter]:
+        """The tower runs per image patch and the projector per image token, not per token."""
+        return [*self.model.visual.parameters(), *self.model.multi_modal_projector.parameters()]
+
     def num_active_params(self) -> int:
-        # The tower runs per image patch, not per token.
-        return super().num_active_params() - count_active_params(self, self.model.visual.parameters())
+        return super().num_active_params() - count_active_params(self, self.non_token_parameters())
+
+    def multimodal_flops(self, mm_kwargs: dict[str, Tensor]) -> int:
+        """Training FLOPs of a micro-batch's images: the frozen tower's forward (its weights, and attention within
+        each image) and the projector per image token (with its weight gradients when it trains)."""
+        vision = self.model.visual.config
+        patches = mm_kwargs["image_grid_thw"].prod(-1).double()
+        tower = sum(param.numel() for param in self.model.visual.parameters())
+        attention = 4 * vision.num_hidden_layers * vision.num_attention_heads * vision.head_dim
+        projector_params = list(self.model.multi_modal_projector.parameters())
+        per_projector_param = 6 if any(param.requires_grad for param in projector_params) else 2
+        tokens = patches.sum() / vision.merge_kernel_size**2
+        flops = 2 * tower * patches.sum() + attention * (patches**2).sum()
+        flops += per_projector_param * sum(param.numel() for param in projector_params) * tokens
+        return int(flops)
 
 
 @functools.cache
