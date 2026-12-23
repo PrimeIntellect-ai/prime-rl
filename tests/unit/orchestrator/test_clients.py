@@ -179,6 +179,18 @@ def test_an_endpoint_without_a_router_is_one_engine():
     assert [request.url.path for request in requests] == ["/engines", "/metrics"]
 
 
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_admin_plane_does_not_take_a_refusal_for_an_endpoint_without_a_router(status):
+    answers = [httpx.Response(status), httpx.Response(200, json={"engines": ENGINES})]
+    admin_plane = AdminPlane(ClientConfig())
+    transport = httpx.MockTransport(lambda request: answers.pop(0))
+    admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=transport)
+
+    with pytest.raises(httpx.HTTPStatusError, match=f"{status}.*/engines"):
+        asyncio.run(admin_plane.engines())
+    assert asyncio.run(admin_plane.engines()) == ENGINES
+
+
 def test_admin_plane_initializes_nccl_with_a_rank_offset_per_engine():
     from prime_rl.inference.vllm.worker.nccl import NCCLWeightUpdateWorker
 

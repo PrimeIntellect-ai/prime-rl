@@ -22,6 +22,9 @@ one data-parallel rank of it with `--intra-node-data-parallel-size`.
 - **Unpin.** `POST /finish_session?session_id=<id>` unpins a session and its
   sub-sessions (`<id>:<agent>`). A session that has no request in flight for
   two hours is also unpinned.
+- **Unreachable engines.** An engine that refuses a connection, or does not
+  accept one within 5 seconds, gets no requests for 30 seconds. Its sessions
+  move to other engines with their next request.
 
 ### Disaggregated prefill/decode
 
@@ -103,7 +106,7 @@ builds this command from the run's config.
 
 ## Development
 
-Install Rust (stable), then run from this directory:
+Install Rust (CI uses 1.100.1), then run from this directory:
 
 ```bash
 cargo build --release

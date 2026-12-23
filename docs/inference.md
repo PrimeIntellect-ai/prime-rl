@@ -198,6 +198,7 @@ The router places requests with sticky least-loaded routing on the `x-session-id
 - The first request of a session pins it to the engine with the fewest pinned sessions. Ties go to the highest rendezvous hash of the session and the engine.
 - Every later turn of the session goes to the same engine, so it reuses that engine's prefix cache.
 - A request without a session goes to the engine with the fewest requests in flight and pins nothing.
+- An engine that refuses a connection, or does not accept one within 5 seconds, gets no requests for 30 seconds. Its sessions move to other engines with their next request.
 - `POST /finish_session?session_id=<id>` unpins a session and its sub-agent sessions (`<id>:<agent>`). The router also unpins a session after two hours without a request in flight.
 
 The orchestrator releases sessions when rollouts complete, fail, or are cancelled, including traces discarded during retries. Releases run with bounded concurrency. A release that waits too long for a slot, or fails, is dropped, and the router expires the session after its TTL. Failed releases are logged as a warning and counted in the cumulative `sessions/released` and `sessions/release_failed` metrics.

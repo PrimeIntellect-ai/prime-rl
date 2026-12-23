@@ -334,6 +334,58 @@ async fn sessions_stick_and_finish_with_their_sub_agents() {
     assert_eq!(pinned, 0);
 }
 
+#[tokio::test]
+async fn an_unreachable_engine_loses_its_sessions() {
+    let live = mock_engine(|_, _| ok(json!({}))).await;
+    let dead = format!("http://127.0.0.1:{}", free_port());
+    let router = start_router(&["--worker-urls", &dead, &live.url]).await;
+    let chat = format!("{router}/v1/chat/completions");
+    // Two sessions take one engine each. The one on the dead engine fails once and then moves.
+    let mut failures = 0;
+    for session in ["a", "b", "a", "b", "a", "b"] {
+        let headers = [("x-session-id", session)];
+        let (status, _) = call(Method::POST, &chat, &headers, json!({})).await;
+        failures += u32::from(status == StatusCode::BAD_GATEWAY);
+    }
+    assert_eq!(failures, 1);
+    assert_eq!(live.requests.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_pd_turn_retries_on_an_engine_that_answers() {
+    let prefill = mock_engine(|_, _| ok(json!({"kv_transfer_params": {}, "choices": []}))).await;
+    let decode = mock_engine(|_, _| ok(json!({"choices": []}))).await;
+    // An engine whose host is gone: connections to a full accept queue hang.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let hung = socket.listen(0).unwrap();
+    let address = hung.local_addr().unwrap();
+    let _queued = tokio::net::TcpStream::connect(address).await.unwrap();
+    let hung_url = format!("http://{address}");
+
+    let router = start_router(&[
+        "--prefill-urls",
+        &prefill.url,
+        "--decode-urls",
+        &hung_url,
+        &decode.url,
+    ])
+    .await;
+    let chat = format!("{router}/v1/chat/completions");
+    let start = std::time::Instant::now();
+    for session in ["a", "b"] {
+        let headers = [("x-session-id", session)];
+        let (status, _) = call(Method::POST, &chat, &headers, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(decode.requests.lock().unwrap().len(), 2);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed > Duration::from_secs(4) && elapsed < Duration::from_secs(9),
+        "{elapsed:?}"
+    );
+}
+
 #[derive(Clone, Copy)]
 enum Then {
     KeepOpen,

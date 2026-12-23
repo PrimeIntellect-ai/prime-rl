@@ -273,7 +273,7 @@ class AdminPlane:
             body = response.json() if response.headers.get("content-type", "").startswith("application/json") else {}
             if response.status_code == 200 and "engines" in body:
                 self._engines = body["engines"]
-            elif 400 <= response.status_code < 500:
+            elif response.status_code in (404, 405):
                 self._engines = [{"url": str(self.client.base_url), "role": "server", "direct": True}]
             else:
                 response.raise_for_status()
