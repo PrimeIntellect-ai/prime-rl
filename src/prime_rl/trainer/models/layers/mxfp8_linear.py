@@ -28,45 +28,37 @@ def _mx(data: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype, kernel_pref
 def _mxfp8_mm(
     x: torch.Tensor, weight_data: torch.Tensor, weight_scale: torch.Tensor, kernel_preference: str, scaling_mode: str
 ) -> torch.Tensor:
-    """torchao `mx_mm.forward` on the weight's `linear_rows` operand."""
-    x_mx = mx_rows(x.reshape(-1, x.shape[-1]), KernelPreference(kernel_preference), ScaleCalculationMode(scaling_mode))
+    """torchao `mx_mm` forward (on `linear_rows`) and input gradient (on `linear_columns`)."""
+    x_2d = x.contiguous().reshape(-1, x.shape[-1])
+    x_mx = mx_rows(x_2d, KernelPreference(kernel_preference), ScaleCalculationMode(scaling_mode))
     out = torch.mm(x_mx, _mx(weight_data, weight_scale, x.dtype, kernel_preference).t())
     return out.reshape(*x.shape[:-1], out.shape[-1])
 
 
 @_mxfp8_mm.register_fake
 def _(x, weight_data, weight_scale, kernel_preference, scaling_mode):
-    return x.new_empty((*x.shape[:-1], weight_data.shape[0]), dtype=torch.bfloat16)
+    dtype = x.dtype if kernel_preference == KernelPreference.EMULATED.value else torch.bfloat16
+    return x.new_empty((*x.shape[:-1], weight_data.shape[0]), dtype=dtype)
 
 
-@torch.library.custom_op("prime_rl::mxfp8_mm_backward", mutates_args=())
-def _mxfp8_mm_backward(
+@torch.library.custom_op("prime_rl::mxfp8_mm_wgrad", mutates_args=())
+def _mxfp8_mm_wgrad(
     grad_output: torch.Tensor,
     x: torch.Tensor,
-    weight_t_data: torch.Tensor,
-    weight_t_scale: torch.Tensor,
-    weight_dtype: torch.dtype,
     kernel_preference: str,
     scaling_mode: str,
-    wgrad_with_hp: bool,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """torchao `mx_mm.backward` on the weight's `linear_columns` operand (``weight.t()`` cast along its rows)."""
+) -> torch.Tensor:
+    """torchao `mx_mm` MXFP8 weight gradient."""
     preference, mode = KernelPreference(kernel_preference), ScaleCalculationMode(scaling_mode)
-    grad_output = grad_output.contiguous()
-    grad_output_r = grad_output.reshape(-1, grad_output.shape[-1])
-    x_r = x.reshape(-1, x.shape[-1])
-    weight_mx_dim1 = _mx(weight_t_data, weight_t_scale, weight_dtype, kernel_preference)
-    grad_x = torch.mm(mx_rows(grad_output_r, preference, mode), weight_mx_dim1.t()).reshape(x.shape)
-    if wgrad_with_hp:
-        grad_weight = torch.mm(grad_output_r.t(), x_r)
-    else:
-        grad_weight = torch.mm(mx_columns(grad_output_r, preference, mode), mx_columns(x_r, preference, mode).t())
-    return grad_x, grad_weight
+    grad_output_r = grad_output.contiguous().reshape(-1, grad_output.shape[-1])
+    x_r = x.contiguous().reshape(-1, x.shape[-1])
+    return torch.mm(mx_columns(grad_output_r, preference, mode), mx_columns(x_r, preference, mode).t())
 
 
-@_mxfp8_mm_backward.register_fake
-def _(grad_output, x, weight_t_data, weight_t_scale, weight_dtype, kernel_preference, scaling_mode, wgrad_with_hp):
-    return x.new_empty(x.shape), x.new_empty(weight_t_data.shape[::-1], dtype=grad_output.dtype)
+@_mxfp8_mm_wgrad.register_fake
+def _(grad_output, x, kernel_preference, scaling_mode):
+    dtype = grad_output.dtype if kernel_preference == KernelPreference.EMULATED.value else torch.bfloat16
+    return x.new_empty((grad_output.shape[-1], x.shape[-1]), dtype=dtype)
 
 
 def _weight_rows(weight: torch.Tensor, options: tuple[str, str]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -90,19 +82,30 @@ class _MXFP8Linear(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, kernel_preference: str, scaling_mode: str, wgrad: bool):
         # An all-gathered weight stays on ctx, since FSDP gathers it again for the backward
-        ctx.weight = weight if isinstance(weight, MXFP8LinearWeight) else None
-        ctx.save_for_backward(x, *(() if ctx.weight is not None else (weight,)))
+        ctx.weight = weight if ctx.needs_input_grad[0] and isinstance(weight, MXFP8LinearWeight) else None
+        ctx.save_for_backward(
+            x if ctx.needs_input_grad[1] else None,
+            weight if ctx.needs_input_grad[0] and ctx.weight is None else None,
+        )
         ctx.options = (kernel_preference, scaling_mode)
         ctx.wgrad_with_hp = wgrad
         return _mxfp8_mm(x, *_weight_rows(weight, ctx.options), kernel_preference, scaling_mode)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
-        x, *saved = ctx.saved_tensors
-        weight = ctx.weight if ctx.weight is not None else saved[0]
-        grad_x, grad_weight = _mxfp8_mm_backward(
-            grad_output, x, *_weight_columns(weight, ctx.options), weight.dtype, *ctx.options, ctx.wgrad_with_hp
-        )
+        x, saved_weight = ctx.saved_tensors
+        weight = ctx.weight if ctx.weight is not None else saved_weight
+        needs_grad_x, needs_grad_weight = ctx.needs_input_grad[:2]
+        grad_x = grad_weight = None
+        if needs_grad_x or needs_grad_weight:
+            grad_output = grad_output.contiguous()
+        if needs_grad_x:
+            grad_x = _mxfp8_mm(grad_output, *_weight_columns(weight, ctx.options), *ctx.options)
+        if needs_grad_weight:
+            if ctx.wgrad_with_hp:
+                grad_weight = torch.mm(grad_output.reshape(-1, grad_output.shape[-1]).t(), x.reshape(-1, x.shape[-1]))
+            else:
+                grad_weight = _mxfp8_mm_wgrad(grad_output, x, *ctx.options)
         return grad_x, grad_weight, None, None, None
 
 
