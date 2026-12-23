@@ -1,4 +1,5 @@
-from typing import Annotated, Any, get_args
+from pathlib import Path
+from typing import Annotated, Any, Literal, get_args
 
 import verifiers.v1 as vf
 from pydantic import AliasChoices, BaseModel, Field, SerializeAsAny, TypeAdapter, ValidationError, model_validator
@@ -249,6 +250,23 @@ class EvalSourcesConfig(SourceGroupConfig):
 
     group_size: int = Field(1, ge=1)
     """Rollouts per example that every eval source inherits."""
+
+    task_order: Literal["default", "shuffled", "rqmc"] = "default"
+    """Order in which each eval source's tasks are queued. ``default`` keeps taskset order;
+    ``shuffled`` applies a deterministic hash-seeded shuffle; ``rqmc`` applies a 1D Owen-scrambled
+    dyadic ordering stratified by baseline mean rewards loaded from ``task_order_from`` (falling
+    back to ``shuffled`` when unavailable)."""
+
+    task_order_seed: int = 0
+    """Seed for deterministic ``shuffled`` and ``rqmc`` task orderings."""
+
+    task_order_from: Path | None = None
+    """Prior eval run directory whose trace stream provides per-task-hash mean rewards for
+    ``task_order = "rqmc"``. Ignored for other orderings; falls back to ``shuffled`` if omitted
+    or missing."""
+
+    wave_size: int | None = Field(None, ge=1)
+    """Number of tasks per env released per wave. ``None`` queues every task at once."""
 
     @model_validator(mode="after")
     def validate_non_empty_sources(self):

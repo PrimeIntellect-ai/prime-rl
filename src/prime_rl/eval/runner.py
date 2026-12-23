@@ -38,9 +38,11 @@ from prime_rl.orchestrator.envs import EvalEnvs, env_worker_pool_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
+from prime_rl.orchestrator.metrics import EvalAccumulator
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, EvalBatch, GroupCancellation, Policy
 from prime_rl.orchestrator.utils import (
+    episode_env_name,
     eval_work,
     intercept_vf_logging,
     set_default_executor,
@@ -82,10 +84,18 @@ def restored_head(episode: vf.Episode) -> EpisodeHead:
 
 
 class EvalRunner:
-    def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path, run_name: str | None) -> None:
+    def __init__(
+        self,
+        config: EvalConfig | SFTOnlineEvalConfig,
+        *,
+        run_dir: Path,
+        run_name: str | None,
+        on_wave_complete: Callable[[str, int, int, EvalAccumulator], bool] | None = None,
+    ) -> None:
         self.config = config
         self.run_dir = run_dir
         self.run_name = run_name
+        self.on_wave_complete = on_wave_complete
         self.defer_workers = isinstance(config, EvalConfig) and config.resume is not None
         intercept_vf_logging(logger="verifiers.v1", level=config.log.level)
 
@@ -140,9 +150,16 @@ class EvalRunner:
 
         intervals = config.intervals if isinstance(config, SFTOnlineEvalConfig) else None
         self.eval_source = EvalSource(
-            self.eval_envs, intervals=intervals, skip_first_step=skip_first_step, is_resumed=is_resumed
+            self.eval_envs,
+            intervals=intervals,
+            skip_first_step=skip_first_step,
+            is_resumed=is_resumed,
+            task_order=config.task_order,
+            task_order_seed=config.task_order_seed,
+            task_order_from=config.task_order_from,
+            wave_size=config.wave_size,
         )
-        self.eval_sink = EvalSink(eval_envs=self.eval_envs)
+        self.eval_sink = EvalSink(eval_envs=self.eval_envs, on_wave_complete=self._on_wave_complete)
         self.policy = Policy(version=0, model_name=config.model)
 
         # Pessimistic per-episode token cost for the controller's starting cap,
@@ -233,6 +250,28 @@ class EvalRunner:
         if batch:
             yield batch
 
+    def _on_wave_complete(self, env_name: str, step: int, wave_index: int, acc: EvalAccumulator) -> int:
+        """Advance to the next wave once all rollouts in the current wave have landed.
+
+        If ``self.on_wave_complete`` is set and returns ``False``, drops all unreleased
+        future waves and credits them as cancelled so the epoch finalizes cleanly.
+        """
+        if self.on_wave_complete is not None and not self.on_wave_complete(env_name, step, wave_index, acc):
+            self.eval_source.drop_future_waves(env_name, step)
+            remaining = self.eval_sink.batch_size_for(env_name) - acc.total_attempts
+            if remaining > 0:
+                acc.add_cancellation(remaining)
+            return 0
+        if not self.eval_source.has_future_waves(env_name, step):
+            return 0
+        released = self.eval_source.release_next_wave(env_name, step)
+        if released > 0 and self.dispatcher is not None:
+            self.dispatcher.switch_mode(
+                DispatcherMode.PREFER_EVAL, reason=f"wave {wave_index + 1} released for {env_name} at step {step}"
+            )
+            self.dispatcher._wakeup.set()
+        return released
+
     async def start(self) -> None:
         self.dispatcher_task = asyncio.create_task(self.dispatcher.start(), name="dispatcher")
         if self.config.control is not None:
@@ -255,15 +294,14 @@ class EvalRunner:
         caller can move on to it."""
         for env_name in fired:
             await monitors.log_eval_plan(env_name, step, self.eval_sink.batch_size_for(env_name))
+            wave_expected = self.eval_source.wave_expected_for(env_name, step)
+            if wave_expected is not None:
+                self.eval_sink.start_wave(env_name, step, wave_expected)
 
         now = time.perf_counter()
         for env_name in fired:
             self.eval_triggered_at[(env_name, step)] = now
-        total_rollouts = sum(
-            request.rollouts or 0
-            for request in self.eval_source.queue
-            if request.step == step and request.env_name in fired
-        )
+        total_rollouts = self.eval_source.total_queued_rollouts(step=step, env_names=fired)
         restored_part = f", {len(restored)} restored" if restored else ""
         get_logger().info(
             f"Starting evals in {', '.join(fired)} at step {step} ({total_rollouts} total rollouts{restored_part})"
@@ -301,11 +339,16 @@ class EvalRunner:
                     await log_arrival(page, "eval", step)
                     page.reverse()
                     while page:
-                        if (eval_batch := self.eval_sink.add(page.pop())) is not None:
+                        episode = page.pop()
+                        if eval_work(episode).step == step and episode_env_name(episode) not in pending:
+                            continue
+                        if (eval_batch := self.eval_sink.add(episode)) is not None:
                             await self.finalize_eval_batch(eval_batch)
                             pending.discard(eval_batch.env_name)
+                    if not pending:
+                        break
                     arrivals = min(32, self.dispatcher.out_q.qsize())
-                    if not arrivals or not pending:
+                    if not arrivals:
                         continue
             if pages is not None:
                 arrivals -= 1

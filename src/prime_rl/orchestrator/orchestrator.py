@@ -424,6 +424,10 @@ class Orchestrator:
                 intervals=config.eval.intervals,
                 skip_first_step=config.eval.skip_first_step,
                 is_resumed=self.resume_step is not None,
+                task_order=config.eval.task_order,
+                task_order_seed=config.eval.task_order_seed,
+                task_order_from=config.eval.task_order_from,
+                wave_size=config.eval.wave_size,
             )
             if config.eval is not None and self.eval_envs is not None
             else None
@@ -492,7 +496,11 @@ class Orchestrator:
         if open_work is not None:
             self.resume_open_work(open_work)
 
-        self.eval_sink = EvalSink(eval_envs=self.eval_envs) if self.eval_envs is not None else None
+        self.eval_sink = (
+            EvalSink(eval_envs=self.eval_envs, on_wave_complete=self._on_eval_wave_complete)
+            if self.eval_envs is not None
+            else None
+        )
         self.watcher = WeightWatcher(
             self.receiver,
             policy=self.policy,
@@ -988,6 +996,18 @@ class Orchestrator:
             f"train episode(s); any in-flight evals will complete)"
         )
 
+    def _on_eval_wave_complete(self, env_name: str, step: int, wave_index: int, _acc) -> int:
+        """Release the next eval wave once all rollouts in the current wave have landed."""
+        if self.eval_source is None:
+            return 0
+        released = self.eval_source.release_next_wave(env_name, step)
+        if released > 0:
+            self.dispatcher.switch_mode(
+                DispatcherMode.PREFER_EVAL, reason=f"wave {wave_index + 1} released for {env_name} at step {step}"
+            )
+            self.dispatcher._wakeup.set()
+        return released
+
     async def trigger_eval(self, step: int) -> None:
         """Fire eligible eval epochs and flip to ``PREFER_EVAL`` if anything
         fires. No-op when eval is not configured."""
@@ -1000,6 +1020,11 @@ class Orchestrator:
         if not fired:
             return
         self.eval_triggered_steps.add(step)
+        if self.eval_sink is not None:
+            for env_name in fired:
+                wave_expected = self.eval_source.wave_expected_for(env_name, step)
+                if wave_expected is not None:
+                    self.eval_sink.start_wave(env_name, step, wave_expected)
         reason = f"eval was triggered at step {step}"
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=reason)
         now = time.perf_counter()

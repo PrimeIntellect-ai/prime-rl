@@ -47,7 +47,7 @@ class Eval:
         if config.resume:
             get_logger().info(
                 f"Resuming from the trace stream: {len(restored)} episodes restored, "
-                f"{sum(request.rollouts or 0 for request in self.runner.eval_source.queue)} rollouts owed"
+                f"{self.runner.eval_source.total_queued_rollouts()} rollouts owed"
             )
 
         if self.runner.defer_workers:
