@@ -583,7 +583,7 @@ index 0000000..79b2303
 +    }
 +}
 diff --git a/src/routers/http/vllm_pd_router.rs b/src/routers/http/vllm_pd_router.rs
-index ba34da5..4f5c5df 100644
+index ba34da5..29a89bb 100644
 --- a/src/routers/http/vllm_pd_router.rs
 +++ b/src/routers/http/vllm_pd_router.rs
 @@ -3,6 +3,7 @@
@@ -642,7 +642,25 @@ index ba34da5..4f5c5df 100644
                      );
                  }
              }
-@@ -2110,8 +2121,8 @@ impl VllmPDRouter {
+@@ -1929,6 +1940,17 @@ impl VllmPDRouter {
+                     // MoRI-IO decode connector needs to know how many prefill DP ranks to handshake with.
+                     params["remote_dp_size"] = json!(self.intra_node_data_parallel_size);
+                 }
++                // NIXL otherwise retains every completed decode for its full TTL,
++                // even for chat requests that cannot produce a reusable handle.
++                // Keep the forward P->D transfer intact. Only opt out of D->P.
++                if self.bidirectional_kv.is_some()
++                    && self.image_token_id.is_some()
++                    && matches!(self.kv_connector, KvConnector::Nixl)
++                    && bidirectional_turn.is_none()
++                    && params.is_object()
++                {
++                    params["prime_rl_skip_reverse_kv"] = json!(true);
++                }
+                 decode_request["kv_transfer_params"] = params;
+                 debug!(
+                     "Added kv_transfer_params to decode request for {:?} connector",
+@@ -2110,8 +2132,8 @@ impl VllmPDRouter {
      /// handle covers; text requests are re-tokenized and chat templates often
      /// re-render history) that belongs to a session (same lookup as
      /// `/finish_session`: x-session-id and the other session headers first, then
@@ -653,7 +671,7 @@ index ba34da5..4f5c5df 100644
      fn bidirectional_turn(
          &self,
          path: &str,
-@@ -2124,21 +2135,24 @@ impl VllmPDRouter {
+@@ -2124,21 +2146,24 @@ impl VllmPDRouter {
              return None;
          }
          let session = crate::policies::extract_session_id(request_text, request_headers)?;
@@ -690,7 +708,7 @@ index ba34da5..4f5c5df 100644
              prompt,
              request_key: pd_bidirectional::request_key(request),
          })
-@@ -2158,6 +2172,8 @@ impl VllmPDRouter {
+@@ -2158,6 +2183,8 @@ impl VllmPDRouter {
          decode_url: &str,
          params: Option<&Value>,
          completion: Option<Vec<i64>>,
@@ -699,7 +717,7 @@ index ba34da5..4f5c5df 100644
      ) {
          let Some(cache) = self.bidirectional_kv.as_ref() else {
              return;
-@@ -2165,12 +2181,30 @@ impl VllmPDRouter {
+@@ -2165,12 +2192,30 @@ impl VllmPDRouter {
          let (Some(params), Some(completion)) = (params, completion) else {
              return;
          };
@@ -736,7 +754,7 @@ index ba34da5..4f5c5df 100644
              return;
          };
          if cache.put(&turn.session, handle, prefix, turn.request_key) {
-@@ -2207,8 +2241,12 @@ impl VllmPDRouter {
+@@ -2207,8 +2252,12 @@ impl VllmPDRouter {
          let mut decode_handle = None;
          if let (Some(cache), Some(turn)) = (&self.bidirectional_kv, bidirectional.as_ref()) {
              if turn.eligible {
@@ -751,7 +769,7 @@ index ba34da5..4f5c5df 100644
                  RouterMetrics::record_pd_bidirectional_turn(lookup.as_str());
                  match lookup {
                      HandleLookup::Expired
-@@ -2391,6 +2429,7 @@ impl VllmPDRouter {
+@@ -2391,6 +2440,7 @@ impl VllmPDRouter {
                  kv_connector,
                  mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
                  bidirectional_kv: Self::build_bidirectional_kv(ctx, true),
@@ -759,7 +777,7 @@ index ba34da5..4f5c5df 100644
                  pd_turn_retries: ctx.router_config.pd_turn_retries,
              })
          } else {
-@@ -2482,6 +2521,7 @@ impl VllmPDRouter {
+@@ -2482,6 +2532,7 @@ impl VllmPDRouter {
                  kv_connector,
                  mooncake_prefill_info,
                  bidirectional_kv: Self::build_bidirectional_kv(ctx, false),
@@ -767,7 +785,7 @@ index ba34da5..4f5c5df 100644
                  pd_turn_retries: ctx.router_config.pd_turn_retries,
              })
          }
-@@ -3652,6 +3692,36 @@ mod tests {
+@@ -3652,6 +3703,36 @@ mod tests {
      /// Records the kv_transfer_params each side receives. Decode generates two
      /// tokens per call and returns a retained-blocks handle (remote_request_id
      /// "d-<n>", host "localhost") covering prompt + completion - 1 tokens, like
@@ -804,7 +822,7 @@ index ba34da5..4f5c5df 100644
      /// vLLM. Queued failures are returned by the next requests.
      struct BidirMock {
          prefill_url: String,
-@@ -3693,15 +3763,18 @@ mod tests {
+@@ -3693,15 +3774,18 @@ mod tests {
                      if let Some(failure) = pf.lock().unwrap().pop_front() {
                          return mock_failure_response(failure);
                      }
@@ -832,7 +850,7 @@ index ba34da5..4f5c5df 100644
                      .into_response()
                  }
              };
-@@ -3710,16 +3783,17 @@ mod tests {
+@@ -3710,16 +3794,17 @@ mod tests {
                  decode_failures.clone(),
                  decode_calls.clone(),
              );
@@ -860,7 +878,7 @@ index ba34da5..4f5c5df 100644
                          "choices": [{"token_ids": [1000 + n, 2000 + n]}],
                          "kv_transfer_params": {
                              "do_remote_prefill": false, "do_remote_decode": true,
-@@ -3728,10 +3802,10 @@ mod tests {
+@@ -3728,10 +3813,10 @@ mod tests {
                              "remote_host": "localhost", "remote_port": 5700,
                              "remote_num_tokens": prompt_len + 1
                          }
@@ -874,7 +892,73 @@ index ba34da5..4f5c5df 100644
 
              let mut servers = Vec::new();
              let mut urls = Vec::new();
-@@ -3994,6 +4068,66 @@ mod tests {
+@@ -3750,6 +3835,7 @@ mod tests {
+                         "/inference/v1/generate",
+                         axum::routing::post(prefill.clone()),
+                     )
++                    .route("/v1/chat/completions", axum::routing::post(prefill.clone()))
+                     .route("/v1/completions", axum::routing::post(prefill)),
+                 axum::Router::new()
+                     .route("/health", axum::routing::get(|| async { "ok" }))
+@@ -3765,6 +3851,7 @@ mod tests {
+                         "/inference/v1/generate",
+                         axum::routing::post(decode.clone()),
+                     )
++                    .route("/v1/chat/completions", axum::routing::post(decode.clone()))
+                     .route("/v1/completions", axum::routing::post(decode)),
+             ] {
+                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -3928,6 +4015,49 @@ mod tests {
+         assert_eq!(params["remote_port"], 5700);
+     }
+
++    #[tokio::test]
++    async fn test_bidirectional_kv_no_reverse_lease_for_chat() {
++        for enabled in [true, false] {
++            let mock = BidirMock::start().await;
++            let mut router = mock.router(enabled, 0).await;
++            router.image_token_id = Some(42);
++            let mut headers = HeaderMap::new();
++            headers.insert("x-session-id", "eval".parse().unwrap());
++            let response = router.route_transparent(
++                Some(&headers),
++                "/v1/chat/completions",
++                &Method::POST,
++                json!({"model":"m","messages":[{"role":"user","content":"Hello"}],"max_tokens":8}),
++                None,
++            ).await;
++            assert_eq!(response.status(), StatusCode::OK);
++            let d = &mock.decode_params()[0];
++            assert_eq!(d["remote_request_id"], "p-req");
++            assert_eq!(d["do_remote_prefill"], true);
++            assert_eq!(
++                d.get("prime_rl_skip_reverse_kv"),
++                enabled.then_some(&Value::Bool(true))
++            );
++            assert!(mock.prefill_params()[0]
++                .get("prime_rl_skip_reverse_kv")
++                .is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn test_bidirectional_kv_skip_unsupported_media_keep_valid_images() {
++        let mock = BidirMock::start().await;
++        let mut router = mock.router(true, 0).await;
++        router.image_token_id = Some(42);
++        let mut s = image_turn();
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.extra["content_parts"][0]["url"] = json!("data:image/gif;base64,YQ==");
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        let d = mock.decode_params();
++        assert!(d[0].get("prime_rl_skip_reverse_kv").is_none());
++        assert_eq!(d[1]["prime_rl_skip_reverse_kv"], true);
++    }
++
+     #[tokio::test]
+     async fn test_bidirectional_kv_hands_previous_turn_to_prefill_once() {
+         let mock = BidirMock::start().await;
+@@ -3994,6 +4124,66 @@ mod tests {
          assert_reads(&p[5], "d-5");
      }
 

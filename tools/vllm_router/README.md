@@ -24,3 +24,14 @@ ordered image data and positions in addition to the logical token prefix,
 and validates expansion against the workers' metadata before retaining a
 handle. Unsupported media or missing layout evidence skips reverse reuse.
 No changes are needed for existing text-only workloads.
+
+## Mixed chat and token traffic
+
+Prime-RL's online evals send chat completions. A chat request still uses the
+normal prefill-to-decode transfer, but the router cannot prove that the next
+rendered chat prompt extends the same token prefix. When the image flag is
+enabled, the router marks these requests and other ineligible turns with
+`prime_rl_skip_reverse_kv` in the decode connector parameters. Pair this
+build with the Prime-RL NIXL change in #5375. A worker that ignores the flag
+can retain blocks that nobody will read until the entire decode TTL elapses.
+Check prefill's external hits and NIXL bytes separately from decode's counters.
