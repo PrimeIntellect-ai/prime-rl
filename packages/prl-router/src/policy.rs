@@ -5,6 +5,8 @@
 //! reuses that worker's prefix cache. Ties go to the highest rendezvous hash of
 //! the session and the worker. A request without a session goes to the worker
 //! with the fewest requests in flight, ties round-robin, and pins nothing. A
+//! worker that could not be reached gets no requests for `UNREACHABLE_FOR`, and
+//! its sessions move to other workers with their next request. A
 //! session is unpinned by `/finish_session` or after `ttl` without a request in
 //! flight. Finishing a session also finishes its sub-sessions (`<session>:<agent>`),
 //! which sub-agents of a recursive harness route by.
@@ -19,6 +21,7 @@ use parking_lot::Mutex;
 use rustc_hash::{FxHashMap, FxHasher};
 
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const UNREACHABLE_FOR: Duration = Duration::from_secs(30);
 
 pub struct Worker {
     /// `http://host:port` of the engine process.
@@ -40,10 +43,28 @@ struct State {
     sessions: FxHashMap<Box<str>, Session>,
     /// Pinned sessions per worker: the load that placement balances.
     pinned: Vec<u32>,
+    /// Per worker, until when it gets no requests because it could not be reached.
+    avoided_until: Vec<Option<Instant>>,
     /// Sessions whose id holds a `:`: when there are none, finishing a session needs no scan for sub-sessions.
     nested: usize,
     cursor: usize,
     last_sweep: Instant,
+}
+
+impl State {
+    /// The workers that requests may go to: all of them when none can be reached.
+    fn available(&self, now: Instant) -> Vec<usize> {
+        let all = 0..self.avoided_until.len();
+        let reachable: Vec<usize> = all
+            .clone()
+            .filter(|&w| self.avoided_until[w].is_none_or(|until| now >= until))
+            .collect();
+        if reachable.is_empty() {
+            all.collect()
+        } else {
+            reachable
+        }
+    }
 }
 
 pub struct Pool {
@@ -68,12 +89,14 @@ impl Pool {
             }
         }
         let pinned = vec![0; workers.len()];
+        let avoided_until = vec![None; workers.len()];
         Self {
             role,
             workers,
             state: Mutex::new(State {
                 sessions: FxHashMap::default(),
                 pinned,
+                avoided_until,
                 nested: 0,
                 cursor: 0,
                 last_sweep: Instant::now(),
@@ -89,6 +112,7 @@ impl Pool {
         if now.saturating_duration_since(state.last_sweep) >= SWEEP_INTERVAL {
             self.sweep(&mut state, now);
         }
+        let available = state.available(now);
         let worker = match session {
             None => {
                 // One snapshot: leases drop outside the lock, so the counts can change between reads.
@@ -97,20 +121,30 @@ impl Pool {
                     .iter()
                     .map(|w| w.inflight.load(Ordering::Relaxed))
                     .collect();
-                let least = *loads.iter().min().unwrap();
-                let tied: Vec<usize> = (0..loads.len()).filter(|&i| loads[i] == least).collect();
+                let least = available.iter().map(|&i| loads[i]).min().unwrap();
+                let tied: Vec<usize> = available
+                    .into_iter()
+                    .filter(|&i| loads[i] == least)
+                    .collect();
                 let pick = tied[state.cursor % tied.len()];
                 state.cursor = state.cursor.wrapping_add(1);
                 pick
             }
             Some(id) => {
-                if let Some(entry) = state.sessions.get_mut(id) {
+                let pinned = state.sessions.get(id).map(|entry| entry.worker as usize);
+                if let Some(worker) = pinned.filter(|w| available.contains(w)) {
+                    let entry = state.sessions.get_mut(id).unwrap();
                     entry.inflight += 1;
                     entry.last = now;
-                    entry.worker as usize
+                    worker
                 } else {
-                    let least = *state.pinned.iter().min().unwrap();
-                    let worker = (0..state.pinned.len())
+                    if let Some(unreachable) = pinned {
+                        state.pinned[unreachable] -= 1;
+                        state.nested -= usize::from(id.contains(':'));
+                    }
+                    let least = available.iter().map(|&w| state.pinned[w]).min().unwrap();
+                    let worker = available
+                        .into_iter()
                         .filter(|&w| state.pinned[w] == least)
                         .max_by_key(|&w| rendezvous(id, w))
                         .unwrap();
@@ -161,6 +195,17 @@ impl Pool {
                 }
                 !sub
             });
+        }
+    }
+
+    /// Send no requests to the engine of `worker`, with all its data-parallel ranks, for a while.
+    pub fn avoid(&self, worker: usize) {
+        let until = Some(Instant::now() + UNREACHABLE_FOR);
+        let mut state = self.state.lock();
+        for (i, other) in self.workers.iter().enumerate() {
+            if other.base == self.workers[worker].base {
+                state.avoided_until[i] = until;
+            }
         }
     }
 
@@ -219,6 +264,11 @@ pub struct Lease {
 impl Lease {
     pub fn worker(&self) -> &Worker {
         &self.pool.workers[self.worker]
+    }
+
+    /// Route around this worker's engine for a while: nothing answers at its address.
+    pub fn avoid_worker(&self) {
+        self.pool.avoid(self.worker);
     }
 }
 
@@ -281,6 +331,33 @@ mod tests {
         pool.finish("u");
         assert_eq!(pool.pinned().iter().sum::<u32>(), 1);
         assert_eq!(pool.state.lock().nested, 0);
+    }
+
+    #[test]
+    fn sessions_leave_an_unreachable_engine() {
+        let urls = ["http://dead:1".into(), "http://live:1".into()];
+        let pool = Arc::new(Pool::new("worker", &urls, 2, Duration::from_secs(3600)));
+        let held: Vec<Lease> = ["a", "b", "c:x", "d:x"]
+            .map(|id| pool.acquire(Some(id)))
+            .into();
+        assert_eq!(pool.pinned(), vec![1, 1, 1, 1]);
+        held.iter().find(|l| l.worker == 0).unwrap().avoid_worker();
+
+        for id in ["a", "b", "c:x", "d:x", "new"] {
+            assert!(pool.acquire(Some(id)).worker >= 2);
+            assert!(pool.acquire(None).worker >= 2);
+        }
+        assert_eq!(pool.pinned()[..2], [0, 0]);
+        // The leases on the dead engine do not count against the sessions' new workers.
+        drop(held);
+        assert!(pool.state.lock().sessions.values().all(|s| s.inflight == 0));
+        assert_eq!(pool.state.lock().nested, 2);
+
+        // With nothing reachable, requests still go out, so that one finds an engine that came back.
+        pool.avoid(2);
+        pool.acquire(Some("a"));
+        pool.state.lock().avoided_until = vec![Some(Instant::now()); 4];
+        assert!(pool.acquire(Some("later")).worker < 2);
     }
 
     #[test]

@@ -35,11 +35,16 @@ jobs:
           path: dist
           pattern: wheel-*
           merge-multiple: true
-      # No --clobber: uv.lock pins the hash of a published wheel.
+      # A rerun builds the same version again. It keeps the wheels that are up, because uv.lock pins their hashes.
       - name: Upload the dev wheels
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release upload prl-router-dev dist/*.whl --repo "$GITHUB_REPOSITORY"
+          published=$(gh release view prl-router-dev --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for wheel in dist/*.whl; do
+            if ! grep -qxF "$(basename "$wheel")" <<< "$published"; then
+              gh release upload prl-router-dev "$wheel" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/prl-router-dev"
           (cd dist && printf -- "- $url/%s\n" *.whl) >> "$GITHUB_STEP_SUMMARY"

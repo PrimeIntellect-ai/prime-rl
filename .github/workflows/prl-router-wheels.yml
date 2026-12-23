@@ -29,9 +29,13 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
+      # No cache: a release from main builds the ref it is given, and must not write what other workflows restore.
       - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          enable-cache: false
+      # Pinned: a release builds the source of its tag, which cannot follow the lints of a newer clippy.
       - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+        run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
       - name: Lint and test
         working-directory: packages/prl-router
         run: cargo clippy --release --all-targets -- -D warnings && cargo test --release
