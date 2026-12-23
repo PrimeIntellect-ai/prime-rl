@@ -59,6 +59,7 @@ from prime_rl.trainer.models.fusions import (
     get_model_packed_parameters,
     write_back_loaded_packed_parameters,
 )
+from prime_rl.trainer.models.layers.attn import load_flash_attn_2_hub_kernel
 from prime_rl.trainer.models.layers.fp8_linear import (
     Float8BlockwiseLinear,
     all_gather_linear_weight_in_fp8,
@@ -66,7 +67,6 @@ from prime_rl.trainer.models.layers.fp8_linear import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
-from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.quantized_weights import (
     cache_casts_per_optimizer_step,
@@ -79,6 +79,7 @@ from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
+from prime_rl.utils.device import DEVICE_TYPE
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -779,7 +780,7 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
     ``_init_weights``), seeded with ``seed``. Floating parameters and buffers are NaN-filled first, so any the init misses
     raises."""
     get_logger().info(f"Initializing the weights from scratch (seed {seed})")
-    model.to_empty(device="cuda")
+    model.to_empty(device=DEVICE_TYPE)
     torch.distributed.barrier()
 
     def floating_tensors() -> dict[str, Tensor]:
@@ -805,7 +806,7 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
 
 
 def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
-    device = "cuda"
+    device = DEVICE_TYPE
     model.to_empty(device=device)
     torch.distributed.barrier()
 
@@ -1029,6 +1030,9 @@ def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
             raise ValueError(
                 f"MXFP8 quantization requires Blackwell (SM100+), but device is SM{capability[0]}{capability[1]}."
             )
+        # Imported here: its torchao kernels fail to import under some Triton builds, e.g. XPU's.
+        from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
+
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
 
 
@@ -1073,6 +1077,11 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
     """
     if config.attn != "auto":
         return
+    if DEVICE_TYPE == "xpu":
+        # FA3 and FA4 are Hopper/Blackwell kernels; Intel XPU runs FlashAttention-2.
+        get_logger().info("Auto-resolved attn='auto' to 'flash_attention_2' (Intel XPU)")
+        config.attn = "flash_attention_2"
+        return
     major, minor = torch.cuda.get_device_capability()
     if major in (10, 11):
         resolved = "flash_attention_4"
@@ -1097,6 +1106,7 @@ def apply_quantized_linear_all_gather(
     if isinstance(quant, FP8Config):
         linear_type, all_gather_in_cast, block = Float8BlockwiseLinear, all_gather_linear_weight_in_fp8, 128
     elif num_shards > 1:
+        from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear
         from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_linear_weight_in_mxfp8
 
         linear_type, all_gather_in_cast, block = MXFP8Linear, all_gather_linear_weight_in_mxfp8, 32
@@ -1130,6 +1140,10 @@ def setup_model(
         raise ValueError(
             "Flash attention 3 is only supported if the flash_attn_3 package is installed. Install with `uv pip install 'flash-attn-3 @ git+https://github.com/Dao-AILab/flash-attention.git@main#subdirectory=hopper' --no-build-isolation`"
         )
+
+    if config.attn == "flash_attention_2":
+        # Bind the Kernel Hub fallback before compile: a compiled forward can't trace get_kernel.
+        load_flash_attn_2_hub_kernel()
 
     logger = get_logger()
 
@@ -1206,7 +1220,7 @@ def setup_model(
         logger.warning(
             "Skipping loading weights. Initializing an empty model on device, loading from checkpoint later."
         )
-        device = "cuda"
+        device = DEVICE_TYPE
         model.to_empty(device=device)
         torch.distributed.barrier()
         model.init_buffers_post_meta()
