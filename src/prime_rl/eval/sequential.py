@@ -974,10 +974,10 @@ def cf_pai_weights(
         raise ValueError(f"sample_size must be in [0, {n}], got {sample_size}")
     if not (0.0 <= min_prob <= 1.0):
         raise ValueError(f"min_prob must be in [0, 1], got {min_prob}")
-    if any(u < 0.0 for u in uncertainties):
-        raise ValueError("all uncertainties must be non-negative")
-    if any(c <= 0.0 for c in costs):
-        raise ValueError("all costs must be positive")
+    if any(not math.isfinite(u) or u < 0.0 for u in uncertainties):
+        raise ValueError("all uncertainties must be finite and non-negative")
+    if any(not math.isfinite(c) or c <= 0.0 for c in costs):
+        raise ValueError("all costs must be finite and positive")
     if n == 0:
         return []
     if sample_size == 0:
@@ -986,34 +986,45 @@ def cf_pai_weights(
         return [1.0] * n
 
     floor = min(min_prob, sample_size / n)
-    scores = [float(u) / math.sqrt(float(c)) for u, c in zip(uncertainties, costs)]
-    pos_scores = [s for s in scores if s > 0.0]
-    if not pos_scores:
+    # Work in log-space so extreme uncertainty/cost ratios never overflow or underflow.
+    log_scores: list[float | None] = [
+        math.log(float(u)) - 0.5 * math.log(float(c)) if u > 0.0 else None for u, c in zip(uncertainties, costs)
+    ]
+    pos_logs = [ls for ls in log_scores if ls is not None]
+    if not pos_logs:
         return [sample_size / n] * n
 
     # If saturating every positive-score item to 1.0 while holding zero-score items at
     # `floor` still undershoots `sample_size`, set positive-score items to 1.0 and spread
     # the remaining budget uniformly across the zero-score items.
     target = float(sample_size)
-    n_pos = len(pos_scores)
+    n_pos = len(pos_logs)
     n_zero = n - n_pos
     if n_pos + n_zero * floor <= target:
         zero_prob = (target - n_pos) / n_zero
-        return [1.0 if s > 0.0 else zero_prob for s in scores]
+        return [1.0 if ls is not None else zero_prob for ls in log_scores]
 
-    # Find scale lambda >= 0 such that sum_i clip(lambda * score_i, floor, 1.0) == sample_size.
-    lo = 0.0
-    hi = (1.0 + 1e-12) / min(pos_scores)
-    for _ in range(64):
+    def _prob(ls: float | None, log_lam: float) -> float:
+        if ls is None:
+            return floor
+        x = log_lam + ls
+        if x >= 0.0:
+            return 1.0
+        return max(floor, math.exp(x))
+
+    # Find log_lam such that sum_i clip(exp(log_lam + log_score_i), floor, 1.0) == sample_size.
+    lo = (math.log(floor) - 1e-9 if floor > 0.0 else -750.0) - max(pos_logs)
+    hi = -min(pos_logs) + 1e-9
+    for _ in range(80):
         mid = 0.5 * (lo + hi)
-        total = math.fsum(min(1.0, max(floor, mid * s)) for s in scores)
+        total = math.fsum(_prob(ls, mid) for ls in log_scores)
         if total < target:
             lo = mid
         else:
             hi = mid
 
-    lam = 0.5 * (lo + hi)
-    return [min(1.0, max(floor, lam * s)) for s in scores]
+    log_lam = 0.5 * (lo + hi)
+    return [_prob(ls, log_lam) for ls in log_scores]
 
 
 def cf_pai_estimate(
