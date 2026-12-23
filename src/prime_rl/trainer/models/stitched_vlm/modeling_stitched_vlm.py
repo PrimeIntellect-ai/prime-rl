@@ -18,6 +18,7 @@ from prime_rl.trainer.models import get_custom_causal_lm_cls
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, count_active_params
 from prime_rl.trainer.models.moonvit import MoonViT
 from prime_rl.trainer.models.stitched_vlm.configuration_stitched_vlm import StitchedVLMConfig
+from prime_rl.trainer.vlm import process_qwen_vl_images
 from prime_rl.utils.cp import shard_for_cp, shard_position_ids_for_cp
 
 
@@ -133,6 +134,7 @@ class StitchedCausalLM:
     """Mixed into the text model's causal LM class; see the module docstring."""
 
     replicate_vision_encoder = True
+    process_images = staticmethod(process_qwen_vl_images)
 
     def __init__(self, config: StitchedVLMConfig):
         text_config = config.text_config

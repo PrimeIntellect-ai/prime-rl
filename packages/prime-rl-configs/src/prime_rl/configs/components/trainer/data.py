@@ -189,6 +189,14 @@ class SFTColumnsConfig(BaseConfig):
     message_loss_mask: str = "message_loss_mask"
     """Optional column of booleans or integer 0/1 flags, one per resolved message (prompt + completion for split rows). Zero excludes a message from loss; one preserves its normal supervision. Missing or null masks leave supervision unchanged."""
 
+    images: str = "images"
+    """Optional column with a row's images (Hugging Face images, bytes, paths or URLs), for datasets that keep them
+    beside the text. Each ``image_marker`` in the messages' text becomes the next image; a row without markers gets
+    its images before the text of its first user message."""
+
+    image_marker: str = "<image>"
+    """Text that stands for the next image of the ``images`` column."""
+
     renderer: dict[str, str] = {"reasoning_effort": "reasoning_effort"}
     """Per-sample renderer arguments as ``renderer field = dataset column``, e.g. ``reasoning_effort = "effort"``. A row's non-null value overrides the ``[renderer]`` setting; rows and datasets without the column use it unchanged."""
 

@@ -669,3 +669,52 @@ def test_strided_shuffle_matches_hf_across_passes(monkeypatch):
         expected = dataset.shuffle(seed=41 + epoch)[offset]["ident"]
         assert seen[-1] == (expected, expected)
         assert source.order.nbytes <= 5 * 4
+
+
+def test_image_tokens_are_never_targets(monkeypatch, dummy_renderer):
+    # Every token scored, as with user loss on: the placeholders still are no targets.
+    sample = RenderedTrainingSample(
+        token_ids=[10, 7, 12, _STOP_TOKEN_ID],
+        loss_mask=[True, True, True, True],
+        media=[MediaPlaceholder("image", 1, {"type": "image", "image": Image.new("RGB", (2, 1))})],
+    )
+    monkeypatch.setattr(sft_data, "build_training_sample", lambda *args, **kwargs: sample)
+    source = HFSource(
+        Dataset.from_list([]),
+        lambda _: dummy_renderer,
+        seq_len=16,
+        process_images=lambda images: ({"pixel_values": torch.zeros(2, 1)}, [2]),
+    )
+    out = source._process({"messages": [{"role": "assistant", "content": "ignored"}]})
+    assert out["target_ids"].tolist() == [7, 7, 12, _STOP_TOKEN_ID]
+    assert out["loss_mask"].tolist() == [False, False, True, True]
+
+
+def test_images_column_fills_markers_in_order():
+    messages = [
+        {"role": "user", "content": "<image>\nfirst"},
+        {"role": "assistant", "content": "a"},
+        {"role": "user", "content": [{"type": "text", "text": "compare <image> with <image>"}]},
+    ]
+    attached = sft_data._attach_images(messages, ["i0", "i1", "i2"], "<image>")
+    assert attached[0]["content"] == [{"type": "image", "image": "i0"}, {"type": "text", "text": "\nfirst"}]
+    assert attached[1] == messages[1] | {"content": [{"type": "text", "text": "a"}]}
+    assert attached[2]["content"] == [
+        {"type": "text", "text": "compare "},
+        {"type": "image", "image": "i1"},
+        {"type": "text", "text": " with "},
+        {"type": "image", "image": "i2"},
+    ]
+    with pytest.raises(ValueError, match="markers"):
+        sft_data._attach_images(messages, ["i0"], "<image>")
+
+
+def test_images_column_without_markers_leads_the_first_user_message():
+    messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}]
+    attached = sft_data._attach_images(messages, ["i0", "i1"], "<image>")
+    assert attached[1]["content"] == [
+        {"type": "image", "image": "i0"},
+        {"type": "image", "image": "i1"},
+        {"type": "text", "text": "q"},
+    ]
+    assert attached[0] == messages[0] and attached[2] == messages[2]
