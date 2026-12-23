@@ -64,8 +64,9 @@ from prime_rl.orchestrator.ckpt import (
     result_env_name,
     setup_ckpt_manager,
     wait_for_writer,
+    write_state,
 )
-from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
+from prime_rl.orchestrator.ckpt_sync import MissingOrchestratorCommit, remove_uncommitted_orchestrator_steps
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane, wire_inference_client
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
@@ -1730,7 +1731,21 @@ def prepare_resume_path(
     if (resume_url := config.resume.remote_url) is not None:
         parent_url, step = split_remote_step_url(resume_url)
         dest = get_step_path(remote_resume_cache_dir(ckpt_manager.ckpt_dir, resume_url), step) / "orchestrator"
-        return ckpt_manager.ensure_local(step, remote_url=parent_url, dest=dest)
+        try:
+            return ckpt_manager.ensure_local(step, remote_url=parent_url, dest=dest)
+        except MissingOrchestratorCommit:
+            recovery = os.environ.get("PRIME_RL_ORCHESTRATOR_RECOVERY_DIR")
+            if not recovery:
+                raise
+            # A stopped parent may have committed the trainer before its final evals drained.
+            # Only take explicit, step-matched state. The fork cache is deleted after loading.
+            source = get_step_path(Path(recovery), step) / "orchestrator"
+            state = ckpt_manager.read_state(step, path=source)
+            if state["progress"].step != step or state.get("rollouts") or state["train_source"].get("open_groups"):
+                raise ValueError(f"Recovery requires drained orchestrator state for step {step}")
+            get_logger().warning(f"Using local orchestrator recovery state for step {step} from {source}")
+            write_state(state, dest)
+            return dest
     if config.resume.local_dir is not None:
         return config.resume.local_dir / "orchestrator"
     ckpt_manager.ensure_local(resume_step)

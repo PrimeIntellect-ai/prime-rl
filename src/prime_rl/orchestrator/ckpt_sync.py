@@ -34,6 +34,10 @@ UPLOAD_CONCURRENCY = 32
 DOWNLOAD_CONCURRENCY = 16
 
 
+class MissingOrchestratorCommit(FileNotFoundError):
+    """The object listing for a step lacks its orchestrator commit marker."""
+
+
 def _collect_orchestrator_files(ckpt_dir: Path, step: int) -> tuple[list[tuple[str, Path]], tuple[str, Path]]:
     orch_dir = get_step_path(ckpt_dir, step) / "orchestrator"
     progress_file = orch_dir / ORCHESTRATOR_PROGRESS_FILE
@@ -145,7 +149,7 @@ def pull_orchestrator_step(
     objects = sorted(obstore.list(remote, prefix=prefix).collect(), key=lambda meta: meta["path"])
     keys = [meta["path"] for meta in objects]
     if progress_key not in keys:
-        raise FileNotFoundError(f"Committed orchestrator checkpoint not found in remote for step {step}")
+        raise MissingOrchestratorCommit(f"Committed orchestrator checkpoint not found in remote for step {step}")
 
     start_time = time.perf_counter()
     dest_orch_dir.mkdir(parents=True, exist_ok=True)
