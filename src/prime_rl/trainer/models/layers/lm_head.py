@@ -3,7 +3,7 @@ from __future__ import annotations
 import types
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import torch
 import torch.nn as nn
@@ -26,6 +26,17 @@ class PrimeLmOutput(TypedDict, total=False):
     entropy: Tensor | None
     support_logprobs: Tensor | None
     loss: Tensor | None
+    group_loss: Tensor | None
+
+
+class LossGroups(NamedTuple):
+    """Groups of the labels, e.g. the data streams of a mixture: the group of each label (``ids``, [B, S] like the
+    labels) out of ``count`` groups, and optionally a weight per label (``weights``, [B, S]). The loss is then the
+    weighted sum, and ``group_loss`` holds each group's unweighted sum."""
+
+    ids: Tensor
+    count: int
+    weights: Tensor | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +107,7 @@ def cast_float_and_contiguous(output: PrimeLmOutput) -> PrimeLmOutput:
         entropy=_float_and_contiguous(output.get("entropy")),
         support_logprobs=_float_and_contiguous(output.get("support_logprobs")),
         loss=output.get("loss"),
+        group_loss=output.get("group_loss"),
     )
 
 
@@ -133,20 +145,26 @@ class FusedOutputLinear(_OutputLinear):
         labels: torch.Tensor | None = None,
         temperature: Tensor | None = None,
         support: TokenSupport | None = None,
+        num_labels: int | None = None,
+        loss_groups: LossGroups | None = None,
     ) -> PrimeLmOutput:
         assert labels is not None, "FusedOutputLinear requires labels for chunked logprob computation"
-
-        b, s, h = hidden_states.shape
-        hidden_states = hidden_states.reshape(b * s, h).contiguous()
-        labels = labels.reshape(b * s).contiguous()
 
         weight = self.projection_weight()
         if temperature is None:
             assert support is None, "Sampling evidence requires per-token temperatures"
+            ids, weights = (loss_groups.ids, loss_groups.weights) if loss_groups is not None else (None, None)
+            hidden_states, labels, ids, weights = scored_rows(hidden_states, labels, num_labels, ids, weights)
             # needs_input_grad follows requires_grad, also under no_grad: a detached weight skips the gradients there.
             weight = weight if torch.is_grad_enabled() else weight.detach()
-            loss = _ChunkedCrossEntropySumFn.apply(hidden_states, weight, labels, self.chunk_size, self.softcap)
-            return PrimeLmOutput(loss=loss)
+            loss, token_loss = _ChunkedCrossEntropySumFn.apply(
+                hidden_states.contiguous(), weight, labels.contiguous(), self.chunk_size, self.softcap, weights
+            )
+            return PrimeLmOutput(loss=loss, **group_loss(token_loss, loss_groups, ids))
+
+        b, s, h = hidden_states.shape
+        hidden_states = hidden_states.reshape(b * s, h).contiguous()
+        labels = labels.reshape(b * s).contiguous()
 
         inv_t = 1.0 / temperature.reshape(b * s).contiguous()  # [N]
         support_ids = support_rows = replay = offsets = None
@@ -188,23 +206,55 @@ class VanillaOutputLinear(_OutputLinear):
         labels: torch.Tensor | None = None,
         temperature: Tensor | None = None,
         support: TokenSupport | None = None,
+        num_labels: int | None = None,
+        loss_groups: LossGroups | None = None,
     ) -> PrimeLmOutput:
+        ids = weights = None
+        if labels is not None and temperature is None:
+            if loss_groups is not None:
+                ids, weights = loss_groups.ids, loss_groups.weights
+            hidden_states, labels, ids, weights = scored_rows(hidden_states, labels, num_labels, ids, weights)
         logits = FP32OutputMatmulBF16Backward.apply(hidden_states.flatten(0, -2), self.projection_weight()).unflatten(
             0, hidden_states.shape[:-1]
         )
         if self.softcap is not None:
             logits = self.softcap * torch.tanh(logits / self.softcap)
         if labels is not None and temperature is None:
-            return PrimeLmOutput(loss=cross_entropy_sum(logits, labels))
+            token_loss = F.cross_entropy(
+                logits.view(-1, logits.shape[-1]).float(),
+                labels.reshape(-1),
+                ignore_index=IGNORE_INDEX,
+                reduction="none",
+            )
+            loss = (token_loss * weights).sum() if weights is not None else token_loss.sum()
+            return PrimeLmOutput(loss=loss, **group_loss(token_loss.detach(), loss_groups, ids))
         # train.py applies temperature scaling and support replay to the logits.
         return PrimeLmOutput(logits=logits)
 
 
-def cross_entropy_sum(logits: Tensor, labels: Tensor) -> Tensor:
-    """Summed fp32 cross-entropy over labels != IGNORE_INDEX."""
-    return F.cross_entropy(
-        logits.view(-1, logits.shape[-1]).float(), labels.reshape(-1), ignore_index=IGNORE_INDEX, reduction="sum"
+def scored_rows(
+    hidden_states: Tensor, labels: Tensor, num_labels: int | None, *per_label: Tensor | None
+) -> tuple[Tensor, ...]:
+    """The rows of ``hidden_states`` ``[..., H]``, ``labels`` and the ``per_label`` tensors whose label is scored, so
+    that the head skips the rest. ``num_labels`` is their count, known on the host; without it, or with every row
+    scored, nothing is dropped."""
+    hidden_states, labels = hidden_states.flatten(0, -2), labels.flatten()
+    per_label = tuple(t.flatten() if t is not None else None for t in per_label)
+    if num_labels is None or num_labels == labels.numel():
+        return hidden_states, labels, *per_label
+    rows = torch.nonzero_static(labels != IGNORE_INDEX, size=num_labels).squeeze(1)
+    return (
+        hidden_states.index_select(0, rows),
+        labels.index_select(0, rows),
+        *(t.index_select(0, rows) if t is not None else None for t in per_label),
     )
+
+
+def group_loss(token_loss: Tensor, groups: LossGroups | None, ids: Tensor | None) -> dict:
+    """``group_loss``: each group's sum of the per-token losses, when there are groups."""
+    if groups is None:
+        return {}
+    return {"group_loss": token_loss.new_zeros(groups.count).index_add_(0, ids, token_loss)}
 
 
 def _online_logsumexp_and_weighted_update(
@@ -561,7 +611,8 @@ def _cross_entropy(logits: Tensor, labels: Tensor, loss: Tensor, with_grad: bool
 
 
 class _ChunkedCrossEntropySumFn(torch.autograd.Function):
-    """Summed cross-entropy over labels != IGNORE_INDEX, with the gradients computed during forward.
+    """Summed cross-entropy over labels != IGNORE_INDEX, weighted by ``weights`` when given, with the gradients
+    computed during forward. Also returns the per-token cross-entropies (no gradient), for per-group sums.
 
     Per chunk of ``chunk_size`` tokens: one full-vocab logits GEMM, the loss, and the gradient
     (softmax minus one-hot) folded straight into ``grad_hidden`` and ``grad_weight``. Only one chunk's
@@ -569,8 +620,8 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
     incoming scalar. That drops the head's matmul passes from four to three (forward logits, dX, dW).
     Same approach as torchtitan's ChunkedLossWrapper.
 
-    Backward only accepts a scalar upstream gradient (e.g. ``loss_sum / k``). Per-token weighted losses
-    must pass a temperature and go through the logprob path instead.
+    Backward only accepts a scalar upstream gradient (e.g. ``loss_sum / k``). Weights scale the [N, H] operands
+    (``grad_hidden`` rows, and the hidden rows of the dW GEMM), never the [N, V] logits.
     """
 
     @staticmethod
@@ -581,6 +632,7 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
         labels: torch.Tensor,  # [N], IGNORE_INDEX where the token has no loss
         chunk_size: int,
         softcap: float | None = None,
+        weights: torch.Tensor | None = None,  # [N]
     ) -> torch.Tensor:
         assert hidden.dim() == 2 and weight.dim() == 2 and labels.dim() == 1
         assert hidden.shape[0] == labels.shape[0] and hidden.shape[1] == weight.shape[1]
@@ -604,26 +656,31 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
                 if softcap is not None:
                     grad_logits = grad_logits.mul_(1 - tanh_logits.square())
                 grad_logits = grad_logits.to(hidden.dtype)
+                row_weights = weights[start:end, None].to(hidden.dtype) if weights is not None else None
                 if needs_hidden:
                     torch.mm(grad_logits, weight, out=grad_hidden[start:end])
+                    if row_weights is not None:
+                        grad_hidden[start:end].mul_(row_weights)
                 if needs_weight:
-                    grad_weight.addmm_(grad_logits.t(), hidden_chunk)
+                    weighted_hidden = hidden_chunk * row_weights if row_weights is not None else hidden_chunk
+                    grad_weight.addmm_(grad_logits.t(), weighted_hidden)
             # Free this chunk's logits before the next chunk's GEMM allocates its own.
             del logits, grad_logits
             if softcap is not None:
                 del tanh_logits
 
         ctx.save_for_backward(grad_hidden, grad_weight)
-        return loss.sum()
+        ctx.mark_non_differentiable(loss)
+        return (loss * weights).sum() if weights is not None else loss.sum(), loss
 
     @staticmethod
-    def backward(ctx, grad_loss: torch.Tensor):
+    def backward(ctx, grad_loss: torch.Tensor, _grad_token_loss: torch.Tensor | None):
         grad_hidden, grad_weight = ctx.saved_tensors
         if grad_hidden is not None:
             grad_hidden = grad_hidden * grad_loss.to(grad_hidden.dtype)
         if grad_weight is not None:
             grad_weight = grad_weight * grad_loss.to(grad_weight.dtype)
-        return grad_hidden, grad_weight, None, None, None
+        return grad_hidden, grad_weight, None, None, None, None
 
 
 def inject_prime_lm_head(
@@ -686,6 +743,8 @@ def _patch_model_forward(model: nn.Module) -> None:
         logits_to_keep: int = 0,
         temperature: torch.Tensor | None = None,
         support: TokenSupport | None = None,
+        num_labels: int | None = None,
+        loss_groups: LossGroups | None = None,
         **kwargs: object,
     ) -> PrimeLmOutput:
         if position_ids is None:
@@ -702,12 +761,16 @@ def _patch_model_forward(model: nn.Module) -> None:
             slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) and logits_to_keep > 0 else slice(None)
         )
 
-        # Pass through the wrapped lm_head
+        # Pass through the wrapped lm_head; optional head arguments only when set, for heads without them.
+        head_kwargs = {
+            key: value for key, value in (("num_labels", num_labels), ("loss_groups", loss_groups)) if value is not None
+        }
         return self.lm_head(
             hidden_states[:, slice_indices, :],
             labels[:, slice_indices] if labels is not None else None,
             temperature=temperature[:, slice_indices] if temperature is not None else None,
             support=support,
+            **head_kwargs,
         )
 
     # Bind the new forward to the model
