@@ -118,6 +118,8 @@ class InflightEpisode:
     client_config: vf.ClientConfig | None = None
     started_at: float = 0.0
     """``time.monotonic()`` at dispatch; feeds episode-duration estimates."""
+    finished_at: float = 0.0
+    """``time.monotonic()`` once ``env.run()`` has returned its episode (before session cleanup)."""
     dispatch_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     """Names the episode on the live view from dispatch until its first trace streams,
     and its run on the env worker pool's wire (the ``request_id``)."""

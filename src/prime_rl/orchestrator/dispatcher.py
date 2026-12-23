@@ -815,6 +815,7 @@ class Dispatcher:
                     restore=restore.path if restore is not None else None,
                     request_id=meta.dispatch_id,
                 )
+                meta.finished_at = time.monotonic()
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
             finally:
@@ -1003,6 +1004,9 @@ class Dispatcher:
                 f"Episode failed in group {meta.group_id} ({meta.env_name})"
                 + (f" — {error.type}: {error.message}" if error is not None else "")
             )
+        if meta.started_at > 0:
+            end = meta.finished_at if meta.finished_at > 0 else time.monotonic()
+            episode._elapsed_s = max(0.0, end - meta.started_at)
         if self.on_episode_complete is not None and meta.started_at > 0:
             self.on_episode_complete(episode.num_total_tokens, meta.calls)
         await self.emit_episode(meta, group, episode)
@@ -1066,9 +1070,10 @@ class Dispatcher:
         """
         if task.done():
             return False
-        meta = self.inflight.pop(task, None)
-        if meta is None:
+        meta = self.inflight.get(task)
+        if meta is None or meta.finished_at > 0.0:
             return False
+        del self.inflight[task]
         self.retire(meta)
         self.release()
         group = self.groups.get(meta.group_id)

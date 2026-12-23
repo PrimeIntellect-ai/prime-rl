@@ -126,6 +126,7 @@ class EpisodeHead(BaseModel):
     errors: list[Error] = Field(default_factory=list)
     traces: list[TraceHead] = Field(default_factory=list)
     _record: EpisodeRecord | None = PrivateAttr(default=None)
+    _elapsed_s: float | None = PrivateAttr(default=None)
 
     def record_run(self, run: RunInfo) -> None:
         self.run = run

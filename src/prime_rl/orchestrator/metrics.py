@@ -850,8 +850,9 @@ class EvalAccumulator:
                 )
             )
 
-    def hybrid_reward(self) -> float:
-        """Causal ``y_hybrid`` survival-imputed mean reward over uncensored and capped rollouts."""
+    def hybrid_reward(self) -> float | None:
+        """Causal ``y_hybrid`` survival-imputed mean reward over uncensored and capped rollouts,
+        or ``None`` when no uncensored effective episode exists to estimate the tail pass rate."""
         return compute_hybrid_reward(
             self._uncensored_episodes,
             self._capped_rollouts,
@@ -872,7 +873,8 @@ class EvalAccumulator:
         }
         if self.has_straggler_metrics:
             total = self.total_attempts
-            summary["reward_hybrid"] = self.hybrid_reward()
+            if (hybrid := self.hybrid_reward()) is not None:
+                summary["reward_hybrid"] = hybrid
             summary["straggler_capped_count"] = float(self.capped_early)
             summary["straggler_capped_rate"] = self.capped_early / total if total else 0.0
         return summary
@@ -908,7 +910,8 @@ class EvalAccumulator:
                 out[f"{fail_prefix}/cancelled/count"] = float(self.cancelled)
                 out[f"{fail_prefix}/cancelled/mean"] = self.cancelled / total
             if self.has_straggler_metrics:
-                out[f"{self.prefix}/reward_hybrid"] = self.hybrid_reward()
+                if (hybrid := self.hybrid_reward()) is not None:
+                    out[f"{self.prefix}/reward_hybrid"] = hybrid
                 out[f"{self.prefix}/straggler_capped_count"] = float(self.capped_early)
                 out[f"{self.prefix}/straggler_capped_rate"] = self.capped_early / total
         return out
@@ -919,7 +922,8 @@ class EvalAccumulator:
         avg_metrics = {k: s / c for k, (s, c) in metrics.items()}
         if self.has_straggler_metrics:
             total = self.total_attempts
-            avg_metrics["reward_hybrid"] = self.hybrid_reward()
+            if (hybrid := self.hybrid_reward()) is not None:
+                avg_metrics["reward_hybrid"] = hybrid
             avg_metrics["straggler_capped_count"] = float(self.capped_early)
             avg_metrics["straggler_capped_rate"] = self.capped_early / total if total else 0.0
         return {

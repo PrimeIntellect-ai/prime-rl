@@ -308,7 +308,12 @@ class EvalRunner:
                         self.dispatcher.cancel_eval_step(step), name=f"cancel-eval-step-{step}"
                     )
 
-                if self.straggler_watchdog is not None and (poll_now := time.monotonic()) >= next_watchdog_at:
+                if (
+                    self.straggler_watchdog is not None
+                    and cancellation_task is None
+                    and self.dispatcher.out_q.empty()
+                    and (poll_now := time.monotonic()) >= next_watchdog_at
+                ):
                     self._check_stragglers(step, capping_tasks, straggler_tasks)
                     next_watchdog_at = poll_now + POLL_INTERVAL_S
 
@@ -361,6 +366,16 @@ class EvalRunner:
                             self.heart.beat()
                 await self.land_ready(batch, step, pending)
                 del batch, item
+
+                if (
+                    pending
+                    and self.straggler_watchdog is not None
+                    and cancellation_task is None
+                    and self.dispatcher.out_q.empty()
+                    and (poll_now := time.monotonic()) >= next_watchdog_at
+                ):
+                    self._check_stragglers(step, capping_tasks, straggler_tasks)
+                    next_watchdog_at = poll_now + POLL_INTERVAL_S
         except BaseException:
             if straggler_tasks:
                 await safe_cancel_all(list(straggler_tasks))
@@ -464,12 +479,12 @@ class EvalRunner:
     def log_eval_batch(self, batch: EvalBatch, *, elapsed: float) -> None:
         acc = batch.accumulator
         s = acc.summary_means()
-        straggler_part = (
-            f" | Hybrid {s['reward_hybrid']:.4f} | "
-            f"Capped {acc.capped_early}/{acc.total_attempts} ({s['straggler_capped_rate']:.1%})"
-            if acc.has_straggler_metrics
-            else ""
-        )
+        straggler_part = ""
+        if acc.has_straggler_metrics:
+            hybrid_part = f" | Hybrid {s['reward_hybrid']:.4f}" if "reward_hybrid" in s else ""
+            straggler_part = (
+                f"{hybrid_part} | Capped {acc.capped_early}/{acc.total_attempts} ({s['straggler_capped_rate']:.1%})"
+            )
         if acc.cancelled:
             get_logger().warning(
                 f"Partially evaluated {batch.env_name} (Step {batch.step}) | "

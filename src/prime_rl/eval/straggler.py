@@ -50,20 +50,40 @@ class CappedRollout:
 
 
 def episode_duration_s(episode: EpisodeHead) -> float:
-    """Total wall-clock duration across an episode's traces, in seconds."""
+    """Wall-clock duration of an episode in seconds.
+
+    Prefers the dispatcher-measured dispatch-to-completion wall clock when present
+    (matching the in-flight watchdog clock), falling back to the wall-clock span
+    across trace timing phases (or summed phase durations for synthetic fixtures).
+    """
+    elapsed = getattr(episode, "_elapsed_s", None)
+    if elapsed is not None and elapsed > 0.0:
+        return float(elapsed)
     if not episode.traces:
         return 0.0
-    return max(
-        (
-            sum(
-                float(span.duration)
-                for phase in DURATION_PHASES
-                if (span := getattr(trace.timing, phase, None)) is not None
-            )
-            for trace in episode.traces
-        ),
-        default=0.0,
-    )
+    starts: list[float] = []
+    ends: list[float] = []
+    phase_sums: list[float] = []
+    for trace in episode.traces:
+        timing = trace.timing
+        start = getattr(timing, "start", 0.0)
+        if start:
+            starts.append(float(start))
+        phase_total = 0.0
+        for phase in DURATION_PHASES:
+            span = getattr(timing, phase, None)
+            if span is None:
+                continue
+            span_start = getattr(span, "start", 0.0)
+            span_end = getattr(span, "end", 0.0)
+            if span_start:
+                starts.append(float(span_start))
+            if span_end:
+                ends.append(float(span_end))
+            phase_total += float(span.duration)
+        phase_sums.append(phase_total)
+    wall_span = max(ends) - min(starts) if starts and ends else 0.0
+    return max(wall_span, sum(phase_sums))
 
 
 def sorted_quantile(sorted_values: Sequence[float], q: float) -> float:
@@ -86,15 +106,16 @@ def compute_hybrid_reward(
     capped: Sequence[CappedRollout],
     *,
     tail_quantile: float = 0.75,
-) -> float:
+) -> float | None:
     """Compute the causal ``y_hybrid`` survival-imputed mean reward for an eval epoch.
 
     ``uncensored`` holds ``(group_id, duration_s, reward)`` for every uncensored
-    effective episode. ``capped`` holds each ``capped_early`` rollout.
+    effective episode. ``capped`` holds each ``capped_early`` rollout. Returns
+    ``None`` when no uncensored effective episode exists to estimate ``p_tail``.
     """
     n_uncensored = len(uncensored)
     if n_uncensored == 0:
-        return 0.0
+        return None
     if not capped:
         return sum(reward for _, _, reward in uncensored) / n_uncensored
 
@@ -236,7 +257,7 @@ class StragglerWatchdog:
             return []
         exceeded: list[tuple[T, InflightEpisode, CapDecision]] = []
         for token, meta in inflight:
-            if meta.kind != "eval" or meta.step != step or meta.started_at <= 0.0:
+            if meta.kind != "eval" or meta.step != step or meta.started_at <= 0.0 or meta.finished_at > 0.0:
                 continue
             elapsed_s = now - meta.started_at
             if elapsed_s <= 0.0:
