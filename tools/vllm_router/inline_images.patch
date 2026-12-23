@@ -343,10 +343,10 @@ index 67f08ae..e4c1800 100644
  fn decode_handle_with_prefix(
 diff --git a/src/routers/http/pd_images.rs b/src/routers/http/pd_images.rs
 new file mode 100644
-index 0000000..433cbdb
+index 0000000..79b2303
 --- /dev/null
 +++ b/src/routers/http/pd_images.rs
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,235 @@
 +//! Image identity for token-in, inline-only P/D requests. The client sends
 +//! one pad per image. The engine counts expanded pads in remote_num_tokens.
 +use super::pd_bidirectional::TokenIds;
@@ -474,6 +474,112 @@ index 0000000..433cbdb
 +
 +    pub(super) fn contains_pad(&self, tokens: &[i64]) -> bool {
 +        tokens.contains(&self.pad)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::routers::http::pd_bidirectional::inline_decode_handle;
++    use serde_json::json;
++
++    fn request() -> Value {
++        json!({"return_token_ids":true,"content_parts":[
++            {"type":"image_url","url":"data:image/png;base64,YQ=="}
++        ]})
++    }
++
++    fn prompt() -> TokenIds {
++        TokenIds::I32(vec![7, 42, 8])
++    }
++
++    #[test]
++    fn bidirectional_images_reject_ambiguous_requests() {
++        let eligible = |r: &Value| InlineImages::parse(r, &prompt(), 42).is_some();
++        assert!(eligible(&request()));
++        for (key, value) in [
++            ("return_token_ids", json!(false)),
++            ("stream", json!(true)),
++            ("features", json!({})),
++            ("media_io_kwargs", json!({"resize":1})),
++            ("mm_processor_kwargs", json!({"min_pixels":8})),
++            ("ec_transfer_params", json!({})),
++        ] {
++            let mut r = request();
++            r[key] = value;
++            assert!(!eligible(&r), "{key}");
++        }
++        for (key, value) in [
++            ("url", "https://example.org/a.png"),
++            ("url", "data:image/png;base64,"),
++            ("uuid", "image-id"),
++            ("type", "video_url"),
++        ] {
++            let mut r = request();
++            r["content_parts"][0][key] = json!(value);
++            assert!(!eligible(&r), "{key}");
++        }
++        for ids in [vec![7, 8], vec![7, 42, 42, 8]] {
++            assert!(InlineImages::parse(&request(), &TokenIds::I32(ids), 42).is_none());
++        }
++    }
++
++    #[test]
++    fn bidirectional_images_require_exact_expansion_and_matching_workers() {
++        let images = InlineImages::parse(&request(), &prompt(), 42).unwrap();
++        let ranges = json!({"image":[{"offset":1,"length":2}]});
++        let hashes = json!({"image":["h"]});
++        let mut p =
++            json!({"prompt_token_ids":[7,42,42,8],"mm_placeholders":ranges,"mm_hashes":hashes});
++        let check =
++            |p: &Value| images.expanded_len(&prompt(), p, &p["mm_placeholders"], &p["mm_hashes"]);
++        assert_eq!(check(&p), Some(4));
++        assert_eq!(
++            images.expanded_len(&prompt(), &p, &ranges, &json!({"image":["other"]})),
++            None
++        );
++        assert_eq!(
++            images.expanded_len(&prompt(), &p, &Value::Null, &hashes),
++            None
++        );
++        for ids in [
++            json!([7, 42, 8]),
++            json!([7, 42, 43, 8]),
++            json!([7, 42, 42, 8, 1]),
++        ] {
++            let mut bad = p.clone();
++            bad["prompt_token_ids"] = ids;
++            assert_eq!(check(&bad), None);
++        }
++        for range in [
++            json!({"offset":2,"length":2}),
++            json!({"offset":1,"length":0}),
++            json!({"offset":1,"length":u64::MAX}),
++        ] {
++            let mut bad = p.clone();
++            bad["mm_placeholders"]["image"][0] = range;
++            assert_eq!(check(&bad), None);
++        }
++        p["mm_hashes"]["image"][0] = json!("");
++        assert_eq!(check(&p), None);
++    }
++
++    #[test]
++    fn bidirectional_images_do_not_reuse_partial_or_overstated_handles() {
++        let images = InlineImages::parse(&request(), &prompt(), 42).unwrap();
++        let capture = |covered: u64, completion: &[i64]| {
++            let p = json!({"remote_num_tokens":covered,"do_remote_decode":true,
++                "remote_engine_id":"d","remote_request_id":"r","remote_port":1,"remote_block_ids":[[1],[2]]});
++            inline_decode_handle(&p, "http://host:8000", &prompt(), completion, &images, 4)
++        };
++        assert!(capture(3, &[1, 2]).is_none());
++        assert!(capture(4, &[1, 2]).is_some());
++        assert!(capture(5, &[42, 2]).is_none());
++        assert!(capture(7, &[1, 2]).is_none());
++        let (handle, prefix) = capture(5, &[1, 2]).unwrap();
++        assert_eq!(handle["remote_num_tokens"], 5);
++        assert_eq!(prefix.len(), 4);
++        assert!(!prefix.is_prefix_of(&[7, 42, 8, 1, 2]));
 +    }
 +}
 diff --git a/src/routers/http/vllm_pd_router.rs b/src/routers/http/vllm_pd_router.rs
