@@ -5,10 +5,6 @@ seq_len = 2048
 [model]
 name = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"
 
-[monitors.wandb]
-project = "reverse-text"
-name = "reverse-text"
-
 [orchestrator]
 batch_size = 128
 
