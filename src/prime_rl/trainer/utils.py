@@ -5,9 +5,11 @@ import mmap
 import os
 import pickle
 import shutil
+import threading
 import time
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import Future
 from datetime import timedelta
 from functools import cache
 from pathlib import Path
@@ -210,6 +212,103 @@ def get_ckpt_disk_metrics(output_dir: Path) -> dict[str, float]:
         "system/ckpt_disk_total_gib": usage.total / 1024**3,
         "system/ckpt_disk_free_ratio": (usage.free / total) if total else 0.0,
     }
+
+
+def memory_cgroup() -> Path | None:
+    """The closest cgroup v2 of this process with a memory limit (the container's or the job's), if any."""
+    root = Path("/sys/fs/cgroup")
+    unified = [line for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")]
+    if not unified:
+        return None
+    relative = Path(unified[0].removeprefix("0::").lstrip("/"))
+    for directory in [relative, *relative.parents]:
+        limit = root / directory / "memory.max"
+        if limit.exists() and limit.read_text().strip() != "max":
+            return root / directory
+    return None
+
+
+def get_memory_metrics(cgroup: Path) -> dict[str, float]:
+    """The memory use of ``cgroup`` against its limit."""
+    stat = dict(line.split() for line in (cgroup / "memory.stat").read_text().splitlines())
+    return {
+        "system/memory_used_gib": int((cgroup / "memory.current").read_text()) / 1024**3,
+        "system/memory_limit_gib": int((cgroup / "memory.max").read_text()) / 1024**3,
+        "system/memory_page_cache_gib": (int(stat["file"]) - int(stat["shmem"])) / 1024**3,
+        "system/memory_shmem_gib": int(stat["shmem"]) / 1024**3,
+    }
+
+
+SYSTEM_METRICS_STALE_STEPS = 10
+MEMORY_WARNING_FRACTION = 0.9
+
+
+class BackgroundSystemMetrics:
+    """Reads ``get_ckpt_disk_metrics`` (with ``output_dir``) and, under a cgroup v2 memory limit, ``get_memory_metrics``
+    in one daemon thread, so no step waits on the checkpoint filesystem while a write is flushing. ``poll`` returns the
+    latest finished result and requests the next, and warns once when memory use nears the limit. A failed disk read
+    keeps the last disk metrics; a failed memory read is warned about once and stops the memory metrics."""
+
+    def __init__(self, output_dir: Path | None):
+        self.output_dir = output_dir
+        self.cgroup = memory_cgroup()
+        self.pending: Future | None = None
+        self.pending_step = 0
+        self.warned_stale = False
+        self.warned_memory = False
+        self.latest: dict[str, float] = {}
+        self.requested = threading.Event()
+        if output_dir is not None or self.cgroup is not None:
+            threading.Thread(target=self._run, name="system-metrics", daemon=True).start()
+
+    def poll(self, step: int) -> dict[str, float]:
+        if self.output_dir is None and self.cgroup is None:
+            return {}
+        if self.pending is not None and self.pending.done():
+            self.latest = self.pending.result()
+            self.pending = None
+        if self.pending is None:
+            self.pending = Future()
+            self.pending_step = step
+            self.warned_stale = False
+            self.requested.set()
+        elif step - self.pending_step >= SYSTEM_METRICS_STALE_STEPS and not self.warned_stale:
+            get_logger().warning(
+                f"System metrics requested at step {self.pending_step} have not finished; logging those from before"
+            )
+            self.warned_stale = True
+        used, limit = self.latest.get("system/memory_used_gib"), self.latest.get("system/memory_limit_gib")
+        if used is not None and used > MEMORY_WARNING_FRACTION * limit and not self.warned_memory:
+            get_logger().warning(
+                f"Memory use is {used:.0f} GiB of the {limit:.0f} GiB limit of {self.cgroup}, "
+                f"{self.latest['system/memory_page_cache_gib']:.0f} GiB of it page cache: at the limit every "
+                "allocation in this cgroup waits for reclaim"
+            )
+            self.warned_memory = True
+        return dict(self.latest)
+
+    def _run(self) -> None:
+        disk_metrics = {}
+        while True:
+            self.requested.wait()
+            self.requested.clear()
+            future = self.pending
+            try:
+                if self.output_dir is not None:
+                    # A failed read (get_ckpt_disk_metrics warns and returns none) keeps the last disk metrics
+                    disk_metrics = get_ckpt_disk_metrics(self.output_dir) or disk_metrics
+                metrics = dict(disk_metrics)
+                if self.cgroup is not None:
+                    try:
+                        metrics |= get_memory_metrics(self.cgroup)
+                    except (OSError, ValueError, KeyError) as error:
+                        get_logger().warning(
+                            f"Not logging memory metrics any more: reading {self.cgroup} failed: {error!r}"
+                        )
+                        self.cgroup = None
+                future.set_result(metrics)
+            except BaseException as error:
+                future.set_exception(error)
 
 
 def bind_process_to_gpu_numa_node() -> None:
