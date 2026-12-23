@@ -117,18 +117,18 @@ def engine_config(engine: dict, model: str, gpus: int, port: int) -> dict:
 
 async def update(plan: dict, processes, engine_url: str) -> list[dict]:
     """Install every version that the trainer offers. Returns the seconds of each phase."""
-    from prime_rl.components.router import router_command
+    from prime_rl.components.router import router_binary
     from prime_rl.configs.blocks.client import VLLMClientConfig
     from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
-    from prime_rl.configs.components.router import RouterConfig
     from prime_rl.orchestrator.clients import AdminPlane
     from prime_rl.transports.weights.receiver import setup_weight_receiver
     from prime_rl.utils.pathing import get_broadcast_dir
 
     output_dir = Path(plan["output_dir"])
-    router = RouterConfig(host="127.0.0.1", port=free_port_range(), worker_urls=[engine_url])
-    processes.start("router", router_command(router), env=dict(os.environ), log_path=output_dir / "logs" / "router.log")
-    admin_plane = AdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router.port}/v1"))
+    router_port = free_port_range()
+    command = [router_binary(), "--host", "127.0.0.1", "--port", str(router_port), "--worker-urls", engine_url]
+    processes.start("router", command, env=dict(os.environ), log_path=output_dir / "logs" / "router.log")
+    admin_plane = AdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router_port}/v1"))
     config = ModelExpressWeightBroadcastConfig(**plan["weight_broadcast"])
     try:
         receiver = setup_weight_receiver(get_broadcast_dir(output_dir), config, admin_plane, plan["trainer"]["name"])

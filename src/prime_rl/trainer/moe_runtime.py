@@ -45,6 +45,7 @@ from prime_rl.trainer.models.layers.mega_moe import (
     reserve_sms_for_comm,
 )
 from prime_rl.trainer.models.layers.moe import MoE
+from prime_rl.trainer.models.layers.quantized_weights import all_gather_expert_weights
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.logger import get_logger
@@ -252,16 +253,11 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
 
         if ep_mesh is not None:
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())
-        fp8_compute = (DeepGemmFP8ExpertCompute, GatheredFp8Compute)
-        if isinstance(compute, fp8_compute) and config.moe.compute.fp8_all_gather:
-            from prime_rl.trainer.models.layers.fp8_expert_weights import all_gather_expert_weights_in_fp8
-
-            shard_mesh = "dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp"
-            all_gather_expert_weights_in_fp8(
-                moe.experts,
-                parallel_dims.get_mesh(shard_mesh).size(),
-                interleave_gate_up=isinstance(compute, GatheredFp8Compute),
-            )
+        # Each quantized expert compute names the master its weights are all-gathered as
+        master_cls = getattr(compute, "quantized_master_cls", None)
+        flags = dispatch if is_mega_moe else config.moe.compute
+        if master_cls is not None and flags.quantized_all_gather:
+            all_gather_expert_weights(moe.experts, master_cls, parallel_dims.expert_fsdp_shards())
 
     get_logger().info(
         f"Configured {len(selected_moes)}/{len(moe_layers)} MoE layers with compute={type(selected_compute).__name__}, "

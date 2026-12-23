@@ -24,16 +24,14 @@ from prime_rl.configs.components.engine.deployment import (
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
-from prime_rl.configs.components.router import RouterConfig, RouterSettings
+from prime_rl.configs.components.router import RouterConfig
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
 
 
 class ServingSection(EngineSection):
-    """One engine behind a router: the ``[inference]`` block of ``sft``."""
-
-    router: RouterSettings = RouterSettings()
-    """The prl-router fronting the engine(s). Every deployment runs one router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``."""
+    """Engines behind a router: the ``[inference]`` block of ``sft``. The router is the client-facing endpoint on
+    ``server.port``."""
 
     backend_port: int | None = None
     """Port for the vLLM engine(s) behind the router. None uses ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
@@ -78,7 +76,6 @@ class ServingSection(EngineSection):
         # vllm-router's metrics port, kept so that existing scrape configs find the router.
         prometheus_port = self.server.port + 21000
         return RouterConfig(
-            router=self.router,
             host=self.server.host or "0.0.0.0",
             port=self.server.port,
             engines=engine_endpoints(engines),
@@ -271,7 +268,7 @@ class InferenceSection(ServingSection):
         deployment = self.deployment
         wired: dict[str, Any] = {}
         if isinstance(deployment, DisaggregatedInferenceDeploymentConfig) and deployment.bidirectional_kv_transfer:
-            wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+            wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.router_ttl_s
         return super().router_config(engines, **wired)
 
 

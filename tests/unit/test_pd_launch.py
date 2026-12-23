@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from prime_rl.components.engine import rank_servers
-from prime_rl.components.router import router_command, wire_router
+from prime_rl.components.router import router_command
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.router import RouterConfig
@@ -90,26 +90,15 @@ def test_unknown_keys_fail(config_cls: type):
 def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("PRL_ROUTER_BIN", "prl-router")
     inference = InferenceConfig(
-        vllm={"tensor_parallel_size": 1},
-        router={"session_ttl_s": 900, "pd_turn_retries": 3},
+        vllm={"tensor_parallel_size": 4},
         deployment={"type": "disaggregated"},
         slurm={},
     )
     router_json = tmp_path / "router.json"
     write_component_configs(tmp_path, {"router": inference.components()["router"]})
-    parsed = cli(
-        RouterConfig,
-        args=[
-            "@",
-            router_json.as_posix(),
-            "--prefill-urls",
-            "http://p0:8100",
-            "http://p1:8100",
-            "--decode-urls",
-            "http://d0:8200",
-        ],
-    )
-    assert router_command(parsed) == [
+    parsed = cli(RouterConfig, args=["@", router_json.as_posix()])
+    hosts = {"engine-prefill": ["p0"], "engine-decode": ["d0"], "router": ["p0"]}
+    assert router_command(parsed, Wiring(hosts, "router", 0)) == [
         "prl-router",
         "--host",
         "0.0.0.0",
@@ -117,23 +106,18 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path, monk
         "8000",
         "--intra-node-data-parallel-size",
         "1",
-        "--session-ttl-secs",
-        "900",
-        "--pd-turn-retries",
-        "3",
-        "--threads",
-        "0",
         "--prometheus-port",
         "29000",
         "--prefill-urls",
         "http://p0:8100",
-        "http://p1:8100",
+        "http://p0:8101",
         "--decode-urls",
         "http://d0:8200",
+        "http://d0:8201",
     ]
 
     local = InferenceConfig(vllm={"data_parallel_size": 2}).components()["router"]
-    cmd = router_command(wire_router(local, Wiring()))
+    cmd = router_command(local, Wiring())
     assert cmd[cmd.index("--intra-node-data-parallel-size") + 1] == "2"
     assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
 
@@ -142,11 +126,10 @@ def test_pd_router_keeps_decode_handles_for_bidirectional_kv_transfer(monkeypatc
     monkeypatch.setenv("PRL_ROUTER_BIN", "prl-router")
     bidirectional = {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 300}}
     config = InferenceConfig(slurm={}, deployment=bidirectional, vllm={"enable_return_routed_experts": True})
-    router = config.components()["router"]
-    cmd = router_command(router.model_copy(update={"prefill_urls": ["p"], "decode_urls": ["d"]}))
+    cmd = router_command(config.components()["router"], Wiring())
     assert cmd[cmd.index("--pd-bidirectional-ttl-secs") + 1] == "270"
     one_way = InferenceConfig(slurm={}, deployment={"type": "disaggregated"}).components()["router"]
-    assert "--pd-bidirectional-ttl-secs" not in router_command(one_way.model_copy(update={"worker_urls": ["w"]}))
+    assert "--pd-bidirectional-ttl-secs" not in router_command(one_way, Wiring())
 
 
 def test_a_group_spanning_nodes_runs_a_server_per_rank_rooted_on_its_first_node():

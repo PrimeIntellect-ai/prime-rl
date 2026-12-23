@@ -187,12 +187,7 @@ Every deployment fronts its vLLM engines with one global router, `prl-router`. I
 
 `prl-router` is a small Rust binary in `packages/prl-router`. `uv sync` installs it from a prebuilt wheel into the environment. `uv run router` runs the binary from `$PRL_ROUTER_BIN`, else the environment's `prl-router`, else `prl-router` on the `PATH`.
 
-```toml
-[inference.router]      # or [router] for the standalone inference entrypoint
-session_ttl_s = 7200    # unpin a session after this many seconds without a request in flight
-pd_turn_retries = 2     # P/D only: how often a turn reruns after a connection error
-threads = 4             # serving threads; 0 uses one per core
-```
+The router has no settings of its own. The launcher derives its command line from the deployment. It runs one worker thread per core.
 
 The router needs two open files per request in flight. It raises its own soft limit to the hard limit and warns at startup when that is below 65,536. Past the limit, requests fail with 502, so raise the hard limit (`ulimit -Hn`) on hosts and containers that set it low.
 
@@ -203,7 +198,7 @@ The router places requests with sticky least-loaded routing on the `x-session-id
 - The first request of a session pins it to the engine with the fewest pinned sessions. Ties go to the highest rendezvous hash of the session and the engine.
 - Every later turn of the session goes to the same engine, so it reuses that engine's prefix cache.
 - A request without a session goes to the engine with the fewest requests in flight and pins nothing.
-- `POST /finish_session?session_id=<id>` unpins a session and its sub-agent sessions (`<id>:<agent>`). The router also unpins a session after `session_ttl_s` without a request in flight.
+- `POST /finish_session?session_id=<id>` unpins a session and its sub-agent sessions (`<id>:<agent>`). The router also unpins a session after two hours without a request in flight.
 
 The orchestrator releases sessions when rollouts complete, fail, or are cancelled, including traces discarded during retries. Releases run with bounded concurrency. A release that waits too long for a slot, or fails, is dropped, and the router expires the session after its TTL. Failed releases are logged as a warning and counted in the cumulative `sessions/released` and `sessions/release_failed` metrics.
 
@@ -216,7 +211,7 @@ Under a [disaggregated](#pd-disaggregation) deployment, the router runs each `/v
 1. The router sends the request to a prefill engine, capped at one output token, not streamed, and with NIXL `kv_transfer_params` that keep the KV for a remote decode.
 2. The router sends the original request to a decode engine, with the `kv_transfer_params` that prefill returned. The decode engine pulls the KV over NIXL and streams the response back.
 
-Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to `pd_turn_retries` times. Prefill also returns the prompt's routed experts, which decode does not compute, and the router adds them to decode's response (see [router replay](#router-replay)). Some requests skip prefill and run whole on a decode engine: a request for `prompt_logprobs` (vLLM scores a prompt only by running it, so transferred KV would go unused), a `/v1/completions` batch of several prompts and a request with `n` > 1 (prefill returns one KV handle, which decode would apply to every prompt or sample), and every `/v1/responses` and `/v1/messages` request. With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
+Both stages stick to the session on their own pool. If prefill or decode fails with a connection error, the router reruns the whole turn up to two times. Prefill also returns the prompt's routed experts, which decode does not compute, and the router adds them to decode's response (see [router replay](#router-replay)). Some requests skip prefill and run whole on a decode engine: a request for `prompt_logprobs` (vLLM scores a prompt only by running it, so transferred KV would go unused), a `/v1/completions` batch of several prompts and a request with `n` > 1 (prefill returns one KV handle, which decode would apply to every prompt or sample), and every `/v1/responses` and `/v1/messages` request. With [bidirectional KV transfer](#bidirectional-kv-transfer), prefill first reads the session's previous turn back from decode.
 
 ### Admin fan-out
 
@@ -395,13 +390,12 @@ Each single-GPU engine (DP + EP, `tensor_parallel_size = 1`) sends its NIXL traf
 In multi-turn rollouts each turn's prompt is the previous turn's prompt and completion plus new messages. With one-way transfer, prefill recomputes all of it (minus its prefix-cache hits), although decode still holds the KV. Bidirectional transfer (vLLM's `bidirectional_kv_xfer`) reads it back instead:
 
 1. Decode keeps a finished turn's KV blocks for `decode_blocks_ttl_s` and returns their handle with the response.
-2. The router stores the handle per session (`x-session-id`) and sends it with the session's next turn to prefill, which reads those blocks from decode over NIXL and computes only the new tokens.
+2. The router stores the handle per session (`x-session-id`) until 30 s before the blocks expire, and sends it with the session's next turn to prefill, which reads those blocks from decode over NIXL and computes only the new tokens.
 3. Prefill sends the full prompt KV to decode as usual. Decode serves the old part from its own prefix cache, since sessions stay on their decode instance.
 
 ```toml
 [inference.deployment.bidirectional_kv_transfer]
 decode_blocks_ttl_s = 480   # how long decode keeps a finished turn's blocks
-# router_ttl_s = 450        # how long the router keeps the handle; must be shorter, defaults to TTL - 30 s
 ```
 
 A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Handles need token-in requests (`/inference/v1/generate`) of a session (`x-session-id`): the router checks that the next prompt starts with exactly the tokens a handle covers, under the same model and cache salt. Multimodal turns never use a handle. HiSparse decode instances are not supported.

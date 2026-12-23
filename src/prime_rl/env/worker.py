@@ -184,7 +184,8 @@ def checkpoint_snapshots(trace: dict) -> list[dict]:
     """The snapshots the checkpoint a saved trace continues from holds: the box's and
     those of the VMs stopped with it."""
     entry = restore_entry(trace)
-    # TODO: remove the fallback once verifiers without `Checkpoint.snapshots` is gone.
+    # TODO(0.15.0): remove the fallback and `legacy_point` in its test. It reads traces
+    # saved by verifiers without `Checkpoint.snapshots`.
     if "snapshots" not in entry:
         return [entry["snapshot"]]
     return list(entry["snapshots"].values())

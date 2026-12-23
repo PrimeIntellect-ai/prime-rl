@@ -45,6 +45,10 @@ const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
 const ENGINES_HEADER: &str = "x-prl-engines";
 /// Seconds each engine may take before its result is a 504; unset waits as long as the client does.
 const TIMEOUT_HEADER: &str = "x-prl-timeout-s";
+/// How long a session without a request in flight stays pinned if nothing calls `/finish_session`.
+const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+/// How often a disaggregated turn reruns after a connection error.
+const PD_TURN_RETRIES: u32 = 2;
 /// Sessions that may hold a live decode KV handle at once (bidirectional KV transfer).
 const MAX_HANDLES: usize = 100_000;
 /// Largest read buffer of a client or engine connection. hyper's default (~400 KiB) lets each of thousands of
@@ -81,15 +85,6 @@ struct Args {
     /// Data-parallel ranks behind each engine URL, addressed with `x-data-parallel-rank`.
     #[arg(long, default_value_t = 1)]
     intra_node_data_parallel_size: u32,
-    /// Seconds without a request in flight after which a session is unpinned.
-    #[arg(long, default_value_t = 7200)]
-    session_ttl_secs: u64,
-    /// How often a disaggregated turn reruns after a connection error.
-    #[arg(long, default_value_t = 2)]
-    pd_turn_retries: u32,
-    /// Worker threads (0 = one per core). Idle workers take over tasks from busy ones.
-    #[arg(long, default_value_t = 0)]
-    threads: usize,
     /// Bidirectional KV transfer: how long to keep a session's decode KV handle for its next
     /// prefill. Must be shorter than decode's `decoder_kv_blocks_ttl`. Unset disables it.
     #[arg(long)]
@@ -118,7 +113,6 @@ struct Router {
     pools: Vec<Arc<Pool>>,
     disaggregated: bool,
     engines: Vec<Engine>,
-    pd_turn_retries: u32,
     /// Decode KV handles per session, with bidirectional KV transfer.
     handles: Option<Arc<Handles>>,
     next_request_id: AtomicU64,
@@ -196,7 +190,6 @@ fn query_param(uri: &Uri, name: &str) -> Option<String> {
 
 impl Router {
     fn new(args: &Args) -> Result<Self, String> {
-        let ttl = Duration::from_secs(args.session_ttl_secs);
         let dp = args.intra_node_data_parallel_size.max(1);
         let disaggregated = !args.prefill_urls.is_empty() || !args.decode_urls.is_empty();
         let groups: Vec<(&'static str, &Vec<String>)> = if disaggregated {
@@ -228,14 +221,13 @@ impl Router {
                 }
                 engines.push(Engine { base, role });
             }
-            pools.push(Arc::new(Pool::new(role, urls, dp, ttl)));
+            pools.push(Arc::new(Pool::new(role, urls, dp, SESSION_TTL)));
         }
         Ok(Self {
             client: Upstream::default(),
             pools,
             disaggregated,
             engines,
-            pd_turn_retries: args.pd_turn_retries,
             handles: args
                 .pd_bidirectional_ttl_secs
                 .filter(|_| disaggregated)
@@ -549,7 +541,7 @@ impl Router {
         error: impl std::fmt::Display,
     ) -> Option<Resp> {
         let base = &lease.worker().base;
-        if *attempt < self.pd_turn_retries {
+        if *attempt < PD_TURN_RETRIES {
             eprintln!("{stage} {base} failed, retrying the turn: {error}");
             *attempt += 1;
             None
@@ -920,12 +912,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let threads = match args.threads {
-        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
-        n => n,
-    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(threads)
         .thread_name("prl-router")
         .enable_all()
         .build()
@@ -939,7 +926,8 @@ fn main() {
             }
         };
         eprintln!(
-            "prl-router listening on {addr} with {threads} threads: {}",
+            "prl-router listening on {addr} with {} threads: {}",
+            tokio::runtime::Handle::current().metrics().num_workers(),
             router
                 .engines
                 .iter()

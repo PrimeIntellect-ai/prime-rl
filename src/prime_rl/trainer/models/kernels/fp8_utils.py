@@ -116,6 +116,14 @@ def _build_grouped_layout_kernel(
         block_idx += 1
 
 
+def e4m3_round_trip(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """`x` cast to unscaled e4m3 (saturating) and back, as `dtype`, with a straight-through gradient."""
+    fp8_max = torch.finfo(torch.float8_e4m3fn).max
+    x = x.float().clamp(-fp8_max, fp8_max)
+    rounded = x.detach().to(torch.float8_e4m3fn).float()
+    return (x + (rounded - x).detach()).to(dtype)
+
+
 @triton.jit
 def _nan_max(a, b):
     return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
@@ -258,7 +266,9 @@ def _grouped_per_token_fp8_kernel(
         y.to(tl.float8e4nv),
         mask=valid_rows[:, None] & valid_cols[None, :],
     )
-    tl.store(sf_ptr + dst_rows_i64 * stride_sm + pid_k * stride_sk, scale, mask=valid_rows)
+    # Rows outside every group get the floor's scale: DeepGEMM packs the scales of all rows into UE8M0 on SM100, and
+    # traps (CUDA_ERROR_LAUNCH_FAILED) on one that is not a power of two.
+    tl.store(sf_ptr + dst_rows_i64 * stride_sm + pid_k * stride_sk, scale)
 
 
 @triton.jit
