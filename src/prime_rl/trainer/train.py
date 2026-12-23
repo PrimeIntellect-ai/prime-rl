@@ -32,7 +32,7 @@ from prime_rl.transports.weights.base import prune_broadcasts_beyond
 from prime_rl.transports.weights.sender import setup_weight_sender
 from prime_rl.utils.cp import setup_context_parallel, setup_cp_params, shard_for_cp, validate_cp_seq_lens
 from prime_rl.trainer.lora import get_lora_state, setup_checkpoint_adapter
-from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
+from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX, LossGroups
 from prime_rl.utils.logger import format_time, setup_logger
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
@@ -51,6 +51,7 @@ from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
 from prime_rl.trainer.perf import get_perf_counter
 from prime_rl.trainer.data import get_dataset_progress, get_dataset_state, setup_dataloader
+from prime_rl.trainer.pretrain.loss_groups import group_counts, group_weights
 from prime_rl.trainer.pretrain.data import (
     TokenDataset,
     check_ranks_see_same_data,
@@ -363,9 +364,21 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
+    # Pretraining sums the loss of every source, and with data.source.loss_share weights the sources' labels.
+    group_names = dataset.sampler.names if isinstance(dataset, TokenDataset) else None
+    group_shares = None
+    if isinstance(config, PretrainTrainerConfig) and any(
+        source.loss_share is not None for source in config.data.source
+    ):
+        shares = [math.nan if source.loss_share is None else source.loss_share for source in config.data.source]
+        group_shares = torch.tensor(shares, dtype=torch.float64, device="cuda")
 
-    def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
-        """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
+    def compute_loss(
+        micro_batch: dict, groups: dict[str, torch.Tensor] | None = None, group_weight: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Forward pass returning (loss_sum, token_count) over unmasked tokens. With ``groups``, adds every source's
+        summed loss and scored labels to ``groups["group_loss"]`` and ``groups["group_tokens"]``, and weights every
+        label by its source's ``group_weight`` when given."""
         input_ids = micro_batch["input_ids"].to("cuda", non_blocking=True)
         position_ids = micro_batch["position_ids"].to("cuda", non_blocking=True)
         target_ids = micro_batch["target_ids"].to("cuda", non_blocking=True)
@@ -398,6 +411,16 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             host_loss_mask = shard_for_cp(host_loss_mask, cp_rank=cp_rank, cp_world_size=cp_size)
         num_labels = int(host_loss_mask.sum())
 
+        loss_groups = None
+        if groups is not None:
+            ids = micro_batch["loss_groups"]
+            if cp_enabled:
+                ids = shard_for_cp(ids, cp_rank=cp_rank, cp_world_size=cp_size)
+            ids = ids.to("cuda", non_blocking=True)
+            weights = group_weight[ids] if group_weight is not None else None
+            loss_groups = LossGroups(ids, len(group_names), weights)
+            groups["group_tokens"].index_add_(0, ids.flatten(), loss_mask.flatten().double())
+
         # Labels without a temperature make the LM head return the summed cross-entropy directly.
         labels = target_ids.masked_fill(~loss_mask, IGNORE_INDEX)
 
@@ -412,8 +435,11 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 mm_token_type_ids=mm_type_ids,
                 seq_lens_are_pre_shard=seq_lens_are_pre_shard,
                 num_labels=num_labels,
+                loss_groups=loss_groups,
             )
             loss_sum = out["loss"]
+            if groups is not None:
+                groups["group_loss"] += out["group_loss"].detach().double()
 
         del out
         return loss_sum, token_count
@@ -563,13 +589,30 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 grad_scale,
                 overlap_optimizer=not run_validation_this_step,
             )
+        group_weight = None
+        if group_shares is not None:
+            # The weights need every source's scored labels in the step, over all ranks: counted on the host.
+            micro_batches = list(micro_batches)
+            counts = torch.from_numpy(group_counts(micro_batches, len(group_names))).double()
+            counts = counts.pin_memory().to("cuda", non_blocking=True)
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=dp_cp_group)
+            # Every CP rank holds the same rows.
+            group_weight = group_weights(counts / cp_size, group_shares).float()
         if config.log.log_data:
             micro_batches = logged_micro_batches(micro_batches)
 
         loss_tokens = torch.zeros((), dtype=torch.float64, device="cuda")
+        sums = {"loss_tokens": loss_tokens}
+        groups = None
+        if group_names is not None:
+            groups = {
+                key: torch.zeros(len(group_names), dtype=torch.float64, device="cuda")
+                for key in ("group_loss", "group_tokens")
+            }
+            sums |= groups
 
         def summed_loss(micro_batch: dict) -> torch.Tensor:
-            loss_sum, token_count = compute_loss(micro_batch)
+            loss_sum, token_count = compute_loss(micro_batch, groups, group_weight)
             loss_tokens.add_(token_count)
             return loss_sum
 
@@ -585,7 +628,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             parallel_dims,
             perf_counter,
             gradient_manager,
-            sums={"loss_tokens": loss_tokens},
+            sums=sums,
         )
         if gradient_manager is None:
             # The gradients of the summed loss are divided by the step's loss tokens once, after the last backward.
@@ -749,6 +792,12 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             "loss/nan_count": result.nan_count,
             "step": progress.step,
         }
+        if group_names is not None:
+            # Every source's mean loss per scored label, unweighted.
+            group_loss, group_tokens = step_stats["group_loss"].tolist(), step_stats["group_tokens"].tolist()
+            for name, group_sum, tokens in zip(group_names, group_loss, group_tokens):
+                if tokens > 0:
+                    loss_log_metrics[f"loss/{name}"] = group_sum / tokens
         # Log tensor stats
         asyncio.run(monitors.log(loss_log_metrics, step=progress.step))
 

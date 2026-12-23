@@ -282,6 +282,12 @@ class TokenSourceConfig(BaseSourceConfig):
     """How often every token of a fixed subset of the source is seen over the run (needs ``max_steps``). If None, the
     whole source is read."""
 
+    loss_share: float | None = Field(None, gt=0, le=1)
+    """The source's share of the loss: with it, every step's loss is ``loss_share`` times the source's mean loss per
+    scored token, plus the same over the other sources that set one, plus the rest (1 minus the shares) times the mean
+    over the sources that don't, renormalized over the parts that have scored tokens in the step. If no source sets
+    it, the loss is the mean over all scored tokens."""
+
 
 class PretrainDataConfig(BaseDataConfig):
     """Training shards: documents sampled from one or more sources into rows of ``seq_len`` tokens."""
@@ -306,4 +312,11 @@ class PretrainDataConfig(BaseDataConfig):
     @model_validator(mode="after")
     def validate_sources(self):
         check_sources(self.source)
+        shares = [source.loss_share for source in self.source]
+        total = sum(share or 0 for share in shares)
+        if total > 1 + 1e-9 or (None in shares and total >= 1):
+            raise ValueError(
+                f"data.source: the loss shares sum to {total:g}, but must sum to at most 1, and to less than 1 when "
+                "some sources set none"
+            )
         return self

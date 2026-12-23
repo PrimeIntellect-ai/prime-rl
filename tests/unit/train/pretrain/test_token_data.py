@@ -21,6 +21,7 @@ from prime_rl.trainer.pretrain.data import (
     setup_token_dataset,
     warn_if_no_document_separator,
 )
+from prime_rl.trainer.pretrain.loss_groups import group_counts, group_weights
 from prime_rl.utils.bin_packing import fill_rows, whole_misfit
 
 
@@ -549,3 +550,28 @@ def test_eod_mask_loss_masks_nothing_on_bos_separated_shards(tmp_path, monkeypat
     monkeypatch.setattr(pretrain_data, "get_logger", lambda: SimpleNamespace(info=infos.append))
     assert detect_separator(TokenShards([tmp_path / "a"]), tokenizer) is None
     assert len(infos) == 1
+
+
+def test_losses_per_source(tmp_path):
+    """Every position of a micro-batch of two rows carries its source, and the label weights of loss shares give the
+    shares' objective: 0.5 x b's mean loss + 0.5 x the mean loss of a and c, then a and c alone once b has no labels."""
+    write_source(tmp_path / "a", LENGTHS * 4)
+    write_source(tmp_path / "b", [6, 30, 9, 2, 18, 4] * 10, 10**6)
+    config = data_config(tmp_path, {"a": {}, "b": {}}, batch_size=8, micro_batch_size=2)
+    batches = iter(setup_dataloader(setup_token_dataset(config, dp_rank=0, dp_size=1), config, cp=1))
+    micro_batches = [next(batches) for _ in range(4)]
+    for batch in micro_batches:
+        assert batch["loss_groups"].shape == batch["input_ids"].shape == (1, 32)
+        assert torch.equal(batch["loss_groups"], (batch["input_ids"] >= 10**6).long())
+    counts = group_counts(micro_batches, 2)
+    assert counts.tolist() == [
+        sum(int(b["loss_mask"][b["loss_groups"] == g].sum()) for b in micro_batches) for g in (0, 1)
+    ]
+    shares = torch.tensor([float("nan"), 0.5, float("nan")], dtype=torch.float64)
+    for counts in ([300, 100, 50], [300, 0, 50]):
+        counts = torch.tensor(counts, dtype=torch.float64)
+        losses = [torch.rand(int(n), dtype=torch.float64) for n in counts]
+        weights = group_weights(counts, shares)
+        objective = sum(weights[g] * losses[g].sum() for g in range(3)) / counts.sum()
+        rest = torch.cat([losses[0], losses[2]]).mean()
+        assert torch.isclose(objective, 0.5 * losses[1].mean() + 0.5 * rest if counts[1] else rest)
