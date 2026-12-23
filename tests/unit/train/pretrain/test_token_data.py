@@ -427,13 +427,15 @@ def test_fill_rows():
     pieces = fill_rows([10, 10, 10, 2], num_rows=2, capacity=16)
     assert np.bincount(pieces[:, 0], pieces[:, 3]).tolist() == [16, 16]
     assert sorted(map(tuple, pieces[:, 1:3].tolist())) == [(0, 0), (1, 0), (2, 0), (2, 6), (3, 0)]
-    # Whole items go first, in their order, and are never cut; the others fill the gaps.
+    # Whole items go first, in their order, and are never cut; beside other items each goes into the emptiest row
+    # (spread), and the others fill the gaps.
     pieces = fill_rows([10, 10, 10, 2], num_rows=2, capacity=16, whole=[False, True, False, True])
-    assert pieces[np.isin(pieces[:, 1], [1, 3])].tolist() == [[0, 1, 0, 10], [0, 3, 0, 2]]
+    assert pieces[np.isin(pieces[:, 1], [1, 3])].tolist() == [[0, 1, 0, 10], [1, 3, 0, 2]]
     assert np.bincount(pieces[:, 0], pieces[:, 3]).tolist() == [16, 16]
     # Whole items alone may leave room; whole_misfit finds the first that fits nowhere.
     assert fill_rows([9, 9], num_rows=2, capacity=16, whole=[True, True]).tolist() == [[0, 0, 0, 9], [1, 1, 0, 9]]
     assert whole_misfit([9, 7, 9], 2, 16) == 3 and whole_misfit([9, 9, 7], 1, 16) == 1
+    assert whole_misfit([4, 4, 16], 2, 16) == 3 and whole_misfit([4, 4, 16], 2, 16, spread=True) == 2
     with pytest.raises(ValueError, match="fits in no row"):
         fill_rows([9, 9], num_rows=1, capacity=16, whole=[True, True])
 

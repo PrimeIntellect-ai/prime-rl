@@ -4,7 +4,7 @@ import torch
 from PIL import Image
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-from prime_rl.trainer.model import freeze_language_model, freeze_vision_encoder
+from prime_rl.trainer.model import freeze_language_model, freeze_multimodal_projector, freeze_vision_encoder
 from prime_rl.trainer.models import get_custom_causal_lm_cls, get_custom_vlm_cls
 from prime_rl.trainer.models.moonvit import MoonViTConfig, process_image
 from prime_rl.trainer.models.stitched_vlm import StitchedVLMConfig
@@ -136,6 +136,17 @@ def test_freeze_language_model_trains_only_the_projector(model):
     freeze_language_model(model)
     trainable = {name for name, param in model.named_parameters() if param.requires_grad}
     assert trainable and all(name.startswith("model.multi_modal_projector.") for name in trainable)
+
+
+def test_freeze_projector_trains_only_the_language_model(model):
+    freeze_vision_encoder(model.model.visual)
+    freeze_multimodal_projector(model)
+    frozen = {name for name, param in model.named_parameters() if not param.requires_grad}
+    assert frozen == {
+        name
+        for name, _ in model.named_parameters()
+        if name.startswith(("model.visual.", "model.multi_modal_projector."))
+    }
 
 
 @pytest.mark.gpu

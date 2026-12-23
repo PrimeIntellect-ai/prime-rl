@@ -16,9 +16,13 @@ from torch import Tensor, nn
 
 from prime_rl.trainer.models import get_custom_causal_lm_cls
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, count_active_params
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime, apply_prime_to_hf
 from prime_rl.trainer.models.moonvit import MoonViT
 from prime_rl.trainer.models.stitched_vlm.configuration_stitched_vlm import StitchedVLMConfig
 from prime_rl.utils.cp import shard_for_cp, shard_position_ids_for_cp
+
+# Names of the stitched vision keys, to check that a text model's weight conversion leaves them alone.
+VISION_KEYS = ("model.visual.encoder.blocks.0.wqkv.weight", "model.multi_modal_projector.linear_1.weight")
 
 
 class VisionProjector(nn.Module):
@@ -171,11 +175,13 @@ class StitchedVLM:
     @staticmethod
     def text_cls(config: StitchedVLMConfig) -> type[PreTrainedModelPrimeRL]:
         text_cls = get_custom_causal_lm_cls(config.text_config)
-        if text_cls.conversion_chain(config.text_config):
-            raise NotImplementedError(
-                f"Stitching a vision tower onto {text_cls.__name__} needs its weight conversion applied to the text "
-                "keys only, which is not supported yet; dense text models convert as is."
-            )
+        # The text model's weight conversion (e.g. of MoE experts) runs on the whole checkpoint: the vision keys must
+        # pass through it unchanged, both ways.
+        chain = text_cls.conversion_chain(config.text_config)
+        vision_keys = {key: torch.empty(0) for key in VISION_KEYS}
+        for convert in (apply_hf_to_prime, apply_prime_to_hf):
+            if set(convert(dict(vision_keys), chain)) != set(vision_keys):
+                raise NotImplementedError(f"{text_cls.__name__}'s weight conversion renames the vision keys")
         return text_cls
 
     @classmethod
