@@ -728,18 +728,42 @@ def test_moe_compute_apply_to_cli(selection, selected):
             'token_copies = "per_rank" is not implemented for transport = "mxfp8"',
         ),
         (
-            {"moe": {"compute": {"type": "deepgemm_fp8", "backend": "grouped", "fp8_all_gather": True}}, "lora": {}},
-            "fp8_all_gather does not support LoRA",
+            {
+                "moe": {"compute": {"type": "deepgemm_fp8", "backend": "grouped", "quantized_all_gather": True}},
+                "lora": {},
+            },
+            "quantized_all_gather does not support LoRA",
+        ),
+        (
+            {"quantization": {"type": "mxfp8", "quantized_all_gather": True}, "offload": "full"},
+            'model.quantization.quantized_all_gather does not support model.offload = "full"',
+        ),
+        (
+            {
+                "moe": {"compute": {"type": "nvfp4", "quantized_all_gather": True}},
+                "fusions": {"shard_fused_on_dim1": True},
+            },
+            "casts each FSDP shard of whole experts",
         ),
         (
             {
                 "ep": 8,
                 "moe": {
-                    "compute": {"type": "deepgemm_fp8", "backend": "gathered", "fp8_all_gather": False},
+                    "compute": {"type": "mxfp8", "quantized_all_gather": True},
+                    "dispatch": {"type": "mega_moe", "precision": "mxfp8"},
+                },
+            },
+            "does not apply to Mega MoE layers",
+        ),
+        (
+            {
+                "ep": 8,
+                "moe": {
+                    "compute": {"type": "deepgemm_fp8", "backend": "gathered", "quantized_all_gather": False},
                     "dispatch": {"type": "torch", "token_copies": "per_rank", "copy_engine": True},
                 },
             },
-            "requires model.moe.compute.fp8_all_gather",
+            "requires model.moe.compute.quantized_all_gather",
         ),
         (
             {"ep": 8, "moe": {"compute": {"type": "deepgemm_fp8", "fp8_dispatch": True}}},
@@ -1345,7 +1369,7 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, mon
         }
     )
     monkeypatch.setenv("PRL_RUN_ID", "run-id")
-    script = write_slurm_script(config)[0].read_text()
+    script = write_slurm_script(config).read_text()
 
     # A job-scoped server is a component of the launch, on the trainer's first node (after the engine node).
     launch_path = config.run_dir / "launcher" / "bundles" / "run-id" / "resolved" / "launch.json"
@@ -2365,6 +2389,23 @@ def test_rl_nvfp4_experts_set_up_matching_engines():
         rl(nvfp4, {"FLASHINFER_NVFP4_4OVER6": "0"})
 
 
+@pytest.mark.parametrize(
+    ("kv_cache_dtype", "kv_precision", "resolved"),
+    [(None, "auto", "auto"), ("bfloat16", "auto", "bf16"), ("fp8", "auto", "auto"), ("bfloat16", "fp8", "fp8")],
+)
+def test_rl_kv_precision_follows_a_bf16_kv_cache(kv_cache_dtype, kv_precision, resolved):
+    vllm = {"tensor_parallel_size": 1} | ({"kv_cache_dtype": kv_cache_dtype} if kv_cache_dtype else {})
+    config = RLConfig.model_validate(
+        {
+            "trainer": {"model": {"kv_precision": kv_precision}},
+            "orchestrator": {},
+            "inference": {"vllm": vllm},
+            "deployment": {"type": "single_node", "gpus_per_node": 2, "num_train_gpus": 1, "num_infer_gpus": 1},
+        }
+    )
+    assert config.trainer.model.kv_precision == resolved
+
+
 @pytest.mark.parametrize("rollouts", [False, True])
 def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
     config = RLConfig.model_validate(
@@ -2865,7 +2906,6 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
-        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"deployment": {"type": "single_node"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
     ],
@@ -2955,11 +2995,91 @@ def test_sft_inference_takes_its_deployment_from_the_run():
     config = SFTConfig.model_validate(
         {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
     )
-    assert config.placement()["engine"].nodes == 2
+    assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (2, 1)
     assert config.components()["router"].router.type == "llm-d"
     assert [engine.servers_per_node for engine in config.components()["router"].engines] == [8]
     local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
     assert [engine.servers_per_node for engine in local.components()["router"].engines] == [1]
+
+
+EP = {"vllm": {"enable_expert_parallel": True}}
+
+
+def replica_inference(nodes: int, **inference) -> dict:
+    deployment = {"type": "multi_node", "num_nodes": nodes} if nodes > 1 else {"type": "single_node"}
+    return {**inference, "deployment": deployment}
+
+
+def four_infer_nodes(entrypoint: str, inference: dict):
+    deployment = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 4}
+    if entrypoint == "rl":
+        sources = {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}}
+        return rl_config(orchestrator=sources, deployment=deployment, inference=inference, slurm={})
+    return SFTConfig.model_validate(
+        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": deployment, "max_steps": 10}
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_an_expert_parallel_engine_spans_the_nodes_of_its_replica(entrypoint, nodes):
+    """deployment.num_infer_nodes is the total and inference.deployment.num_nodes one replica, in rl as in sft.
+    The engine of a replica fills every GPU of the replica's nodes, and the launch places a copy per replica."""
+    config = four_infer_nodes(entrypoint, replica_inference(nodes, **EP))
+    vllm = config.components()["engine"].vllm
+    assert (vllm.data_parallel_size, vllm.data_parallel_size_local) == (nodes * 8, 8)
+    placement = config.placement()["engine"]
+    assert (placement.replicas, placement.nodes) == (4 // nodes, nodes)
+
+
+@pytest.mark.parametrize(("nodes", "replicas"), [(2, 1), (1, 2), (2, 2)])
+def test_inference_spans_an_expert_parallel_engine_over_the_nodes_of_its_replica(nodes, replicas):
+    """The inference entrypoint runs deployment.num_replicas replicas of deployment.num_nodes nodes. Only an
+    expert-parallel engine spans the nodes of its replica; otherwise each node runs an engine of its own."""
+    deployment = {"type": "multi_node", "num_nodes": nodes, "num_replicas": replicas}
+    for inference, size in ((EP, nodes * 8), ({}, 8)):
+        config = InferenceConfig.model_validate({**inference, "deployment": deployment, "slurm": {}})
+        vllm = config.components()["engine"].vllm
+        assert (vllm.data_parallel_size, vllm.data_parallel_size_local) == (size, 8)
+        assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (replicas, nodes)
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+def test_runs_take_their_inference_replicas_from_the_inference_nodes(entrypoint):
+    inference = {**EP, "deployment": {"type": "multi_node", "num_nodes": 1, "num_replicas": 2}}
+    with pytest.raises(ValidationError, match="num_replicas is for the inference entrypoint only"):
+        four_infer_nodes(entrypoint, inference)
+    with pytest.raises(ValidationError, match="num_replicas is for the inference entrypoint only"):
+        if entrypoint == "rl":
+            rl_config(inference=inference)
+        else:
+            SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+@pytest.mark.parametrize("nodes", [1, 2])
+def test_env_worker_pools_run_a_replica_on_each_inference_node(entrypoint, nodes):
+    """rl and sft place their engines and env worker pools the same way: one pool replica on each node of the
+    engines of every inference replica."""
+    config = four_infer_nodes(entrypoint, replica_inference(nodes, **EP))
+    pools = [where for key, where in config.placement().items() if key.startswith("envs/")]
+    assert pools and all((where.replicas, where.colocate) == (4, ["engine"]) for where in pools)
+
+
+def test_sft_online_eval_replicas_must_fit_the_inference_nodes():
+    with pytest.raises(ValidationError, match=r"num_infer_nodes \(4\) must be divisible"):
+        four_infer_nodes("sft", replica_inference(3, **EP))
+    with pytest.raises(ValidationError, match="do not support a disaggregated inference.deployment"):
+        four_infer_nodes("sft", {"deployment": {"type": "disaggregated"}})
+
+
+@pytest.mark.parametrize("entrypoint", ["rl", "sft"])
+def test_a_single_node_run_rejects_an_inference_replica_of_several_nodes(entrypoint):
+    with pytest.raises(ValidationError, match="num_nodes > 1 needs deployment.type = 'multi_node'"):
+        if entrypoint == "rl":
+            rl_config(inference=replica_inference(2))
+        else:
+            SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": replica_inference(2)})
 
 
 def test_rl_validates_the_component_configs_it_builds():
@@ -3250,7 +3370,7 @@ def test_num_infer_nodes_total_scales_single_node_replicas(vllm):
     assert cfg.placement()["engine"] == Placement(replicas=12, nodes=1, gpus_per_node=8)
 
 
-def test_num_infer_nodes_total_disaggregated_zero_and_legacy():
+def test_num_infer_nodes_total_disaggregated_and_zero():
     from prime_rl.configs.base import Placement
 
     pd3 = {"deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 2}}
@@ -3279,40 +3399,6 @@ def test_num_infer_nodes_total_disaggregated_zero_and_legacy():
     z = rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 0}, trainer={"data": {"fake": {}}}, slurm={})
     assert (z.deployment.total_infer_nodes, z.infer_nodes_per_replica, z.num_infer_replicas) == (0, 0, 0)
     assert not z.launches_orchestrator and list(z.placement()) == ["trainer"]
-
-    dep_legacy = {**MULTI_NODE_RL, "num_infer_nodes": 2, "num_infer_replicas": 3}
-    ep2 = {
-        "deployment": {"type": "multi_node", "num_nodes": 2},
-        "vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True},
-    }
-    legacy = rl_config(deployment=dep_legacy, inference=ep2, slurm={})
-    assert (legacy.deployment.total_infer_nodes, legacy.infer_nodes_per_replica, legacy.num_infer_replicas) == (6, 2, 3)
-    assert legacy.placement()["engine"] == Placement(replicas=3, nodes=2, gpus_per_node=8)
-
-    single_legacy = rl_config(
-        deployment={**MULTI_NODE_RL, "num_infer_nodes": 1, "num_infer_replicas": 4}, inference={}, slurm={}
-    )
-    assert (
-        single_legacy.deployment.total_infer_nodes,
-        single_legacy.infer_nodes_per_replica,
-        single_legacy.num_infer_replicas,
-    ) == (4, 1, 4)
-
-
-def test_legacy_num_infer_replicas_rejects_inflated_num_infer_nodes_override(tmp_path: Path):
-    legacy = tmp_path / "legacy.toml"
-    legacy.write_text(
-        "[deployment]\ntype = 'multi_node'\nnum_train_nodes = 2\nnum_infer_nodes = 1\nnum_infer_replicas = 4\n"
-        "[slurm]\n[trainer]\n[orchestrator]\n[inference.vllm]\ntensor_parallel_size = 8\nenable_expert_parallel = true\n"
-    )
-    with pytest.raises(ConfigFileError, match="must equal the inference replica size"):
-        cli(RLConfig, args=["@", legacy.as_posix(), "--deployment.num-infer-nodes", "12"])
-
-    cfg = cli(
-        RLConfig,
-        args=["@", legacy.as_posix(), "--deployment.num-infer-nodes", "12", "--deployment.num-infer-replicas", "None"],
-    )
-    assert (cfg.deployment.total_infer_nodes, cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (12, 1, 12)
 
 
 def launch_of(config):

@@ -658,8 +658,11 @@ class GatheredFp8Compute(GatheredCompute):
     needs_host_rows = True
 
     def __init__(self, fp8_dispatch: bool = False) -> None:
+        from prime_rl.trainer.models.layers.fp8_expert_weights import GatheredFp8ExpertMaster
+
         super().__init__()
         self.fp8_dispatch = fp8_dispatch
+        self.quantized_master_cls = GatheredFp8ExpertMaster
 
     def encoding(self, transfer: Transfer) -> RowEncoding:
         if transfer == "combine_grad":
@@ -673,7 +676,7 @@ class GatheredFp8Compute(GatheredCompute):
         w1, w2 = to_local(experts.gate_up_proj), to_local(experts.down_proj)
         if not (isinstance(w1, Fp8ExpertWeight) and isinstance(w2, Fp8ExpertWeight)):
             raise ValueError(
-                "The FP8 gathered experts need FP8 all-gathered weights (model.moe.compute.fp8_all_gather)."
+                "The FP8 gathered experts need FP8 all-gathered weights (model.moe.compute.quantized_all_gather)."
             )
         return ExpertWeight.of(w1, [w1._data, w1._scale]), ExpertWeight.of(w2, [w2._data, w2._scale])
 

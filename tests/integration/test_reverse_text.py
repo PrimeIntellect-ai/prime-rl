@@ -14,6 +14,7 @@ from tests.utils import (
     check_reward_goes_up,
     check_reward_in_range,
     convert_checkpoint,
+    shared_gpu_args,
     strip_escape_codes,
 )
 
@@ -59,6 +60,7 @@ def rl_process(
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 
@@ -88,6 +90,7 @@ def rl_resume_process(
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
 
     return run_process(cmd, timeout=TIMEOUT)
@@ -137,19 +140,19 @@ def test_convert_final_checkpoint(rl_resume_process: ProcessResult, run_dir: Pat
     """The final DCP checkpoint converts to bf16 and fp8 (direct == chained), and the exports reload in HF."""
     assert rl_resume_process.returncode == 0
     step_dir = run_dir / "checkpoints" / "step_20"
-    convert_checkpoint("dcp_to_bf16", step_dir)
-    convert_checkpoint("dcp_to_fp8", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_bf16.py", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_fp8.py", step_dir)
     check_hf_load(step_dir / "weights")
 
     # Quantizing the bf16 export reproduces the direct dcp->fp8 export byte-for-byte.
-    convert_checkpoint("bf16_to_fp8", step_dir / "weights", tmp_path / "fp8-chained")
+    convert_checkpoint("tools/convert_bf16_to_fp8.py", step_dir / "weights", tmp_path / "fp8-chained")
     direct = load_state_dict(step_dir / "weights-FP8")
     chained = load_state_dict(tmp_path / "fp8-chained")
     assert set(direct) == set(chained)
     for key in direct:
         assert torch.equal(direct[key].view(torch.uint8), chained[key].view(torch.uint8)), key
 
-    convert_checkpoint("fp8_to_bf16", step_dir / "weights-FP8", tmp_path / "dequant")
+    convert_checkpoint("tools/convert_fp8_to_bf16.py", step_dir / "weights-FP8", tmp_path / "dequant")
     check_hf_load(tmp_path / "dequant")
 
 

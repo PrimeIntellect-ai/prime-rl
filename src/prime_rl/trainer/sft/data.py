@@ -392,6 +392,8 @@ class SFTDataset(StatefulIterableDataset):
 
     def load_state_dict(self, state_dict: dict):
         super().load_state_dict(state_dict)
+        # TODO(0.14.0): require "draws", "sources" and "start", with test_resume_single_source_from_state_without_draws
+        # and the docs sentence on such checkpoints. It reads states saved before named sources.
         if "draws" not in state_dict:
             # A single-source state from before sources had names: every step was a draw of that source, and its
             # counters were keyed by split.
@@ -456,6 +458,8 @@ class SFTDataset(StatefulIterableDataset):
                 loaded_state = load_dataloader_state(path)
             for key, worker in loaded_state["_snapshot"]["_worker_snapshots"].items():
                 state = worker["dataset_state"]
+                # TODO(0.14.0): require "layout", with the old_state cases of test_dataloader.py and the
+                # `data_world is None` branch of `start_together`. States saved before it have none.
                 layout = state["dataset"].get("layout", [[saved_rank, key], None])
                 positions.append([layout, state["dataset"]["step"], "pending_sample" in state])
                 if furthest is None or state["dataset"]["step"] > furthest["step"]:

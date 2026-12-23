@@ -43,6 +43,7 @@ from prime_rl.configs.components.env_worker_pool import (
     EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
+    env_worker_pool_placement,
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
@@ -56,7 +57,6 @@ from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
-from prime_rl.utils.config import find_package_resource
 
 
 def propagate_shared_fields(data: Any) -> Any:
@@ -231,20 +231,14 @@ class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     """Run the trainer and inference on separate nodes as one SLURM job."""
 
     num_infer_nodes: int | None = Field(None, ge=0)
-    """Total inference nodes (or nodes per replica when deprecated ``num_infer_replicas`` is set). If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
-
-    # TODO: remove the num_infer_replicas backcompat shim in 0.14.0.
-    num_infer_replicas: int | None = Field(None, ge=1)
-    """Deprecated legacy multiplier. When unset, ``num_infer_nodes`` is total inference nodes."""
+    """Total inference nodes. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
 
     orchestrator_on_inference: bool = False
     """Run the orchestrator on the last inference node instead of trainer rank 0 (frees host RAM on the trainer node)."""
 
     @property
     def total_infer_nodes(self) -> int:
-        if not self.num_infer_nodes:
-            return 0
-        return self.num_infer_nodes * (self.num_infer_replicas or 1)
+        return self.num_infer_nodes or 0
 
 
 RLDeploymentConfig: TypeAlias = Annotated[
@@ -325,22 +319,13 @@ class RLConfig(EntrypointConfig):
     def infer_nodes_per_replica(self) -> int:
         if self.deployment.type != "multi_node" or self.deployment.total_infer_nodes == 0 or self.inference is None:
             return 0
-        if self.inference.deployment.type in ("multi_node", "disaggregated"):
-            return self.inference.deployment.num_nodes
-        return 1
+        return self.inference.nodes_per_replica
 
     @property
     def num_infer_replicas(self) -> int:
         if self.infer_nodes_per_replica == 0:
             return 0
         return self.deployment.total_infer_nodes // self.infer_nodes_per_replica
-
-    @property
-    def env_worker_pool_replicas(self) -> int:
-        """Multi-node runs start one replica of each env worker pool per inference node."""
-        if self.deployment.type == "multi_node" and self.deployment.total_infer_nodes > 0:
-            return self.deployment.total_infer_nodes
-        return 1
 
     @property
     def inference_world_size(self) -> int:
@@ -404,17 +389,14 @@ class RLConfig(EntrypointConfig):
         if self.captures_sampling_masks:
             inference.enable_return_sampling_mask = True
         inference = copy_validated(inference)
-        # On a single node, one engine fills the inference GPUs. On several nodes, an expert-parallel engine spans
-        # the inference nodes of a replica, and otherwise each node runs an engine of its own. A disaggregated
-        # deployment sizes its role engines itself.
+        # On a single node, one engine fills the inference GPUs. A disaggregated deployment sizes its role engines
+        # itself.
         if inference.deployment.type == "disaggregated":
             return inference
         if self.deployment.type == "single_node":
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
-        elif inference.vllm.enable_expert_parallel:
-            inference.fit_engines(self.deployment.gpus_per_node, nodes=self.infer_nodes_per_replica)
         else:
-            inference.fit_engines(self.deployment.gpus_per_node)
+            inference.fit_replica_engines(self.deployment.gpus_per_node)
         return inference
 
     def _run_fields(self) -> dict[str, Any]:
@@ -592,9 +574,7 @@ class RLConfig(EntrypointConfig):
         elif deployment.type == "single_node":
             engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
         else:
-            engines = self.inference.engine_placement(
-                self.num_infer_replicas, self.infer_nodes_per_replica, deployment.gpus_per_node
-            )
+            engines = self.inference.replica_placement(deployment.total_infer_nodes, deployment.gpus_per_node)
         first_engine = next(iter(engines), "trainer")
         if engines and getattr(deployment, "orchestrator_on_inference", False):
             placement["orchestrator"] = Placement(colocate=[list(engines)[-1]], colocate_node=-1)
@@ -606,9 +586,7 @@ class RLConfig(EntrypointConfig):
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first_engine])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(
-                replicas=self.env_worker_pool_replicas, colocate=list(engines) or [first_engine]
-            )
+            placement[name] = env_worker_pool_placement(engines, first_engine)
         return placement
 
     def _resolve_run_name(self) -> None:
@@ -683,7 +661,11 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_infer_nodes(self):
+        if self.inference is not None:
+            self.inference.reject_num_replicas()
         if self.deployment.type != "multi_node":
+            if self.inference is not None and self.inference.nodes_per_replica > 1:
+                raise ValueError("inference.deployment.num_nodes > 1 needs deployment.type = 'multi_node'.")
             return self
 
         if self.inference is None:
@@ -697,18 +679,6 @@ class RLConfig(EntrypointConfig):
 
         if self.deployment.num_infer_nodes is None:
             self.deployment.num_infer_nodes = inferred_nodes
-        elif (
-            self.deployment.num_infer_replicas is not None
-            and self.inference is not None
-            and self.deployment.num_infer_nodes > 0
-            and self.deployment.num_infer_nodes != inferred_nodes
-        ):
-            raise ValueError(
-                f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must equal the inference replica "
-                f"size ({inferred_nodes}) when deprecated deployment.num_infer_replicas "
-                f"({self.deployment.num_infer_replicas}) is set. Unset deployment.num_infer_replicas "
-                "(e.g. --deployment.num-infer-replicas None) to specify total inference nodes."
-            )
         return self
 
     @model_validator(mode="after")
@@ -963,18 +933,20 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
-        """Auto-setup the default single-node/multi-node SLURM template if no custom template is provided."""
+    def auto_setup_slurm_job_name(self):
         self._resolve_run_name()
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = self.run.name
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                if self.deployment.type == "single_node":
-                    self.slurm.template_path = templates_dir / "single_node_rl.sbatch.j2"
-                else:
-                    self.slurm.template_path = templates_dir / "multi_node_rl.sbatch.j2"
+        return self
+
+    @model_validator(mode="after")
+    def auto_setup_kv_precision(self):
+        if self.trainer.model.kv_precision == "auto":
+            dtypes = {
+                (engine.vllm.model_extra or {}).get("kv_cache_dtype") for engine in self.engine_configs().values()
+            }
+            if dtypes == {"bfloat16"}:
+                self.trainer.model.kv_precision = "bf16"
         return self
 
     @model_validator(mode="after")

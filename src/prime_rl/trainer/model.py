@@ -66,15 +66,20 @@ from prime_rl.trainer.models.layers.fp8_linear import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
-from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
+from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
-from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
+from prime_rl.trainer.models.layers.quantized_weights import (
+    cache_casts_per_optimizer_step,
+    num_masters,
+    state_dict_holds_masters,
+)
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
+from prime_rl.trainer.models.moonvit import MoonViT
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
-from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
+from prime_rl.trainer.vlm import get_language_model, get_multimodal_projector, get_vision_encoder
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -85,10 +90,33 @@ DTYPE_MAP = {
     "float32": torch.float32,
 }
 
+KV_ROUNDING_MODEL_TYPES = (
+    "deepseek_v4",
+    "deepseek_v41",
+    "deepseek_v41_text",
+    "glm_moe_dsa",
+    "glm5_next",
+    "glm5_next_text",
+)
+
 # We increase the torch.compile recompile limit and cache size as we found this
 # necessary for training INTELLECT-3 with Muon.
 torch._dynamo.config.recompile_limit = 16  # default: 8
 torch._dynamo.config.cache_size_limit = 64  # default: 8
+
+
+def freeze_language_model(model: nn.Module) -> None:
+    """Freeze everything but the multimodal projector and the vision encoder (which has its own switch)."""
+    projector = get_multimodal_projector(model)
+    if projector is None:
+        raise ValueError(f"{type(model).__name__} has no separate multimodal projector to train alone")
+    trainable = {id(param) for module in (projector, get_vision_encoder(model)) for param in module.parameters()}
+    num_frozen = 0
+    for param in model.parameters():
+        if id(param) not in trainable:
+            param.requires_grad = False
+            num_frozen += 1
+    get_logger().info(f"Froze {num_frozen} language model parameters")
 
 
 def freeze_vision_encoder(vision_encoder: nn.Module) -> None:
@@ -361,13 +389,21 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         if subconfig is not None and hasattr(subconfig, "use_cache"):
             subconfig.use_cache = False
     model_config.dsa_backend = config.dsa_backend
+    if config.kv_precision == "fp8" and model_config.model_type not in KV_ROUNDING_MODEL_TYPES:
+        raise ValueError(f"model.kv_precision = 'fp8' has no effect on {model_config.model_type!r}; leave it at auto")
     if model_config.model_type == "deepseek_v4":
-        model_config.kv_precision = config.dsv4_kv_precision
+        model_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
     if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
         text_config = model_config.get_text_config()
-        text_config.kv_precision = config.dsv4_kv_precision
+        text_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         text_config.dsa_backend = config.dsa_backend
+    if model_config.model_type in ("glm_moe_dsa", "glm5_next", "glm5_next_text"):
+        model_config.kv_precision = config.kv_precision
+        if config.kv_precision == "auto":
+            # vLLM defaults these models to an FP8 KV cache on SM10x only.
+            is_sm10x = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+            model_config.kv_precision = "fp8" if is_sm10x else "bf16"
     # Auto-enable IndexShare from the model's own indexer schedule (e.g. GLM-5.2). The model
     # reads `indexer_types` directly: shared layers reuse cached indices and carry no indexer weights.
     indexer_types = getattr(model_config, "indexer_types", None)
@@ -572,15 +608,22 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         expert_mesh_info = _get_mesh_info(dp_mod_ep_mesh)
         assert isinstance(expert_mesh_info, FSDPMeshInfo)
 
+    ignored_params = set()
     if config.vlm is not None:
         vision_encoder = get_vision_encoder(model)
         if vision_encoder is None:
             raise ValueError(f"VLM model {config.name} has no recognized vision encoder")
 
-        fully_shard(vision_encoder, mesh=hsdp_mesh, **fsdp_config)
-        get_logger().info(f"Applied FSDP to vision encoder (frozen={config.vlm.freeze_vision_encoder})")
+        if getattr(model, "replicate_vision_encoder", False):
+            # A frozen tower has no gradient to reduce: every rank keeps a full copy instead of gathering it.
+            if not config.vlm.freeze_vision_encoder:
+                raise ValueError(f"{type(model).__name__} trains with a frozen vision encoder only")
+            ignored_params.update(vision_encoder.parameters())
+            get_logger().info("Replicated the frozen vision encoder outside FSDP")
+        else:
+            fully_shard(vision_encoder, mesh=hsdp_mesh, **fsdp_config)
+            get_logger().info(f"Applied FSDP to vision encoder (frozen={config.vlm.freeze_vision_encoder})")
 
-    ignored_params = set()
     for table in [module for module in model.modules() if isinstance(module, NGramTable)]:
         if config.freeze_engram_tables:
             # A frozen table has no gradient to reduce, and FSDP would copy its whole local shard every step. Keyed on
@@ -800,8 +843,6 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         )
         snapshot_path = Path(config.name)
 
-    if config.conversion_dir is not None:
-        logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
     model_state_dict = model.state_dict()
     to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
     state_dict = strip_lora_from_state_dict(model_state_dict)
@@ -985,6 +1026,11 @@ def apply_compile(model: nn.Module, compile_config: CompileConfig):
     get_logger().info(
         f"Compiled {len(language_model.layers)} layers (fullgraph={compile_config.fullgraph}, mode={compile_config.mode})"
     )
+    vision_encoder = get_vision_encoder(model)
+    if isinstance(vision_encoder, MoonViT):
+        # Images vary in patch count, so the blocks compile for dynamic shapes.
+        for block in vision_encoder.encoder.blocks:
+            block.compile(dynamic=True, fullgraph=compile_config.fullgraph, mode=compile_config.mode)
 
 
 def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
@@ -1066,26 +1112,37 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
     config.attn = resolved
 
 
-def apply_fp8_linear_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
-    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.quantized_all_gather``
-    is set. Call before ``fully_shard``."""
+def apply_quantized_linear_all_gather(
+    model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims
+) -> None:
+    """Make FSDP all-gather the FP8 or MXFP8 linears' weights as their casts where
+    ``model.quantization.quantized_all_gather`` is set. Call before ``fully_shard``."""
     quant = config.quantization
-    if not (isinstance(quant, FP8Config) and quant.quantized_all_gather):
+    if not (isinstance(quant, (FP8Config, MXFP8Config)) and quant.quantized_all_gather):
         return
-    shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
+    num_shards = parallel_dims.dense_fsdp_shards()
+    if isinstance(quant, FP8Config):
+        linear_type, all_gather_in_cast, block = Float8BlockwiseLinear, all_gather_linear_weight_in_fp8, 128
+    elif num_shards > 1:
+        from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_linear_weight_in_mxfp8
+
+        linear_type, all_gather_in_cast, block = MXFP8Linear, all_gather_linear_weight_in_mxfp8, 32
+    else:  # A one-rank mesh copies the weights: nothing to save, and both casts on every copy cost more than the GEMMs'
+        return
     skipped = []
     for name, module in model.named_modules():
         # Fused projections leave their source linears in place with no weight
-        if type(module) is not Float8BlockwiseLinear or module.weight is None:
+        if type(module) is not linear_type or module.weight is None:
             continue
         if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
             continue
-        if not all_gather_linear_weight_in_fp8(module, shard_size):
+        if not all_gather_in_cast(module, num_shards):
             skipped.append(name)
     if skipped:
         get_logger().warning(
-            f"{len(skipped)} FP8 linears keep the bf16 all-gather (their rows are not whole 128-row blocks over "
-            f"{shard_size} FSDP ranks): {', '.join(skipped[:10])}{', ...' if len(skipped) > 10 else ''}"
+            f"{len(skipped)} {quant.type.upper()} linears keep the bf16 all-gather (their rows are not whole "
+            f"{block}-row blocks over {num_shards} FSDP ranks): {', '.join(skipped[:10])}"
+            f"{', ...' if len(skipped) > 10 else ''}"
         )
 
 
@@ -1146,12 +1203,14 @@ def setup_model(
 
     if frozen_vision_encoder is not None:
         freeze_vision_encoder(frozen_vision_encoder)
+    if config.vlm is not None and config.vlm.freeze_language_model:
+        freeze_language_model(model)
 
     # FP32 masters, so that the checkpoint's FP32 values survive loading whatever the optimization dtype
     for module in get_fp32_modules(model):
         module.to(torch.float32)
 
-    apply_fp8_linear_all_gather(model, config, parallel_dims)
+    apply_quantized_linear_all_gather(model, config, parallel_dims)
     # Quantized all-gather masters (the FP8 linears' and experts'), checked after fully_shard
     num_wrapped = num_masters(model)
 
@@ -1169,6 +1228,8 @@ def setup_model(
 
     setup_fsdp(model, config, parallel_dims)
     state_dict_holds_masters(model, num_wrapped)
+    if config.cache_quantized_casts:
+        cache_casts_per_optimizer_step(model)
 
     if loading_from_checkpoint_later:
         logger.warning(

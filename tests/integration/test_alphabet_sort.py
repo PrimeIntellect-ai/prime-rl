@@ -10,6 +10,7 @@ from tests.utils import (
     check_no_error,
     check_reward_goes_up,
     check_reward_in_range,
+    shared_gpu_args,
     strip_escape_codes,
 )
 
@@ -55,6 +56,7 @@ def rl_process(
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 

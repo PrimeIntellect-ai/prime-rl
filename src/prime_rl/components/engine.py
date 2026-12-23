@@ -149,10 +149,11 @@ def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict
     base = os.environ.get(AUTOTUNE_CACHE_VAR) or (run_dir and run_dir / "flashinfer-autotune")
     if base:
         env[AUTOTUNE_CACHE_VAR] = str(Path(base) / (wiring.component or "engine") / f"node_{wiring.node_rank}")
-    if config.pd_kv_transfer is not None:
+    if config.pd_kv_transfer is not None or config.group_spans_nodes:
         # NIC names vary across clusters (bond0, eth0, ...). Without a match, gloo picks an interface itself.
         if interface := interface_of(wiring.own_ip):
             env["GLOO_SOCKET_IFNAME"] = interface
+    if config.pd_kv_transfer is not None:
         env["UCX_NET_DEVICES"] = rdma_net_devices()
     return env
 

@@ -70,9 +70,14 @@ def resolve_run_configs(
                 model["name"] = str(step_dir)
             # Where the weights started does not change the model, and older versions name it otherwise (init_from,
             # debug.random_init, init types hf and ckpt).
+            # TODO(0.14.0): pop "init" only. It exports runs saved before [model.init].
             for key in ("init", "init_from"):
                 model.pop(key, None)
             model.get("debug", {}).pop("random_init", None)
+            # TODO(0.17.0): remove. It exports runs whose saved config still holds model.conversion_dir or
+            # model.dsv4_kv_precision.
+            model.pop("conversion_dir", None)
+            model.pop("dsv4_kv_precision", None)
             if not trust_remote_code and (model.get("trust_remote_code") or tokenizer.get("trust_remote_code")):
                 raise ValueError(
                     f"The run config {path} sets trust_remote_code: rerun the export with --trust-remote-code to run "
@@ -153,7 +158,7 @@ def open_checkpoint(
         model_config.attn = "flash_attention_2"
     # cudnn_flashmla and fp8 KV check the local GPU at model init; the meta model does not run them.
     model_config.dsa_backend = "tilelang"
-    model_config.dsv4_kv_precision = "bf16"
+    model_config.kv_precision = "bf16"
     logger.info(f"Building {model_config.name} on the meta device for its conversion rules")
     model = get_model(model_config, dtype=torch.bfloat16)
     if model_config.freeze_engram_tables:

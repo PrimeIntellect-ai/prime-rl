@@ -12,6 +12,10 @@ class VLMConfig(BaseConfig):
     freeze_vision_encoder: bool = True
     """Freeze the vision encoder parameters during training."""
 
+    freeze_language_model: bool = False
+    """Train only the multimodal projector (and the vision encoder, if not frozen): the language model's
+    embeddings, layers and LM head stay fixed, e.g. to align a fresh projector to a pretrained text model."""
+
 
 class BaseModelConfig(BaseConfig):
     """The model a process loads."""

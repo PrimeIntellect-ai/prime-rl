@@ -1,5 +1,6 @@
 import os
 import signal
+import subprocess
 import sys
 import threading
 import types
@@ -14,6 +15,8 @@ from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.utils.config import cli
 from prime_rl.utils.pathing import write_component_configs
@@ -222,6 +225,34 @@ def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path:
             assert engine.vllm.data_parallel_size > 1
 
 
+def test_each_inference_replica_roots_its_expert_group_on_its_own_node(tmp_path: Path):
+    """With 2 replicas of 1 node, each node runs an EP-8 group of its own, and the job reserves both nodes."""
+    config = InferenceConfig(
+        deployment={"type": "multi_node", "num_nodes": 1, "num_replicas": 2},
+        vllm={"enable_expert_parallel": True},
+        slurm={},
+        output_dir=tmp_path,
+    )
+    hosts = {"engine": ["node-0", "node-1"]}
+    servers = rank_servers(config.components()["engine"], Wiring(hosts, "engine", 1), list(range(8)))
+    assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8))
+    assert "node-0" not in {server.config.vllm.data_parallel_address for server in servers}
+    assert {server.config.vllm.data_parallel_size for server in servers} == {8}
+    assert "#SBATCH --nodes=2\n" in write_slurm_script(config).read_text()
+
+
+def test_an_expert_parallel_inference_engine_roots_its_group_on_the_first_node():
+    """On 2 nodes, the second node serves ranks 8-15 of one 16-rank group, rooted on the first node."""
+    config = InferenceConfig(
+        deployment={"type": "multi_node", "num_nodes": 2}, vllm={"enable_expert_parallel": True}, slurm={}
+    )
+    hosts = {"engine": ["node-0", "node-1"]}
+    servers = rank_servers(config.components()["engine"], Wiring(hosts, "engine", 1), list(range(8)))
+    assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8, 16))
+    assert {server.config.vllm.data_parallel_address for server in servers} == {"node-0"}
+    assert {server.config.vllm.data_parallel_size for server in servers} == {16}
+
+
 def test_pd_slurm_scripts_leave_the_sidecar_to_the_decode_engine(tmp_path: Path):
     config = InferenceConfig(
         router={"type": "llm-d"}, deployment={"type": "disaggregated"}, slurm={}, output_dir=tmp_path
@@ -247,7 +278,74 @@ def slurm_script(entrypoint: str, output_dir: Path) -> str:
             "output_dir": output_dir,
         }
     )
-    return write_rl_slurm_script(config)[0].read_text()
+    return write_rl_slurm_script(config).read_text()
+
+
+RL_SOURCES = {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}}
+SFT_ONLINE_EVAL = {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}
+
+
+def job_script(entrypoint: str, deployment: dict, output_dir: Path) -> str:
+    from prime_rl.entrypoints import launcher, rl
+
+    if entrypoint == "inference":
+        return write_slurm_script(InferenceConfig(deployment=deployment, slurm={}, output_dir=output_dir)).read_text()
+    if entrypoint == "rl":
+        config = RLConfig.model_validate(
+            {
+                "trainer": {},
+                "orchestrator": RL_SOURCES,
+                "inference": {},
+                "deployment": deployment,
+                "slurm": {},
+                "output_dir": output_dir,
+            }
+        )
+        return rl.write_slurm_script(config).read_text()
+    config = SFTConfig.model_validate(
+        {
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {},
+            "deployment": deployment,
+            "max_steps": 10,
+            "slurm": {},
+            "output_dir": output_dir,
+        }
+    )
+    return launcher.write_slurm_script(config).read_text()
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "deployment", "nodes"),
+    [
+        ("inference", {"type": "single_node"}, 1),
+        ("inference", {"type": "multi_node", "num_nodes": 3}, 3),
+        ("inference", {"type": "disaggregated", "num_prefill_replicas": 2}, 3),
+        ("rl", {"type": "single_node"}, 1),
+        ("rl", {"type": "multi_node", "num_train_nodes": 2, "num_infer_nodes": 3}, 5),
+        ("sft", {"type": "single_node", "num_train_gpus": 1, "num_infer_gpus": 1}, 1),
+        ("sft", {"type": "multi_node", "num_train_nodes": 2, "num_infer_nodes": 2}, 4),
+    ],
+)
+def test_every_entrypoint_writes_one_job_on_the_nodes_of_its_placement(
+    tmp_path, monkeypatch, entrypoint, deployment, nodes
+):
+    """Every entrypoint renders the same template. The job reserves the nodes that the placement uses, so the node
+    agents of every node agree with it, and only runs with a Prime run (rl, sft) start a run owner. A run on one
+    node stays on localhost and skips the node cleanup, unless it serves clients outside the job (inference)."""
+    monkeypatch.setenv("PRL_RUN_ID", "run-1")
+    script = job_script(entrypoint, deployment, tmp_path)
+    assert f"#SBATCH --nodes={nodes}\n" in script
+    assert script.count("--node $SLURM_PROCID") == 1
+    launch = "exec srun --wait=" if entrypoint == "inference" else "exec python -m prime_rl.entrypoints.run_owner"
+    assert f"\n{launch}" in script
+    assert ("INFER_URLS=" in script) == (entrypoint == "inference")
+    local = nodes == 1 and entrypoint != "inference"
+    assert ("--hosts localhost" in script) == local
+    assert ("CLEANUP_SH" in script) == (not local)
+    script_path = tmp_path / "job.sbatch"
+    script_path.write_text(script)
+    assert subprocess.run(["bash", "-n", str(script_path)]).returncode == 0
 
 
 @pytest.mark.parametrize("entrypoint", ["inference", "rl"])
