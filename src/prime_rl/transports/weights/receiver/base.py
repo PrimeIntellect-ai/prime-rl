@@ -5,7 +5,7 @@ from pathlib import Path
 
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.orchestrator.clients import AdminPlane
-from prime_rl.transports.weights.base import MARKER_POLL_INTERVAL, RECEIVER_READY_MARKER, SENDER_READY_MARKER
+from prime_rl.transports.weights.base import RECEIVER_READY_MARKER, SENDER_READY_MARKER, MarkerPoll
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path, marker_exists
 
@@ -52,10 +52,11 @@ class WeightReceiver(ABC):
         advances ``policy.version`` — the version must never move ahead of a
         confirmed offer."""
         sender_ready = self.step_dir(step) / SENDER_READY_MARKER
+        poll = MarkerPoll()
         while not marker_exists(sender_ready):
             if cancelled is not None and cancelled():
                 raise asyncio.CancelledError
-            await asyncio.sleep(MARKER_POLL_INTERVAL)
+            await poll.sleep()
 
     def _ack(self, step: int) -> None:
         """Acknowledge the offered version — unblocks the waiting trainer."""

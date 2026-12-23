@@ -1,6 +1,8 @@
 """What both sides of a weight broadcast share. The trainer imports ``sender``, its consumer ``receiver``."""
 
+import asyncio
 import shutil
+import time
 from pathlib import Path
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
@@ -25,6 +27,22 @@ INSTALLED_MARKER = ".installed"
 # Seconds between two looks for a marker. The trainer is blocked during a broadcast, and an update waits for several
 # markers in a row.
 MARKER_POLL_INTERVAL = 0.01
+
+
+class MarkerPoll:
+    """Paces a consumer's looks for markers. Each look blocks the event loop for a few calls to a shared filesystem, so
+    a wait that lasts more than a second looks less often."""
+
+    def __init__(self) -> None:
+        self.restart()
+
+    def restart(self) -> None:
+        """Start the next wait."""
+        self._start = time.monotonic()
+
+    async def sleep(self) -> None:
+        waited = time.monotonic() - self._start
+        await asyncio.sleep(MARKER_POLL_INTERVAL if waited < 1 else 10 * MARKER_POLL_INTERVAL)
 
 
 def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:
