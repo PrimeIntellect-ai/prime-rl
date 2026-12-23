@@ -66,9 +66,13 @@ from prime_rl.trainer.models.layers.fp8_linear import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
-from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
+from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
-from prime_rl.trainer.models.layers.quantized_weights import num_masters, state_dict_holds_masters
+from prime_rl.trainer.models.layers.quantized_weights import (
+    cache_casts_per_optimizer_step,
+    num_masters,
+    state_dict_holds_masters,
+)
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
@@ -84,6 +88,15 @@ DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
 }
+
+KV_ROUNDING_MODEL_TYPES = (
+    "deepseek_v4",
+    "deepseek_v41",
+    "deepseek_v41_text",
+    "glm_moe_dsa",
+    "glm5_next",
+    "glm5_next_text",
+)
 
 # We increase the torch.compile recompile limit and cache size as we found this
 # necessary for training INTELLECT-3 with Muon.
@@ -361,13 +374,21 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         if subconfig is not None and hasattr(subconfig, "use_cache"):
             subconfig.use_cache = False
     model_config.dsa_backend = config.dsa_backend
+    if config.kv_precision == "fp8" and model_config.model_type not in KV_ROUNDING_MODEL_TYPES:
+        raise ValueError(f"model.kv_precision = 'fp8' has no effect on {model_config.model_type!r}; leave it at auto")
     if model_config.model_type == "deepseek_v4":
-        model_config.kv_precision = config.dsv4_kv_precision
+        model_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
     if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
         text_config = model_config.get_text_config()
-        text_config.kv_precision = config.dsv4_kv_precision
+        text_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         text_config.dsa_backend = config.dsa_backend
+    if model_config.model_type in ("glm_moe_dsa", "glm5_next", "glm5_next_text"):
+        model_config.kv_precision = config.kv_precision
+        if config.kv_precision == "auto":
+            # vLLM defaults these models to an FP8 KV cache on SM10x only.
+            is_sm10x = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+            model_config.kv_precision = "fp8" if is_sm10x else "bf16"
     # Auto-enable IndexShare from the model's own indexer schedule (e.g. GLM-5.2). The model
     # reads `indexer_types` directly: shared layers reuse cached indices and carry no indexer weights.
     indexer_types = getattr(model_config, "indexer_types", None)
@@ -800,8 +821,6 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         )
         snapshot_path = Path(config.name)
 
-    if config.conversion_dir is not None:
-        logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
     model_state_dict = model.state_dict()
     to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
     state_dict = strip_lora_from_state_dict(model_state_dict)
@@ -1066,26 +1085,37 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
     config.attn = resolved
 
 
-def apply_fp8_linear_all_gather(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
-    """Make FSDP all-gather the FP8 linears' weights as FP8 blocks where ``model.quantization.quantized_all_gather``
-    is set. Call before ``fully_shard``."""
+def apply_quantized_linear_all_gather(
+    model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims
+) -> None:
+    """Make FSDP all-gather the FP8 or MXFP8 linears' weights as their casts where
+    ``model.quantization.quantized_all_gather`` is set. Call before ``fully_shard``."""
     quant = config.quantization
-    if not (isinstance(quant, FP8Config) and quant.quantized_all_gather):
+    if not (isinstance(quant, (FP8Config, MXFP8Config)) and quant.quantized_all_gather):
         return
-    shard_size = parallel_dims.get_mesh("dp_shard_cp").size()
+    num_shards = parallel_dims.dense_fsdp_shards()
+    if isinstance(quant, FP8Config):
+        linear_type, all_gather_in_cast, block = Float8BlockwiseLinear, all_gather_linear_weight_in_fp8, 128
+    elif num_shards > 1:
+        from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_linear_weight_in_mxfp8
+
+        linear_type, all_gather_in_cast, block = MXFP8Linear, all_gather_linear_weight_in_mxfp8, 32
+    else:  # A one-rank mesh copies the weights: nothing to save, and both casts on every copy cost more than the GEMMs'
+        return
     skipped = []
     for name, module in model.named_modules():
         # Fused projections leave their source linears in place with no weight
-        if type(module) is not Float8BlockwiseLinear or module.weight is None:
+        if type(module) is not linear_type or module.weight is None:
             continue
         if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
             continue
-        if not all_gather_linear_weight_in_fp8(module, shard_size):
+        if not all_gather_in_cast(module, num_shards):
             skipped.append(name)
     if skipped:
         get_logger().warning(
-            f"{len(skipped)} FP8 linears keep the bf16 all-gather (their rows are not whole 128-row blocks over "
-            f"{shard_size} FSDP ranks): {', '.join(skipped[:10])}{', ...' if len(skipped) > 10 else ''}"
+            f"{len(skipped)} {quant.type.upper()} linears keep the bf16 all-gather (their rows are not whole "
+            f"{block}-row blocks over {num_shards} FSDP ranks): {', '.join(skipped[:10])}"
+            f"{', ...' if len(skipped) > 10 else ''}"
         )
 
 
@@ -1151,7 +1181,7 @@ def setup_model(
     for module in get_fp32_modules(model):
         module.to(torch.float32)
 
-    apply_fp8_linear_all_gather(model, config, parallel_dims)
+    apply_quantized_linear_all_gather(model, config, parallel_dims)
     # Quantized all-gather masters (the FP8 linears' and experts'), checked after fully_shard
     num_wrapped = num_masters(model)
 
@@ -1169,6 +1199,8 @@ def setup_model(
 
     setup_fsdp(model, config, parallel_dims)
     state_dict_holds_masters(model, num_wrapped)
+    if config.cache_quantized_casts:
+        cache_casts_per_optimizer_step(model)
 
     if loading_from_checkpoint_later:
         logger.warning(

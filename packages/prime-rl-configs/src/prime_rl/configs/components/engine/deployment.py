@@ -60,6 +60,9 @@ class PDKVTransferConfig(BaseConfig):
     """Bidirectional transfer: ``deployment.bidirectional_kv_transfer``. None transfers from prefill to decode
     only."""
 
+    nic_affinity: bool = True
+    """Pin each single-GPU server's NIXL traffic to the RDMA port nearest its GPU: ``deployment.nixl_nic_affinity``."""
+
 
 class PDSidecarConfig(BaseConfig):
     """The llm-d pd-sidecar in front of a decode engine. llm-d routes decode requests to the sidecar, which runs
@@ -82,14 +85,19 @@ class SingleNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     type: Literal["single_node"] = "single_node"
 
 
-# Multi-node inference: each node runs an independent vLLM replica.
 class MultiNodeInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
-    """Inference on several nodes. Each node runs an independent vLLM replica."""
+    """Inference on several nodes, in replicas of ``num_nodes`` nodes. An expert-parallel engine spans the nodes of
+    its replica; otherwise each node runs an engine of its own."""
 
     type: Literal["multi_node"] = "multi_node"
 
     num_nodes: int = Field(2, ge=1)
-    """Inference nodes."""
+    """Inference nodes of one replica. ``rl``, ``sft`` and ``pretrain`` run ``deployment.num_infer_nodes / num_nodes``
+    replicas."""
+
+    num_replicas: int = Field(1, ge=1)
+    """Replicas of the standalone ``inference`` entrypoint, which runs on ``num_nodes * num_replicas`` nodes. ``rl``,
+    ``sft`` and ``pretrain`` take their replicas from ``deployment.num_infer_nodes`` instead."""
 
 
 # Disaggregated prefill/decode inference. Each replica is split into separate
@@ -145,7 +153,7 @@ class DisaggregatedInferenceDeploymentConfig(BaseInferenceDeploymentConfig):
     """Pin each single-GPU engine's NIXL/UCX traffic to the RDMA port nearest its GPU, on one rail
     (``UCX_NET_DEVICES``, ``UCX_MAX_RMA_RAILS=1``). Spreading GPUDirect RDMA over every NIC sends traffic across
     CPU sockets, which can stall the GPU under sustained P/D transfer load. Engines spanning several GPUs keep all
-    ports. Applied by the SLURM launchers only."""
+    ports. Applies to ``server_per_rank`` engines."""
 
     @property
     def num_prefill_nodes(self) -> int:

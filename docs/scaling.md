@@ -45,16 +45,18 @@ uv run rl @ rl.toml \
 
 The launcher allocates GPUs in order from `CUDA_VISIBLE_DEVICES` (or all visible GPUs): inference first, trainer next. To target a specific physical subset, pin `CUDA_VISIBLE_DEVICES` before launching.
 
-For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and a separate inference port, and track both in one dashboard:
+For quick A/B ablations on the same node, run two RL instances side-by-side in separate shells, each pinned to half the GPUs and its own ports, and track both in one dashboard:
 
 ```bash
-# shell 1, GPUs 0–1, default port 8000
+# shell 1, GPUs 0–1, default ports
 CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --run.name exp1
 
-# shell 2, GPUs 2–3, port 8001
+# shell 2, GPUs 2–3, its own inference, env worker pool, rollout and weight broadcast ports
 CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
   --inference.server.port 8001 \
-  --orchestrator.model.client.base-url http://localhost:8001/v1 \
+  --env-worker-pool-port 7500 \
+  --rollout-transport.port 5556 \
+  --weight-broadcast.type nccl --weight-broadcast.port 29502 \
   --run.name exp2
 
 # watch both side by side
@@ -107,7 +109,7 @@ transport = "bf16"
 
 For DeepEP, set `type = "deepep"` and tune `num_sms` in the same dispatch table. Routed-expert precision is selected separately with `[trainer.model.moe.compute]` (`bf16`, `deepgemm_fp8`, or `mxfp8`).
 
-Mega MoE (`type = "mega_moe"`) fuses dispatch, the SwiGLU expert MLP, and combine into one persistent kernel per direction, overlapping the expert-parallel communication with the GEMMs. `precision` selects the expert GEMMs: `bf16` (default, SM90+), `mxfp8` (SM100), `mxfp8_qat` (MXFP8 forward, BF16 backward on the forward's dequantized weights: quantization-aware training, SM100), `fp8` (blockwise FP8 forward and backward, SM90), `fp8_bwd` (BF16 forward, blockwise FP8 backward, SM90), or `nvfp4` (NVFP4 forward with the numerics of vLLM's online `nvfp4_per_token` MoE, MXFP8 backward on the forward's NVFP4 operands, SM100; `four_over_six = true` picks activation block scales with 4/6, and in RL the engines must run that MoE quantization with the same setting); `[trainer.model.moe.compute]` does not apply to those layers. The kernels come from prime-mega-moe, Prime Intellect's closed-source DeepGEMM fork, built as a `deep_gemm` wheel that replaces the public one (`uv pip install --no-deps <wheel>` after syncing). Without it, selecting `mega_moe` fails at startup with a message naming the missing kernels. Mega MoE needs EP > 1, nvcc 13 on `CUDA_HOME` for the runtime JIT, gated experts without biases, `hidden_size` divisible by 256 and `moe_intermediate_size` by 128 (by 256 with `nvfp4`).
+Mega MoE (`type = "mega_moe"`) fuses dispatch, the SwiGLU expert MLP, and combine into one persistent kernel per direction, overlapping the expert-parallel communication with the GEMMs. `precision` selects the expert GEMMs: `bf16` (default, SM90+), `mxfp8` (SM100), `mxfp8_qat` (MXFP8 forward, BF16 backward on the forward's dequantized weights: quantization-aware training, SM100), `fp8` (blockwise FP8 forward and backward, SM90), `fp8_bwd` (BF16 forward, blockwise FP8 backward, SM90), or `nvfp4` (NVFP4 forward with the numerics of vLLM's online `nvfp4_per_token` MoE, MXFP8 backward on the forward's NVFP4 operands, SM100; `four_over_six = true` picks activation block scales with 4/6, and in RL the engines must run that MoE quantization with the same setting); `[trainer.model.moe.compute]` does not apply to those layers. With `precision = "mxfp8"`, `quantized_all_gather = true` makes FSDP all-gather the experts' weights as the MXFP8 operands the kernels read, cast on every all-gather (about as many bytes as BF16); it needs the `gate_up` fusion, and a one-rank FSDP mesh keeps the BF16 all-gather. The kernels come from prime-mega-moe, Prime Intellect's closed-source DeepGEMM fork, built as a `deep_gemm` wheel that replaces the public one (`uv pip install --no-deps <wheel>` after syncing). Without it, selecting `mega_moe` fails at startup with a message naming the missing kernels. Mega MoE needs EP > 1, nvcc 13 on `CUDA_HOME` for the runtime JIT, gated experts without biases, `hidden_size` divisible by 256 and `moe_intermediate_size` by 128 (by 256 with `nvfp4`).
 
 The kernels are persistent grids that synchronize across ranks, so an NCCL kernel on another stream (FSDP all-gathers, gradient reductions) has to fit in the SMs they leave free, or the two deadlock. `num_reserved_sms` is how many SMs they leave free. `NCCL_MAX_CTAS` caps the CTAs (one per SM) a NCCL kernel launches. In the worst case each NCCL kernel uses all `NCCL_MAX_CTAS`, so at most `num_reserved_sms // NCCL_MAX_CTAS` NCCL kernels can run concurrently. FSDP overlaps an all-gather and a reduce-scatter, and HSDP (`dp_replicate > 1`) adds an all-reduce, so the trainer sets `NCCL_MAX_CTAS` to `num_reserved_sms // 2` (`// 3` under HSDP) when it is unset, and refuses to start if it is set higher than that. The default 16 reserved SMs (8 CTAs, 5 under HSDP) are enough for FSDP's collectives; every reserved SM is taken from the GEMMs, so raise `num_reserved_sms` only if NCCL needs more. The symmetric buffer is sized once at startup from `max_tokens_per_rank`, which defaults to a rank's share of the micro batch under context parallelism (`model.seq_len / model.cp` for RL, `data.micro_batch_size * data.seq_len / model.cp` for SFT); a smaller value is rejected at startup.
 
@@ -264,7 +266,7 @@ The sync installs every extra and every environment package by default. Set `[sl
 
 Compile and JIT caches are node-local by default: the launcher sets `TRITON_CACHE_DIR=/tmp/triton-<uid>` for every component, and `VLLM_CACHE_ROOT=/tmp/.vllm-cache-<uid>` and `FLASHINFER_WORKSPACE_BASE=/tmp/.flashinfer-cache-<uid>` for inference. Ranks writing one cache on a shared filesystem can crash or hang. Override them in `[env_vars]` or a component's `env_vars`.
 
-FlashInfer autotune results are the exception. They are small per-rank JSON files, written atomically, and re-tuning them takes minutes on every engine boot. So each inference node keeps them on shared storage, by default in `<output_dir>/flashinfer-autotune/node_<k>`, where `k` is the node's index in the job. A restart reuses them wherever that node index lands. Each file has one writer: a rank of the engine on that node index. Set `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` to move the base, e.g. to share results across runs; the launcher still appends `node_<k>`. Below that, prime-rl keeps one directory per FlashInfer environment: library versions, GPU, and the venv's location. FlashInfer neither loads nor overwrites a file from another environment, so without that directory an older environment's files would block a new one for good.
+FlashInfer autotune results are the exception. They are small per-rank JSON files, written atomically, and re-tuning them takes minutes on every engine boot. So each engine node of a multi-node run keeps them on shared storage, by default in `<run_dir>/flashinfer-autotune/<engine>/node_<k>`, where `<engine>` is the engine component (`engine`, `engine-prefill` or `engine-decode`) and `k` is the node's index in it. A restart reuses them wherever that node index lands. Each file has one writer: a rank of the engine on that node index. Set `VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR` to move the base, e.g. to share results across runs; the engine still appends `<engine>/node_<k>`. Below that, prime-rl keeps one directory per FlashInfer environment: library versions, GPU, and the venv's location. FlashInfer neither loads nor overwrites a file from another environment, so without that directory an older environment's files would block a new one for good.
 
 ### Activation
 
@@ -282,10 +284,10 @@ Launch:
 
 ```bash
 uv run rl @ base_rl.toml @ my_slurm.toml             # submits via sbatch
-uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + resolved config, exits
+uv run rl @ base_rl.toml @ my_slurm.toml --dry-run   # writes launcher/rl.sbatch + launch files, exits
 ```
 
-Every SLURM entrypoint stores its generated scripts and coordination files under `<run_dir>/launcher/`. SLURM stdout and stderr go to `launcher/logs/`. Local launches do not create `launcher/`.
+Every launch writes its launch files (`launch.json` and the resolved configs) under `<run_dir>/launcher/`. SLURM launches also keep their generated script and coordination files there, with stdout and stderr in `launcher/logs/`.
 
 ### `[deployment]` Block
 
@@ -316,7 +318,7 @@ Full multi-node configs ship under [`recipes/`](https://github.com/PrimeIntellec
 - [`nemotron-3.5-super/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — 4 trainer + 4 inference node RL on a 120B hybrid-Mamba MoE at 256k context.
 - [`glm-5.3/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — RL, SFT and P/D-disaggregated FP8 inference for GLM-5.3.
 
-For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), fronted by a single global router on node 0. Point clients at the router URL the launcher prints.
+For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), fronted by a single global router on node 0. With `vllm.enable_expert_parallel`, one engine spans all `num_nodes` nodes instead ([Wide-EP](inference.md#wide-ep)). `num_replicas` runs several such replicas of `num_nodes` nodes in one job. Point clients at the router URL the launcher prints.
 
 ### ModelExpress weight broadcast
 
@@ -330,7 +332,7 @@ For unusual partitions, module loads, or environment setup, supply your own Jinj
 uv run rl @ my_config.toml --slurm.template-path path/to/my_template.sbatch.j2
 ```
 
-The default templates live under [`src/prime_rl/templates/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates) — copy one as a starting point.
+Every entrypoint renders the default template, [`src/prime_rl/templates/job.sbatch.j2`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates/job.sbatch.j2). Copy it as a starting point. A template gets `num_nodes`, the nodes of the job, and `entrypoint`. `rl`, `sft` and `pretrain` also pass `prl_run_id`, and `inference` passes `router_port`.
 
 ## Benchmarking
 

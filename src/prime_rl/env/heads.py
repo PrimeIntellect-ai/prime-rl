@@ -65,6 +65,9 @@ class TraceHead(BaseModel):
     timing: Timing = Field(default_factory=Timing)
     usage: Usage | None = None
     reward: float = 0.0
+    passed: bool | None = None
+    """Whether the trace solved its task (`vf.Task.passed`); `None` when its task gives no verdict or
+    the episode failed first (`group_passed` infers one for binary rewards)."""
     num_turns: int = 0
     num_branches: int = 0
     num_input_tokens: int = 0
@@ -227,6 +230,7 @@ def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
         timing=trace.timing,
         usage=trace.usage,
         reward=trace.reward,
+        passed=trace.passed,
         num_turns=trace.num_turns,
         num_branches=trace.num_branches,
         num_input_tokens=trace.num_input_tokens,
