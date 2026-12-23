@@ -7,7 +7,6 @@
 type = "multi_node"
 num_train_nodes = 1
 num_infer_nodes = 1
-num_infer_replicas = 1
 
 [trainer.model]
 ep = 8
