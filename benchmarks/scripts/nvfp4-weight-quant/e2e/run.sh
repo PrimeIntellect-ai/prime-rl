@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 3 && ! ( $# == 4 && $4 == --smoke ) ]]; then
-    echo "Usage: $0 MAIN_WORKTREE PR_WORKTREE OUTPUT_DIR [--smoke]" >&2
+if [[ $# != 3 && ! ( $# == 4 && ( $4 == --smoke || $4 == --profile-casts ) ) ]]; then
+    echo "Usage: $0 MAIN_WORKTREE PR_WORKTREE OUTPUT_DIR [--smoke|--profile-casts]" >&2
     exit 2
 fi
 
 main=$(realpath "$1")
 pr=$(realpath "$2")
 output=$(realpath -m "$3")
-overlay=$(realpath "$(dirname "$0")/ab.toml")
+scripts=$(realpath "$(dirname "$0")")
+mode=${4:-}
 recipe=recipes/deepseek-v4-flash-0731
 mkdir -p "$output"
 
@@ -29,6 +30,9 @@ run_arm() (
     shift 2
     echo "Starting $name at $(git rev-parse HEAD)"
     export PYTHONPATH="$PWD/deps/prime-kernels"
+    if [[ $mode == --profile-casts ]]; then
+        export PYTHONPATH="$scripts/profile_casts:$PYTHONPATH"
+    fi
     export PRL_RUN_ID
     PRL_RUN_ID=$(cat /proc/sys/kernel/random/uuid)
     run_dir="$output/$name"
@@ -36,7 +40,7 @@ run_arm() (
     export TORCHINDUCTOR_CACHE_DIR="$cache/inductor" TRITON_CACHE_DIR="$cache/triton"
     trap 'rm -rf "$cache"' EXIT
 
-    uv run --no-sync rl @ "$recipe/rl.toml" @ "$recipe/gpu/rl/b200.toml" @ recipes/data/rl/fake.toml @ "$overlay" \
+    uv run --no-sync rl @ "$recipe/rl.toml" @ "$recipe/gpu/rl/b200.toml" @ recipes/data/rl/fake.toml @ "$scripts/ab.toml" \
         --output-dir "$output" --run.name "$name" --dry-run "$@"
     uv run --no-sync prepare-attempt rl @ "$run_dir/launcher/bundles/$PRL_RUN_ID/resolved/rl.json"
     nvidia-smi --query-gpu=timestamp,index,clocks.sm,power.draw,temperature.gpu,clocks_event_reasons.active \
@@ -48,8 +52,13 @@ run_arm() (
 )
 
 qag=--trainer.model.moe.compute.quantized-all-gather
-if [[ ${4:-} == --smoke ]]; then
+if [[ $mode == --smoke ]]; then
     run_arm "$main" smoke "$qag" --max-steps 2
+    exit
+elif [[ $mode == --profile-casts ]]; then
+    run_arm "$main" main-qag "$qag" --max-steps 5
+    run_arm "$main" main-qag-cache "$qag" --trainer.model.cache-quantized-casts --max-steps 5
+    run_arm "$pr" pr-qag "$qag" --max-steps 5
     exit
 fi
 
