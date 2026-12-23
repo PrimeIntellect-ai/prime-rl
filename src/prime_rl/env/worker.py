@@ -555,12 +555,18 @@ class EnvWorker:
                 if fork_point is not None and isinstance(point, dict):
                     if "episode_point" in point:
                         for entry in point.get("calls") or ():
-                            if isinstance(entry, dict) and isinstance(entry.get("trace"), dict):
+                            if (
+                                isinstance(entry, dict)
+                                and entry.get("state") != "fresh"
+                                and isinstance(entry.get("trace"), dict)
+                            ):
                                 tid = entry["trace"].get("id")
-                                if isinstance(tid, str):
+                                if isinstance(tid, str) and tid:
                                     resumed_trace_ids.add(tid)
-                    elif isinstance(point.get("id"), str):
-                        resumed_trace_ids.add(point["id"])
+                    else:
+                        tid = point.get("id")
+                        if isinstance(tid, str) and tid:
+                            resumed_trace_ids.add(tid)
         else:
             (slot,) = self.env.slots(task)
 
@@ -581,7 +587,7 @@ class EnvWorker:
                     if (
                         is_checkpoint_resume
                         and restored is not None
-                        and (not resumed_trace_ids or any(trace.id in resumed_trace_ids for trace in episode.traces))
+                        and any(trace.id in resumed_trace_ids for trace in episode.traces)
                     ):
                         # Checkpoint continuation of an already-forked episode: preserve identity
                         # and post-fork pre-checkpoint tokens, mask only original pre-fork prefix

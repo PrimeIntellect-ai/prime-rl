@@ -2008,12 +2008,16 @@ def test_compaction_prefix_replay_tags_auto_enable_checkpoints(monkeypatch):
 
 def test_fork_point_all_snapshots_reads_restore_file_and_nested_episode_calls(tmp_path):
     """Box and tool snapshots referenced only by a .restore file (including nested
-    EpisodeRestorePoint calls) are returned by all_snapshots(), kept live by
-    PrefixReplayPool.live_snapshot_ids(), and materialized by spill_fork_restores()."""
+    EpisodeRestorePoint calls) are read strictly inside save_root() (never unconfined
+    when save_root() is unset), materialized onto ForkPoint.snapshots by
+    spill_fork_restores(), and then kept live by PrefixReplayPool.live_snapshot_ids()
+    without disk access on the orchestrator."""
     from prime_rl.env.worker import spill_fork_restores, write_restores
     from prime_rl.utils.pathing import set_save_root
 
-    restore_dir = tmp_path / "prefix_replay"
+    run_dir = tmp_path / "run_a"
+    outside_dir = tmp_path / "outside"
+    restore_dir = run_dir / "prefix_replay"
     episode_point = {
         "episode_point": 1,
         "episode_id": "ep-1",
@@ -2036,34 +2040,45 @@ def test_fork_point_all_snapshots_reads_restore_file_and_nested_episode_calls(tm
         ],
     }
     (restore_path,) = write_restores(restore_dir, [("ep-1", episode_point)])
-    assert restore_path is not None
+    (outside_path,) = write_restores(outside_dir, [("ep-out", episode_point)])
+    assert restore_path is not None and outside_path is not None
 
+    # Orchestrator case (save_root() unset): never reads arbitrary restore_path files from disk.
+    set_save_root(None)
     fp = ForkPoint(tag="custom", restore_path=str(restore_path))
-    assert {s["id"] for s in fp.all_snapshots()} == {"s-box", "s-tool"}
+    fp_outside = ForkPoint(tag="custom", restore_path=str(outside_path))
+    assert fp.all_snapshots() == []
+    assert fp_outside.all_snapshots() == []
 
+    # Worker case (save_root() set): reads confined paths inside run_dir and rejects outside paths.
+    set_save_root(run_dir)
+    try:
+        assert {s["id"] for s in fp.all_snapshots()} == {"s-box", "s-tool"}
+        assert fp_outside.all_snapshots() == []
+
+        # spill_fork_restores materializes snapshots from confined pre-written restore_path entries.
+        trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
+        emit_fork_point(trace, ForkPoint(tag="custom", restore_path=str(restore_path)))
+        ep = vf.Episode(id="ep-enrich", task=vf.TraceTask(type="test", key="k0", data={}), traces=[trace], reward=1.0)
+        spill_fork_restores(ep)
+    finally:
+        set_save_root(None)
+
+    enriched = extract_fork_points(trace.info)[0]
+    assert {s["id"] for s in enriched.snapshots} == {"s-box", "s-tool"}
+
+    # Orchestrator keeps materialized snapshots live with save_root() unset (no filesystem reads).
     pool = PrefixReplayPool({"env": 1.0}, seed=0)
     pool.record_group(
         "env",
         _make_task("k0"),
         2,
         [
-            _make_episode("env", "g0", 1.0, [fp], ep_id="e0"),
+            _make_episode("env", "g0", 1.0, [enriched], ep_id="e0"),
             _make_episode("env", "g0", 0.0, [], ep_id="e1"),
         ],
     )
     assert pool.live_snapshot_ids() == {"s-box", "s-tool"}
-
-    # spill_fork_restores also materializes snapshots from pre-written restore_path entries.
-    trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
-    emit_fork_point(trace, ForkPoint(tag="custom", restore_path=str(restore_path)))
-    ep = vf.Episode(id="ep-enrich", task=vf.TraceTask(type="test", key="k0", data={}), traces=[trace], reward=1.0)
-    set_save_root(tmp_path)
-    try:
-        spill_fork_restores(ep)
-    finally:
-        set_save_root(None)
-    enriched = extract_fork_points(trace.info)[0]
-    assert {s["id"] for s in enriched.snapshots} == {"s-box", "s-tool"}
 
 
 def test_adopted_resumed_forked_group_excluded_from_state_dict_and_on_result_without_depth():
@@ -2151,6 +2166,70 @@ async def test_checkpoint_resume_diverged_fresh_restart_does_not_mask(tmp_path):
     set_save_root(tmp_path)
     try:
         resp = await worker._run(req, b"client-1", b"req-diverged-resume")
+    finally:
+        set_save_root(None)
+
+    assert resp.head is not None
+    assert FORK_DEPTH_KEY not in fresh_trace.info
+    assert resp.head["traces"][0]["trainable_tokens"] == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_point",
+    [
+        {"episode_point": 1, "episode_id": "ep-fresh", "calls": [{"seat": "agent", "n": 0, "state": "fresh"}]},
+        {"nodes": [{}, {}]},
+    ],
+    ids=["fresh_episode_point", "missing_trace_id"],
+)
+async def test_checkpoint_resume_without_trace_ids_does_not_mask_fresh_restart(tmp_path, saved_point):
+    """When req.restore is readable but exposes no usable trace IDs (e.g. an episode saved
+    in state='fresh' before its first turn, or a payload missing trace ids) and run_slot
+    restarts fresh, the fresh rollout must NOT be masked or stamped with FORK_DEPTH_KEY."""
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker, write_restores
+    from prime_rl.utils.pathing import set_save_root
+
+    restore_dir = tmp_path / "restores"
+    (ckpt_path,) = write_restores(restore_dir, [("resumed-ep-id", saved_point)])
+    assert ckpt_path is not None
+
+    fresh_trace = _make_real_trace(num_nodes=4, tokens_per_node=2)
+    fresh_trace.id = "fresh-restart-trace-id"
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        return vf.Episode(
+            id=slot.id,
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[fresh_trace],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker._kept = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g-resume",
+        restore=str(ckpt_path),
+        fork_point=ForkPoint(tag="end_of_rollout", prefix_nodes=2, depth=2).model_dump(mode="json"),
+    )
+    set_save_root(tmp_path)
+    try:
+        resp = await worker._run(req, b"client-1", b"req-no-ids-resume")
     finally:
         set_save_root(None)
 

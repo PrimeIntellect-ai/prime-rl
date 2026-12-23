@@ -16,7 +16,6 @@ out of the training loss.
 from __future__ import annotations
 
 from collections.abc import Callable
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -64,9 +63,13 @@ def _extract_restore_snapshots(point: Any, add: Callable[[Any], None]) -> None:
 
 
 def _read_restore_file_snapshots(restore_path: str) -> list[dict[str, Any]]:
-    """Best-effort extraction of snapshot dicts stored inside a local ``.restore`` file."""
+    """Best-effort extraction of snapshot dicts stored inside a confined local ``.restore`` file.
+
+    Requires ``save_root()`` to be set (the worker run directory) so untrusted ``restore_path``
+    values received by an orchestrator without a save root never open arbitrary local files.
+    """
     try:
-        path = confined(restore_path) if save_root() is not None else Path(restore_path)
+        path = confined(restore_path)
         if path.suffix != ".restore" or not path.is_file():
             return []
         saved = unpack(path.read_bytes())
@@ -106,7 +109,7 @@ class ForkPoint(BaseModel):
     """Optional follow-up user message stamped at dispatch (from ``prefix_replay.<tag>.user_message``)
     and injected into ``checkpoint.session["resume_messages"]`` when continuing an idle checkpoint."""
 
-    _restore_path_cache: tuple[str, list[dict[str, Any]]] | None = PrivateAttr(default=None)
+    _restore_path_cache: tuple[tuple[str, str], list[dict[str, Any]]] | None = PrivateAttr(default=None)
 
     def all_snapshots(self) -> list[dict[str, Any]]:
         """Every verifiers runtime snapshot dict referenced by this fork point (deduplicated by id)."""
@@ -121,12 +124,15 @@ class ForkPoint(BaseModel):
             _add(snap)
         _extract_restore_snapshots(self.restore, _add)
         if self.restore_path is not None and self.restore is None:
-            cached = self._restore_path_cache
-            if cached is None or cached[0] != self.restore_path:
-                cached = (self.restore_path, _read_restore_file_snapshots(self.restore_path))
-                self._restore_path_cache = cached
-            for snap in cached[1]:
-                _add(snap)
+            root = save_root()
+            if root is not None:
+                cache_key = (str(root), self.restore_path)
+                cached = self._restore_path_cache
+                if cached is None or cached[0] != cache_key:
+                    cached = (cache_key, _read_restore_file_snapshots(self.restore_path))
+                    self._restore_path_cache = cached
+                for snap in cached[1]:
+                    _add(snap)
         return list(found.values())
 
 
