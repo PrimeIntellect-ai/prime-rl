@@ -13,7 +13,7 @@ from typing import Any, Callable, List
 import torch
 import torch.nn as nn
 from huggingface_hub import snapshot_download
-from huggingface_hub.errors import LocalEntryNotFoundError
+from huggingface_hub.errors import HFValidationError, LocalEntryNotFoundError
 from torch.distributed.tensor import DTensor
 
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointSection
@@ -322,14 +322,17 @@ def _hub_revision(name: str) -> str | None:
     """The commit of the cached snapshot of Hub model ``name``, or None when the cache does not hold it."""
     try:
         return Path(snapshot_download(repo_id=name, repo_type="model", local_files_only=True)).name
-    except LocalEntryNotFoundError:
+    except (LocalEntryNotFoundError, HFValidationError):
         return None
 
 
 @functools.cache
 def base_model_identity(name: str) -> dict[str, Any]:
     """How a manifest identifies a base model: a model directory by the SHA-256 of each safetensors file, a Hub model
-    by the commit of its cached snapshot. Cached, since hashing reads the whole base."""
+    by the commit of its cached snapshot, or a checkpoint step by name alone. Cached, since hashing reads the whole
+    base."""
+    if has_step_dir_name(name):
+        return {"name": name, "revision": None, "files": None}
     if Path(name).exists():
         files = {path.name: _sha256(path) for path in safetensors_paths(Path(name))}
         return {"name": name, "revision": None, "files": files}
