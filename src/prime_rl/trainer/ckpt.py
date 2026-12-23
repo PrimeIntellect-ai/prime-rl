@@ -1365,7 +1365,13 @@ class CheckpointManager:
                 partial(_read_remote_bytes, remote_source.remote, manifest_key), remote_source.label
             )
             self.load_from_remote(
-                remote_source, model, optimizers, progress, dataloader, base_loaded=base_loaded, moe_balancer=moe_balancer
+                remote_source,
+                model,
+                optimizers,
+                progress,
+                dataloader,
+                base_loaded=base_loaded,
+                moe_balancer=moe_balancer,
             )
             source_label: Path | str = remote_source.label
         else:
