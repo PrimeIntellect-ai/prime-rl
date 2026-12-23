@@ -276,6 +276,16 @@ def server(config: EngineConfig):
     parser = make_arg_parser(parser)
     args = parser.parse_args(args=[], namespace=namespace)
     assert args is not None
+    if os.environ.get("FLASH_KL_SERVE") == "1":
+        engine = config.vllm
+        if engine.tensor_parallel_size != 1 or engine.data_parallel_size != 8 or not config.routed_experts_in_kv_cache:
+            raise ValueError("Flash replay requires TP1, DP8 and routed experts in KV")
+        if engine.max_model_len is None or engine.max_model_len > 262144:
+            raise ValueError("Flash replay supports at most 256K context")
+        if (engine.speculative_config or {}).get("num_speculative_tokens", 0) > 3:
+            raise ValueError("Flash replay supports at most three draft tokens per request")
+        # LLEP symmetric memory requires distinct visible CUDA ordinals on all ranks.
+        args.device_ids = [int(os.environ["FLASH_KL_GPU"])]
     validate_parsed_serve_args(args)
 
     # Set the worker extension class based on the broadcast backend

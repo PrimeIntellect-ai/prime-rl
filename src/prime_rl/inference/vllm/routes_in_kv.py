@@ -500,6 +500,9 @@ class RoutesKVWorkerConnector:
         self.vllm_config = vllm_config
         self.capturer = RoutesKVCapturer(vllm_config)
         bind_routed_experts_capturer(model, self.capturer)
+        if getattr(model, "_live_parity", False):
+            for layer in model.model.layers:
+                layer.ffn._capture = self.capturer
         self.group = None
         self.block_size = None
         self.sink = None

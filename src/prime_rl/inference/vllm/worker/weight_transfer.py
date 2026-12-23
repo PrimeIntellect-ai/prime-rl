@@ -1,4 +1,5 @@
 import hashlib
+import os
 from dataclasses import replace
 from typing import Iterable, Iterator, Literal
 
@@ -154,3 +155,9 @@ def load_weights_checkpoint_layerwise(
                     raise ValueError(f"Weight reload changed the layout of {type(module).__name__}.{name}")
                 original.copy_(updated)
                 setattr(module, name, original)
+
+
+if os.environ.get("FLASH_KL_SERVE") == "1":
+    from live import install_worker
+
+    install_worker()

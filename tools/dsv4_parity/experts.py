@@ -57,7 +57,7 @@ def forward(self, x, input_ids=None, mega_gate_metadata=None):
     )
 
     state = self._state
-    assert x.ndim == 2 and 0 < x.size(0) <= 8192
+    assert x.ndim == 2 and 0 < x.size(0) <= 16384
     w = self._packed
     gate = self.gate
     logits = torch.mm(x, gate.weight.t(), out_dtype=torch.float32)
@@ -66,24 +66,42 @@ def forward(self, x, input_ids=None, mega_gate_metadata=None):
         ids = gate.tid2eid[input_ids].long()
     else:
         ids = torch.topk(scores + gate.e_score_correction_bias.float(), k=6, dim=1).indices
-    self._capture.device_buffer[: x.shape[0], self._number].copy_(ids)
+    if self._capture is not None:
+        if hasattr(self._capture, "device_buffer"):
+            self._capture.device_buffer[: x.shape[0], self._number].copy_(ids)
+        else:
+            self._capture.capture(self._number, ids.contiguous())
     values = scores.gather(1, ids)
     probs = (values / (values.sum(dim=-1, keepdim=True) + 1e-20)) * 1.5
 
-    # Every rank in this controlled test has the same row count.
+    # Symmetric-buffer kernels must execute the same number of calls across ranks.
+    from vllm.forward_context import get_forward_context
+
+    meta = get_forward_context().dp_metadata
+    n = x.shape[0]
+    max_n = int(meta.num_tokens_across_dp_cpu.max()) if meta is not None else n
+    if max_n < n or max_n > 16384:
+        raise RuntimeError(f"Invalid DP counts {max_n=} {n=}")
+    rows = x
+    if max_n > n:
+        pad = max_n - n
+        rows = F.pad(x, (0, 0, 0, pad))
+        ids = torch.cat([ids, torch.arange(pad * 6, device=x.device).reshape(-1, 6) % 256])
+        probs = F.pad(probs, (0, 0, 0, pad))
+
     def run_chunk(rows, selections, weights):
         vids, foreign, plan_id = state.plan(selections.contiguous())
         q, scale = mx_cast(rows.contiguous(), along_rows=False)
         return state.forward_mxfp8(q, pack_ue8m0_k_major(scale), vids, foreign, plan_id, weights, w.l1, w.l2, 10.0)
 
-    out = [run_chunk(*chunk) for chunk in zip(x.split(4096), ids.split(4096), probs.split(4096), strict=True)]
+    out = [run_chunk(*chunk) for chunk in zip(rows.split(4096), ids.split(4096), probs.split(4096), strict=True)]
     y = out[0] if len(out) == 1 else torch.cat(out, 0)
     shared = self.shared_experts
     gu, _ = shared.gate_up_proj(x)
     g, u = gu.chunk(2, -1)
     act = F.silu(g.clamp(max=10.0)) * u.clamp(-10.0, 10.0)
     z, _ = shared.down_proj(act)
-    return y + z
+    return y[:n] + z
 
 
 def install(model, capture):

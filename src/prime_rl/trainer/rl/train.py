@@ -3,6 +3,7 @@ import prime_rl._compat  # noqa: F401
 from collections.abc import Callable
 from contextlib import nullcontext
 from functools import partial
+import os
 import time
 import asyncio
 from datetime import timedelta
@@ -149,6 +150,11 @@ class ForwardBackwardResult(NamedTuple):
 
 @clean_exit
 def train(config: TrainerConfig):
+    flash_parity = os.environ.get("FLASH_KL_TRAIN") == "1"
+    if flash_parity:
+        # Compiled V4 decoder blocks change logits even for fixed expert routes.
+        # Resolve this before config logging and before activation checkpointing wraps the layers.
+        config.model.compile = None
     # Setup world and logger
     world = get_world()
     if world.is_master:
@@ -265,6 +271,11 @@ def train(config: TrainerConfig):
     t0 = time.perf_counter()
     from_checkpoint = init_ckpt is not None
     loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
+    if flash_parity:
+        from numerics import install_trainer
+
+        install_trainer()
+        logger.info("Flash parity trainer enabled with eager decoder blocks, C4 sorting and MXFP8")
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
@@ -317,6 +328,9 @@ def train(config: TrainerConfig):
 
     is_moe_model = is_tt_moe_model(model)
     staleness_bin_edges = torch.tensor(STALENESS_BIN_EDGES, dtype=torch.int16, device="cuda")
+    replay_edges = None
+    if flash_parity:
+        replay_edges = torch.tensor([2048, 8192, 32768, 131072], device="cuda")
     ep_group = parallel_dims.get_mesh("ep").get_group() if parallel_dims.ep_enabled else None
 
     # Fresh adapter init after FSDP materialization (the pretrained checkpoint
@@ -686,6 +700,21 @@ def train(config: TrainerConfig):
                     STALENESS_BINS,
                     fold_all=False,
                 )
+
+                if replay_edges is not None:
+                    # Compare same-version samples only. Use full packed positions after CP gather.
+                    positions = micro_batch["position_ids"].to("cuda").reshape_as(mismatch_mask)
+                    fresh = mismatch_mask & (staleness == 0)
+                    error = (out["logprobs"].detach() - inference_logprobs).abs()
+                    buckets = torch.bucketize(positions.contiguous(), replay_edges, right=True)
+                    ranges = ["0-2k", "2-8k", "8-32k", "32-128k", "128k+"]
+                    tensor_stats.add("fresh_replay_abs_error", error, fresh, buckets, ranges)
+                    tensor_stats.add("fresh_replay_exact", error == 0, fresh, buckets, ranges)
+                    tensor_stats.add("fresh_replay_kl", mismatch_kl, fresh, buckets, ranges)
+                    # A sampled span start approximates a prefill boundary, including after tool calls.
+                    starts = ~mismatch_mask.roll(1, dims=-1) | (positions == 0)
+                    starts[..., 0] = True
+                    tensor_stats.add("fresh_span_kl", mismatch_kl, fresh, starts.long(), ["continuation", "first"])
 
             if annotate and annotation_writer is not None:
                 annotation_writer.export(micro_batch, out)
