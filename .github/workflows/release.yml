@@ -92,29 +92,18 @@ jobs:
             exit 0
           fi
 
-          TAG_EXISTS_LOCAL=false
-          TAG_EXISTS_REMOTE=false
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            TAG_EXISTS_LOCAL=true
+          # A retry may reuse the tag only for the same version-bump commit.
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            if [ "$(git rev-parse "refs/tags/$TAG^{commit}")" != "$GITHUB_SHA" ]; then
+              echo "::error::Release tag $TAG does not point to the version-bump commit."
+              exit 1
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$TAG" -m "Release $TAG"
+            git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push origin "refs/tags/$TAG"
           fi
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            TAG_EXISTS_REMOTE=true
-          fi
-
-          if [ "$TAG_EXISTS_LOCAL" = "true" ] || [ "$TAG_EXISTS_REMOTE" = "true" ]; then
-            # Tag exists but draft hasn't been published — proceed to publish
-            # (covers retries after the release-from-auto-tag step failed).
-            echo "Tag ${TAG} already exists with a draft release; will publish."
-            echo "created=true" >> "$GITHUB_OUTPUT"
-            echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-            echo "version=$NEW_VERSION" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$TAG" -m "Release $TAG"
-          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' push origin "refs/tags/$TAG"
 
           echo "created=true" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -153,7 +142,7 @@ jobs:
           gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
 
   resolve-release:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'workflow_dispatch' || (startsWith(github.ref, 'refs/tags/v') && !github.event.deleted)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -161,47 +150,43 @@ jobs:
       tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
     steps:
-      - name: Checkout tagged release (dispatch)
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-          ref: refs/tags/${{ inputs.tag }}
+      - name: Authorize release
+        id: authorize
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a release tag of the form vX.Y.Z."
+            exit 1
+          fi
+          role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_ACTOR/permission" --jq '.role_name')
+          if [[ "$role" != maintain && "$role" != admin ]]; then
+            echo "::error::Publishing a release requires maintain or admin."
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Checkout tagged release (push)
-        if: github.event_name != 'workflow_dispatch'
+      - name: Checkout tagged release
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
+          ref: refs/tags/${{ steps.authorize.outputs.tag }}
 
       - name: Resolve release version
         id: release
         env:
-          EVENT_NAME: ${{ github.event_name }}
-          PUSHED_REF: ${{ github.ref_name }}
-          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+          TAG: ${{ steps.authorize.outputs.tag }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$PUSHED_REF"
-          fi
-
-          if [ -z "$TAG" ]; then
-            echo "Unable to determine release tag" >&2
+          if [[ "$GITHUB_EVENT_NAME" == push && "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            echo "::error::Release tag $TAG changed after the push."
             exit 1
           fi
-
-          case "$TAG" in
-            v*)
-              ;;
-            *)
-              echo "Release tags must be prefixed with 'v' (received '$TAG')" >&2
-              exit 1
-              ;;
-          esac
+          if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+            echo "::error::Release tag $TAG must be reachable from main."
+            exit 1
+          fi
 
           VERSION="${TAG#v}"
           FILE_VERSION=$(python - <<'PY'
