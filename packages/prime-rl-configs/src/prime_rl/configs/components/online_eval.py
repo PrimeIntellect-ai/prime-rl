@@ -12,7 +12,13 @@ from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, HeartbeatConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
-from prime_rl.configs.components.orchestrator.sources import EvalSourcesConfig, ScheduledEvalConfig
+from prime_rl.configs.components.orchestrator.sources import (
+    EvalEarlyStopConfig as EvalEarlyStopConfig,
+)
+from prime_rl.configs.components.orchestrator.sources import (
+    EvalSourcesConfig,
+    ScheduledEvalConfig,
+)
 
 
 class ServedEvalConfig(EvalSourcesConfig):

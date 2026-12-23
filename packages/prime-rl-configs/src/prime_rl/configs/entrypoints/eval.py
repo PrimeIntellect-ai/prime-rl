@@ -17,7 +17,12 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_key,
     env_worker_pool_ports,
 )
-from prime_rl.configs.components.online_eval import ServedEvalConfig
+from prime_rl.configs.components.online_eval import (
+    EvalEarlyStopConfig as EvalEarlyStopConfig,
+)
+from prime_rl.configs.components.online_eval import (
+    ServedEvalConfig,
+)
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 
 

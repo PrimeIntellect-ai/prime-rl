@@ -47,6 +47,7 @@ class EvalSource(Reconfigurable):
             self.intervals[env.name] = intervals[env.name] if intervals is not None else 1
 
         self.queue: deque[TaskRequest] = deque()
+        self.planned_groups: dict[tuple[str, int], list[tuple[str, str]]] = {}
 
         # A fresh run evaluates the base policy. Resumed runs apply interval
         # rules to the loaded checkpoint and later policies.
@@ -75,6 +76,7 @@ class EvalSource(Reconfigurable):
         for episode in completed:
             saved[episode.env.name or episode.env.id].append(episode)
         restored: list[SavedEpisode] = []
+        planned_by_env: dict[str, list[tuple[str, str]]] = {name: [] for name in fired}
         # Round-robin across fired envs (A₁, B₁, A₂, B₂, …) so the
         # dispatcher rotates at example granularity. ``try_schedule``'s
         # continue-group branch still keeps each example's group_size
@@ -87,6 +89,7 @@ class EvalSource(Reconfigurable):
                 task, kept, rollouts = planned
                 # Each selected occurrence owns one group, including its restored episodes.
                 group = vf.GroupInfo(id=str(uuid.uuid4()))
+                planned_by_env[env_name].append((group.id, task.hash))
                 for episode in kept:
                     episode.group = group
                 restored.extend(kept)
@@ -94,6 +97,8 @@ class EvalSource(Reconfigurable):
                     self.queue.append(
                         TaskRequest(env_name=env_name, task=task, step=step, rollouts=rollouts, group_id=group.id)
                     )
+        for env_name, groups in planned_by_env.items():
+            self.planned_groups[(env_name, step)] = groups
         return fired, restored
 
     def next_task(self) -> TaskRequest | None:
@@ -106,6 +111,20 @@ class EvalSource(Reconfigurable):
         """Remove and return queued examples for a superseded eval step."""
         cancelled = [request for request in self.queue if request.step == step]
         self.queue = deque(request for request in self.queue if request.step != step)
+        return cancelled
+
+    def cancel_env_step(self, env_name: str, step: int) -> list[TaskRequest]:
+        """Remove and return queued examples for a single ``(env_name, step)`` epoch."""
+        cancelled = [request for request in self.queue if request.env_name == env_name and request.step == step]
+        self.queue = deque(
+            request for request in self.queue if not (request.env_name == env_name and request.step == step)
+        )
+        return cancelled
+
+    def cancel_group(self, group_id: str) -> list[TaskRequest]:
+        """Remove and return any queued example matching ``group_id``."""
+        cancelled = [request for request in self.queue if request.group_id == group_id]
+        self.queue = deque(request for request in self.queue if request.group_id != group_id)
         return cancelled
 
     def queued_sources(self) -> set[str]:

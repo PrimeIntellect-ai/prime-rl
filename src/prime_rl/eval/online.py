@@ -14,13 +14,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
-from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
+from prime_rl.eval.gatekeeper import TaskBaseline
+from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner, load_champion_baselines
 from prime_rl.orchestrator.clients import wire_inference_client
+from prime_rl.orchestrator.types import EvalBatch
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights.receiver import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.logger import get_logger, setup_logger
@@ -33,6 +36,15 @@ from prime_rl.utils.wiring import Wiring
 STARTUP_BROADCAST_TIMEOUT_S = 1200
 
 
+@dataclass
+class ChampionState:
+    """In-session full-population Champion tracked per eval environment across weight broadcasts."""
+
+    step: int | None
+    mean_reward: float
+    task_scores: dict[str, TaskBaseline]
+
+
 class OnlineEval:
     def __init__(self, config: SFTOnlineEvalConfig) -> None:
         assert config.model is not None, "the sft launcher fills eval.model"
@@ -41,6 +53,7 @@ class OnlineEval:
         # The last weight-broadcast step already handled (evaluated or skipped).
         self.last_step = config.resume_step or 0
         self.receiver: WeightReceiver | None = None
+        self.champions: dict[str, ChampionState] = {}
 
     async def run(self) -> None:
         config = self.config
@@ -56,6 +69,7 @@ class OnlineEval:
             overview_flavor="sft",
         )
         await self.runner.setup(skip_first_step=config.skip_first_step, is_resumed=config.resume_step is not None)
+        await self._seed_champions()
 
         assert config.broadcasts_dir is not None  # resolved by the config validator
         # A hand-written config may omit the transport; broadcasts are then plain
@@ -163,6 +177,67 @@ class OnlineEval:
         }
         return due - set(steps)
 
+    async def _seed_champions(self) -> None:
+        """Seed initial per-env Champions from ``early_stop.baseline_dir`` when configured."""
+        early_stop = self.config.early_stop
+        if early_stop is None or early_stop.method == "none" or early_stop.baseline_dir is None:
+            return
+        loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, self.runner.eval_envs.names)
+        for env_name, scores in loaded.items():
+            if not scores:
+                continue
+            mean_reward = sum(tb.mean_reward for tb in scores.values()) / len(scores)
+            self.champions[env_name] = ChampionState(step=None, mean_reward=mean_reward, task_scores=scores)
+            get_logger().info(
+                f"Seeded initial Champion for {env_name} from {early_stop.baseline_dir} "
+                f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, method={early_stop.method})"
+            )
+
+    def champion_baselines_for(self, fired: list[str]) -> dict[str, dict[str, TaskBaseline]] | None:
+        """Return current Champion per-task baselines for the fired environments."""
+        early_stop = self.config.early_stop
+        if early_stop is None or early_stop.method == "none":
+            return None
+        return {env_name: self.champions[env_name].task_scores for env_name in fired if env_name in self.champions}
+
+    def update_champion(self, batch: EvalBatch) -> None:
+        """Promote a full-population ``EvalBatch`` to the in-session Champion when it improves
+        on the current Champion (or initializes the Champion on the first complete epoch)."""
+        early_stop = self.config.early_stop
+        if early_stop is None or early_stop.method == "none":
+            return
+        if batch.early_stopped:
+            return
+        if batch.accumulator.cancelled - batch.accumulator.pass_at_k_cancelled > 0:
+            return
+        if not batch.task_scores:
+            return
+
+        mean_reward = sum(tb.mean_reward for tb in batch.task_scores.values()) / len(batch.task_scores)
+        current = self.champions.get(batch.env_name)
+        if current is None:
+            self.champions[batch.env_name] = ChampionState(
+                step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)
+            )
+            get_logger().info(
+                f"Initialized in-session Champion for {batch.env_name} at step {batch.step} "
+                f"(mean_reward={mean_reward:.4f}, tasks={len(batch.task_scores)})"
+            )
+            return
+
+        improved = batch.paired_delta > 0.0 if batch.paired_delta is not None else mean_reward > current.mean_reward
+        if improved:
+            delta = batch.paired_delta if batch.paired_delta is not None else mean_reward - current.mean_reward
+            prev_label = f"step {current.step}" if current.step is not None else "baseline_dir"
+            self.champions[batch.env_name] = ChampionState(
+                step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)
+            )
+            get_logger().success(
+                f"Promoted step {batch.step} to new Champion for {batch.env_name} "
+                f"(prev {prev_label}: {current.mean_reward:.4f} -> {mean_reward:.4f}, "
+                f"delta={delta:+.4f}, tasks={len(batch.task_scores)})"
+            )
+
     async def maybe_run_eval(self, step: int, *, reload_weights: bool = False, force: bool = False) -> None:
         """Fire eligible envs for one checkpoint step and run the full epoch(s),
         reloading the inference weights first. No-op when no env is due — except
@@ -196,7 +271,14 @@ class OnlineEval:
         if not fired:
             return
         superseding_step = (lambda: self.next_published_step(step)) if self.config.cancel_on_new_checkpoint else None
-        await runner.run_epoch(fired, step, superseding_step=superseding_step)
+        batches = await runner.run_epoch(
+            fired,
+            step,
+            superseding_step=superseding_step,
+            champion_baselines=self.champion_baselines_for(fired),
+        )
+        for batch in batches:
+            self.update_champion(batch)
 
 
 @clean_exit

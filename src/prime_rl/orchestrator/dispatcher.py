@@ -1050,11 +1050,10 @@ class Dispatcher:
             self.queued_train_rollouts -= len(item.traces)
         return item
 
-    async def drop_group(self, group_id: uuid.UUID, *, reason: CancelReason) -> int:
-        """Cancel this group's remaining in-flight tasks and emit one
-        ``GroupCancellation`` covering every episode it still owes the sink (both
-        in-flight and never-dispatched), so count-to-``group_size``
-        finalization still fires. Returns the owed count for metrics."""
+    def _claim_group(
+        self, group_id: uuid.UUID, *, reason: CancelReason
+    ) -> tuple[GroupCancellation | None, list[asyncio.Task]]:
+        """Synchronously claim a group's unscheduled and in-flight episodes."""
         group = self.groups.pop(group_id, None)
         # Sync claim phase: pop matching tasks from ``self.inflight`` and
         # release their permits in one non-yielding sweep. After this loop
@@ -1073,32 +1072,41 @@ class Dispatcher:
         inflight_cancelled = len(claimed)
         unscheduled_cancelled = group.episodes_to_schedule if group is not None else 0
         cancelled = inflight_cancelled + unscheduled_cancelled
+        if cancelled <= 0:
+            return None, []
 
-        if cancelled > 0:
-            # ``group`` can be ``None`` only if every episode was already
-            # emitted — then nothing is in flight or unscheduled, so kind/env
-            # always resolve from the group or a claimed meta.
-            kind = group.kind if group is not None else claimed[-1][1].kind
-            env_name = group.env_name if group is not None else claimed[-1][1].env_name
-            self.metrics.record_cancellation(kind=kind, env_name=env_name, n=cancelled)
-            get_logger().debug(
-                f"Dropped {kind} group | group={str(group_id)[:8]} env={env_name} reason={reason} | "
-                f"cancelled={cancelled} (inflight={inflight_cancelled} unscheduled={unscheduled_cancelled})"
-            )
-            await self.emit(
-                GroupCancellation(
-                    kind=kind,
-                    env_name=env_name,
-                    group_id=str(group_id),
-                    step=group.step if group is not None else claimed[-1][1].step,
-                    count=cancelled,
-                    reason=reason,
-                )
-            )
+        # ``group`` can be ``None`` only if every episode was already
+        # emitted — then nothing is in flight or unscheduled, so kind/env
+        # always resolve from the group or a claimed meta.
+        kind = group.kind if group is not None else claimed[-1][1].kind
+        env_name = group.env_name if group is not None else claimed[-1][1].env_name
+        step = group.step if group is not None else claimed[-1][1].step
+        self.metrics.record_cancellation(kind=kind, env_name=env_name, n=cancelled)
+        get_logger().debug(
+            f"Dropped {kind} group | group={str(group_id)[:8]} env={env_name} reason={reason} | "
+            f"cancelled={cancelled} (inflight={inflight_cancelled} unscheduled={unscheduled_cancelled})"
+        )
+        cancellation = GroupCancellation(
+            kind=kind,
+            env_name=env_name,
+            group_id=str(group_id),
+            step=step,
+            count=cancelled,
+            reason=reason,
+        )
+        return cancellation, [task for task, _ in claimed]
 
+    async def drop_group(self, group_id: uuid.UUID, *, reason: CancelReason) -> int:
+        """Cancel this group's remaining in-flight tasks and emit one
+        ``GroupCancellation`` covering every episode it still owes the sink (both
+        in-flight and never-dispatched), so count-to-``group_size``
+        finalization still fires. Returns the owed count for metrics."""
+        cancellation, claimed = self._claim_group(group_id, reason=reason)
+        if cancellation is not None:
+            await self.emit(cancellation)
         if claimed:
-            await self._cancel_claimed([task for task, _ in claimed])
-        return cancelled
+            await self._cancel_claimed(claimed)
+        return cancellation.count if cancellation is not None else 0
 
     async def cancel_inflight_episodes(self) -> None:
         """Cancel all in-flight episodes. Used on shutdown — doesn't emit
@@ -1191,13 +1199,102 @@ class Dispatcher:
                 GroupCancellation(
                     kind="eval",
                     env_name=request.env_name,
-                    group_id=str(uuid.uuid4()),
+                    group_id=request.group_id or str(uuid.uuid4()),
                     step=request.step,
                     count=count,
                     reason="superseded",
                 )
             )
         return cancelled
+
+    async def cancel_eval_env_step(self, env_name: str, step: int, *, reason: CancelReason = "early_stop") -> int:
+        """Cancel queued and active eval groups for a single ``(env_name, step)`` epoch
+        without pausing other environments."""
+        if self.eval_source is None or self.eval_envs is None:
+            return 0
+
+        cancellations: list[GroupCancellation] = []
+        claimed_tasks: list[asyncio.Task] = []
+        async with self.scheduling_lock:
+            queued = self.eval_source.cancel_env_step(env_name, step)
+            group_ids = {
+                gid
+                for gid, group in self.groups.items()
+                if group.kind == "eval" and group.env_name == env_name and group.step == step
+            }
+            group_ids.update(
+                meta.group_id
+                for meta in self.inflight.values()
+                if meta.kind == "eval" and meta.env_name == env_name and meta.step == step
+            )
+            for gid in group_ids:
+                cancellation, claimed = self._claim_group(gid, reason=reason)
+                if cancellation is not None:
+                    cancellations.append(cancellation)
+                claimed_tasks.extend(claimed)
+
+        for request in queued:
+            count = (
+                request.rollouts
+                if request.rollouts is not None
+                else self.eval_envs.get(request.env_name).config.group_size
+            )
+            self.metrics.record_cancellation(kind="eval", env_name=request.env_name, n=count)
+            cancellations.append(
+                GroupCancellation(
+                    kind="eval",
+                    env_name=request.env_name,
+                    group_id=request.group_id or str(uuid.uuid4()),
+                    step=request.step,
+                    count=count,
+                    reason=reason,
+                )
+            )
+
+        if claimed_tasks:
+            await self._cancel_claimed(claimed_tasks)
+        for cancellation in cancellations:
+            await self.emit(cancellation)
+        return sum(cancellation.count for cancellation in cancellations)
+
+    async def drop_eval_group(self, group_id: str, *, reason: CancelReason = "pass_at_k_early_stop") -> int:
+        """Cancel any remaining queued, unscheduled, or in-flight rollouts for one eval group."""
+        if self.eval_envs is None:
+            return 0
+
+        cancellations: list[GroupCancellation] = []
+        claimed_tasks: list[asyncio.Task] = []
+        gid = uuid.UUID(group_id)
+        async with self.scheduling_lock:
+            queued = self.eval_source.cancel_group(group_id) if self.eval_source is not None else []
+            cancellation, claimed = self._claim_group(gid, reason=reason)
+            if cancellation is not None:
+                cancellations.append(cancellation)
+            claimed_tasks.extend(claimed)
+
+        for request in queued:
+            count = (
+                request.rollouts
+                if request.rollouts is not None
+                else self.eval_envs.get(request.env_name).config.group_size
+            )
+            self.metrics.record_cancellation(kind="eval", env_name=request.env_name, n=count)
+            cancellations.append(
+                GroupCancellation(
+                    kind="eval",
+                    env_name=request.env_name,
+                    group_id=group_id,
+                    step=request.step,
+                    count=count,
+                    reason=reason,
+                )
+            )
+
+        if claimed_tasks:
+            await self._cancel_claimed(claimed_tasks)
+        for cancellation in cancellations:
+            await self.emit(cancellation)
+        return sum(cancellation.count for cancellation in cancellations)
 
     # ── metrics ────────────────────────────────────────────────────────────
 

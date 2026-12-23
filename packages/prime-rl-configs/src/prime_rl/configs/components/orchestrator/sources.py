@@ -1,4 +1,5 @@
-from typing import Annotated, Any, get_args
+from pathlib import Path
+from typing import Annotated, Any, Literal, get_args
 
 import verifiers.v1 as vf
 from pydantic import AliasChoices, BaseModel, Field, SerializeAsAny, TypeAdapter, ValidationError, model_validator
@@ -234,6 +235,47 @@ class TrainConfig(SourceGroupConfig):
         return self
 
 
+class EvalEarlyStopConfig(BaseConfig):
+    """Paired online sequential checkpoint gatekeeping and pass@k sibling early-stopping."""
+
+    method: Literal["none", "posterior_eol", "bridge_obf", "whitehead"] = "none"
+    """Sequential stopping rule for paired Champion vs Challenger checkpoint comparison.
+    ``none`` disables sequential checkpoint stopping."""
+
+    baseline_dir: Path | None = None
+    """Run directory (or trace-stream directory) of the Champion baseline for standalone ``eval``.
+    In ``OnlineEval``, the in-session Champion is tracked automatically across weight broadcasts
+    and ``baseline_dir`` optionally seeds the initial Champion."""
+
+    eol_eps: float = Field(0.0005, gt=0.0)
+    """Expected opportunity loss stopping threshold for ``posterior_eol`` (default 0.05 pp)."""
+
+    alpha: float = Field(0.05, gt=0.0, lt=0.5)
+    """Two-sided significance level for ``bridge_obf`` and ``whitehead``."""
+
+    delta_ref: float = Field(0.04, gt=0.0)
+    """Target improvement margin defining the inner futility wedge for ``whitehead``."""
+
+    min_tasks: int = Field(32, ge=2)
+    """Minimum number of completed paired tasks (in planned task order) before any early check."""
+
+    min_population_size: int = Field(60, ge=1)
+    """Minimum taskset population size ``N`` required to enable sequential early stopping;
+    smaller tasksets automatically fall back to a full run."""
+
+    check_every_tasks: int = Field(32, ge=1)
+    """Evaluate the gatekeeper only when complete task groups accumulate in multiples of this
+    batch size in deterministic planned task order."""
+
+    symmetric_cap_quantile: float | None = Field(None, gt=0.5, lt=1.0)
+    """Optional upper quantile (in ``(0.5, 1.0)``) used to symmetrically cap extreme paired task
+    scores identically on Champion and Challenger before computing differences."""
+
+    pass_at_k_early_stop: bool = False
+    """Cancel remaining unstarted and in-flight rollouts of a task group as soon as one rollout
+    in the group achieves ``reward >= 1.0``."""
+
+
 class EvalSourcesConfig(SourceGroupConfig):
     """Eval sources and the defaults they inherit."""
 
@@ -249,6 +291,10 @@ class EvalSourcesConfig(SourceGroupConfig):
 
     group_size: int = Field(1, ge=1)
     """Rollouts per example that every eval source inherits."""
+
+    early_stop: EvalEarlyStopConfig | None = None
+    """Optional paired sequential checkpoint gatekeeping and pass@k sibling early-stop config.
+    Disabled by default (``None``)."""
 
     @model_validator(mode="after")
     def validate_non_empty_sources(self):
