@@ -1,0 +1,1 @@
+{"model": "Qwen/Qwen3-0.6B", "messages": [{"role": "user", "content": "Reply with the word Paris. /no_think"}], "max_tokens": 16, "temperature": 0}
