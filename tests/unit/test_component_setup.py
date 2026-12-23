@@ -9,9 +9,12 @@ from pathlib import Path
 import pytest
 
 import prime_rl.components.engine as engine_module
+import prime_rl.components.torchrun as torchrun
 from prime_rl.configs.base import LAUNCH_FILE, dump_launch
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints.inference import write_slurm_script
 from prime_rl.utils import rdma, startup
@@ -80,6 +83,18 @@ def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatc
         env = engine_module.node_env(config.components()["engine"], wiring, tmp_path)
         assert env.get("GLOO_SOCKET_IFNAME") == gloo
         assert "UCX_NET_DEVICES" not in env
+
+
+def test_modelexpress_uses_the_rdma_ports_ucx_can_open(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "mlx5_0:1")
+    monkeypatch.setattr(torchrun, "rdma_net_devices", lambda: "mlx5_0:1")
+    local = Wiring({"engine": ["localhost"]}, "engine", 0)
+    for transport, devices in (("modelexpress", "mlx5_0:1"), ("filesystem", None)):
+        engine = EngineConfig(weight_broadcast={"type": transport})
+        assert engine_module.node_env(engine, local, tmp_path).get("UCX_NET_DEVICES") == devices
+        for trainer in (TrainerConfig, SFTTrainerConfig):
+            config = trainer(weight_broadcast={"type": transport})
+            assert torchrun.trainer_defaults(config).get("UCX_NET_DEVICES") == devices
 
 
 def test_a_process_takes_its_env_from_its_config_then_its_launcher_then_the_defaults(monkeypatch):

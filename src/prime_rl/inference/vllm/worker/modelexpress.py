@@ -14,7 +14,9 @@ from modelexpress_rl import (
     WeightVersionRef,
 )
 from torch import nn
+from vllm.logger import init_logger
 
+from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
 if TYPE_CHECKING:
@@ -22,39 +24,15 @@ if TYPE_CHECKING:
 else:
     Worker = object
 
+logger = init_logger("vllm.prime_rl.modelexpress")
 
-def keep_integer_parameters_as_buffers(model: nn.Module) -> list[str]:
-    """Re-register the engine's integer parameters as non-persistent buffers, keeping their loaded values.
+STAGING_HEADROOM_BYTES = 1024**3
+"""GPU memory to leave free next to the staging buffers, for the tensors that an install creates."""
 
-    ModelExpress publishes only floating-point trainer tensors, and a full refit must write every engine parameter,
-    so an integer parameter fails every update. Integer parameters are lookup tables the trainer never changes, such
-    as DeepSeek-V4's hash-routing table `tid2eid`, so they leave the refit's coverage as buffers.
 
-    The refit installs through vLLM's layerwise reload, which rebuilds each layer from the tensors recorded at load
-    and copies the rebuilt values back into the live ones. The table is dropped from that record, so the reload
-    neither rebuilds it nor waits for it, and it is non-persistent, so the copy-back skips it while unwritten: the
-    live table keeps the values loaded from the checkpoint.
-
-    Other modules may hold the same parameter as a plain attribute (DeepSeek-V4's routed experts keep the gate's table
-    as `hash_indices_table`). Those references move to the buffer too: the refit restores plain tensor attributes
-    with `setattr`, which would try to register a leftover `Parameter` as a new parameter of that module.
-    """
-    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
-
-    moved, buffers = [], {}
-    for module_name, module in model.named_modules():
-        for name, param in list(module.named_parameters(recurse=False)):
-            if not param.is_floating_point():
-                del module._parameters[name]
-                module.register_buffer(name, param.data, persistent=False)
-                get_layerwise_info(module).restore_metadata[0].pop(name, None)
-                buffers[id(param)] = getattr(module, name)
-                moved.append(f"{module_name}.{name}" if module_name else name)
-    for module in model.modules():
-        for attribute, value in list(vars(module).items()):
-            if id(value) in buffers:
-                object.__setattr__(module, attribute, buffers[id(value)])
-    return moved
+def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> int:
+    """How many of ``count`` staging buffers to use. An update needs one, and more only make it faster."""
+    return max(1, min(count, (free_bytes - STAGING_HEADROOM_BYTES) // buffer_bytes))
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
@@ -90,13 +68,26 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         from prime_rl.trainer.models import get_custom_causal_lm_cls
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
+        patch_untrained_weight_capture()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
         # PrimeRL config class registered on import above, not vLLM's own config class.
         model_config = self.model_runner.model_config
         hf_config = AutoConfig.from_pretrained(model_config.model, trust_remote_code=model_config.trust_remote_code)
         chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
         model = cast(nn.Module, self.model_runner.get_model())
-        keep_integer_parameters_as_buffers(model)
+        drop_unbuilt_parameters(model)
+        if staging_buffer_bytes is not None:
+            # vLLM has allocated its KV cache by now, so this is the memory outside its budget.
+            free_bytes, _ = getattr(torch, self.device.type).mem_get_info(self.device)
+            requested_buffers = staging_buffers_count
+            staging_buffers_count = fitting_staging_buffers(requested_buffers, staging_buffer_bytes, free_bytes)
+            if staging_buffers_count < requested_buffers:
+                logger.info(
+                    "Staging weight updates in %d buffer(s) instead of %d: %.1f GiB of GPU memory are free",
+                    staging_buffers_count,
+                    requested_buffers,
+                    free_bytes / 1024**3,
+                )
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(

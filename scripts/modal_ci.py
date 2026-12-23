@@ -1,4 +1,4 @@
-"""Run prime-rl's GPU test suites on Modal, one container per GPU type.
+"""Run prime-rl's GPU test suites on Modal: one container per GPU type, and more for each group that needs its own.
 
     uvx modal run scripts/modal_ci.py --suite tiny|full|parallel [--groups name,name]
 
@@ -8,7 +8,7 @@ side on the same GPUs, as many as fit the GPU memory.
 The image installs the third-party dependencies from uv.lock and every pyproject.toml, then the local packages
 (packages/ and the deps/ submodules) as editable installs. The source, tests and configs are added when a container
 starts, so a code change does not rebuild the image. The compile caches (Triton, Inductor, vLLM, FlashInfer, TileLang,
-C++ extensions) persist in a Modal Volume, keyed by the locked compile stack (`COMPILE_STACK`), the GPU type and the
+C++ extensions) persist in a Modal Volume, keyed by the locked compile stack (`COMPILE_STACK`), the container and the
 suite, and so does the Hugging Face Hub cache (the models and datasets the tests download), keyed by the suite.
 """
 
@@ -265,7 +265,7 @@ def run_jobs(jobs: list[Job], env: dict[str, str], max_running: int) -> list[flo
     single_use_containers=True,
 )
 def run_groups(
-    jobs: list[Job], gpu: str, suite: str, stack_hash: str, ref_name: str
+    jobs: list[Job], container: str, suite: str, stack_hash: str, ref_name: str
 ) -> tuple[list[Job], list[float], bytes, float, float]:
     """Run the jobs. Returns them with their results, the peak GiB used per GPU, a tarball of their logs, and the start
     time and duration."""
@@ -275,7 +275,7 @@ def run_groups(
     # A Volume reads small files slowly (50 ms to 0.5 s each, by region), so each cache moves as one tar file. Hub
     # downloads are slow or fail in some regions, and the Hub cache depends on neither the compile stack nor the GPU.
     archives = {
-        compile_cache: Path(CACHE, f"{stack_hash}-{gpu}", f"{suite}.tar"),
+        compile_cache: Path(CACHE, f"{stack_hash}-{container}", f"{suite}.tar"),
         hub_cache: Path(CACHE, "huggingface", f"{suite}.tar"),
     }
     restored = {target: restore_cache(archive, target) for target, archive in archives.items()}
@@ -329,12 +329,17 @@ async def main(suite: str = "tiny", groups: str = ""):
     artifacts_dir = REPO / "outputs" / "modal-ci"
     test_suite = SUITES[suite]
     by_name = {group.name: group for group in test_suite.groups}
-    by_gpu = {}
+    by_container = {}
     for group in [by_name[name] for name in groups.split(",")] if groups else test_suite.groups:
-        by_gpu.setdefault(group.gpu, []).append(group)
+        for index, job in enumerate(jobs_of(test_suite, group)):
+            container = group.gpu
+            if group.containers:
+                container += f"-{group.name}"
+            if group.containers > 1:
+                container += f"-{index % group.containers + 1}"
+            by_container.setdefault(container, (group.gpu, []))[1].append(job)
 
-    async def run(gpu: str, selected: list[Group]) -> tuple[list[Job], list[float], float, float]:
-        jobs = [job for group in selected for job in jobs_of(test_suite, group)]
+    async def run(container: str, gpu: str, jobs: list[Job]) -> tuple[list[Job], list[float], float, float]:
         fn = run_groups.with_options(
             gpu=f"{gpu}:{max(job.gpus for job in jobs)}",
             # Billed by use above the request
@@ -343,7 +348,7 @@ async def main(suite: str = "tiny", groups: str = ""):
             timeout=container_timeout(jobs),
         )
         spawned = time.time()
-        jobs, peaks, artifacts, started, duration = await fn.remote.aio(jobs, gpu, suite, stack_hash, ref_name)
+        jobs, peaks, artifacts, started, duration = await fn.remote.aio(jobs, container, suite, stack_hash, ref_name)
         with tarfile.open(fileobj=io.BytesIO(artifacts)) as tar:
             tar.extractall(artifacts_dir, filter="data")
         return jobs, peaks, started - spawned, duration
@@ -351,18 +356,20 @@ async def main(suite: str = "tiny", groups: str = ""):
     if artifacts_dir.exists():
         shutil.rmtree(artifacts_dir)
     artifacts_dir.mkdir(parents=True)
-    results = await asyncio.gather(*(run(gpu, selected) for gpu, selected in by_gpu.items()), return_exceptions=True)
+    results = await asyncio.gather(
+        *(run(container, *selected) for container, selected in by_container.items()), return_exceptions=True
+    )
     failed = False
-    for gpu, result in zip(by_gpu, results):
+    for container, result in zip(by_container, results):
         if isinstance(result, BaseException):
             failed = True
-            print(f"\n{gpu}: error: {result!r}")
+            print(f"\n{container}: error: {result!r}")
             continue
         jobs, peaks, startup, duration = result
         failed |= any(job.exit_code != 0 for job in jobs)
         gpus = max(job.gpus for job in jobs)
         peak = ", ".join(f"{gib:.0f}" for gib in peaks)
-        print(f"\n{gpus}x{gpu}: startup {startup:.0f}s, run {duration:.0f}s, peak GPU memory {peak} GiB")
+        print(f"\n{container}, {gpus} GPUs: startup {startup:.0f}s, run {duration:.0f}s, peak GPU memory {peak} GiB")
         for job in jobs:
             status = "passed" if job.exit_code == 0 else f"exit {job.exit_code}"
             print(f"  {job.name:<24}{status:<10}{job.seconds:>6.0f}s")

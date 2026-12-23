@@ -8,9 +8,6 @@ max_steps = 15
 seq_len = 2048
 
 [weight_broadcast]
-# TEMP: NCCL weight broadcast currently crashes the trainer on CI GPU runners
-# (trainer exits during NCCL init). Use filesystem transport until the NCCL
-# path is fixed. See CI RL integration test failures on main.
 type = "filesystem"
 
 [model]
@@ -53,6 +50,8 @@ name = "reverse-text"
 env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
+# A second worker starts so slowly on a busy CI machine that its rollouts train many steps late
+serve.pool = { type = "elastic", max_workers = 1 }
 
 [orchestrator.eval]
 interval = 1

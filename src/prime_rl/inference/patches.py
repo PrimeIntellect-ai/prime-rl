@@ -17,13 +17,17 @@ def apply_shared_vllm_patches():
 
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
-    from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
+    from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading, patch_shared_ple_capture
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
+    from prime_rl.utils.nixl import allow_transfers_without_network
 
     TokenizerRegistry.register("intellect4", "vllm.tokenizers.hf", "CachedHfTokenizer")
     RENDERER_REGISTRY.register("intellect4", "prime_rl.inference.vllm.intellect4", "Intellect4ServingRenderer")
+    # Before the KV connector of a P/D engine opens its NIXL agent
+    allow_transfers_without_network()
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
+    patch_shared_ple_capture()
     patch_qwen4_moe()
     _patch_fi1s_cutedsl()
     _patch_qwen4_mtp_aux_output()
@@ -39,6 +43,7 @@ def apply_shared_vllm_patches():
     monkey_patch_minimax_m2_for_lora()
     monkey_patch_minimax_m2_named_norm_loaders()
     monkey_patch_moe_runner_loads_score_correction_bias()
+    monkey_patch_attention_sink_padding()
     monkey_patch_packed_sampling_masks()
     monkey_patch_engine_gc()
     monkey_patch_packed_aux_outputs()
@@ -1210,7 +1215,7 @@ def monkey_patch_minimax_m2_named_norm_loaders():
 
     vLLM's layerwise reload (``reload/layerwise.py``: ``_wrap_parameters_weight_loader`` and
     ``_get_original_loader``) reads ``weight_loader.__name__``, but ``MiniMaxText01RMSNormTP`` installs a
-    ``functools.partial``, which has none. Every in-place weight update of MiniMax-M2 (NCCL, filesystem and
+    ``functools.partial``, which has none. Every in-place weight update of MiniMax-M2 (filesystem and
     ModelExpress alike) then fails with ``AttributeError`` before loading anything. Naming the partial after the
     method it binds keeps its call signature unchanged.
     """
@@ -1228,6 +1233,32 @@ def monkey_patch_minimax_m2_named_norm_loaders():
 
     __init__._prime_named_loader = True
     MiniMaxText01RMSNormTP.__init__ = __init__
+
+
+def monkey_patch_attention_sink_padding():
+    """INTERIM workaround for ModelExpress; remove once its capture replays constant writes.
+
+    vLLM pads a rank's attention sinks to the head count its kernel takes and fills the padding with -inf.
+    ModelExpress replays the copies a loader makes onto zeros and drops the fill, so a padded sink (DeepSeek-V4 with
+    tensor parallelism) would hold 0 there after an update. The kernel's output for the padded heads is unused. One
+    rewrite of the whole tensor, computed from the tensor, is part of the replay.
+    """
+    from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
+    from vllm.model_executor.model_loader import weight_utils
+
+    def load_attention_sink(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+        heads, tp_size = loaded_weight.numel(), get_tensor_model_parallel_world_size()
+        if heads % tp_size:
+            raise ValueError(f"Attention sink heads ({heads}) must be divisible by tp_size ({tp_size})")
+        local_heads = heads // tp_size
+        start = get_tensor_model_parallel_rank() * local_heads
+        weight_utils.default_weight_loader(param[:local_heads], loaded_weight.narrow(0, start, local_heads))
+        padding = param.shape[0] - local_heads
+        if padding:
+            local = param.data.clone()[:local_heads]
+            param.data.copy_(torch.nn.functional.pad(local, (0, padding), value=float("-inf")))
+
+    weight_utils.load_attention_sink = load_attention_sink
 
 
 def monkey_patch_moe_runner_loads_score_correction_bias():
@@ -1263,7 +1294,8 @@ def monkey_patch_moe_runner_loads_score_correction_bias():
 
         yield from original_load_weights(self, experts(weights))
         if loaded:
-            yield f"routed_experts.{name}"
+            # The router holds the same parameter, and vLLM's startup check knows it by the first name it finds.
+            yield from (alias for alias, param in self.named_parameters(remove_duplicate=False) if param is bias)
 
     load_weights._prime_loads_bias = True
     MoERunner.load_weights = load_weights

@@ -12,6 +12,7 @@ from tests.utils import (
     check_loss_goes_down,
     check_no_error,
     convert_checkpoint,
+    modelexpress_args,
     shared_gpu_args,
     strip_escape_codes,
 )
@@ -165,6 +166,7 @@ def rl_from_checkpoint_process(
         "--run.name",
         RL_FROM_CHECKPOINT_RUN_NAME,
         *shared_gpu_args(),
+        *modelexpress_args(),
     ]
     return run_process(cmd, timeout=RL_TIMEOUT)
 

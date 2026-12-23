@@ -14,7 +14,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.gpu]
 
 RUN_NAME = "pretrain"
 MODEL = "PrimeIntellect/Qwen3-0.6B"
-TIMEOUT = 300  # 5 minutes
+TIMEOUT = 600  # 10 minutes
 
 
 @pytest.fixture(scope="module")

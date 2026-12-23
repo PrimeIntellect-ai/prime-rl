@@ -65,7 +65,7 @@ See their entries in [bump-deps](../SKILL.md).
 | P/D KV transfer | `bidirectional_kv_transfer`, with and without `spill_to_store` |
 | KV cache offload | `kv_cache_offload.type`: `native` (CPU and disk tiers), `mooncake`; per P/D role too |
 | Sparse attention | `hisparse`, on a DSA model |
-| Weight broadcast | `weight_broadcast.type`: `filesystem`, `nccl`, `modelexpress` |
+| Weight broadcast | `weight_broadcast.type`: `filesystem`, `modelexpress` |
 | Sampling | `enable_return_sampling_mask` with truncated sampling, `vllm.speculative_config` |
 
 Start each config from a recipe under `recipes/` that uses the path. A run covers only the paths its

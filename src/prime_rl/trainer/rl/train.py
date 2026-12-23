@@ -352,8 +352,7 @@ def train(config: TrainerConfig):
     else:
         logger.info("Starting from scratch")
 
-    # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
-    # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
+    # Set up weight broadcast after the checkpoint load. Skip with fake data (no inference).
     if config.data.fake:
         weight_sender = None
         logger.info("Skipping weight broadcast setup (fake data mode)")
@@ -867,9 +866,9 @@ def train(config: TrainerConfig):
             # Drain all pending work first (e.g. the optimizer step's tail), so
             # no running kernel holds a block that empty_cache frees under it.
             torch.cuda.synchronize()
-            # The filesystem and NCCL broadcasts gather and convert each layer
+            # The filesystem broadcast gathers and converts each layer
             # (fp8 included), peaking ~50 GiB above the resident weights:
-            # release cached blocks (incl. offload-stream pools) to give them
+            # release cached blocks (incl. offload-stream pools) to give it
             # the full headroom. ModelExpress publishes rank-local shards with
             # no gather, so it keeps the cache. With expandable segments the
             # release hands every segment back to the driver and the next step

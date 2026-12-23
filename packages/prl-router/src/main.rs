@@ -41,8 +41,6 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 const SESSION_HEADER: &str = "x-session-id";
 const DP_RANK_HEADER: HeaderName = HeaderName::from_static("x-data-parallel-rank");
 const REQUEST_ID_HEADER: HeaderName = HeaderName::from_static("x-request-id");
-/// `per-engine`: the body is a JSON array with one request body per engine, in `/engines` order.
-const FANOUT_HEADER: &str = "x-prl-fanout";
 /// Comma-separated `/engines` indices: fan out to these engines only (a retry of the ones that failed).
 const ENGINES_HEADER: &str = "x-prl-engines";
 /// Seconds each engine may take before its result is a 504; unset waits as long as the client does.
@@ -704,37 +702,8 @@ impl Router {
                 )
             }
         };
-        let bodies: Vec<Bytes> = if header(FANOUT_HEADER) == Some("per-engine") {
-            match serde_json::from_slice::<Vec<&RawValue>>(&body) {
-                Ok(items) if items.len() == self.engines.len() => items
-                    .iter()
-                    .map(|item| Bytes::copy_from_slice(item.get().as_bytes()))
-                    .collect(),
-                Ok(items) => {
-                    let message = format!(
-                        "got {} bodies for {} engines",
-                        items.len(),
-                        self.engines.len()
-                    );
-                    return text(StatusCode::BAD_REQUEST, message);
-                }
-                Err(e) => {
-                    return text(
-                        StatusCode::BAD_REQUEST,
-                        format!("per-engine body is not a JSON array: {e}"),
-                    )
-                }
-            }
-        } else {
-            vec![body; self.engines.len()]
-        };
         strip_hop_headers(&mut parts.headers);
-        for name in [
-            CONTENT_LENGTH.as_str(),
-            FANOUT_HEADER,
-            ENGINES_HEADER,
-            TIMEOUT_HEADER,
-        ] {
+        for name in [CONTENT_LENGTH.as_str(), ENGINES_HEADER, TIMEOUT_HEADER] {
             parts.headers.remove(name);
         }
         let is_prefill = |i: &usize| self.engines[*i].role == "prefill";
@@ -765,7 +734,7 @@ impl Router {
                     Ok(uri) => uri,
                     Err(response) => return response,
                 };
-                let mut request = Request::new(ReqBody::Full(Full::new(bodies[i].clone())));
+                let mut request = Request::new(ReqBody::Full(Full::new(body.clone())));
                 *request.method_mut() = parts.method.clone();
                 *request.uri_mut() = uri;
                 *request.headers_mut() = parts.headers.clone();

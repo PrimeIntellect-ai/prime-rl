@@ -1181,6 +1181,7 @@ def test_single_node_auto_inference_ports_follow_server_port():
             "trainer": {},
             "orchestrator": {},
             "inference": {"server": {"port": 8001}, "vllm": {"tensor_parallel_size": 1}},
+            "weight_broadcast": {"type": "modelexpress"},
             "deployment": {
                 "type": "single_node",
                 "gpus_per_node": 4,
@@ -1300,11 +1301,10 @@ def test_sft_online_evals_with_inference_require_inference_gpus():
         SFTConfig.model_validate({"eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
-@pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
-def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
+def test_sft_online_evals_size_the_in_memory_transfer_group():
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": transport},
+            "weight_broadcast": {"type": "modelexpress"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"num_train_gpus": 1, "num_infer_gpus": 2},
@@ -1312,12 +1312,12 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     )
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
-    assert config.engine_configs()["engine"].weight_broadcast.type == transport
+    assert config.engine_configs()["engine"].weight_broadcast.type == "modelexpress"
     assert config.online_eval_config().weight_broadcast == config.trainer_config().weight_broadcast
 
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": transport},
+            "weight_broadcast": {"type": "modelexpress"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
@@ -1330,15 +1330,8 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     assert config.online_eval_config().weight_broadcast.inference_world_size == 16
 
 
-@pytest.mark.parametrize(
-    "weight_broadcast",
-    [
-        {"type": "nccl", "host": "trainer"},
-        {"type": "nccl", "inference_world_size": 2},
-        {"type": "modelexpress", "inference_world_size": 2},
-    ],
-)
-def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills(weight_broadcast):
+def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills():
+    weight_broadcast = {"type": "modelexpress", "inference_world_size": 2}
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         rl_config(weight_broadcast=weight_broadcast)
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -1381,7 +1374,7 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, mon
     assert hosts == {None if launch else "mx-host"}
 
 
-def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
+def test_single_node_modelexpress_resolved_json_roundtrips(tmp_path):
     """The resolved rl.json re-parses (as a SLURM launch does) to the same config."""
     import json
 
@@ -1390,6 +1383,7 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
             "trainer": {},
             "orchestrator": {},
             "inference": {"vllm": {"tensor_parallel_size": 1}},
+            "weight_broadcast": {"type": "modelexpress"},
             "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
         }
     )
@@ -1398,18 +1392,6 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
     reloaded = cli(RLConfig, args=["@", str(path)])
     assert reloaded.trainer_config().weight_broadcast.inference_world_size == 2
     assert reloaded == config
-
-
-def test_rl_nccl_broadcast_needs_two_gpus():
-    with pytest.raises(ValidationError, match="at least 2 GPUs"):
-        RLConfig.model_validate(
-            {
-                "trainer": {"data": {"fake": {}}},
-                "orchestrator": {},
-                "weight_broadcast": {"type": "nccl"},
-                "deployment": {"type": "single_node", "gpus_per_node": 1, "num_train_gpus": 1, "num_infer_gpus": 0},
-            }
-        )
 
 
 def test_multi_node_auto_inference_parallelism():
@@ -2128,7 +2110,6 @@ def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
         }
     )
 
-    assert config.weight_broadcast.type == ("nccl" if merge else "filesystem")
     assert config.resolved_inference().vllm.enable_lora is not merge
 
 
@@ -2676,12 +2657,13 @@ def test_rl_engine_layout(deployment, inference, layout, extra):
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
 
 
-@pytest.mark.parametrize("broadcast", ["nccl", "modelexpress"])
-def test_in_memory_weight_transfer_needs_an_api_server_per_rank(broadcast):
+def test_in_memory_weight_transfer_needs_an_api_server_per_rank():
     deployment = {"num_train_gpus": 1, "num_infer_gpus": 4}
     with pytest.raises(ValidationError, match=r"api_server_count \(2\) is below the engine's 4 local data parallel"):
         rl_config(
-            deployment=deployment, weight_broadcast={"type": broadcast}, inference={"vllm": {"api_server_count": 2}}
+            deployment=deployment,
+            weight_broadcast={"type": "modelexpress"},
+            inference={"vllm": {"api_server_count": 2}},
         )
 
 
@@ -2743,14 +2725,14 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
     [
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "env_worker_pool_replicas": 2}}),
         (RLConfig, {**RL_MINIMAL, "trainer": {"output_dir": "x"}}),
-        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "output_dir": "x"}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "weight_broadcast": {}}}),
-        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
-        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
     ],
@@ -2819,18 +2801,6 @@ def test_entrypoints_nest_no_component_configs(entrypoint):
                 assert not issubclass(nested, ComponentConfig), f"{model.__name__}.{name} is a {nested.__name__}"
                 seen.add(nested)
                 todo.append(nested)
-
-
-def test_rl_nccl_rendezvous_takes_its_host_from_the_wiring():
-    config = rl_config(
-        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
-        inference={},
-        slurm={},
-        weight_broadcast={"type": "nccl"},
-    )
-    assert "host" not in dump_resolved_config(config.trainer_config().weight_broadcast)
-    assert "host" not in dump_resolved_config(config.orchestrator_config().weight_broadcast)
-    assert config.trainer_config().weight_broadcast.inference_world_size == 16
 
 
 def test_sft_inference_takes_its_deployment_from_the_run():
@@ -2948,7 +2918,7 @@ def test_rl_places_an_env_worker_pool_replica_per_inference_node():
     assert components["engine"]["weight_broadcast"]["type"] == config.weight_broadcast.type
 
 
-@pytest.mark.parametrize("transport", ["filesystem", "nccl"])
+@pytest.mark.parametrize("transport", ["filesystem", "modelexpress"])
 def test_launchers_give_inference_the_shared_weight_transport(transport):
     rl = rl_config(weight_broadcast={"type": transport}, inference={})
     assert rl.engine_configs()["engine"].weight_broadcast.type == transport
@@ -3065,10 +3035,58 @@ def test_component_dumps_parse_back_into_their_configs(build):
         assert cls.model_validate(json.loads(json.dumps(data))) == components[name], name
 
 
-@pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
-def test_sft_in_memory_weight_broadcast_requires_inference(transport):
+def test_weight_broadcast_defaults_to_modelexpress():
+    sections = [
+        rl_config(inference={}).weight_broadcast,
+        # A section without a type sets fields of the default transport.
+        rl_config(inference={}, weight_broadcast={"timeout": 99}).weight_broadcast,
+        rl_config(inference={}, trainer={"model": {"lora": {"merge_for_inference": True}}}).weight_broadcast,
+        rl_config(inference={}, ckpt={"interval": 1}, rollout_transport={"retain": True}).weight_broadcast,
+        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}).weight_broadcast,
+    ]
+    assert [section.type for section in sections] == ["modelexpress"] * 5
+    assert sections[1].timeout == 99
+    assert (sections[0].staging_buffer_bytes, sections[0].staging_buffers_count) == (4 * 1024**3, 2)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        lambda: rl_config(inference={}, trainer={"model": {"lora": {}}}),
+        lambda: rl_config(),
+        lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "model": {"lora": {}}}),
+        lambda: SFTConfig.model_validate(SFT_INFERENCE_RUN),
+    ],
+    ids=["rl-adapter", "rl-external-inference", "sft-adapter", "sft-external-inference"],
+)
+def test_weight_broadcast_defaults_to_the_filesystem_where_modelexpress_does_not_work(config):
+    assert config().weight_broadcast.type == "filesystem"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda **sections: rl_config(inference={}, trainer={"model": {"lora": {}}}, **sections),
+        lambda **sections: rl_config(**sections),
+        lambda **sections: SFTConfig.model_validate({**SFT_INFERENCE_RUN, **sections}),
+        lambda **sections: SFTConfig.model_validate(sections),
+    ],
+    ids=["rl-adapter", "rl-external-inference", "sft-external-inference", "sft-without-eval"],
+)
+def test_a_timeout_does_not_choose_the_weight_broadcast(build):
+    section = build(weight_broadcast={"timeout": 99}).weight_broadcast
+    assert (section.type, section.timeout) == ("filesystem", 99)
+
+
+def test_an_adapter_rejects_modelexpress_settings():
+    for section in ({"type": "modelexpress"}, {"port": 9001}):
+        with pytest.raises(ValidationError, match="LoRA requires weight_broadcast.type = 'filesystem'"):
+            rl_config(inference={}, trainer={"model": {"lora": {}}}, weight_broadcast=section)
+
+
+def test_sft_in_memory_weight_broadcast_requires_inference():
     with pytest.raises(ValidationError, match="requires launcher-managed inference"):
-        SFTConfig.model_validate({"weight_broadcast": {"type": transport}})
+        SFTConfig.model_validate({"weight_broadcast": {"type": "modelexpress"}})
 
 
 def test_every_engine_runs_behind_a_router_on_the_backend_port():
@@ -3254,7 +3272,7 @@ def test_launch_lists_the_ports_that_peers_reach():
         inference=PD_INFERENCE,
         trainer={"control": {}},
         orchestrator={"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
-        weight_broadcast={"type": "nccl"},
+        weight_broadcast=MODELEXPRESS,
         slurm={},
     )
     launch = launch_of(config)
@@ -3267,7 +3285,9 @@ def test_launch_lists_the_ports_that_peers_reach():
         assert ports[engine.component]["nixl-side-channel"].count == engine.servers_per_node
     trainer = components["trainer"]
     assert ports["orchestrator"]["rollouts"].port == trainer.rollout_transport.port
-    assert ports["trainer"]["weight-broadcast"].port == trainer.weight_broadcast.port
+    assert ports["trainer"]["nixl-metadata"].port == trainer.weight_broadcast.metadata_port
+    assert ports["trainer"]["mx-manifest"].port == trainer.weight_broadcast.manifest_port
+    assert ports["modelexpress-server"]["grpc"].port == trainer.weight_broadcast.port
     assert ports["trainer"]["control"].port == trainer.control.port
     assert ports["trainer"]["rendezvous"].nodes == "first"
     pools = {key: ports[key]["broker"].port for key in components if key.startswith("envs/")}

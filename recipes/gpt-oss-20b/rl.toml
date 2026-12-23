@@ -13,6 +13,8 @@ seq_len = 65536
 name = "unsloth/gpt-oss-20b-BF16"
 
 [trainer.model.lora]
+# Send full weights, so that inference serves a plain model.
+merge_for_inference = true
 
 [trainer.optim]
 type = "adamw"
