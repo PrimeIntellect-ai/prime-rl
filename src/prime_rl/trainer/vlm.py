@@ -15,6 +15,11 @@ def get_vision_encoder(model: nn.Module) -> nn.Module | None:
     return getattr(model.model, "visual", None)
 
 
+def get_multimodal_projector(model: nn.Module) -> nn.Module | None:
+    """The projector from vision features to decoder embeddings, when it is separate from the vision encoder."""
+    return getattr(model.model, "multi_modal_projector", None)
+
+
 def get_language_model(model: nn.Module) -> nn.Module:
     return getattr(model.model, "language_model", model.model)
 
@@ -34,9 +39,17 @@ def load_image(data_url: str) -> Image.Image:
 
 def setup_processor(config: TrainerModelConfig):
     """Load an ``AutoProcessor`` for VLM models. Returns ``None`` for text-only models."""
-    from transformers import AutoProcessor
+    from transformers import AutoConfig, AutoProcessor
+
+    import prime_rl.trainer.models  # noqa: F401  (registers the PrimeRL configs with AutoConfig)
 
     logger = get_logger()
+    model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
+    if model_config.model_type == "stitched_vlm":
+        from prime_rl.trainer.models.stitched_vlm.processing_stitched_vlm import StitchedVLMProcessor
+
+        logger.info("Loaded multimodal processor: StitchedVLMProcessor")
+        return StitchedVLMProcessor.from_pretrained(config.name, model_config)
     try:
         processor = AutoProcessor.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
     except (ValueError, OSError, KeyError) as e:
