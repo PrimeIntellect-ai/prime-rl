@@ -67,6 +67,7 @@ def _make_episode(
         ok=True,
         is_completed=True,
         num_turns=1,
+        has_sampled_tokens=True,
         info=info,
     )
     return EpisodeHead(
@@ -658,7 +659,7 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
         ep.task = TaskHead(type="test", key=req0.task.key)
     source.on_result(fresh_group)
     source.close_groups([req0.group_id])
-    assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
+    assert sampler.task_pass_rates[req0.task.key] == pytest.approx(0.5)
 
     # Immediately forked group scores 1.0 -> must NOT overwrite sampler difficulty.
     fork_req = source.next_task(step=0)
@@ -672,7 +673,7 @@ def test_forked_groups_do_not_contaminate_difficulty_pool_sampler():
     for ep in forked_group:
         ep.task = TaskHead(type="test", key=fork_req.task.key)
     source.on_result(forked_group)
-    assert sampler.task_rewards[req0.task.key] == pytest.approx(0.5)
+    assert sampler.task_pass_rates[req0.task.key] == pytest.approx(0.5)
 
 
 def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
@@ -686,7 +687,7 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     pool = PrefixReplayPool({"test_env": 1.0}, seed=0, on_snapshots_seen=seen.extend)
     source = TrainSource([env], prefix_replay=pool)
     sampler = source.curricula["test_env"].sampler
-    sampler.task_rewards["k0"] = 0.25
+    sampler.task_pass_rates["k0"] = 0.25
 
     source.adopt_open_groups({"g-resumed-fork": ("test_env", "k0", 2), "g-resumed-fresh": ("test_env", "k1", 2)}, [])
 
@@ -698,7 +699,7 @@ def test_adopted_resumed_groups_respect_fork_depth_and_stage_or_cleanup():
     for ep in resumed_fork:
         ep.task = TaskHead(type="test", key="k0")
     source.on_result(resumed_fork)
-    assert sampler.task_rewards["k0"] == pytest.approx(0.25)
+    assert sampler.task_pass_rates["k0"] == pytest.approx(0.25)
 
     fp_fresh = ForkPoint(snapshot={"id": "s-resumed-fresh"}, restore_path="/tmp/s-fresh.restore")
     resumed_fresh = [
