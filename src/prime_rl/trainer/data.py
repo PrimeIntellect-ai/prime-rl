@@ -1,7 +1,7 @@
 import io
 from collections import defaultdict
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 import numpy as np
 import torch
@@ -23,6 +23,7 @@ class Sample(TypedDict):
     seq_lens: list[int]
     mm_kwargs: dict[str, Tensor] | None
     mm_token_type_ids: Int[np.ndarray, "seq"] | None
+    loss_groups: NotRequired[Int[np.ndarray, "seq"]]
 
 
 class Batch(TypedDict):
@@ -33,6 +34,7 @@ class Batch(TypedDict):
     seq_lens: Int[Tensor, "packed"]
     mm_kwargs: dict[str, Tensor] | None
     mm_token_type_ids: Int[Tensor, "batch seq"] | None
+    loss_groups: NotRequired[Int[Tensor, "batch seq"]]
 
 
 class StatefulIterableDataset(Stateful, IterableDataset):
@@ -166,8 +168,9 @@ class CatDataset(StatefulIterableDataset):
                 packed_samples["mm_token_type_ids"] = None
                 seq_len = 0
 
-            for key in ("input_ids", "position_ids", "loss_mask", "target_ids"):
-                packed_samples[key].append(sample[key])
+            for key in ("input_ids", "position_ids", "loss_mask", "target_ids", "loss_groups"):
+                if key in sample:
+                    packed_samples[key].append(sample[key])
             packed_samples["seq_lens"].extend(sample["seq_lens"])
 
             sample_mm_kwargs = sample.get("mm_kwargs")
@@ -208,7 +211,9 @@ class CatDataset(StatefulIterableDataset):
 
     def _finalize_pack(self, packed: dict[str, Any], seq_len: int) -> dict:
         result: dict[str, Any] = {
-            k: np.concatenate(packed[k])[:seq_len] for k in ("input_ids", "position_ids", "loss_mask", "target_ids")
+            k: np.concatenate(packed[k])[:seq_len]
+            for k in ("input_ids", "position_ids", "loss_mask", "target_ids", "loss_groups")
+            if k in packed
         }
         result["seq_lens"] = []
         remaining = len(result["input_ids"])
@@ -232,6 +237,8 @@ class CatDataset(StatefulIterableDataset):
             result["position_ids"] = np.concatenate([result["position_ids"], np.arange(pad_len)])
             result["loss_mask"] = np.concatenate([result["loss_mask"], np.zeros(pad_len, dtype=bool)])
             result["target_ids"] = np.concatenate([result["target_ids"], np.zeros(pad_len, dtype=np.int64)])
+            if "loss_groups" in result:
+                result["loss_groups"] = np.concatenate([result["loss_groups"], np.zeros(pad_len, dtype=np.int64)])
             result["seq_lens"][-1] += pad_len
         # Joined once per pack: joining per sample copies the pack's pixels again for every image.
         mm_kwargs = packed["mm_kwargs"]
@@ -249,7 +256,7 @@ def cat_collate(samples: list[Sample]) -> Batch:
     (sample,) = samples
     mm_kwargs = sample.get("mm_kwargs")
     mm_token_type_ids = sample.get("mm_token_type_ids")
-    return {
+    batch = {
         "input_ids": torch.from_numpy(sample["input_ids"]).unsqueeze(0),
         "position_ids": torch.from_numpy(sample["position_ids"]).unsqueeze(0),
         "loss_mask": torch.from_numpy(sample["loss_mask"]).unsqueeze(0),
@@ -260,6 +267,9 @@ def cat_collate(samples: list[Sample]) -> Batch:
         if mm_token_type_ids is not None
         else None,
     }
+    if "loss_groups" in sample:
+        batch["loss_groups"] = torch.from_numpy(sample["loss_groups"]).unsqueeze(0)
+    return batch
 
 
 def setup_dataloader(dataset: StatefulIterableDataset, config: BaseDataConfig, cp: int) -> StatefulDataLoader:

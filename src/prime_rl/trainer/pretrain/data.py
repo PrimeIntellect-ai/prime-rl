@@ -640,6 +640,8 @@ class TokenDataset(StatefulIterableDataset):
         mm_kwargs = type_ids = None
         if mm.any():
             mm_kwargs, type_ids = self.images(row, input_ids, loss_mask)
+        # Every position's source, for the losses per source.
+        groups = np.repeat(sources, lengths)
         # A row of a step that ended short is padded with its own tokens, unscored, as a document of its own.
         padding = self.sampler.seq_len - len(input_ids)
         if padding:
@@ -647,6 +649,7 @@ class TokenDataset(StatefulIterableDataset):
             target_ids = np.append(target_ids, np.zeros(padding, dtype=np.int64))
             loss_mask = np.append(loss_mask, np.zeros(padding, dtype=bool))
             lengths = np.append(lengths, padding)
+            groups = np.append(groups, np.zeros(padding, dtype=np.int64))
             if type_ids is not None:
                 type_ids = np.append(type_ids, np.zeros(padding, dtype=np.int64))
         if self.eod_mask_token is not None:
@@ -661,6 +664,7 @@ class TokenDataset(StatefulIterableDataset):
             "seq_lens": seq_lens,
             "mm_kwargs": mm_kwargs,
             "mm_token_type_ids": type_ids,
+            "loss_groups": groups,
         }
 
     def images(self, row: np.ndarray, input_ids: np.ndarray, loss_mask: np.ndarray) -> tuple[dict, np.ndarray]:

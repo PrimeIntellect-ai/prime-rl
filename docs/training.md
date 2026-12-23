@@ -388,6 +388,7 @@ Pulled from the console log and mirrored to W&B.
 **Progress and loss:**
 
 - `loss/mean`, `loss/perplexity` — main signal. Should decrease through the run.
+- `loss/<name>` — pretraining: a source's mean loss per scored token in the step (unweighted by `loss_share`).
 - `val/loss`, `val/perplexity` — SFT validation metrics when `[val]` is set, logged every `val.interval` steps. Pretraining logs `val/<name>/loss@<seq_len>` and `val/<name>/bpb@<seq_len>` per validation set; see [Pretraining](#pretraining).
 - `eval/{env}/...` — online eval metrics when `[eval]` is set, logged at each evaluated checkpoint step.
 - `progress/epoch`, `progress/num_samples`, `progress/num_tokens` — dataset progress.
@@ -474,6 +475,8 @@ path = "data/fineweb-edu-val"
 ```
 
 **Mixture.** Weights are relative: a source's share of the training tokens is its weight over the sum of all weights, so `7` and `3` give the same mixture as `0.7` and `0.3`. Set `weight` on every source or on none; without weights, a source's share is its share of all sources' tokens. The sources take turns deterministically, so every step holds the mixture up to about one document per source.
+
+**Loss shares.** By default the loss is the mean over all scored tokens, so a source's share of the loss is its share of the scored tokens, which can be far from its share of the positions (a multimodal document scores only its targets). `loss_share` on a source fixes its share of the loss instead: the step's loss is the sum of every such source's `loss_share` times its mean loss per scored token, plus the rest (1 minus the shares) times the mean loss over the sources without one, renormalized over the parts that have scored tokens in the step. The scored tokens are counted over the whole step (all micro-batches and ranks) before its first forward, and every token's loss is weighted accordingly; the per-token weights are rounded to bf16, so a share is exact to about 0.2%. `loss/mean` logs this loss, `loss/<name>` every source's unweighted mean.
 
 **Repetitions.** `repetitions` is how often every token of a source is seen over the run (`max_steps * batch_size * seq_len` tokens; needs `max_steps`). The source then reads a fixed, seeded subset of `share * run tokens / repetitions` tokens that many times. Without it, a source is read whole, in a new order on every pass.
 
