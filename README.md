@@ -60,6 +60,8 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 
 > *We develop and test on NVIDIA GPUs. If your setup fails, please create an [issue](https://github.com/PrimeIntellect-ai/prime-rl/issues).*
 
+> *NOTE*: Intel GPUs (XPU) run prime-rl from [`Dockerfile.xpu`](Dockerfile.xpu), whose header has the build and `docker run` commands. Until XCCL weight broadcast is supported, pass `--weight-broadcast.type filesystem` to `rl` and `sft`, or uncomment the `[weight_broadcast]` block in the reverse-text example configs.
+
 ### Quick Setup
 
 Set up prime-rl in a single command.

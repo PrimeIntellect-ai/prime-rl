@@ -54,8 +54,12 @@ def host_env() -> dict[str, str]:
 
 
 def trainer_env() -> dict[str, str]:
+    """Intel XPU's caching allocator also reads ``PYTORCH_CUDA_ALLOC_CONF``, and oneCCL collectives segfault on
+    expandable-segment memory, so an XPU trainer keeps the default allocator."""
+    from prime_rl.utils.device import DEVICE_TYPE
+
     return {
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "PYTORCH_CUDA_ALLOC_CONF": f"expandable_segments:{DEVICE_TYPE != 'xpu'}",
         # NCCL flight recorder: on a collective timeout every rank dumps its last 2000 collectives
         # to /tmp/nccl_trace_<uid>_rank_<rank> (read with `torchfrtrace`), showing which rank hung where.
         "TORCH_FR_BUFFER_SIZE": "2000",
