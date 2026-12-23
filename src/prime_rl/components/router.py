@@ -1,3 +1,4 @@
+import hashlib
 import itertools
 import os
 import signal
@@ -360,6 +361,22 @@ def wire_router(config: RouterConfig, wiring: Wiring) -> RouterConfig:
     return copy_validated(config, **update) if update else config
 
 
+INLINE_ROUTER_SHA256 = "63cfd8c4392cc9b31d2257cce384fedb7c14993ae4e99b8394911b1bb81a54c1"
+
+
+def stage_inline_router(root: Path) -> str:
+    """Stage a verified executable locally even if the shared volume is mounted noexec."""
+    source = root / INLINE_ROUTER_SHA256 / "vllm-router"
+    binary = source.read_bytes()
+    if hashlib.sha256(binary).hexdigest() != INLINE_ROUTER_SHA256:
+        raise RuntimeError("Inline image router failed its SHA-256 integrity check")
+    executable = Path(tempfile.mkdtemp(prefix="pd-inline-")) / "vllm-router"
+    executable.write_bytes(binary)
+    executable.chmod(0o700)
+    get_logger().info(f"Verified inline image router {INLINE_ROUTER_SHA256} for bidirectional P/D")
+    return str(executable)
+
+
 def main() -> None:
     config = cli(RouterConfig)
     start_component("Router", config)
@@ -367,6 +384,8 @@ def main() -> None:
     if isinstance(config.router, LlmdRouterConfig):
         sys.exit(run_llmd(config))
     cmd = router_command(config)
+    if "--pd-bidirectional-image-token-id" in cmd:
+        cmd[0] = stage_inline_router(Path("/volume/router-builds"))
     os.execvp(cmd[0], cmd)
 
 

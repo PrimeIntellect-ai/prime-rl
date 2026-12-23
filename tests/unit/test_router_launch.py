@@ -227,3 +227,23 @@ def test_a_run_on_one_machine_dials_the_address_its_servers_bind():
     engine = EngineConfig(server={"host": "127.0.0.1"})
     assert wire_engine(engine, remote).server.host == "0.0.0.0"
     assert wire_engine(engine, local).server.host == "127.0.0.1"
+
+
+def test_verified_image_router_binary(tmp_path, monkeypatch):
+    import hashlib
+
+    from prime_rl.components import router
+
+    data = b"router fixture"
+    digest = hashlib.sha256(data).hexdigest()
+    monkeypatch.setattr(router, "INLINE_ROUTER_SHA256", digest)
+    monkeypatch.setattr(router.tempfile, "tempdir", str(tmp_path))
+    source = tmp_path / digest / "vllm-router"
+    source.parent.mkdir()
+    source.write_bytes(data)
+    executable = router.Path(router.stage_inline_router(tmp_path))
+    assert executable.read_bytes() == data
+    assert executable.stat().st_mode & 0o777 == 0o700
+    source.write_bytes(b"unexpected build")
+    with pytest.raises(RuntimeError, match="integrity check"):
+        router.stage_inline_router(tmp_path)

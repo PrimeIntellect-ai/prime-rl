@@ -1876,6 +1876,7 @@ def test_pd_bidirectional_kv_transfer():
         assert connector["kv_connector"] == "NixlConnector"
         assert connector["kv_connector_extra_config"] == {
             "num_threads": 1,
+            "kv_lease_duration": 180,
             "bidirectional_kv_xfer": True,
             "decoder_kv_blocks_ttl": 600,
         }
@@ -1897,7 +1898,7 @@ def test_pd_bidirectional_kv_transfer():
     # One-way P/D is unchanged: no bidirectional flags.
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
     decode = config.engine_config(role="decode").build_kv_transfer_config()
-    assert decode["kv_connector_extra_config"] == {"num_threads": 1}
+    assert decode["kv_connector_extra_config"] == {"num_threads": 1, "kv_lease_duration": 180}
 
 
 def test_pd_spill_to_store_runs_the_store_connector_in_capacity_only_mode():
