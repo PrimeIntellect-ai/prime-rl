@@ -86,13 +86,17 @@ def restored_head(episode: vf.Episode) -> EpisodeHead:
 
 
 def load_champion_baselines(baseline_dir: Path, env_names: Sequence[str]) -> dict[str, dict[str, TaskBaseline]]:
-    """Load per-env Champion baselines from ``baseline_dir``, matching by env name with
-    a task-hash fallback when an env was renamed across runs."""
+    """Load per-env Champion baselines from ``baseline_dir``, matching by env name.
+
+    Falls back to the sole baseline env only when both the baseline and current run
+    have a single environment (e.g. an env renamed across runs); never merges across
+    multiple environments.
+    """
     by_env = BaselineLoader.load_by_env(baseline_dir)
-    merged: dict[str, TaskBaseline] = {}
-    for entries in by_env.values():
-        merged.update(entries)
-    return {env_name: by_env.get(env_name, merged) for env_name in env_names}
+    if len(by_env) == 1 and len(env_names) == 1:
+        sole = next(iter(by_env.values()))
+        return {env_names[0]: by_env.get(env_names[0], sole)}
+    return {env_name: by_env.get(env_name, {}) for env_name in env_names}
 
 
 class EvalRunner:
@@ -322,7 +326,13 @@ class EvalRunner:
                     continue
                 gatekeeper: PairedGatekeeper | None = None
                 if self.early_stop.method != "none" and (champ := baselines.get(env_name)):
-                    gatekeeper = PairedGatekeeper(self.early_stop, champ, population_size=len(planned_groups))
+                    use_pass_at_k = self.early_stop.pass_at_k_early_stop and self.eval_sink.group_size_for(env_name) > 1
+                    gatekeeper = PairedGatekeeper(
+                        self.early_stop,
+                        champ,
+                        population_size=len(planned_groups),
+                        use_pass_at_k_score=use_pass_at_k,
+                    )
                 self.eval_sink.register_epoch(env_name, step, planned_groups=planned_groups, gatekeeper=gatekeeper)
 
         for env_name in fired:

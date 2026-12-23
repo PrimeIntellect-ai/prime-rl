@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass
+from pathlib import Path
 
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
@@ -27,7 +28,7 @@ from prime_rl.orchestrator.types import EvalBatch
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights.receiver import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, pinned_attempt_dirs
+from prime_rl.utils.pathing import get_all_ckpt_steps, get_file_monitor_dir, pinned_attempt_dirs
 from prime_rl.utils.utils import clean_exit
 from prime_rl.utils.wiring import Wiring
 
@@ -177,21 +178,89 @@ class OnlineEval:
         }
         return due - set(steps)
 
-    async def _seed_champions(self) -> None:
-        """Seed initial per-env Champions from ``early_stop.baseline_dir`` when configured."""
-        early_stop = self.config.early_stop
-        if early_stop is None or early_stop.method == "none" or early_stop.baseline_dir is None:
+    def _champions_path(self) -> Path:
+        return get_file_monitor_dir(self.config.output_dir) / "champions.json"
+
+    def _save_champions(self) -> None:
+        """Persist current in-session Champions so resumed ``OnlineEval`` runs keep them."""
+        path = self._champions_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            env_name: {
+                "step": champ.step,
+                "mean_reward": champ.mean_reward,
+                "task_scores": {
+                    task_hash: {
+                        "mean_reward": tb.mean_reward,
+                        "durations": list(tb.durations),
+                        "max_reward": tb.max_reward,
+                    }
+                    for task_hash, tb in champ.task_scores.items()
+                },
+            }
+            for env_name, champ in self.champions.items()
+        }
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        tmp.replace(path)
+
+    def _load_saved_champions(self) -> None:
+        path = self._champions_path()
+        if not path.is_file():
             return
-        loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, self.runner.eval_envs.names)
+        raw = json.loads(path.read_text())
+        resume_step = self.config.resume_step
+        for env_name, entry in raw.items():
+            step = entry.get("step")
+            if resume_step is not None and step is not None and step > resume_step:
+                continue
+            scores = {
+                task_hash: TaskBaseline(
+                    mean_reward=float(tb["mean_reward"]),
+                    durations=tuple(float(d) for d in tb.get("durations", ())),
+                    max_reward=float(tb["max_reward"]) if tb.get("max_reward") is not None else None,
+                )
+                for task_hash, tb in entry.get("task_scores", {}).items()
+            }
+            if not scores:
+                continue
+            self.champions[env_name] = ChampionState(
+                step=step, mean_reward=float(entry["mean_reward"]), task_scores=scores
+            )
+            step_label = f"step {step}" if step is not None else "baseline_dir"
+            get_logger().info(
+                f"Restored Champion for {env_name} ({step_label}, "
+                f"mean_reward={entry['mean_reward']:.4f}, tasks={len(scores)}) from {path}"
+            )
+
+    async def _seed_champions(self) -> None:
+        """Restore persisted in-session Champions on resume, and seed any remaining envs from
+        ``early_stop.baseline_dir`` when configured."""
+        early_stop = self.config.early_stop
+        if early_stop is None or early_stop.method == "none":
+            return
+        if self.config.resume_step is not None:
+            await asyncio.to_thread(self._load_saved_champions)
+        if early_stop.baseline_dir is None:
+            return
+        missing = [name for name in self.runner.eval_envs.names if name not in self.champions]
+        if not missing:
+            return
+        loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, missing)
+        use_pass_at_k = early_stop.pass_at_k_early_stop
         for env_name, scores in loaded.items():
             if not scores:
                 continue
-            mean_reward = sum(tb.mean_reward for tb in scores.values()) / len(scores)
+            group_size = self.runner.eval_sink.group_size_for(env_name)
+            score_fn = (lambda tb: tb.solved) if (use_pass_at_k and group_size > 1) else (lambda tb: tb.mean_reward)
+            mean_reward = sum(score_fn(tb) for tb in scores.values()) / len(scores)
             self.champions[env_name] = ChampionState(step=None, mean_reward=mean_reward, task_scores=scores)
             get_logger().info(
                 f"Seeded initial Champion for {env_name} from {early_stop.baseline_dir} "
                 f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, method={early_stop.method})"
             )
+        if self.champions:
+            await asyncio.to_thread(self._save_champions)
 
     def champion_baselines_for(self, fired: list[str]) -> dict[str, dict[str, TaskBaseline]] | None:
         """Return current Champion per-task baselines for the fired environments."""
@@ -213,12 +282,15 @@ class OnlineEval:
         if not batch.task_scores:
             return
 
-        mean_reward = sum(tb.mean_reward for tb in batch.task_scores.values()) / len(batch.task_scores)
+        use_pass_at_k = early_stop.pass_at_k_early_stop and batch.accumulator.group_size > 1
+        score_fn = (lambda tb: tb.solved) if use_pass_at_k else (lambda tb: tb.mean_reward)
+        mean_reward = sum(score_fn(tb) for tb in batch.task_scores.values()) / len(batch.task_scores)
         current = self.champions.get(batch.env_name)
         if current is None:
             self.champions[batch.env_name] = ChampionState(
                 step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)
             )
+            self._save_champions()
             get_logger().info(
                 f"Initialized in-session Champion for {batch.env_name} at step {batch.step} "
                 f"(mean_reward={mean_reward:.4f}, tasks={len(batch.task_scores)})"
@@ -232,6 +304,7 @@ class OnlineEval:
             self.champions[batch.env_name] = ChampionState(
                 step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)
             )
+            self._save_champions()
             get_logger().success(
                 f"Promoted step {batch.step} to new Champion for {batch.env_name} "
                 f"(prev {prev_label}: {current.mean_reward:.4f} -> {mean_reward:.4f}, "

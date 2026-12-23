@@ -292,10 +292,6 @@ class EvalSourcesConfig(SourceGroupConfig):
     group_size: int = Field(1, ge=1)
     """Rollouts per example that every eval source inherits."""
 
-    early_stop: EvalEarlyStopConfig | None = None
-    """Optional paired sequential checkpoint gatekeeping and pass@k sibling early-stop config.
-    Disabled by default (``None``)."""
-
     @model_validator(mode="after")
     def validate_non_empty_sources(self):
         if not self.source:

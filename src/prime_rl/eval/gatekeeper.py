@@ -47,10 +47,17 @@ _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
 
 
 class TaskBaseline(NamedTuple):
-    """Per-task Champion statistics: mean reward and rollout durations (seconds)."""
+    """Per-task Champion statistics: mean reward, rollout durations (seconds), and max reward."""
 
     mean_reward: float
     durations: tuple[float, ...]
+    max_reward: float | None = None
+
+    @property
+    def solved(self) -> float:
+        """Pass@k indicator: 1.0 if any rollout achieved ``reward >= 1.0``, else 0.0."""
+        peak = self.max_reward if self.max_reward is not None else self.mean_reward
+        return 1.0 if peak >= 1.0 else 0.0
 
 
 @dataclass(frozen=True)
@@ -76,20 +83,39 @@ def _trace_duration(timing: Any) -> float:
     return float(sum(getattr(timing, phase).duration for phase in TIMING_PHASES))
 
 
+def effective_traces(episode: EpisodeHead | vf.Episode) -> list[Any]:
+    """Effective traces matching ``EvalEpisodes.effective``: non-errored, non-dropped, trainable."""
+    return [trace for trace in episode.traces if not trace.has_error and not trace.is_dropped and trace.agent.trainable]
+
+
 def extract_episode_score_and_duration(episode: EpisodeHead | vf.Episode) -> tuple[float, float] | None:
     """Extract the effective mean reward and total duration for a single episode.
 
-    Matches ``EvalEpisodes.effective``: excludes errored and dropped traces, preferring
-    trainable agent traces when present. Returns ``None`` when no valid traces exist.
+    Matches ``EvalEpisodes.effective``: keeps only non-errored, non-dropped, trainable traces.
+    Returns ``None`` when no effective traces exist.
     """
-    traces = [trace for trace in episode.traces if not trace.has_error and not trace.is_dropped]
-    if not traces:
+    selected = effective_traces(episode)
+    if not selected:
         return None
-    trainable = [trace for trace in traces if trace.agent.trainable]
-    selected = trainable if trainable else traces
     mean_reward = sum(float(trace.reward) for trace in selected) / len(selected)
     duration = sum(_trace_duration(trace.timing) for trace in selected)
     return mean_reward, duration
+
+
+def _episode_eval_step(episode: vf.Episode) -> tuple[bool, int]:
+    """Return ``(is_eval_episode, step)`` from an episode's run provenance.
+
+    Train episodes (``vf.TrainWorkInfo``) return ``(False, 0)`` so a shared run
+    directory's train rollouts never contaminate eval baselines. Unstamped episodes
+    or ``vf.EvalRunInfo`` default to eval step ``0``.
+    """
+    run = episode.run
+    if isinstance(run, vf.TrainRunInfo):
+        if isinstance(run.work, vf.TrainWorkInfo):
+            return False, 0
+        if isinstance(run.work, vf.EvalWorkInfo):
+            return True, int(run.work.step)
+    return True, 0
 
 
 def _resolve_stream_dirs(baseline_dir: Path) -> list[Path]:
@@ -121,8 +147,15 @@ class BaselineLoader:
     """Load Champion per-task baseline rewards and durations from a file-monitor trace stream."""
 
     @staticmethod
-    def load_by_env(baseline_dir: Path) -> dict[str, dict[str, TaskBaseline]]:
-        """Read ``{env_name: {task_hash: (mean_reward, durations)}}`` from ``baseline_dir``."""
+    def load_by_env(baseline_dir: Path, *, step: int | None = None) -> dict[str, dict[str, TaskBaseline]]:
+        """Read ``{env_name: {task_hash: TaskBaseline}}`` from ``baseline_dir``.
+
+        Only eval episodes are included. When a trace stream contains multiple eval
+        checkpoints and ``step`` is ``None``, each environment selects a single
+        checkpoint (the latest step with the largest number of evaluated tasks,
+        avoiding mixing rewards across checkpoints or choosing an early-stopped partial
+        epoch over a full baseline). Pass ``step`` to load one explicit checkpoint step.
+        """
         streams = _resolve_stream_dirs(baseline_dir)
         seen: dict[str, set[str]] = defaultdict(set)
         archived: list[ArchivedEpisode] = []
@@ -133,10 +166,19 @@ class BaselineLoader:
                     seen[env_name].add(entry.id)
                     archived.append(entry)
 
-        rewards_by_env: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
-        durations_by_env: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
+        rewards_by_env_step: dict[str, dict[int, dict[str, list[float]]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(list))
+        )
+        durations_by_env_step: dict[str, dict[int, dict[str, list[float]]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(list))
+        )
 
         for episode, _ in restored_episodes(list(archived)):
+            is_eval, ep_step = _episode_eval_step(episode)
+            if not is_eval:
+                continue
+            if step is not None and ep_step != step:
+                continue
             extracted = extract_episode_score_and_duration(episode)
             if extracted is None:
                 continue
@@ -144,15 +186,21 @@ class BaselineLoader:
             env_name = episode.env.name or episode.env.id
             task = episode.task
             task_hash = task.hash if task.hash is not None else vf.Task(task.data).hash
-            rewards_by_env[env_name][task_hash].append(reward)
-            durations_by_env[env_name][task_hash].append(duration)
+            rewards_by_env_step[env_name][ep_step][task_hash].append(reward)
+            durations_by_env_step[env_name][ep_step][task_hash].append(duration)
 
         out: dict[str, dict[str, TaskBaseline]] = {}
-        for env_name, task_rewards in rewards_by_env.items():
+        for env_name, steps_map in rewards_by_env_step.items():
+            if not steps_map:
+                continue
+            chosen_step = step if step is not None else max(steps_map.keys(), key=lambda s: (len(steps_map[s]), s))
+            task_rewards = steps_map.get(chosen_step, {})
+            task_durations = durations_by_env_step[env_name].get(chosen_step, {})
             out[env_name] = {
                 task_hash: TaskBaseline(
                     mean_reward=sum(values) / len(values),
-                    durations=tuple(durations_by_env[env_name][task_hash]),
+                    durations=tuple(task_durations[task_hash]),
+                    max_reward=max(values),
                 )
                 for task_hash, values in task_rewards.items()
                 if values
@@ -160,22 +208,24 @@ class BaselineLoader:
         return out
 
     @staticmethod
-    def load(baseline_dir: Path, *, env_name: str | None = None) -> dict[str, TaskBaseline]:
-        """Read ``{task_hash: (mean_reward, durations)}`` from ``baseline_dir``.
+    def load(baseline_dir: Path, *, env_name: str | None = None, step: int | None = None) -> dict[str, TaskBaseline]:
+        """Read ``{task_hash: TaskBaseline}`` from ``baseline_dir``.
 
         When ``env_name`` is given, returns only that environment's baseline (empty dict if
-        absent). When ``env_name`` is ``None`` and multiple environments exist, merges them
-        keyed by ``task_hash``.
+        absent). When ``env_name`` is ``None``, requires a single-environment baseline stream
+        or returns the sole environment's baselines without pooling distinct environments.
         """
-        by_env = BaselineLoader.load_by_env(baseline_dir)
+        by_env = BaselineLoader.load_by_env(baseline_dir, step=step)
         if env_name is not None:
             return by_env.get(env_name, {})
         if len(by_env) == 1:
             return next(iter(by_env.values()))
-        merged: dict[str, TaskBaseline] = {}
-        for env_baselines in by_env.values():
-            merged.update(env_baselines)
-        return merged
+        if not by_env:
+            return {}
+        raise ValueError(
+            f"Baseline directory {baseline_dir} contains multiple environments ({sorted(by_env)}); "
+            "pass env_name to select one explicitly."
+        )
 
 
 def _quantile(sorted_values: Sequence[float], q: float) -> float:
@@ -213,10 +263,16 @@ def _normal_upper_tail(z: float) -> float:
     return 0.5 * math.erfc(z * _INV_SQRT_2)
 
 
-def _extract_champion_score(entry: float | TaskBaseline | tuple[float, Any]) -> float:
+def _extract_champion_score(entry: float | TaskBaseline | tuple[float, Any], *, pass_at_k: bool = False) -> float:
+    if isinstance(entry, TaskBaseline):
+        return entry.solved if pass_at_k else float(entry.mean_reward)
     if isinstance(entry, tuple):
+        if pass_at_k:
+            peak = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else float(entry[0])
+            return 1.0 if peak >= 1.0 else 0.0
         return float(entry[0])
-    return float(entry)
+    val = float(entry)
+    return (1.0 if val >= 1.0 else 0.0) if pass_at_k else val
 
 
 class PairedGatekeeper:
@@ -228,10 +284,13 @@ class PairedGatekeeper:
         champion_scores: Mapping[str, float | TaskBaseline | tuple[float, Any]],
         *,
         population_size: int,
+        use_pass_at_k_score: bool = False,
     ) -> None:
         self.config = config
+        self.use_pass_at_k_score = use_pass_at_k_score
         self.champion_scores: dict[str, float] = {
-            task_hash: _extract_champion_score(entry) for task_hash, entry in champion_scores.items()
+            task_hash: _extract_champion_score(entry, pass_at_k=use_pass_at_k_score)
+            for task_hash, entry in champion_scores.items()
         }
         self.population_size = max(0, int(population_size))
         self._prev_v: float = 0.0

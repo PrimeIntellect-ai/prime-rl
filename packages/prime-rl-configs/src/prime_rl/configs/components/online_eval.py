@@ -54,6 +54,10 @@ class ServedEvalConfig(EvalSourcesConfig):
     and the heartbeat goes stale on Better Stack after its grace period. Size that
     period + grace above the longest legitimate gap between episodes."""
 
+    early_stop: EvalEarlyStopConfig | None = None
+    """Optional paired sequential checkpoint gatekeeping and pass@k sibling early-stop config.
+    Disabled by default (``None``)."""
+
     @model_validator(mode="after")
     def validate_inference_metrics_roles(self):
         if self.inference_metrics_roles is not None:

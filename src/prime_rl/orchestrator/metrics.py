@@ -842,35 +842,43 @@ class EvalAccumulator:
         for agent in sorted(self._agents_all):
             prefix = f"{self.prefix}/all/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            counts, num_groups = solve_counts(
-                group_passed(*zip(*pairs, strict=True)) for pairs in self._all_groups.get(agent, {}).values()
-            )
-            if num_groups:
-                for key, count in counts.items():
-                    out[f"{prefix}/{key}"] = count / num_groups
+            # When pass@k early stopping cancelled siblings, unobserved rollouts make
+            # solved_all / solved_some unknowable without inflating solved_all.
+            if not self._pass_at_k_groups:
+                counts, num_groups = solve_counts(
+                    group_passed(*zip(*pairs, strict=True)) for pairs in self._all_groups.get(agent, {}).values()
+                )
+                if num_groups:
+                    for key, count in counts.items():
+                        out[f"{prefix}/{key}"] = count / num_groups
 
         for agent in sorted(self._agents_eff):
             prefix = f"{self.prefix}/effective/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            per_example = []
-            for group_id, pairs in self._eff_groups.get(agent, {}).items():
-                passed = group_passed(*zip(*pairs, strict=True))
-                if passed is None:
-                    continue
-                metrics_for_group = compute_pass_metrics(passed)
-                if (
-                    group_id in self._pass_at_k_groups
-                    and any(passed)
-                    and self.group_size >= 1
-                    and (self.group_size & (self.group_size - 1)) == 0
-                ):
-                    metrics_for_group[f"pass@{self.group_size}"] = 1.0
-                per_example.append(metrics_for_group)
-            if per_example:
-                for key in sorted({k for r in per_example for k in r}):
-                    out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
-                        key in r for r in per_example
-                    )
+            if self._pass_at_k_groups:
+                # Sibling cancellation truncates solved groups only; intermediate pass@k / pass^k
+                # for k < group_size would be biased, whereas pass@group_size is exact.
+                group_solved: list[float] = []
+                for group_id, pairs in self._eff_groups.get(agent, {}).items():
+                    if group_id in self._pass_at_k_groups:
+                        group_solved.append(1.0)
+                        continue
+                    passed = group_passed(*zip(*pairs, strict=True))
+                    if passed is not None:
+                        group_solved.append(1.0 if any(passed) else 0.0)
+                    else:
+                        group_solved.append(1.0 if any(v is not False and r >= 1.0 for v, r in pairs) else 0.0)
+                if group_solved:
+                    out[f"{prefix}/pass@{self.group_size}"] = sum(group_solved) / len(group_solved)
+            else:
+                verdicts = (
+                    group_passed(*zip(*pairs, strict=True)) for pairs in self._eff_groups.get(agent, {}).values()
+                )
+                if per_example := [compute_pass_metrics(passed) for passed in verdicts if passed is not None]:
+                    for key in sorted({k for r in per_example for k in r}):
+                        out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
+                            key in r for r in per_example
+                        )
 
         if total := self.total_attempts:
             fail_prefix = f"{self.prefix}/all"

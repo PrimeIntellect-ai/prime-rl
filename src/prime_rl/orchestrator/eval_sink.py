@@ -22,6 +22,7 @@ from prime_rl.eval.gatekeeper import (
     GatekeeperResult,
     PairedGatekeeper,
     TaskBaseline,
+    effective_traces,
     extract_episode_score_and_duration,
 )
 from prime_rl.orchestrator.envs import EvalEnvs
@@ -35,13 +36,9 @@ if TYPE_CHECKING:
 
 
 def _episode_solved(episode: EpisodeHead) -> bool:
-    """Whether an episode contains an effective trace achieving ``reward >= 1.0``."""
-    traces = [trace for trace in episode.traces if not trace.has_error and not trace.is_dropped]
-    if not traces:
-        return False
-    trainable = [trace for trace in traces if trace.agent.trainable]
-    selected = trainable if trainable else traces
-    return any(float(trace.reward) >= 1.0 for trace in selected)
+    """Whether an episode contains an effective (trainable, non-errored, non-dropped) trace
+    achieving ``reward >= 1.0`` (and not explicitly marked failed by the environment)."""
+    return any(trace.passed is not False and float(trace.reward) >= 1.0 for trace in effective_traces(episode))
 
 
 @dataclass
@@ -76,13 +73,15 @@ class _EpochState:
             self.prefix_completed += 1
 
     def scored_prefix(self, count: int) -> list[tuple[str, float]]:
+        use_pass_at_k = self.gatekeeper is not None and self.gatekeeper.use_pass_at_k_score
         pairs: list[tuple[str, float]] = []
         for idx in range(min(count, len(self.planned_groups))):
             rewards = self.group_rewards[idx]
             if not rewards:
                 continue
             _, task_hash = self.planned_groups[idx]
-            pairs.append((task_hash, sum(rewards) / len(rewards)))
+            score = (1.0 if max(rewards) >= 1.0 else 0.0) if use_pass_at_k else (sum(rewards) / len(rewards))
+            pairs.append((task_hash, score))
         return pairs
 
     def completed_groups_count(self) -> int:
@@ -101,6 +100,7 @@ class _EpochState:
             task_hash: TaskBaseline(
                 mean_reward=sum(values) / len(values),
                 durations=tuple(durations_by_hash[task_hash]),
+                max_reward=max(values),
             )
             for task_hash, values in rewards_by_hash.items()
         }
