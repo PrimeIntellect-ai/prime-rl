@@ -1,8 +1,8 @@
 """DeepSeek V4's clamped SwiGLU (`ClampedSilu`: ``silu(min(gate, limit)) * clamp(up, -limit, limit)``) as a quack gated
 activation, so that the gathered expert compute's GEMM epilogues apply it: quack resolves a gated activation by name in
 its activation maps, and its epilogue cache keys on the function's code and closure, so every limit compiles its own
-kernels. The backward zeroes the gradient where the clamp saturates (``gate > limit``, ``|up| > limit``), boundary
-inclusive as ``torch.clamp``'s backward."""
+kernels. The backward zeroes the gradient where the clamp saturates (``gate >= limit``, ``|up| >= limit``), matching
+``torch.clamp``'s backward."""
 
 import functools
 
@@ -32,8 +32,8 @@ def clamped_swiglu(limit: float) -> str:
     def dswiglu_clamped(x, y, dout, *, loc=None, ip=None):
         x_clamped, y_clamped = clamp(x, y, loc, ip)
         dx, dy, out = qa.dswiglu(x_clamped, y_clamped, dout, loc=loc, ip=ip)
-        dx = qa._where_le(dx, x, limit, loc=loc, ip=ip)
-        dy = qa._where_abs_le(dy, y, limit, loc=loc, ip=ip)
+        dx = qa._where_lt(dx, x, limit, loc=loc, ip=ip)
+        dy = qa._where_abs_lt(dy, y, limit, loc=loc, ip=ip)
         return dx, dy, out
 
     qa.gate_fn_map[name] = swiglu_clamped
