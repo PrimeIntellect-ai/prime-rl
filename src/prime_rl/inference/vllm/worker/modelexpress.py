@@ -14,6 +14,7 @@ from modelexpress_rl import (
     WeightVersionRef,
 )
 from torch import nn
+from vllm.logger import init_logger
 
 from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
@@ -22,6 +23,16 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 else:
     Worker = object
+
+logger = init_logger("vllm.prime_rl.modelexpress")
+
+STAGING_HEADROOM_BYTES = 1024**3
+"""GPU memory to leave free next to the staging buffers, for the tensors that an install creates."""
+
+
+def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> int:
+    """How many of ``count`` staging buffers to use. An update needs one, and more only make it faster."""
+    return max(1, min(count, (free_bytes - STAGING_HEADROOM_BYTES) // buffer_bytes))
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
@@ -65,6 +76,18 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
         model = cast(nn.Module, self.model_runner.get_model())
         drop_unbuilt_parameters(model)
+        if staging_buffer_bytes is not None:
+            # vLLM has allocated its KV cache by now, so this is the memory outside its budget.
+            free_bytes, _ = getattr(torch, self.device.type).mem_get_info(self.device)
+            requested_buffers = staging_buffers_count
+            staging_buffers_count = fitting_staging_buffers(requested_buffers, staging_buffer_bytes, free_bytes)
+            if staging_buffers_count < requested_buffers:
+                logger.info(
+                    "Staging weight updates in %d buffer(s) instead of %d: %.1f GiB of GPU memory are free",
+                    staging_buffers_count,
+                    requested_buffers,
+                    free_bytes / 1024**3,
+                )
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(

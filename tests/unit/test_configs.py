@@ -3055,11 +3055,33 @@ def test_weight_broadcast_defaults_to_modelexpress():
         lambda: rl_config(inference={}, trainer={"model": {"lora": {}}}),
         lambda: rl_config(),
         lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "model": {"lora": {}}}),
+        lambda: SFTConfig.model_validate(SFT_INFERENCE_RUN),
     ],
-    ids=["rl-adapter", "rl-external-inference", "sft-adapter"],
+    ids=["rl-adapter", "rl-external-inference", "sft-adapter", "sft-external-inference"],
 )
 def test_weight_broadcast_defaults_to_the_filesystem_where_modelexpress_does_not_work(config):
     assert config().weight_broadcast.type == "filesystem"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda **sections: rl_config(inference={}, trainer={"model": {"lora": {}}}, **sections),
+        lambda **sections: rl_config(**sections),
+        lambda **sections: SFTConfig.model_validate({**SFT_INFERENCE_RUN, **sections}),
+        lambda **sections: SFTConfig.model_validate(sections),
+    ],
+    ids=["rl-adapter", "rl-external-inference", "sft-external-inference", "sft-without-eval"],
+)
+def test_a_timeout_does_not_choose_the_weight_broadcast(build):
+    section = build(weight_broadcast={"timeout": 99}).weight_broadcast
+    assert (section.type, section.timeout) == ("filesystem", 99)
+
+
+def test_an_adapter_rejects_modelexpress_settings():
+    for section in ({"type": "modelexpress"}, {"port": 9001}):
+        with pytest.raises(ValidationError, match="LoRA requires weight_broadcast.type = 'filesystem'"):
+            rl_config(inference={}, trainer={"model": {"lora": {}}}, weight_broadcast=section)
 
 
 def test_sft_in_memory_weight_broadcast_requires_inference():

@@ -1,6 +1,7 @@
 """Keep the framework adapter on ModelExpress's public client surface."""
 
 import ast
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -304,6 +305,13 @@ def test_modelexpress_worker_forwards_generator_buffer_config():
         assert keywords[name].id == name
 
 
+@pytest.mark.parametrize(("free_gib", "buffers"), [(14, 2), (9, 2), (8.5, 1), (2, 1)])
+def test_an_inference_gpu_stages_through_the_buffers_that_fit(free_gib, buffers):
+    from prime_rl.inference.vllm.worker.modelexpress import fitting_staging_buffers
+
+    assert fitting_staging_buffers(2, 4 * 1024**3, int(free_gib * 1024**3)) == buffers
+
+
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
 def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome):
     from prime_rl.utils.pathing import marker_exists
@@ -528,9 +536,13 @@ def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):
 
 @pytest.mark.parametrize("has_network", [False, True])
 def test_ucx_starts_without_peer_failure_detection_only_without_a_network(monkeypatch, tmp_path, has_network):
-    from nixl._api import nixl_agent
+    from nixl_cu13._api import nixl_agent
 
     from prime_rl.utils import nixl
+
+    # ``uv sync --extra gpu`` installs no ``nixl`` package.
+    monkeypatch.setitem(sys.modules, "nixl", None)
+    monkeypatch.delitem(sys.modules, "nixl._api", raising=False)
 
     calls = []
     monkeypatch.setattr(nixl_agent, "create_backend", lambda self, backend, initParams=None: calls.append(initParams))
