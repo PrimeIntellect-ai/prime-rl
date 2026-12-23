@@ -1379,3 +1379,99 @@ def test_spawned_root_trailing_tool_and_background_leaf_isolation():
         tools=ToolPricingConfig(latencies={"bash": 4.0}),
     )
     assert evaluate_budget(extract_execution_graph(b2.build()), cfg_modeled_bash).time == pytest.approx(6.5)
+
+    # With default_latency_seconds enabled (e.g. 3.0s), the non-spawning background leaf's unoverridden
+    # bash tool ALSO gets 3.0s modeled latency: q0(1.0) + bg(1.0) + default_bash(3.0) = 5.0s.
+    cfg_default_lat = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(default_latency_seconds=3.0),
+    )
+    assert evaluate_budget(extract_execution_graph(b2.build()), cfg_default_lat).time == pytest.approx(5.0)
+
+
+def test_root_leaf_with_downstream_consumers_and_background_mixed_leaf_tools():
+    """1. A root call with no continuation/return whose handoff is consumed by a later call
+       (custom cross edge or background-job await) does not stretch an unmodeled trailing gap to
+       rollout-wide timing.agent.end.
+    2. A background subagent leaf with mixed explicit + unmodeled sibling tools still honors the
+       explicit tool latency under actual wall-clock mode.
+    """
+    cfg = LengthPenaltyConfig(model=ModelPricingConfig(output_tokens_per_second=100.0))
+
+    # 1a. Custom cross edge ("handoff") from root p0 [0, 1] to peer b0 [2, 50 = agent_end].
+    b1 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u0 = b1.add_user(None, "p0")
+    p0 = b1.add_turn(
+        u0,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="h1", name="handoff", arguments="{}")],
+    )
+    ub = b1.add_user(None, "b0")
+    b1.add_turn(ub, input_tokens=100, output_tokens=200, start=2.0, end=50.0, links=[(p0, "handoff")])
+    # p0(1.0) + 0 + b0(2.0) = 3.0s (NOT p0(1.0) + 49.0 = 50.0s!).
+    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(3.0)
+
+    # 1b. Root p0 [0, 1] launches background job bg1 (no continuation on p0); peer c0 [2, 3]
+    #     terminally awaits bg1 with job_duration_s=12.0 while agent_end=50.0.
+    b2 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u2 = b2.add_user(None, "launcher")
+    b2.add_turn(
+        u2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="tc_launch", name="start_bg", arguments="{}")],
+    )
+    uc = b2.add_user(None, "awaiter")
+    b2.add_turn(
+        uc,
+        input_tokens=100,
+        output_tokens=100,
+        start=2.0,
+        end=3.0,
+        tool_calls=[ToolCall(id="tc_wait", name="wait_bg", arguments="{}")],
+    )
+    t2 = b2.build()
+    t2.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "tc_launch", "kind": "start_bg", "job_id": "bg1"},
+        {"tool_call_id": "tc_wait", "kind": "wait_bg", "awaits_job_id": "bg1", "job_duration_s": 12.0},
+    ]
+    # Critical path: p0(1.0) + bg1(12.0) = 13.0s (NOT p0(1.0) + 49.0 = 50.0s!).
+    assert evaluate_budget(extract_execution_graph(t2), cfg).time == pytest.approx(13.0)
+
+    # 2. Background subagent leaf with one explicit tool (4.0s) and one unmodeled sibling tool.
+    b3 = _TraceBuilder(agent_start=0.0, agent_end=100.0)
+    u3 = b3.add_user(None)
+    q0 = b3.add_turn(
+        u3,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="sp3", name="spawn_agent", arguments="{}")],
+    )
+    bg_u = b3.add_user(None, "bg")
+    b3.add_turn(
+        bg_u,
+        input_tokens=100,
+        output_tokens=100,
+        start=1.5,
+        end=3.0,
+        tool_calls=[
+            ToolCall(id="bg_a", name="web_search", arguments="{}"),
+            ToolCall(id="bg_b", name="bash", arguments="{}"),
+        ],
+        links=[(q0, "subagent_call")],
+    )
+    q0_tr = b3.add_tool_result(q0, "sp3", "spawn_agent")
+    b3.add_turn(q0_tr, input_tokens=100, output_tokens=100, start=1.5, end=100.0)
+    cfg_partial = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(latencies={"web_search": 4.0}),
+    )
+    # q0(1.0) + spawn_gap(0.5) + bg(1.0) + web_search(4.0) = 6.5s (not dropped to 0.0 and not stretched to 100.0).
+    assert evaluate_budget(extract_execution_graph(b3.build()), cfg_partial).time == pytest.approx(6.5)
