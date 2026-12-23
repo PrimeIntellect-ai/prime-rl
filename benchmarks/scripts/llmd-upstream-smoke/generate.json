@@ -1,1 +1,0 @@
-{"model": "Qwen/Qwen3-0.6B", "token_ids": [785, 6722, 315, 9625, 374], "sampling_params": {"max_tokens": 8, "temperature": 0.0, "top_p": 1.0, "prompt_logprobs": 1}}
