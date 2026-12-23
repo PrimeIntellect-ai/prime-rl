@@ -90,6 +90,10 @@ def document_windows(shards: TokenShards, seq_len: int, num_documents: int | Non
 
 def documents_set(config: DocumentsValSetConfig, num_samples: int | None) -> ValSet:
     """Every document (or the first ``num_samples``) in windows of ``seq_len`` scored tokens, as stored."""
+    if (config.path / "mm.json").exists():
+        raise ValueError(
+            f"Validation set {config.name}: {config.path} is multimodal, which validation sets can't be yet"
+        )
     shards = TokenShards([config.path])
     documents = document_windows(shards, config.seq_len, num_samples)
     requests, items = [], []

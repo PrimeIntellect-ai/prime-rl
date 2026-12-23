@@ -18,6 +18,7 @@ from transformers.tokenization_utils import PreTrainedTokenizer
 
 from prime_rl.configs.components.trainer.data import PretrainDataConfig
 from prime_rl.trainer.data import SKIP_DATALOADER, StatefulIterableDataset, due, mixture_changed
+from prime_rl.trainer.pretrain.mm_shards import MMFormat, mm_digest, read_document
 from prime_rl.utils.bin_packing import fill_rows, whole_misfit
 from prime_rl.utils.distributed import all_gather_bytes
 from prime_rl.utils.logger import get_logger
@@ -515,13 +516,18 @@ class TokenSampler:
             else None
             for source, subset in enumerate(self.subsets)
         ]
+        sources = {
+            name: {"weight": weight, "files": digest}
+            for name, weight, digest in zip(self.names, self.weights.tolist(), files)
+        }
+        # A multimodal source's images and loss flags too.
+        for name, shards in zip(self.names, self.sources):
+            if (images := mm_digest(shards.paths[0], shards.files)) is not None:
+                sources[name]["mm"] = images
         return {
             "seq_len": self.seq_len,
             "seed": self.seed,
-            "sources": {
-                name: {"weight": weight, "files": digest}
-                for name, weight, digest in zip(self.names, self.weights.tolist(), files)
-            },
+            "sources": sources,
             "subsets": dict(zip(self.names, subsets)),
         }
 
@@ -551,12 +557,22 @@ class TokenDataset(StatefulIterableDataset):
     ``r + R``, ... of each. The state is the cursor at the start of the current step and the rows of it yielded; at a
     step boundary it is the same on every rank and worker, so a resumed run reads the same rows on any number of GPUs
     and dataloader workers.
-    ``eod_mask_token`` (set by the trainer) has no loss where it is the input."""
+    ``eod_mask_token`` (set by the trainer) has no loss where it is the input. The documents of the sources with an
+    `MMFormat` in ``mm_formats`` hold images (`images`)."""
 
-    def __init__(self, sampler: TokenSampler, document_masking: bool = True, dp_rank: int = 0, dp_size: int = 1):
+    def __init__(
+        self,
+        sampler: TokenSampler,
+        document_masking: bool = True,
+        dp_rank: int = 0,
+        dp_size: int = 1,
+        mm_formats: list[MMFormat | None] | None = None,
+    ):
         super().__init__(dp_rank, dp_size)
         self.sampler = sampler
         self.document_masking = document_masking
+        self.mm_formats = mm_formats or [None] * len(sampler.sources)
+        self.mm = np.array([fmt is not None for fmt in self.mm_formats])
         self.eod_mask_token = None
         self.cursor, self.rows_done = sampler.start(), 0
         self.inputs = sampler.inputs()
@@ -601,7 +617,7 @@ class TokenDataset(StatefulIterableDataset):
 
     def sample(self, row: np.ndarray) -> dict:
         """The sample of a row's segments (`Step.row_segments`)."""
-        _, files, begins, ends, doc_begins, doc_ends = row.T
+        sources, files, begins, ends, doc_begins, doc_ends = row.T
         lengths = ends - begins
         # Every segment's tokens, then its document's next token if the document continues.
         more = ends < doc_ends
@@ -613,11 +629,17 @@ class TokenDataset(StatefulIterableDataset):
         target_ids = np.append(input_ids[1:], 0)
         lasts = np.cumsum(lengths) - 1
         target_ids[lasts[more]] = tokens[nexts]
-        # At a document's end a segment predicts the next segment's first token if that starts a document, else nothing.
-        unscored = lasts[~more & np.append(begins[1:] != doc_begins[1:], True)]
+        # At a document's end a segment predicts the next segment's first token if that starts a document, else nothing;
+        # nothing predicts a multimodal document's first token, and its last predicts nothing.
+        mm = self.mm[sources]
+        starts = np.append(begins[1:] == doc_begins[1:], False)
+        unscored = lasts[(~more & (~starts | np.append(mm[1:], False))) | mm]
         target_ids[unscored] = 0
         loss_mask = np.ones(len(input_ids), dtype=bool)
         loss_mask[unscored] = False
+        mm_kwargs = type_ids = None
+        if mm.any():
+            mm_kwargs, type_ids = self.images(row, input_ids, loss_mask)
         # A row of a step that ended short is padded with its own tokens, unscored, as a document of its own.
         padding = self.sampler.seq_len - len(input_ids)
         if padding:
@@ -625,6 +647,8 @@ class TokenDataset(StatefulIterableDataset):
             target_ids = np.append(target_ids, np.zeros(padding, dtype=np.int64))
             loss_mask = np.append(loss_mask, np.zeros(padding, dtype=bool))
             lengths = np.append(lengths, padding)
+            if type_ids is not None:
+                type_ids = np.append(type_ids, np.zeros(padding, dtype=np.int64))
         if self.eod_mask_token is not None:
             loss_mask &= input_ids != self.eod_mask_token
         seq_lens = lengths.tolist() if self.document_masking else [self.sampler.seq_len]
@@ -635,9 +659,40 @@ class TokenDataset(StatefulIterableDataset):
             "position_ids": positions,
             "loss_mask": loss_mask,
             "seq_lens": seq_lens,
-            "mm_kwargs": None,
-            "mm_token_type_ids": None,
+            "mm_kwargs": mm_kwargs,
+            "mm_token_type_ids": type_ids,
         }
+
+    def images(self, row: np.ndarray, input_ids: np.ndarray, loss_mask: np.ndarray) -> tuple[dict, np.ndarray]:
+        """The images of the row's multimodal documents (`read_document`), in the order of their image tokens, as the
+        model takes them (uint8 ``pixel_values`` and ``image_grid_thw``), and the row's ``mm_token_type_ids`` (1 at
+        image tokens). Sets the loss mask of the documents' positions from their flags."""
+        type_ids = np.zeros(len(input_ids), dtype=np.int64)
+        pixels, grids = [], []
+        lengths = row[:, 3] - row[:, 2]
+        for (source, file, begin, end, doc_begin, doc_end), start in zip(
+            row.tolist(), (np.cumsum(lengths) - lengths).tolist()
+        ):
+            fmt = self.mm_formats[source]
+            if fmt is None:
+                continue
+            path = self.sampler.shards.files[file]
+            assert (begin, end) == (doc_begin, doc_end), f"{path}: a multimodal document is cut"
+            document = read_document(path, begin, end, fmt)
+            # The document's last position predicts nothing.
+            loss_mask[start : start + end - begin - 1] = document.flags[1:] > 0
+            for offset, count in document.slots:
+                run = input_ids[start + offset - 1 : start + offset + count + 1].tolist()
+                if run != [fmt.image_start_token_id, *[fmt.image_token_id] * count, fmt.image_end_token_id]:
+                    raise ValueError(f"{path}: the image at token {begin + offset} is not where its tokens are")
+                type_ids[start + offset : start + offset + count] = 1
+            pixels += document.pixels
+            grids += document.grids
+        mm_kwargs = {
+            "pixel_values": torch.from_numpy(np.concatenate(pixels)),
+            "image_grid_thw": torch.tensor(grids, dtype=torch.int64),
+        }
+        return mm_kwargs, type_ids
 
     def __iter__(self):
         self._setup_world_info()
@@ -747,6 +802,10 @@ def setup_token_dataset(
     for source, shards in zip(config.source, sources):
         if shards.num_tokens == 0:
             raise ValueError(f"Source {source.name} ({source.path}) has no tokens")
+    # Multimodal sources are read whole: their documents are never cut.
+    mm_formats = [MMFormat.read(source.path) for source in config.source]
+    if any(mm_formats) and not config.document_masking:
+        raise ValueError("Multimodal sources need data.document_masking: every document is a sequence of its own")
     # The sources' weights, or else their natural shares.
     weights = [s.weight if s.weight is not None else shards.num_tokens for s, shards in zip(config.source, sources)]
     repetitions = [source.repetitions for source in config.source]
@@ -761,6 +820,7 @@ def setup_token_dataset(
         max_steps,
         cache_dir,
         resume,
+        whole=[fmt is not None for fmt in mm_formats],
     )
     for index, (name, shards) in enumerate(zip(sampler.names, sources)):
         set_tokens = int(sampler.set_tokens[index])
@@ -771,7 +831,7 @@ def setup_token_dataset(
             f"{set_tokens:,} used, repetitions {f'{times:.3g}' if times is not None else '(no max_steps)'}"
             f"{' (given)' if repetitions[index] is not None else ''}"
         )
-    return TokenDataset(sampler, config.document_masking, dp_rank=dp_rank, dp_size=dp_size)
+    return TokenDataset(sampler, config.document_masking, dp_rank=dp_rank, dp_size=dp_size, mm_formats=mm_formats)
 
 
 def check_ranks_see_same_data(sampler: TokenSampler) -> None:
