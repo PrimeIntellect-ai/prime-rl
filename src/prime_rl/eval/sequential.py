@@ -987,20 +987,23 @@ def cf_pai_weights(
 
     floor = min(min_prob, sample_size / n)
     scores = [float(u) / math.sqrt(float(c)) for u, c in zip(uncertainties, costs)]
-    if math.fsum(scores) == 0.0:
+    pos_scores = [s for s in scores if s > 0.0]
+    if not pos_scores:
         return [sample_size / n] * n
 
-    # Find scale lambda >= 0 such that sum_i clip(lambda * score_i, floor, 1.0) == sample_size.
+    # If saturating every positive-score item to 1.0 while holding zero-score items at
+    # `floor` still undershoots `sample_size`, set positive-score items to 1.0 and spread
+    # the remaining budget uniformly across the zero-score items.
     target = float(sample_size)
-    max_score = max(scores)
-    lo = 0.0
-    hi = 1.0 / min(s for s in scores if s > 0.0)
-    # Guard against numerical underflow if all positive scores are huge.
-    if hi < 1.0 / max_score:
-        hi = 1.0 / max_score
-    while math.fsum(min(1.0, max(floor, hi * s)) for s in scores) < target:
-        hi *= 2.0
+    n_pos = len(pos_scores)
+    n_zero = n - n_pos
+    if n_pos + n_zero * floor <= target:
+        zero_prob = (target - n_pos) / n_zero
+        return [1.0 if s > 0.0 else zero_prob for s in scores]
 
+    # Find scale lambda >= 0 such that sum_i clip(lambda * score_i, floor, 1.0) == sample_size.
+    lo = 0.0
+    hi = (1.0 + 1e-12) / min(pos_scores)
     for _ in range(64):
         mid = 0.5 * (lo + hi)
         total = math.fsum(min(1.0, max(floor, mid * s)) for s in scores)
