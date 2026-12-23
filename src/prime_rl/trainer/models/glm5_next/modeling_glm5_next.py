@@ -40,7 +40,7 @@ def _check_supported(config: Glm5NextTextConfig) -> None:
 
 
 class Glm5NextDecoderLayer(nn.Module):
-    def __init__(self, config: Glm5NextTextConfig, layer_idx: int, dsa_backend: DSABackend) -> None:
+    def __init__(self, config: Glm5NextTextConfig, layer_idx: int, dsa_backend: DSABackend, fp8_kv: bool) -> None:
         super().__init__()
         # Token mixer: Kimi Delta Attention (linear) in three of every four layers, sparse MLA in the rest.
         self.layer_type = config.layer_types[layer_idx]
@@ -68,6 +68,7 @@ class Glm5NextDecoderLayer(nn.Module):
                 index_token_budget=config.index_topk,
                 index_pool_size=config.index_kpool,
                 dsa_backend=dsa_backend,
+                fp8_kv=fp8_kv,
             )
         else:
             raise ValueError(f"Unsupported GLM-5.3 Flash layer type {self.layer_type!r}")
@@ -196,12 +197,13 @@ class Glm5NextPreTrainedModel(PreTrainedModelPrimeRL):
 
 
 class Glm5NextTextModel(Glm5NextPreTrainedModel):
-    def __init__(self, config: Glm5NextTextConfig, dsa_backend: DSABackend = "tilelang") -> None:
+    def __init__(self, config: Glm5NextTextConfig, dsa_backend: DSABackend = "tilelang", fp8_kv: bool = False) -> None:
         super().__init__(config)
         _check_supported(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = nn.ModuleList(
-            Glm5NextDecoderLayer(config, layer_idx, dsa_backend) for layer_idx in range(config.num_hidden_layers)
+            Glm5NextDecoderLayer(config, layer_idx, dsa_backend, fp8_kv)
+            for layer_idx in range(config.num_hidden_layers)
         )
         self.norm = RMSNorm(RMSNormConfig(hidden_size=config.hidden_size, eps=config.rms_norm_eps))
         self.post_init()
@@ -260,9 +262,9 @@ class Glm5NextTextModel(Glm5NextPreTrainedModel):
 
 
 class Glm5NextModel(nn.Module):
-    def __init__(self, config: Glm5NextConfig, dsa_backend: DSABackend = "tilelang") -> None:
+    def __init__(self, config: Glm5NextConfig, dsa_backend: DSABackend = "tilelang", fp8_kv: bool = False) -> None:
         super().__init__()
-        self.language_model = Glm5NextTextModel(config.text_config, dsa_backend)
+        self.language_model = Glm5NextTextModel(config.text_config, dsa_backend, fp8_kv)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.language_model.get_input_embeddings()
@@ -292,12 +294,13 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel):
     def __init__(self, config: Glm5NextConfig | Glm5NextTextConfig) -> None:
         super().__init__(config)
         text_config = getattr(config, "text_config", config)
-        # get_model sets the trainer's `model.dsa_backend` on the top-level config.
+        # get_model sets the trainer's `model.dsa_backend` and `model.kv_precision` on the top-level config.
         dsa_backend = getattr(config, "dsa_backend", "tilelang")
+        fp8_kv = getattr(config, "kv_precision", "bf16") == "fp8"
         self.model = (
-            Glm5NextModel(config, dsa_backend)
+            Glm5NextModel(config, dsa_backend, fp8_kv)
             if hasattr(config, "text_config")
-            else Glm5NextTextModel(config, dsa_backend)
+            else Glm5NextTextModel(config, dsa_backend, fp8_kv)
         )
         self.vocab_size = text_config.vocab_size
         self.lm_head = VanillaOutputLinear(text_config.hidden_size, text_config.vocab_size)
