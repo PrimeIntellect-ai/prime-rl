@@ -263,7 +263,9 @@ class Inkling2Attention(nn.Module):
             query_states = (query_states.float() * tau).to(query_states.dtype)
             relative_states = (relative_states.float() * tau).to(relative_states.dtype)
 
+        use_fa3_far = (not self.is_sliding) and isinstance(block_mask, tuple)
         cp = self.cp_context
+        sinks_f = sinks.float()
         if cp.cp_enabled:
             # Query heads are grouped by KV head, so a rank's query heads read its KV heads. With fewer
             # KV heads than ranks, each KV head is repeated for the ranks whose query heads read it.
@@ -276,27 +278,64 @@ class Inkling2Attention(nn.Module):
                 _all_to_all_seq_to_head(states[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
                 for states in (query_states, key_states, value_states, relative_states)
             )
+            if use_fa3_far:
+                sinks_f = (
+                    _all_to_all_seq_to_head(sinks_f[0].unsqueeze(-1), cp.cp_world_size, cp.cp_group)
+                    .squeeze(-1)
+                    .unsqueeze(0)
+                )
 
         # Hidden-conditioned relative bias: one profile per (query, head, distance).
         rel_logits = torch.matmul(relative_states, self.rel_logits_proj)  # [B, S, H, rel_extent]
 
-        out, aux = flex_attention(
-            query_states.transpose(1, 2),
-            key_states.transpose(1, 2),
-            value_states.transpose(1, 2),
-            score_mod=_relative_bias_score_mod(rel_logits, self.rel_extent),
-            block_mask=block_mask,
-            scale=self.scaling,
-            enable_gqa=query_states.shape[2] != key_states.shape[2],
-            return_aux=AuxRequest(lse=True),
-        )
-        out, lse = out.transpose(1, 2), aux.lse.transpose(1, 2)  # [B, S, H, D], [B, S, H]
-        if cp.cp_enabled:
-            out = _all_to_all_head_to_seq(out[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
-            lse = _all_to_all_head_to_seq(lse[0].unsqueeze(-1), cp.cp_world_size, cp.cp_group).view(
-                1, -1, self.num_heads
+        if use_fa3_far:
+            sliding_bm, far_q_idx, far_k_idx, far_cu, far_max_t = block_mask
+            out_n, aux_n = flex_attention(
+                query_states.transpose(1, 2),
+                key_states.transpose(1, 2),
+                value_states.transpose(1, 2),
+                score_mod=_near_relative_bias_score_mod(rel_logits, self.rel_extent),
+                block_mask=sliding_bm,
+                scale=self.scaling,
+                enable_gqa=query_states.shape[2] != key_states.shape[2],
+                return_aux=AuxRequest(lse=True),
             )
-        attn_output = (out * torch.sigmoid(lse - sinks.float()).unsqueeze(-1)).to(out.dtype)
+            out_n, lse_n = out_n.transpose(1, 2), aux_n.lse.transpose(1, 2)
+            out, _ = _fa3_far_merge_fwd(
+                query_states,
+                key_states,
+                value_states,
+                out_n,
+                lse_n,
+                sinks_f,
+                far_q_idx,
+                far_k_idx,
+                far_cu,
+                far_max_t,
+                self.scaling,
+            )
+            if cp.cp_enabled:
+                out = _all_to_all_head_to_seq(out[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
+            attn_output = out
+        else:
+            out, aux = flex_attention(
+                query_states.transpose(1, 2),
+                key_states.transpose(1, 2),
+                value_states.transpose(1, 2),
+                score_mod=_relative_bias_score_mod(rel_logits, self.rel_extent),
+                block_mask=block_mask,
+                scale=self.scaling,
+                enable_gqa=query_states.shape[2] != key_states.shape[2],
+                return_aux=AuxRequest(lse=True),
+            )
+            out, lse = out.transpose(1, 2), aux.lse.transpose(1, 2)  # [B, S, H, D], [B, S, H]
+            if cp.cp_enabled:
+                out = _all_to_all_head_to_seq(out[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
+                lse = _all_to_all_head_to_seq(lse[0].unsqueeze(-1), cp.cp_world_size, cp.cp_group).view(
+                    1, -1, self.num_heads
+                )
+            attn_output = (out * torch.sigmoid(lse - sinks_f).unsqueeze(-1)).to(out.dtype)
+
         attn_output = attn_output.reshape(*input_shape, -1)
         attn_output = (attn_output.float() * torch.sigmoid(gate.float())).to(attn_output.dtype)
         return self.o_proj(attn_output)
@@ -308,6 +347,262 @@ def _relative_bias_score_mod(rel_logits: Tensor, rel_extent: int):
         return score + rel_logits[b, q_idx, h, dist.clamp(0, rel_extent - 1)] * (dist < rel_extent)
 
     return score_mod
+
+
+def _near_relative_bias_score_mod(rel_logits: Tensor, rel_extent: int):
+    def score_mod(score, b, h, q_idx, kv_idx):
+        dist = (q_idx - kv_idx).clamp(0, rel_extent - 1)
+        return score + rel_logits[b, q_idx, h, dist]
+
+    return score_mod
+
+
+try:
+    import flash_attn_interface as _fa3
+except ImportError:
+    _fa3 = None
+
+
+def _has_fa3_far() -> bool:
+    return _fa3 is not None and hasattr(_fa3, "_flash_attn_forward") and hasattr(_fa3, "_flash_attn_backward")
+
+
+@torch.library.custom_op("inkling2_tr::fa3_far_merge_fwd", mutates_args=())
+def _fa3_far_merge_fwd(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out_near: Tensor,
+    lse_near: Tensor,
+    sinks: Tensor,
+    far_q_idx: Tensor,
+    far_k_idx: Tensor,
+    far_cu: Tensor,
+    far_max_t: Tensor,
+    scale: float,
+) -> tuple[Tensor, Tensor]:
+    """Run causal Hopper FA3 on far keys (dist >= rel_extent, zero relative bias) and merge with
+    near sliding-window FlexAttention + per-token sinks via exact log-sum-exp."""
+    out_n = out_near[0].contiguous()
+    lse_n = lse_near[0].contiguous()
+    sk = sinks[0].contiguous()
+
+    lse_full = torch.logaddexp(lse_n, sk)
+    w_near = torch.exp(lse_n - lse_full)
+    out_merged = out_n.float() * w_near.unsqueeze(-1)
+
+    if far_q_idx.numel() > 0:
+        assert _fa3 is not None
+        far_max = int(far_max_t.item())
+        q_far = q[0, far_q_idx].contiguous()
+        k_far = k[0, far_k_idx].contiguous()
+        v_far = v[0, far_k_idx].contiguous()
+        out_far, lse_far = _fa3._flash_attn_forward(
+            q_far,
+            k_far,
+            v_far,
+            None,
+            None,
+            None,
+            None,
+            far_cu,
+            far_cu,
+            None,
+            None,
+            None,
+            far_max,
+            far_max,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            scale,
+            causal=True,
+            window_size_left=-1,
+            window_size_right=-1,
+            attention_chunk=0,
+            softcap=0.0,
+            num_splits=1,
+            pack_gqa=None,
+            sm_margin=0,
+        )[:2]
+        lse_far_t = lse_far.transpose(0, 1).contiguous()
+        lse_ns_at_far = lse_full[far_q_idx]
+        lse_tot_far = torch.logaddexp(lse_ns_at_far, lse_far_t)
+        w_ns = torch.exp(lse_ns_at_far - lse_tot_far)
+        w_far = torch.exp(lse_far_t - lse_tot_far)
+        out_at_far = out_merged[far_q_idx] * w_ns.unsqueeze(-1) + out_far.float() * w_far.unsqueeze(-1)
+        lse_full = lse_full.clone()
+        lse_full[far_q_idx] = lse_tot_far
+        out_merged = out_merged.clone()
+        out_merged[far_q_idx] = out_at_far
+
+    return out_merged.to(out_near.dtype).unsqueeze(0), lse_full.unsqueeze(0)
+
+
+@_fa3_far_merge_fwd.register_fake
+def _fa3_far_merge_fwd_fake(q, k, v, out_near, lse_near, sinks, far_q_idx, far_k_idx, far_cu, far_max_t, scale):
+    return (
+        torch.empty(out_near.shape, dtype=out_near.dtype, device=out_near.device),
+        torch.empty(lse_near.shape, dtype=lse_near.dtype, device=lse_near.device),
+    )
+
+
+@torch.library.custom_op("inkling2_tr::fa3_far_merge_bwd", mutates_args=())
+def _fa3_far_merge_bwd(
+    dout: Tensor,
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    out_bf16: Tensor,
+    lse_full: Tensor,
+    out_near: Tensor,
+    lse_near: Tensor,
+    sinks: Tensor,
+    far_q_idx: Tensor,
+    far_k_idx: Tensor,
+    far_cu: Tensor,
+    far_max_t: Tensor,
+    scale: float,
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Exact analytical backward for merged near + FA3-far + sink attention.
+
+    Passing the merged output and merged logsumexp (including near + sink) directly into
+    ``_flash_attn_backward`` computes exact dQ/dK/dV for all far keys in one call.
+    """
+    dout0 = dout[0].contiguous()
+    out0 = out_bf16[0].contiguous()
+    lsef0 = lse_full[0].contiguous()
+    outn0 = out_near[0].contiguous()
+    lsen0 = lse_near[0].contiguous()
+    sk0 = sinks[0].contiguous()
+
+    dq = torch.zeros(q.shape, dtype=q.dtype, device=q.device)
+    dk = torch.zeros(k.shape, dtype=k.dtype, device=k.device)
+    dv = torch.zeros(v.shape, dtype=v.dtype, device=v.device)
+    if far_q_idx.numel() > 0:
+        assert _fa3 is not None
+        far_max = int(far_max_t.item())
+        q_far = q[0, far_q_idx].contiguous()
+        k_far = k[0, far_k_idx].contiguous()
+        v_far = v[0, far_k_idx].contiguous()
+        dout_far = dout0[far_q_idx].contiguous()
+        out_far_eff = out0[far_q_idx].contiguous()
+        lse_far_eff = lsef0[far_q_idx].transpose(0, 1).contiguous()
+        dq_far = torch.empty_like(q_far)
+        dk_far = torch.empty_like(k_far)
+        dv_far = torch.empty_like(v_far)
+        _fa3._flash_attn_backward(
+            dout_far,
+            q_far,
+            k_far,
+            v_far,
+            out_far_eff,
+            lse_far_eff,
+            far_cu,
+            far_cu,
+            None,
+            None,
+            far_max,
+            far_max,
+            dq_far,
+            dk_far,
+            dv_far,
+            scale,
+            True,
+            -1,
+            -1,
+            0.0,
+            False,
+            0,
+        )
+        dq[0].index_copy_(0, far_q_idx, dq_far)
+        dk[0].index_copy_(0, far_k_idx, dk_far)
+        dv[0].index_copy_(0, far_k_idx, dv_far)
+
+    D = (dout0.float() * out0.float()).sum(dim=-1)
+    w_near_full = torch.exp(lsen0 - lsef0)
+    d_out_near = (dout0.float() * w_near_full.unsqueeze(-1)).to(out_near.dtype).unsqueeze(0)
+    dot_near = (dout0.float() * outn0.float()).sum(dim=-1)
+    d_lse_near = (w_near_full * (dot_near - D)).unsqueeze(0)
+    d_sinks = (-torch.exp(sk0 - lsef0) * D).unsqueeze(0)
+    return dq, dk, dv, d_out_near, d_lse_near, d_sinks
+
+
+@_fa3_far_merge_bwd.register_fake
+def _fa3_far_merge_bwd_fake(
+    dout, q, k, v, out_bf16, lse_full, out_near, lse_near, sinks, far_q_idx, far_k_idx, far_cu, far_max_t, scale
+):
+    return (
+        torch.empty(q.shape, dtype=q.dtype, device=q.device),
+        torch.empty(k.shape, dtype=k.dtype, device=k.device),
+        torch.empty(v.shape, dtype=v.dtype, device=v.device),
+        torch.empty(out_near.shape, dtype=out_near.dtype, device=out_near.device),
+        torch.empty(lse_near.shape, dtype=lse_near.dtype, device=lse_near.device),
+        torch.empty(sinks.shape, dtype=sinks.dtype, device=sinks.device),
+    )
+
+
+def _fa3_far_setup_context(ctx, inputs, output):
+    q, k, v, out_near, lse_near, sinks, far_q_idx, far_k_idx, far_cu, far_max_t, scale = inputs
+    out_bf16, lse_full = output
+    ctx.save_for_backward(
+        q, k, v, out_bf16, lse_full, out_near, lse_near, sinks, far_q_idx, far_k_idx, far_cu, far_max_t
+    )
+    ctx.scale = scale
+
+
+def _fa3_far_backward(ctx, dout, dlse_unused):
+    q, k, v, out_bf16, lse_full, out_near, lse_near, sinks, far_q_idx, far_k_idx, far_cu, far_max_t = ctx.saved_tensors
+    dq, dk, dv, d_out_near, d_lse_near, d_sinks = _fa3_far_merge_bwd(
+        dout,
+        q,
+        k,
+        v,
+        out_bf16,
+        lse_full,
+        out_near,
+        lse_near,
+        sinks,
+        far_q_idx,
+        far_k_idx,
+        far_cu,
+        far_max_t,
+        ctx.scale,
+    )
+    return dq, dk, dv, d_out_near, d_lse_near, d_sinks, None, None, None, None, None
+
+
+_fa3_far_merge_fwd.register_autograd(_fa3_far_backward, setup_context=_fa3_far_setup_context)
+
+
+def _build_far_meta(cu_seqlens: Tensor, seq_lens: Tensor, rel_extent: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+    """Precompute packed-document query/key index slices for causal far attention (dist >= rel_extent)."""
+    device = cu_seqlens.device
+    cu_cpu = cu_seqlens.cpu().tolist()
+    lens_cpu = seq_lens.cpu().tolist()
+    fq_list, fk_list, flens = [], [], []
+    for st, length in zip(cu_cpu[:-1], lens_cpu):
+        if length > rel_extent:
+            fl = length - rel_extent
+            fq_list.append(torch.arange(st + rel_extent, st + length, device=device, dtype=torch.long))
+            fk_list.append(torch.arange(st, st + fl, device=device, dtype=torch.long))
+            flens.append(fl)
+    if not flens:
+        empty_l = torch.empty(0, device=device, dtype=torch.long)
+        empty_i = torch.zeros(1, device=device, dtype=torch.int32)
+        return empty_l, empty_l, empty_i, torch.zeros(1, device=device, dtype=torch.long)
+    far_q_idx = torch.cat(fq_list)
+    far_k_idx = torch.cat(fk_list)
+    far_cu = torch.zeros(len(flens) + 1, device=device, dtype=torch.int32)
+    far_cu[1:] = torch.tensor(flens, device=device, dtype=torch.int32).cumsum(0)
+    far_max_t = torch.tensor([max(flens)], device=device, dtype=torch.long)
+    return far_q_idx, far_k_idx, far_cu, far_max_t
 
 
 class Inkling2BlockAttentionResidual(nn.Module):
@@ -648,9 +943,21 @@ class Inkling2Model(Inkling2PreTrainedModel):
         token = torch.arange(row_tokens, device=device)
         document_start = torch.repeat_interleave(cu_seqlens[:-1].long(), seq_lens.long(), output_size=row_tokens)
         window_start = token - (self.config.sliding_window_size - 1)
+        sliding_bm = _block_mask(torch.maximum(document_start, window_start))
+        if _has_fa3_far() and device.type == "cuda" and self.config.rel_extent == self.config.sliding_window_size:
+            far_q_idx, far_k_idx, far_cu, far_max_t = _build_far_meta(cu_seqlens, seq_lens, self.config.rel_extent)
+            full_mask: BlockMask | tuple[BlockMask, Tensor, Tensor, Tensor, Tensor] = (
+                sliding_bm,
+                far_q_idx,
+                far_k_idx,
+                far_cu,
+                far_max_t,
+            )
+        else:
+            full_mask = _block_mask(document_start)
         block_masks = {
-            "full": _block_mask(document_start),
-            "sliding": _block_mask(torch.maximum(document_start, window_start)),
+            "full": full_mask,
+            "sliding": sliding_bm,
         }
         # A copy: a compiled layer's input must not be a view of a larger tensor.
         positions = (token - document_start)[cp.cp_rank * num_tokens : (cp.cp_rank + 1) * num_tokens].clone()

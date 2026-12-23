@@ -235,7 +235,9 @@ class DeepEPTokenDispatcher(TokenDispatcherBase[DeepEPDispatchState]):
     ) -> tuple[torch.Tensor, torch.Tensor, DeepEPDispatchState]:
         assert x.dtype == torch.bfloat16, f"DeepEP dispatch takes bf16 hidden states, got {x.dtype}"
         top_scores = top_scores.float().contiguous()
-        selected_experts_indices = selected_experts_indices.masked_fill(top_scores == 0, -1).contiguous()
+        selected_experts_indices = (
+            selected_experts_indices.to(torch.int64).masked_fill(top_scores == 0, -1).contiguous()
+        )
         recv_x, recv_scores, expert_order, num_tokens_per_expert, host_aligned_rows_per_expert, handle_id = (
             torch.ops.deepep.dispatch(
                 x, selected_experts_indices, top_scores, self.num_experts, self.token_group_alignment
