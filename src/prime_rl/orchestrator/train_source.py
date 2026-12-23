@@ -114,6 +114,13 @@ class TrainSource(Reconfigurable):
         if self.prefix_replay is not None and closed:
             self.prefix_replay.release_groups(closed)
 
+    def _is_fork_group(self, group_id: str | None) -> bool:
+        if group_id is None:
+            return False
+        if group_id in self._group_meta and self._group_meta[group_id][3]:
+            return True
+        return self.prefix_replay is not None and self.prefix_replay.is_in_use(group_id)
+
     def on_result(self, group: list[EpisodeHead]) -> bool:
         """Report a finalized group and return whether it should train."""
         if not group:
@@ -121,7 +128,7 @@ class TrainSource(Reconfigurable):
         env_name = episode_env_name(group[0])
         group_id = group[0].group.id if group[0].group is not None else None
         meta = self._group_meta.get(group_id) if group_id is not None else None
-        is_fork = (meta[3] if meta is not None else False) or any(
+        is_fork = self._is_fork_group(group_id) or any(
             int(trace.info.get(FORK_DEPTH_KEY, 0)) > 0 for ep in group for trace in ep.traces
         )
         admitted = self.curricula[env_name].on_result(group, observe_sampler=not is_fork)
@@ -168,11 +175,7 @@ class TrainSource(Reconfigurable):
             # Groups still waiting to re-run come last: no new task is drawn before they all re-run.
             # Forked open groups did not consume a sampler draw and are not reopened as fresh tasks.
             "open_groups": [
-                *(
-                    entry
-                    for gid, entry in self.open_groups.items()
-                    if not (gid in self._group_meta and self._group_meta[gid][3])
-                ),
+                *(entry for gid, entry in self.open_groups.items() if not self._is_fork_group(gid)),
                 *((env_name, task.key, group_size) for env_name, task, group_size in self.reopened),
             ],
         }

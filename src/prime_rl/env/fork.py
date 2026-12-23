@@ -15,11 +15,16 @@ out of the training loss.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import verifiers.v1 as vf
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
+
+from prime_rl.env.encoding import unpack
+from prime_rl.utils.pathing import confined, save_root
 
 FORK_POINTS_KEY = "prime_rl.fork_points"
 """Key in ``Trace.info`` holding the list of serialized :class:`ForkPoint` dicts."""
@@ -30,6 +35,52 @@ FORK_DEPTH_KEY = "prime_rl.fork_depth"
 FORK_PREFIX_NODES_KEY = "prime_rl.fork_prefix_nodes"
 """Internal key in ``Trace.info`` recording the number of pre-fork prefix nodes so
 rollout-checkpoint resume masks only the original prefix and keeps post-fork tokens trainable."""
+
+
+def _extract_restore_snapshots(point: Any, add: Callable[[Any], None]) -> None:
+    """Recursively collect snapshot dicts from a single-trace or episode restore payload."""
+    if not isinstance(point, dict):
+        return
+    snaps = point.get("snapshots")
+    if isinstance(snaps, dict):
+        for snap in snaps.values():
+            add(snap)
+    elif isinstance(snaps, list):
+        for snap in snaps:
+            add(snap)
+    for ckpt in point.get("checkpoints") or ():
+        if isinstance(ckpt, dict):
+            add(ckpt.get("snapshot"))
+            ckpt_snaps = ckpt.get("snapshots")
+            if isinstance(ckpt_snaps, dict):
+                for snap in ckpt_snaps.values():
+                    add(snap)
+            elif isinstance(ckpt_snaps, list):
+                for snap in ckpt_snaps:
+                    add(snap)
+    for call in point.get("calls") or ():
+        if isinstance(call, dict):
+            _extract_restore_snapshots(call.get("trace"), add)
+
+
+def _read_restore_file_snapshots(restore_path: str) -> list[dict[str, Any]]:
+    """Best-effort extraction of snapshot dicts stored inside a local ``.restore`` file."""
+    try:
+        path = confined(restore_path) if save_root() is not None else Path(restore_path)
+        if path.suffix != ".restore" or not path.is_file():
+            return []
+        saved = unpack(path.read_bytes())
+    except Exception:  # noqa: BLE001 - missing/unreadable/out-of-root file yields no extra refs
+        return []
+    point = saved.get("restore") if isinstance(saved, dict) and isinstance(saved.get("restore"), dict) else saved
+    found: dict[str, dict[str, Any]] = {}
+
+    def _add(snap: Any) -> None:
+        if isinstance(snap, dict) and isinstance(snap.get("id"), str):
+            found.setdefault(snap["id"], snap)
+
+    _extract_restore_snapshots(point, _add)
+    return list(found.values())
 
 
 class ForkPoint(BaseModel):
@@ -55,6 +106,8 @@ class ForkPoint(BaseModel):
     """Optional follow-up user message stamped at dispatch (from ``prefix_replay.<tag>.user_message``)
     and injected into ``checkpoint.session["resume_messages"]`` when continuing an idle checkpoint."""
 
+    _restore_path_cache: tuple[str, list[dict[str, Any]]] | None = PrivateAttr(default=None)
+
     def all_snapshots(self) -> list[dict[str, Any]]:
         """Every verifiers runtime snapshot dict referenced by this fork point (deduplicated by id)."""
         found: dict[str, dict[str, Any]] = {}
@@ -66,19 +119,14 @@ class ForkPoint(BaseModel):
         _add(self.snapshot)
         for snap in self.snapshots:
             _add(snap)
-        if isinstance(self.restore, dict):
-            for snap in self.restore.get("snapshots") or ():
+        _extract_restore_snapshots(self.restore, _add)
+        if self.restore_path is not None and self.restore is None:
+            cached = self._restore_path_cache
+            if cached is None or cached[0] != self.restore_path:
+                cached = (self.restore_path, _read_restore_file_snapshots(self.restore_path))
+                self._restore_path_cache = cached
+            for snap in cached[1]:
                 _add(snap)
-            for ckpt in self.restore.get("checkpoints") or ():
-                if isinstance(ckpt, dict):
-                    _add(ckpt.get("snapshot"))
-                    snaps = ckpt.get("snapshots")
-                    if isinstance(snaps, dict):
-                        for snap in snaps.values():
-                            _add(snap)
-                    elif isinstance(snaps, list):
-                        for snap in snaps:
-                            _add(snap)
         return list(found.values())
 
 

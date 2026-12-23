@@ -417,6 +417,10 @@ class PrefixReplayPool:
             self._register_emitted_snapshots(fps)
             self._retire_restore_paths(fps)
 
+    def is_in_use(self, group_id: str) -> bool:
+        """Whether ``group_id`` is currently tracked as an active or adopted forked group."""
+        return group_id in self._in_use
+
     def adopt_in_use(
         self,
         group_id: str,

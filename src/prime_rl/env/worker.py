@@ -298,34 +298,44 @@ def spill_fork_restores(episode: Episode) -> list[Path]:
             elif all_snaps:
                 trace.info.setdefault(FORK_POINTS_KEY, []).append(entry)
 
-        # 2. Inline ForkPoint.restore payloads emitted directly by custom envs.
+        # 2. Inline ForkPoint.restore payloads (or pre-written restore_path entries) emitted directly by custom envs.
         raw = trace.info.get(FORK_POINTS_KEY)
         if not isinstance(raw, list):
             continue
         for entry in raw:
-            if not (
-                isinstance(entry, dict) and isinstance(entry.get("restore"), dict) and not entry.get("restore_path")
-            ):
+            if not isinstance(entry, dict):
                 continue
-            try:
-                fp = ForkPoint.model_validate(entry)
-            except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on bad fork metadata
-                get_logger().warning(f"Skipping malformed inline fork point on trace {trace.id}: {exc!r}")
-                entry.pop("restore", None)
-                continue
-            payload = entry.pop("restore")
-            all_snaps = fp.all_snapshots()
-            if all_snaps:
-                entry["snapshots"] = all_snaps
-                entry.pop("snapshot", None)
-            try:
-                path = _write_one(payload)
-            except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on spill I/O error
-                get_logger().warning(f"Failed to spill prefix-replay restore point under {spill_dir}: {exc!r}")
-                continue
-            if path is not None:
-                entry["restore_path"] = str(path)
-                written.append(path)
+            if isinstance(entry.get("restore"), dict) and not entry.get("restore_path"):
+                try:
+                    fp = ForkPoint.model_validate(entry)
+                except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on bad fork metadata
+                    get_logger().warning(f"Skipping malformed inline fork point on trace {trace.id}: {exc!r}")
+                    entry.pop("restore", None)
+                    continue
+                payload = entry.pop("restore")
+                all_snaps = fp.all_snapshots()
+                if all_snaps:
+                    entry["snapshots"] = all_snaps
+                    entry.pop("snapshot", None)
+                try:
+                    path = _write_one(payload)
+                except Exception as exc:  # noqa: BLE001 - never fail a completed rollout on spill I/O error
+                    get_logger().warning(f"Failed to spill prefix-replay restore point under {spill_dir}: {exc!r}")
+                    continue
+                if path is not None:
+                    entry["restore_path"] = str(path)
+                    written.append(path)
+            elif isinstance(entry.get("restore_path"), str) and entry.get("restore_path"):
+                # Populate snapshot refs from pre-written .restore files so remote orchestrators
+                # keep box and tool snapshots live without needing direct filesystem access.
+                try:
+                    fp = ForkPoint.model_validate(entry)
+                    all_snaps = fp.all_snapshots()
+                except Exception:  # noqa: BLE001 - best-effort enrichment
+                    continue
+                if all_snaps:
+                    entry["snapshots"] = all_snaps
+                    entry.pop("snapshot", None)
     return written
 
 
@@ -498,6 +508,7 @@ class EnvWorker:
                 )
             raise ValueError("Prefix-replay fork point requires a restore_path or restore payload")
         restored_prefix_nodes: dict[str, int] = {}
+        resumed_trace_ids: set[str] = set()
         if restored is not None:
             episode_id, point = restored
             if fork_point is not None and not is_checkpoint_resume:
@@ -541,6 +552,15 @@ class EnvWorker:
                     restored_prefix_nodes[restored_trace_id] = count
             else:
                 slot = RunSlot(task, id=episode_id, restore=point)
+                if fork_point is not None and isinstance(point, dict):
+                    if "episode_point" in point:
+                        for entry in point.get("calls") or ():
+                            if isinstance(entry, dict) and isinstance(entry.get("trace"), dict):
+                                tid = entry["trace"].get("id")
+                                if isinstance(tid, str):
+                                    resumed_trace_ids.add(tid)
+                    elif isinstance(point.get("id"), str):
+                        resumed_trace_ids.add(point["id"])
         else:
             (slot,) = self.env.slots(task)
 
@@ -558,7 +578,11 @@ class EnvWorker:
                 episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
                 if fork_point is not None:
                     fork_depth = max(1, int(fork_point.depth))
-                    if is_checkpoint_resume and restored is not None:
+                    if (
+                        is_checkpoint_resume
+                        and restored is not None
+                        and (not resumed_trace_ids or any(trace.id in resumed_trace_ids for trace in episode.traces))
+                    ):
                         # Checkpoint continuation of an already-forked episode: preserve identity
                         # and post-fork pre-checkpoint tokens, mask only original pre-fork prefix
                         # nodes (checkpoints save before post-run_slot masking), and keep fork depth.

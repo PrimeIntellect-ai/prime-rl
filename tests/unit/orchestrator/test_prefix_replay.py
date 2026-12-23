@@ -2004,3 +2004,156 @@ def test_compaction_prefix_replay_tags_auto_enable_checkpoints(monkeypatch):
     explicit_ckpt = by_env[id(explicit_cfg.source[0].env)]
     assert explicit_ckpt.pre_compaction is False
     assert explicit_ckpt.post_compaction is True
+
+
+def test_fork_point_all_snapshots_reads_restore_file_and_nested_episode_calls(tmp_path):
+    """Box and tool snapshots referenced only by a .restore file (including nested
+    EpisodeRestorePoint calls) are returned by all_snapshots(), kept live by
+    PrefixReplayPool.live_snapshot_ids(), and materialized by spill_fork_restores()."""
+    from prime_rl.env.worker import spill_fork_restores, write_restores
+    from prime_rl.utils.pathing import set_save_root
+
+    restore_dir = tmp_path / "prefix_replay"
+    episode_point = {
+        "episode_point": 1,
+        "episode_id": "ep-1",
+        "calls": [
+            {
+                "state": "finished",
+                "trace": {
+                    "id": "t-1",
+                    "checkpoints": [
+                        {
+                            "id": "ck-1",
+                            "snapshots": {
+                                "workspace": {"id": "s-box"},
+                                "browser": {"id": "s-tool"},
+                            },
+                        }
+                    ],
+                },
+            }
+        ],
+    }
+    (restore_path,) = write_restores(restore_dir, [("ep-1", episode_point)])
+    assert restore_path is not None
+
+    fp = ForkPoint(tag="custom", restore_path=str(restore_path))
+    assert {s["id"] for s in fp.all_snapshots()} == {"s-box", "s-tool"}
+
+    pool = PrefixReplayPool({"env": 1.0}, seed=0)
+    pool.record_group(
+        "env",
+        _make_task("k0"),
+        2,
+        [
+            _make_episode("env", "g0", 1.0, [fp], ep_id="e0"),
+            _make_episode("env", "g0", 0.0, [], ep_id="e1"),
+        ],
+    )
+    assert pool.live_snapshot_ids() == {"s-box", "s-tool"}
+
+    # spill_fork_restores also materializes snapshots from pre-written restore_path entries.
+    trace = _make_real_trace(num_nodes=2, tokens_per_node=2)
+    emit_fork_point(trace, ForkPoint(tag="custom", restore_path=str(restore_path)))
+    ep = vf.Episode(id="ep-enrich", task=vf.TraceTask(type="test", key="k0", data={}), traces=[trace], reward=1.0)
+    set_save_root(tmp_path)
+    try:
+        spill_fork_restores(ep)
+    finally:
+        set_save_root(None)
+    enriched = extract_fork_points(trace.info)[0]
+    assert {s["id"] for s in enriched.snapshots} == {"s-box", "s-tool"}
+
+
+def test_adopted_resumed_forked_group_excluded_from_state_dict_and_on_result_without_depth():
+    """An adopted forked group tracked via adopt_in_use stays recognized as a fork in both
+    TrainSource.state_dict() and TrainSource.on_result() even when traces lack FORK_DEPTH_KEY."""
+    env = _make_mock_env(
+        "test_env",
+        [_make_task(f"k{i}") for i in range(4)],
+        curriculum=CurriculumConfig(sampler=DifficultyPoolSamplerConfig()),
+    )
+    pool = PrefixReplayPool({"test_env": 1.0}, seed=0)
+    source = TrainSource([env], prefix_replay=pool)
+    sampler = source.curricula["test_env"].sampler
+    sampler.task_pass_rates["k0"] = 0.25
+
+    fp = ForkPoint(snapshot={"id": "s-adopted"}, restore_path="/tmp/adopted.restore")
+    pool.adopt_in_use("g-adopted-fork", "test_env", env.tasks[0], 2, fp.model_dump(mode="json"))
+    source.adopt_open_groups(
+        {"g-adopted-fork": ("test_env", "k0", 2), "g-adopted-fresh": ("test_env", "k1", 2)},
+        [],
+    )
+
+    # Checkpoint state_dict must exclude the adopted forked group while keeping the fresh group.
+    assert source.state_dict()["open_groups"] == [("test_env", "k1", 2)]
+
+    # Even if every trace in the adopted forked group lacks FORK_DEPTH_KEY (e.g. failed/restarted),
+    # on_result must NOT contaminate DifficultyPoolSampler.
+    failed_fork = [
+        _make_episode("test_env", "g-adopted-fork", 1.0, [], fork_depth=0, ep_id="f1"),
+        _make_episode("test_env", "g-adopted-fork", 1.0, [], fork_depth=0, ep_id="f2"),
+    ]
+    for ep in failed_fork:
+        ep.task = TaskHead(type="test", key="k0")
+    source.on_result(failed_fork)
+    assert sampler.task_pass_rates["k0"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_resume_diverged_fresh_restart_does_not_mask(tmp_path):
+    """When req.restore is readable but run_slot restarts fresh with a new trace ID,
+    the fresh rollout must NOT be masked or stamped with FORK_DEPTH_KEY."""
+    from verifiers.v1.configs.client import EvalClientConfig
+    from verifiers.v1.configs.sampling import SamplingConfig
+
+    from prime_rl.env.types import RunRequest
+    from prime_rl.env.worker import EnvWorker, write_restores
+    from prime_rl.utils.pathing import set_save_root
+
+    restore_dir = tmp_path / "restores"
+    (ckpt_path,) = write_restores(
+        restore_dir,
+        [("resumed-ep-id", {"id": "orig-resumed-trace", "nodes": [{}, {}]})],
+    )
+    assert ckpt_path is not None
+
+    fresh_trace = _make_real_trace(num_nodes=4, tokens_per_node=2)
+    fresh_trace.id = "brand-new-trace-id"
+
+    async def _run_slot(slot, ctx, gate, on_trace=None):
+        return vf.Episode(
+            id=slot.id,
+            task=vf.TraceTask(type="test", key="k0", data={}),
+            traces=[fresh_trace],
+            reward=1.0,
+        )
+
+    worker = EnvWorker.__new__(EnvWorker)
+    worker._build_task = lambda task_data: _make_task("k0")
+    worker.env = SimpleNamespace(run_slot=_run_slot)
+    worker._gate = None
+    worker._slots = {}
+    worker._kept = {}
+    worker.frontend = SimpleNamespace(send_multipart=AsyncMock())
+
+    req = RunRequest(
+        task_data={},
+        client=EvalClientConfig(),
+        model="test-model",
+        sampling=SamplingConfig(),
+        env_name="test_env",
+        group_id="g-resume",
+        restore=str(ckpt_path),
+        fork_point=ForkPoint(tag="end_of_rollout", prefix_nodes=2, depth=2).model_dump(mode="json"),
+    )
+    set_save_root(tmp_path)
+    try:
+        resp = await worker._run(req, b"client-1", b"req-diverged-resume")
+    finally:
+        set_save_root(None)
+
+    assert resp.head is not None
+    assert FORK_DEPTH_KEY not in fresh_trace.info
+    assert resp.head["traces"][0]["trainable_tokens"] == 8
