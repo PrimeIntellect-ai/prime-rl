@@ -2,7 +2,6 @@ import asyncio
 import pickle
 import uuid
 from collections import Counter
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -51,8 +50,7 @@ def _dummy_tasks(n: int = 8) -> list[vf.Task]:
 def _make_train_envs(config: OrchestratorConfig, tasks_by_env: dict[str, list[vf.Task]] | None = None) -> TrainEnvs:
     envs = TrainEnvs(
         config.train.source,
-        addresses={("train", s.resolved_name): "http://127.0.0.1:1" for s in config.train.source},
-        config_dir=Path("/tmp"),
+        addresses={("train", s.resolved_name): ["http://127.0.0.1:1"] for s in config.train.source},
         clients=None,
     )
     for env in envs:
@@ -84,7 +82,7 @@ def test_regimes_inherit_key_by_key_with_per_source_overrides_and_opt_out():
         sources=[
             {
                 "name": "swe",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 # Surgical override of one field on one regime + flipping high back to penalized.
                 "regimes": {
                     "low": {"length_penalty": {"weight": 2e-6}},
@@ -93,12 +91,12 @@ def test_regimes_inherit_key_by_key_with_per_source_overrides_and_opt_out():
             },
             {
                 "name": "math",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 "regimes": {"med": {"weight": 0.0}},
             },
             {
                 "name": "anchor",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 "regimes": {},
             },
         ],
@@ -140,12 +138,12 @@ def test_regime_length_penalty_default_type_and_source_algo_inheritance():
             "explicit": {"weight": 0.5, "length_penalty": {"type": "linear", "num_input_tokens_weight": 0.01}},
         },
         sources=[
-            {"name": "default_env", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}},
+            {"name": "default_env", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}},
             # 2) A source overriding algo.length_penalty propagates its overrides into
             #    inherited group regimes' partial length_penalty dicts.
             {
                 "name": "custom_env",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 "algo": {"length_penalty": {"num_output_tokens_weight": 0.8}},
             },
         ],
@@ -180,7 +178,7 @@ def test_regime_length_penalty_default_type_and_source_algo_inheritance():
         sources=[
             {
                 "name": "flipped",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 "regimes": {
                     "low": {
                         "reasoning_effort": "medium",
@@ -191,13 +189,13 @@ def test_regime_length_penalty_default_type_and_source_algo_inheritance():
             },
             {
                 "name": "standalone_linear",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 "algo": {"type": "grpo", "length_penalty": None},
                 "regimes": {"only": {"length_penalty": {"num_output_tokens_weight": 0.15}}},
             },
             {
                 "name": "partial_cost",
-                "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                 "algo": {"length_penalty": {"num_input_tokens_weight": 0.6}},
             },
         ],
@@ -221,7 +219,7 @@ def test_regime_length_penalty_default_type_and_source_algo_inheritance():
         batch_size=12,
         group_size=8,
         regimes={"low": {"group_size": 4}, "high": {"group_size": 6}},
-        sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
     )
     assert cfg3.batch_size == 12
 
@@ -263,21 +261,21 @@ def test_regime_validation_errors():
     with pytest.raises(ValueError, match="empty"):
         _orch_config(
             regimes={"": {"weight": 1.0}},
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+            sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
         )
 
     # All regime weights set to zero.
     with pytest.raises(ValueError, match="weight > 0"):
         _orch_config(
             regimes={"low": {"weight": 0.0}, "high": {"weight": 0.0}},
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+            sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
         )
 
     # Conflicting reasoning_effort shorthand vs sampling.reasoning_effort.
     with pytest.raises(ValueError, match="Conflicting reasoning_effort"):
         _orch_config(
             regimes={"bad": {"reasoning_effort": "low", "sampling": {"reasoning_effort": "high"}}},
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+            sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
         )
 
     # Conflicting length_penalty + disable_length_penalty.
@@ -289,14 +287,14 @@ def test_regime_validation_errors():
                     "disable_length_penalty": True,
                 }
             },
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+            sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
         )
 
     # Policy sources reject distribution-altering sampling params on regimes.
     with pytest.raises(ValueError, match="regime sampling only supports"):
         _orch_config(
             regimes={"hot": {"sampling": {"temperature": 1.5}}},
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+            sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
         )
 
     # Non-GRPO sources reject regime length penalties.
@@ -304,7 +302,7 @@ def test_regime_validation_errors():
         _orch_config(
             sources=[
                 {
-                    "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}},
+                    "env": {"taskset": {"id": "harbor", "dataset": "demo"}},
                     "algo": {"type": "max_rl"},
                     "regimes": {"low": {"length_penalty": {"type": "cost", "weight": 1e-6}}},
                 }
@@ -317,12 +315,12 @@ def test_regime_validation_errors():
             batch_size=8,
             group_size=2,
             regimes={"wide": {"group_size": 3}},
-            sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+            sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
         )
 
     # Reserved env name "regime" is rejected.
     with pytest.raises(ValueError, match="reserved"):
-        _orch_config(sources=[{"name": "regime", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}])
+        _orch_config(sources=[{"name": "regime", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}}])
 
 
 def test_regime_live_config_diff():
@@ -331,7 +329,7 @@ def test_regime_live_config_diff():
             "low": {"weight": 0.3, "reasoning_effort": "low", "length_penalty": {"type": "cost", "weight": 8e-6}},
             "high": {"weight": 0.7, "reasoning_effort": "high"},
         },
-        sources=[{"env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        sources=[{"env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
     )
     dumped = old.model_dump(mode="json")
     dumped["train"]["source"][0]["regimes"]["low"]["weight"] = 0.0  # live pause
@@ -379,7 +377,7 @@ def test_train_source_samples_regimes_by_weight_and_roundtrips_checkpoints():
             "high": {"weight": 0.75},
             "paused": {"weight": 0.0},
         },
-        sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        sources=[{"name": "env_a", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
     )
     envs = _make_train_envs(cfg)
     source = TrainSource(envs)
@@ -454,7 +452,7 @@ def test_train_env_merges_regime_sampling_and_preserves_replay():
             "chat": {"sampling": {"chat_template_kwargs": {"enable_thinking": False}}},
             "default": {},
         },
-        sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        sources=[{"name": "env_a", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
     )
     env: TrainEnv = _make_train_envs(cfg).get("env_a")
 
@@ -527,7 +525,7 @@ def test_train_sink_applies_per_regime_length_penalty_and_emits_regime_metrics()
             "inherit": {},
             "unpenalized": {"disable_length_penalty": True},
         },
-        sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        sources=[{"name": "env_a", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
     )
     envs = _make_train_envs(cfg)
     regimes_by_gid = {"g_low": "low", "g_inherit": "inherit", "g_none": "unpenalized"}
@@ -586,7 +584,7 @@ def test_dispatcher_sends_same_regime_sampling_to_every_rollout_in_group():
             "low": {"weight": 0.5, "reasoning_effort": "low", "sampling": {"max_tokens": 256}},
             "high": {"weight": 0.5, "reasoning_effort": "high", "sampling": {"max_tokens": 2048}},
         },
-        sources=[{"name": "env_a", "env": {"taskset": {"id": "textarena", "game": "Wordle-v0"}}}],
+        sources=[{"name": "env_a", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
     )
     envs = _make_train_envs(cfg)
     env = envs.get("env_a")
@@ -668,3 +666,86 @@ def test_legacy_pickled_group_state_without_regime_resumes_cleanly():
     restored = pickle.loads(pickle.dumps(legacy))
     assert "regime" in restored.__dict__
     assert restored.regime is None
+
+
+def test_adopt_open_groups_drops_missing_regimes_consistently_with_reopen():
+    cfg = _orch_config(
+        batch_size=8,
+        group_size=2,
+        regimes={"low": {"weight": 1.0, "reasoning_effort": "low"}},
+        sources=[{"name": "env_a", "env": {"taskset": {"id": "harbor", "dataset": "demo"}}}],
+    )
+    envs = _make_train_envs(cfg)
+    source = TrainSource(envs)
+    tasks = _dummy_tasks()
+
+    source.adopt_open_groups(
+        open_groups={
+            "g_kept": ("env_a", tasks[0].key, 2, "low"),
+            "g_removed": ("env_a", tasks[1].key, 2, "deleted_regime"),
+            "g_none": ("env_a", tasks[2].key, 2, None),
+            "g_other_env": ("removed_env", tasks[3].key, 2, "low"),
+        },
+        reopened=[
+            ("env_a", tasks[4].key, 2, "low"),
+            ("env_a", tasks[5].key, 2, "deleted_regime"),
+        ],
+    )
+
+    assert source.open_groups == {
+        "g_kept": ("env_a", tasks[0].key, 2, "low"),
+        "g_removed": ("env_a", tasks[1].key, 2),
+        "g_none": ("env_a", tasks[2].key, 2),
+    }
+    assert source.group_regime("g_kept") == "low"
+    assert source.group_regime("g_removed") is None
+    assert source.group_regime("g_none") is None
+
+    replayed_kept = source.next_task(step=2)
+    replayed_removed = source.next_task(step=2)
+    assert replayed_kept.regime == "low"
+    assert replayed_removed.regime is None
+
+    # Dispatcher.resume_open_work also clears missing regimes on restored GroupState objects.
+    dummy_clients = SimpleNamespace(
+        train_client=vf.TrainClientConfig(base_url="http://127.0.0.1:8000/v1"),
+        eval_client=vf.EvalClientConfig(base_url="http://127.0.0.1:8000/v1"),
+        finish_sessions=lambda sids: asyncio.sleep(0),
+    )
+    dispatcher = Dispatcher(
+        train_envs=envs,
+        eval_envs=None,
+        train_source=source,
+        eval_source=None,
+        policy_clients=dummy_clients,
+        policy=Policy(version=0, model_name="test-model"),
+        progress=Progress(step=2),
+        initial_max_inflight=8,
+        max_inflight_ceiling=8,
+        dispatch_per_minute=None,
+        run_id="run",
+        run_name="test",
+    )
+    kept_group = GroupState(
+        kind="train",
+        env_name="env_a",
+        task=tasks[0],
+        step=1,
+        episodes_to_schedule=1,
+        target_episodes=2,
+        group_id=uuid.uuid4(),
+        regime="low",
+    )
+    removed_group = GroupState(
+        kind="train",
+        env_name="env_a",
+        task=tasks[1],
+        step=1,
+        episodes_to_schedule=1,
+        target_episodes=2,
+        group_id=uuid.uuid4(),
+        regime="deleted_regime",
+    )
+    dispatcher.resume_open_work([kept_group, removed_group], [])
+    assert dispatcher.groups[kept_group.group_id].regime == "low"
+    assert dispatcher.groups[removed_group.group_id].regime is None

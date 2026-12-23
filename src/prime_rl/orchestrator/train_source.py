@@ -177,22 +177,30 @@ class TrainSource(Reconfigurable):
         if reopen:
             self._reopen(state_dict.get("open_groups", []))
 
+    def _configured_regime(self, env_name: str, regime: str | None) -> str | None:
+        if regime is None:
+            return None
+        env_config = self.envs_by_name[env_name].config
+        return regime if regime in getattr(env_config, "regimes", {}) else None
+
     def adopt_open_groups(
         self,
         open_groups: dict[str, tuple[str, str, int] | tuple[str, str, int, str] | tuple[str, str, int, str | None]],
         reopened: list[tuple[str, str, int] | tuple[str, str, int, str] | tuple[str, str, int, str | None]],
     ) -> None:
         """Take over a rollout checkpoint's open groups as they were: ``open_groups``
-        stay open under their ids, sizes and regimes, and ``reopened`` still wait to re-run."""
-        self.open_groups = {
-            group_id: (
-                (group[0], group[1], group[2], group[3])
-                if len(group) >= 4 and group[3] is not None
-                else (group[0], group[1], group[2])
+        stay open under their ids, sizes and still-configured regimes, and ``reopened``
+        still wait to re-run."""
+        adopted: dict[str, tuple[str, str, int] | tuple[str, str, int, str]] = {}
+        for group_id, group in open_groups.items():
+            env_name, task_key, group_size = group[:3]
+            if env_name not in self.curricula:
+                continue
+            regime = self._configured_regime(env_name, group[3] if len(group) >= 4 else None)
+            adopted[group_id] = (
+                (env_name, task_key, group_size, regime) if regime is not None else (env_name, task_key, group_size)
             )
-            for group_id, group in open_groups.items()
-            if group[0] in self.curricula
-        }
+        self.open_groups = adopted
         self._reopen(reopened)
 
     def _reopen(
@@ -213,9 +221,7 @@ class TrainSource(Reconfigurable):
                 # TODO(0.14.0): read group[2] directly. Checkpoints saved before group sizes hold 2-tuples.
                 env_config = self.envs_by_name[env_name].config
                 group_size = group[2] if len(group) >= 3 else env_config.group_size
-                regime = group[3] if len(group) >= 4 else None
-                if regime is not None and regime not in getattr(env_config, "regimes", {}):
-                    regime = None
+                regime = self._configured_regime(env_name, group[3] if len(group) >= 4 else None)
                 self.reopened.append(
                     (env_name, task, group_size, regime) if regime is not None else (env_name, task, group_size)
                 )

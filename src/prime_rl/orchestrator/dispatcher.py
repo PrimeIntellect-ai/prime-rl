@@ -900,6 +900,15 @@ class Dispatcher:
         groups stay open, and the episodes that were in flight dispatch first."""
         for group in groups:
             assert group.group_id is not None
+            if (
+                group.kind == "train"
+                and (regime := getattr(group, "regime", None)) is not None
+                and self.train_envs is not None
+                and group.env_name in getattr(self.train_envs, "names", ())
+            ):
+                env_config = self.train_envs.get(group.env_name).config
+                if regime not in getattr(env_config, "regimes", {}):
+                    group.regime = None
             self.groups[group.group_id] = group
         for episode in episodes:
             if episode.group_id in self.groups:
