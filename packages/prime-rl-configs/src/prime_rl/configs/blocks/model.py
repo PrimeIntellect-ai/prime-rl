@@ -16,6 +16,16 @@ class VLMConfig(BaseConfig):
     """Train only the multimodal projector (and the vision encoder, if not frozen): the language model's
     embeddings, layers and LM head stay fixed, e.g. to align a fresh projector to a pretrained text model."""
 
+    freeze_projector: bool = False
+    """Freeze the multimodal projector, when the model has one apart from the vision encoder, e.g. to train the
+    language model on an already aligned projector."""
+
+    @model_validator(mode="after")
+    def check_something_trains(self):
+        if self.freeze_language_model and self.freeze_projector and self.freeze_vision_encoder:
+            raise ValueError("model.vlm freezes the language model, the projector and the vision encoder")
+        return self
+
 
 class BaseModelConfig(BaseConfig):
     """The model a process loads."""

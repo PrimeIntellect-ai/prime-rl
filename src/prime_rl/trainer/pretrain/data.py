@@ -465,7 +465,9 @@ class TokenSampler:
             head = np.arange(last + 1)
             placed = head[whole[head] & ~passed[head]]
             over = placed[ends[placed] > budget]
-            misfit = whole_misfit(lengths[placed], self.batch_size, self.seq_len)
+            # `fill_rows` spreads the whole units over the rows when the step has other units to fill around them.
+            spread = bool((~whole[head] & ~passed[head]).any())
+            misfit = whole_misfit(lengths[placed], self.batch_size, self.seq_len, spread)
             over = np.append(over, placed[misfit : misfit + 1])
             if not len(over):
                 return order[head[~passed[head]]], int(ends[last])

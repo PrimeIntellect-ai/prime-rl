@@ -69,6 +69,20 @@ def k3_vision_config(k3_dir: Path) -> MoonViTConfig:
     )
 
 
+# A text model that is itself a VLM keeps its language model under this prefix, beside its own vision tower.
+NATIVE_VLM_PREFIX = "model.language_model."
+
+
+def text_key(key: str, native_vlm: bool) -> str | None:
+    """The stitched checkpoint's name of a text checkpoint key: the language model's keys as a text model has them,
+    None for the keys a native VLM's own vision tower (and multi-token-prediction head) take."""
+    if not native_vlm:
+        return key
+    if key.startswith(NATIVE_VLM_PREFIX):
+        return "model." + key.removeprefix(NATIVE_VLM_PREFIX)
+    return key if key.startswith("lm_head.") else None
+
+
 def text_weight_map(text_dir: Path) -> dict[str, str]:
     index = text_dir / "model.safetensors.index.json"
     if index.exists():
@@ -77,10 +91,10 @@ def text_weight_map(text_dir: Path) -> dict[str, str]:
         return {key: "model.safetensors" for key in f.keys()}
 
 
-def embedding_rms(text_dir: Path, weight_map: dict[str, str]) -> float:
+def embedding_rms(text_dir: Path, weight_map: dict[str, str], key: str) -> float:
     """Median per-dimension RMS of the token embedding rows."""
-    with safe_open(text_dir / weight_map["model.embed_tokens.weight"], "pt") as f:
-        embeddings = f.get_tensor("model.embed_tokens.weight").float()
+    with safe_open(text_dir / weight_map[key], "pt") as f:
+        embeddings = f.get_tensor(key).float()
     return (embeddings.norm(dim=-1) / embeddings.shape[1] ** 0.5).median().item()
 
 
@@ -113,8 +127,16 @@ def main() -> None:
     ]
     if tokenizer.unk_token_id in token_ids or len(set(token_ids)) != 3:
         raise ValueError(f"The image tokens must be three distinct tokens of the text model's vocabulary: {token_ids}")
+    text_config = json.loads((text_dir / "config.json").read_text())
+    # A VLM's language model alone: its own vision tower is replaced by K3's.
+    native_vlm = "text_config" in text_config and "vision_config" in text_config
+    if native_vlm:
+        text_config = {
+            **text_config["text_config"],
+            "tie_word_embeddings": text_config.get("tie_word_embeddings", False),
+        }
     config = StitchedVLMConfig(
-        text_config=json.loads((text_dir / "config.json").read_text()),
+        text_config=text_config,
         vision_config=vision_config,
         projector_hidden_size=args.projector_hidden_size,
         image_token_id=token_ids[0],
@@ -138,13 +160,25 @@ def main() -> None:
     weight_map = text_weight_map(text_dir)
     torch.manual_seed(args.seed)
     projector = VisionProjector(config)
-    projector.reset_parameters(embedding_rms(text_dir, weight_map))
+    embed_key = (NATIVE_VLM_PREFIX if native_vlm else "model.") + "embed_tokens.weight"
+    projector.reset_parameters(embedding_rms(text_dir, weight_map, embed_key))
     for name, param in projector.state_dict().items():
         tensors[f"model.multi_modal_projector.{name}"] = param.contiguous()
     save_file(tensors, out / VISION_SHARD, metadata={"format": "pt"})
 
-    for shard in sorted(set(weight_map.values())):
-        shutil.copy(text_dir / shard, out / shard)
+    if native_vlm:
+        # Rewrite the shards with the language model's keys only.
+        text_map = {}
+        for shard in sorted(set(weight_map.values())):
+            with safe_open(text_dir / shard, "pt") as f:
+                kept = {text_key(key, True): f.get_tensor(key) for key in f.keys() if text_key(key, True)}
+            if kept:
+                save_file(kept, out / shard, metadata={"format": "pt"})
+                text_map.update(dict.fromkeys(kept, shard))
+        weight_map = text_map
+    else:
+        for shard in sorted(set(weight_map.values())):
+            shutil.copy(text_dir / shard, out / shard)
     weight_map.update(dict.fromkeys(tensors, VISION_SHARD))
     (out / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": weight_map}, indent=2))
     for path in text_dir.iterdir():
@@ -152,6 +186,8 @@ def main() -> None:
             path.is_file()
             and path.suffix != ".safetensors"
             and path.name not in ("config.json", "model.safetensors.index.json")
+            # A native VLM's own image and video processors do not apply to K3's tower.
+            and not (native_vlm and path.name.endswith("preprocessor_config.json"))
         ):
             shutil.copy(path, out / path.name)
     config.save_pretrained(out)
