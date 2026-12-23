@@ -545,7 +545,7 @@ def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_
     run them, every peer address a process derives names that peer's host."""
     from urllib.parse import urlsplit
 
-    from prime_rl.components.router import wire_router
+    from prime_rl.components.router import router_command
     from prime_rl.orchestrator.clients import wire_inference_client
     from prime_rl.orchestrator.envs import env_worker_pool_addresses
 
@@ -564,8 +564,8 @@ def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_
     def host_of(url: str) -> str:
         return urlsplit(url).hostname
 
-    router = wire_router(components["router"], Wiring(hosts, "router", 0))
-    assert {host_of(url) for url in router.prefill_urls + router.decode_urls} == engine_hosts
+    command = router_command(components["router"], Wiring(hosts, "router", 0))
+    assert {host_of(arg) for arg in command if arg.startswith("http://")} == engine_hosts
 
     orchestrator = components["orchestrator"]
     client = wire_inference_client(orchestrator.model.client, orchestrator.inference, Wiring(hosts, "orchestrator", 0))

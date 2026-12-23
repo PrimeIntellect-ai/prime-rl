@@ -208,6 +208,8 @@ class CheckpointManager:
     def read_config_state(self, step: int, path: Path | None = None) -> dict | None:
         """The checkpoint's ``{base, applied, revision}`` configs, None for checkpoints
         written before configs were checkpointed."""
+        # TODO(0.14.0): read `["config"]` and drop the None case in `Orchestrator.restore_live_config`. The default
+        # reads checkpoints saved before the config state.
         return self.read_state(step, path).get("config")
 
     def load(self, progress: Progress, train_source: TrainSource, step: int, path: Path | None = None) -> dict | None:

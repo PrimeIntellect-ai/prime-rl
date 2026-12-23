@@ -3,7 +3,8 @@ import torch
 import torch.distributed.checkpoint as dcp
 from torch import nn
 
-from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertMaster, all_gather_expert_weights_in_fp8
+from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertMaster, GatheredFp8ExpertMaster
+from prime_rl.trainer.models.layers.quantized_weights import all_gather_expert_weights
 
 
 class Experts(nn.Module):
@@ -14,7 +15,7 @@ class Experts(nn.Module):
 
 
 def fp8_all_gathered(experts: Experts) -> Experts:
-    all_gather_expert_weights_in_fp8(experts, shard_size=1)
+    all_gather_expert_weights(experts, Fp8ExpertMaster, num_shards=1)
     assert type(experts.down_proj.data) is Fp8ExpertMaster
     return experts
 
@@ -38,12 +39,12 @@ def test_checkpoints_hold_plain_tensors_with_the_fp8_all_gather_on_or_off(tmp_pa
 
 
 def test_the_experts_must_split_evenly_over_the_fsdp_ranks():
-    with pytest.raises(ValueError, match="split evenly.*set model.moe.compute.fp8_all_gather = false"):
-        all_gather_expert_weights_in_fp8(Experts(num_experts=4), shard_size=3)
+    with pytest.raises(ValueError, match="4 experts to split evenly over the 3 FSDP ranks"):
+        all_gather_expert_weights(Experts(num_experts=4), Fp8ExpertMaster, num_shards=3)
     gathered = Experts(num_experts=4)
     gathered.down_proj = nn.Parameter(torch.randn(4, 128, 128))
-    with pytest.raises(ValueError, match='split evenly.*set backend = "grouped"'):
-        all_gather_expert_weights_in_fp8(gathered, shard_size=3, interleave_gate_up=True)
+    with pytest.raises(ValueError, match="4 experts to split evenly over the 3 FSDP ranks"):
+        all_gather_expert_weights(gathered, GatheredFp8ExpertMaster, num_shards=3)
 
 
 @pytest.mark.parametrize("shape", [(4, 96, 128), (4, 128, 200)])
@@ -51,7 +52,7 @@ def test_gathered_backend_needs_expert_dims_in_whole_fp8_blocks(shape):
     experts = Experts()
     experts.down_proj = nn.Parameter(torch.randn(shape))
     with pytest.raises(ValueError, match="multiples of 128"):
-        all_gather_expert_weights_in_fp8(experts, shard_size=1, interleave_gate_up=True)
+        all_gather_expert_weights(experts, GatheredFp8ExpertMaster, num_shards=1)
     assert type(experts.down_proj.data) is torch.Tensor
-    all_gather_expert_weights_in_fp8(experts, shard_size=1)
+    all_gather_expert_weights(experts, Fp8ExpertMaster, num_shards=1)
     assert isinstance(experts.down_proj.data, Fp8ExpertMaster)

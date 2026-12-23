@@ -204,7 +204,7 @@ pub struct UpstreamBody {
     connection: Option<Connection>,
     authority: Arc<str>,
     upstream: Upstream,
-    /// Trailers or an error that came behind data of the same poll.
+    /// Trailers or an error, to return once the data before them is out.
     held: Option<Result<Frame<Bytes>, hyper::Error>>,
     flushed: bool,
 }
@@ -217,6 +217,20 @@ impl UpstreamBody {
                 self.upstream.put(&self.authority, connection);
             }
         }
+    }
+
+    /// hyper drops what it has not yet written when a body fails, and it writes when a body is pending. So an
+    /// error waits for one more poll.
+    fn take_held(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+        if matches!(self.held, Some(Err(_))) && !self.flushed {
+            self.flushed = true;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(self.held.take())
     }
 }
 
@@ -239,14 +253,8 @@ impl Body for UpstreamBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
         let this = self.get_mut();
-        // hyper drops what it has not yet written when a body fails, and it writes when a body is pending.
-        if matches!(this.held, Some(Err(_))) && !this.flushed {
-            this.flushed = true;
-            cx.waker().wake_by_ref();
-            return Poll::Pending;
-        }
-        if let Some(held) = this.held.take() {
-            return Poll::Ready(Some(held));
+        if this.held.is_some() {
+            return this.take_held(cx);
         }
         let mut first: Option<Bytes> = None;
         let mut merged = BytesMut::new();
@@ -302,10 +310,10 @@ impl Body for UpstreamBody {
         } else {
             Some(merged.freeze())
         };
-        Poll::Ready(match data {
-            Some(data) => Some(Ok(Frame::data(data))),
-            None => this.held.take(),
-        })
+        match data {
+            Some(data) => Poll::Ready(Some(Ok(Frame::data(data)))),
+            None => this.take_held(cx),
+        }
     }
 
     fn is_end_stream(&self) -> bool {

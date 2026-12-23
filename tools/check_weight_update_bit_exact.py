@@ -485,9 +485,8 @@ async def restart_trainer(plan: dict, processes, env: dict) -> None:
 
 
 async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):
-    from prime_rl.components.router import router_command
+    from prime_rl.components.router import router_binary
     from prime_rl.configs.blocks.client import VLLMClientConfig
-    from prime_rl.configs.components.router import RouterConfig
     from prime_rl.orchestrator.clients import AdminPlane
     from prime_rl.transports.weights.receiver import setup_weight_receiver
     from prime_rl.utils.pathing import get_broadcast_dir
@@ -512,12 +511,14 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
     plan["metadata_port"] = free_port_range(len(plan["trainer_gpus"]))
     plan["manifest_port"] = free_port_range(len(plan["trainer_gpus"]))
     start_trainer(plan, processes, env)
-    urls = defaultdict(list)
+    router_port, urls = free_port_range(), defaultdict(list)
     for engine in engines:
-        urls[f"{engine.get('role', 'worker')}_urls"].append(engine["url"])
-    router = RouterConfig(host="127.0.0.1", port=free_port_range(), **urls)
-    processes.start("router", router_command(router), env=env, log_path=output_dir / "logs" / "router.log")
-    admin_plane = AuditedAdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router.port}/v1"))
+        urls[f"--{engine.get('role', 'worker')}-urls"].append(engine["url"])
+    command = [router_binary(), "--host", "127.0.0.1", "--port", str(router_port)]
+    for flag, values in urls.items():
+        command += [flag, *values]
+    processes.start("router", command, env=env, log_path=output_dir / "logs" / "router.log")
+    admin_plane = AuditedAdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router_port}/v1"))
     try:
         receiver = setup_weight_receiver(
             get_broadcast_dir(output_dir), transport_config(plan), admin_plane, plan["model_dir"]

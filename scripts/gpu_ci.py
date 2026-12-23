@@ -193,6 +193,8 @@ SUITES = {
                     f"{UNIT_MODELS}/test_deepseek_v4_kernels.py",
                     f"{UNIT_MODELS}/test_fp8_indexer.py",
                     f"{UNIT_MODELS}/test_fp8_utils.py",
+                    f"{UNIT_MODELS}/test_fp8_grouped_gemm.py",
+                    f"{UNIT_MODELS}/test_fp8_all_gather.py",
                     f"{UNIT_MODELS}/test_deepseek_v41.py",
                 ),
                 models=("deepseek_v4", "deepseek_v41"),

@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 
 from prime_rl.components import router as router_module
-from prime_rl.components.router import router_command, wire_router
+from prime_rl.components.router import router_command
+from prime_rl.configs.blocks.endpoints import EngineEndpoints, InferenceEndpoints
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
@@ -23,9 +24,11 @@ def test_the_slurm_template_starts_the_router_from_its_config():
 def test_router_command_runs_the_prl_router(monkeypatch):
     monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
     config = RouterConfig(
-        worker_urls=["http://w0:8100", "http://w1:8100"], intra_node_data_parallel_size=4, prometheus_port=29000
+        engines=[EngineEndpoints(component="engine", port=8100)],
+        intra_node_data_parallel_size=4,
+        prometheus_port=29000,
     )
-    assert router_command(config) == [
+    assert router_command(config, Wiring({"engine": ["w0", "w1"], "router": ["w0"]}, "router", 0)) == [
         "/opt/prl-router",
         "--host",
         "0.0.0.0",
@@ -33,28 +36,12 @@ def test_router_command_runs_the_prl_router(monkeypatch):
         "8000",
         "--intra-node-data-parallel-size",
         "4",
-        "--session-ttl-secs",
-        "7200",
-        "--pd-turn-retries",
-        "2",
-        "--threads",
-        "0",
         "--prometheus-port",
         "29000",
         "--worker-urls",
         "http://w0:8100",
         "http://w1:8100",
     ]
-
-
-@pytest.mark.parametrize(
-    "urls",
-    [{}, {"prefill_urls": ["http://p:1"]}, {"worker_urls": ["http://w:1"], "decode_urls": ["http://d:1"]}],
-)
-def test_router_command_rejects_incomplete_engine_urls(monkeypatch, urls: dict):
-    monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
-    with pytest.raises(ValueError):
-        router_command(RouterConfig(**urls))
 
 
 def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeypatch):
@@ -64,7 +51,7 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
             "trainer": {},
             "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
             "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
-            "inference": {"deployment": {"type": "disaggregated"}, "router": {"pd_turn_retries": 0}},
+            "inference": {"deployment": {"type": "disaggregated"}},
             "slurm": {},
         }
     )
@@ -72,8 +59,7 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
     path.write_text(config.components()["router"].model_dump_json())
     monkeypatch.setattr("sys.argv", ["router", "@", str(path)])
     hosts = {"engine-prefill": ["p"], "engine-decode": ["d"], "router": ["p"]}
-    config = wire_router(cli(RouterConfig), Wiring(hosts, "router", 0))
-    command = router_command(config)
+    command = router_command(cli(RouterConfig), Wiring(hosts, "router", 0))
     prefill_urls = [f"http://p:{8100 + k}" for k in range(8)]
     decode_urls = [f"http://d:{8200 + k}" for k in range(8)]
     assert command[command.index("--prefill-urls") :] == [
@@ -82,7 +68,7 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
         "--decode-urls",
         *decode_urls,
     ]
-    for flag, value in [("--host", "0.0.0.0"), ("--port", "8000"), ("--pd-turn-retries", "0")]:
+    for flag, value in [("--host", "0.0.0.0"), ("--port", "8000")]:
         assert command[command.index(flag) + 1] == value
 
 
@@ -114,10 +100,13 @@ def test_local_inference_runs_its_launch_through_the_node_agent(monkeypatch, tmp
     assert started[0].resolve().parent.name == "attempt_1"
 
 
-def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine():
-    config = RouterConfig(host="127.0.0.1", worker_urls=["http://127.0.0.1:8100"])
-    assert wire_router(config, Wiring()).host == "127.0.0.1"
-    assert wire_router(config, Wiring({"router": ["n0"], "orchestrator": ["n1"]}, "router", 0)).host == "0.0.0.0"
+def test_a_router_binds_every_interface_unless_the_whole_run_is_on_its_machine(monkeypatch):
+    monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
+    config = RouterConfig(host="127.0.0.1", engines=[EngineEndpoints(component="engine", port=8100)])
+    remote = Wiring({"router": ["n0"], "engine": ["n1"]}, "router", 0)
+    for wiring, host in [(Wiring(), "127.0.0.1"), (remote, "0.0.0.0")]:
+        command = router_command(config, wiring)
+        assert command[command.index("--host") + 1] == host
 
 
 def test_the_router_of_an_inference_deployment_gets_its_env_vars():
@@ -130,7 +119,6 @@ def test_a_run_on_one_machine_dials_the_address_its_servers_bind():
     from prime_rl.components.engine import wire_engine
     from prime_rl.configs.base import Placement
     from prime_rl.configs.blocks.client import VLLMClientConfig
-    from prime_rl.configs.blocks.endpoints import InferenceEndpoints
     from prime_rl.configs.components.engine import EngineConfig
     from prime_rl.orchestrator.clients import wire_inference_client
 
