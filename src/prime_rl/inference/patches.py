@@ -83,6 +83,9 @@ def apply_shared_vllm_patches():
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
+    from prime_rl.inference.nixl_retention import patch_nixl_decode_retention
+
+    patch_nixl_decode_retention()
     monkey_patch_keep_pause_ignores_held_kv()
     monkey_patch_freeze_nixl_leases_during_keep_pause()
     monkey_patch_drop_reservation_of_failed_kv_load()
