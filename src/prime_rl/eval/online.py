@@ -193,7 +193,7 @@ class OnlineEval:
                     task_hash: {
                         "mean_reward": tb.mean_reward,
                         "durations": list(tb.durations),
-                        "max_reward": tb.max_reward,
+                        "solved": tb.solved,
                     }
                     for task_hash, tb in champ.task_scores.items()
                 },
@@ -210,15 +210,17 @@ class OnlineEval:
             return
         raw = json.loads(path.read_text())
         resume_step = self.config.resume_step
+        retrigger = self.config.retrigger_on_resume
         for env_name, entry in raw.items():
             step = entry.get("step")
-            if resume_step is not None and step is not None and step > resume_step:
-                continue
+            if resume_step is not None and step is not None:
+                if step > resume_step or (retrigger and step == resume_step):
+                    continue
             scores = {
                 task_hash: TaskBaseline(
                     mean_reward=float(tb["mean_reward"]),
                     durations=tuple(float(d) for d in tb.get("durations", ())),
-                    max_reward=float(tb["max_reward"]) if tb.get("max_reward") is not None else None,
+                    solved=bool(tb["solved"]) if tb.get("solved") is not None else None,
                 )
                 for task_hash, tb in entry.get("task_scores", {}).items()
             }
@@ -243,16 +245,18 @@ class OnlineEval:
             await asyncio.to_thread(self._load_saved_champions)
         if early_stop.baseline_dir is None:
             return
-        missing = [name for name in self.runner.eval_envs.names if name not in self.champions]
-        if not missing:
+        all_names = self.runner.eval_envs.names
+        if all(name in self.champions for name in all_names):
             return
-        loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, missing)
+        loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, all_names)
         use_pass_at_k = early_stop.pass_at_k_early_stop
         for env_name, scores in loaded.items():
-            if not scores:
+            if env_name in self.champions or not scores:
                 continue
             group_size = self.runner.eval_sink.group_size_for(env_name)
-            score_fn = (lambda tb: tb.solved) if (use_pass_at_k and group_size > 1) else (lambda tb: tb.mean_reward)
+            score_fn = (
+                (lambda tb: tb.solved_score) if (use_pass_at_k and group_size > 1) else (lambda tb: tb.mean_reward)
+            )
             mean_reward = sum(score_fn(tb) for tb in scores.values()) / len(scores)
             self.champions[env_name] = ChampionState(step=None, mean_reward=mean_reward, task_scores=scores)
             get_logger().info(
@@ -283,7 +287,7 @@ class OnlineEval:
             return
 
         use_pass_at_k = early_stop.pass_at_k_early_stop and batch.accumulator.group_size > 1
-        score_fn = (lambda tb: tb.solved) if use_pass_at_k else (lambda tb: tb.mean_reward)
+        score_fn = (lambda tb: tb.solved_score) if use_pass_at_k else (lambda tb: tb.mean_reward)
         mean_reward = sum(score_fn(tb) for tb in batch.task_scores.values()) / len(batch.task_scores)
         current = self.champions.get(batch.env_name)
         if current is None:

@@ -866,8 +866,6 @@ class EvalAccumulator:
                     passed = group_passed(*zip(*pairs, strict=True))
                     if passed is not None:
                         group_solved.append(1.0 if any(passed) else 0.0)
-                    else:
-                        group_solved.append(1.0 if any(v is not False and r >= 1.0 for v, r in pairs) else 0.0)
                 if group_solved:
                     out[f"{prefix}/pass@{self.group_size}"] = sum(group_solved) / len(group_solved)
             else:

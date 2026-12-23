@@ -22,7 +22,7 @@ from prime_rl.eval.gatekeeper import (
     GatekeeperResult,
     PairedGatekeeper,
     TaskBaseline,
-    effective_traces,
+    episode_solved,
     extract_episode_score_and_duration,
 )
 from prime_rl.orchestrator.envs import EvalEnvs
@@ -33,12 +33,6 @@ from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
-
-
-def _episode_solved(episode: EpisodeHead) -> bool:
-    """Whether an episode contains an effective (trainable, non-errored, non-dropped) trace
-    achieving ``reward >= 1.0`` (and not explicitly marked failed by the environment)."""
-    return any(trace.passed is not False and float(trace.reward) >= 1.0 for trace in effective_traces(episode))
 
 
 @dataclass
@@ -52,6 +46,7 @@ class _EpochState:
     group_attempts: list[int] = field(init=False)
     group_rewards: list[list[float]] = field(init=False)
     group_durations: list[list[float]] = field(init=False)
+    group_solved: list[bool] = field(init=False)
     prefix_completed: int = 0
     last_checked_prefix: int = 0
     early_stop_disabled: bool = False
@@ -66,6 +61,7 @@ class _EpochState:
         self.group_attempts = [0] * n
         self.group_rewards = [[] for _ in range(n)]
         self.group_durations = [[] for _ in range(n)]
+        self.group_solved = [False] * n
 
     def advance_prefix(self) -> None:
         n = len(self.planned_groups)
@@ -80,7 +76,7 @@ class _EpochState:
             if not rewards:
                 continue
             _, task_hash = self.planned_groups[idx]
-            score = (1.0 if max(rewards) >= 1.0 else 0.0) if use_pass_at_k else (sum(rewards) / len(rewards))
+            score = (1.0 if self.group_solved[idx] else 0.0) if use_pass_at_k else (sum(rewards) / len(rewards))
             pairs.append((task_hash, score))
         return pairs
 
@@ -90,17 +86,20 @@ class _EpochState:
     def task_baselines(self) -> dict[str, TaskBaseline]:
         rewards_by_hash: dict[str, list[float]] = defaultdict(list)
         durations_by_hash: dict[str, list[float]] = defaultdict(list)
+        solved_by_hash: dict[str, bool] = defaultdict(bool)
         for idx, (_, task_hash) in enumerate(self.planned_groups):
             rewards = self.group_rewards[idx]
             if not rewards:
                 continue
             rewards_by_hash[task_hash].extend(rewards)
             durations_by_hash[task_hash].extend(self.group_durations[idx])
+            if self.group_solved[idx]:
+                solved_by_hash[task_hash] = True
         return {
             task_hash: TaskBaseline(
                 mean_reward=sum(values) / len(values),
                 durations=tuple(durations_by_hash[task_hash]),
-                max_reward=max(values),
+                solved=bool(solved_by_hash.get(task_hash, False)),
             )
             for task_hash, values in rewards_by_hash.items()
         }
@@ -213,13 +212,16 @@ class EvalSink:
                     reward, duration = extracted
                     state.group_rewards[idx].append(reward)
                     state.group_durations[idx].append(duration)
+                solved = episode_solved(episode)
+                if solved:
+                    state.group_solved[idx] = True
                 if (
                     self.early_stop is not None
                     and self.early_stop.pass_at_k_early_stop
                     and state.group_size > 1
                     and group_id not in state.pass_at_k_cancelled
                     and state.group_attempts[idx] < state.group_size
-                    and _episode_solved(episode)
+                    and solved
                 ):
                     state.pass_at_k_cancelled.add(group_id)
                     self._pending_group_cancellations.append(group_id)

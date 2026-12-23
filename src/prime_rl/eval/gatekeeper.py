@@ -47,17 +47,17 @@ _INV_SQRT_2PI = 1.0 / math.sqrt(2.0 * math.pi)
 
 
 class TaskBaseline(NamedTuple):
-    """Per-task Champion statistics: mean reward, rollout durations (seconds), and max reward."""
+    """Per-task Champion statistics: mean reward, rollout durations (seconds), and solve flag."""
 
     mean_reward: float
     durations: tuple[float, ...]
-    max_reward: float | None = None
+    solved: bool | None = None
 
     @property
-    def solved(self) -> float:
-        """Pass@k indicator: 1.0 if any rollout achieved ``reward >= 1.0``, else 0.0."""
-        peak = self.max_reward if self.max_reward is not None else self.mean_reward
-        return 1.0 if peak >= 1.0 else 0.0
+    def solved_score(self) -> float:
+        """Pass@k indicator: 1.0 if any rollout solved the task, else 0.0."""
+        is_solved = self.solved if self.solved is not None else (self.mean_reward >= 1.0)
+        return 1.0 if is_solved else 0.0
 
 
 @dataclass(frozen=True)
@@ -86,6 +86,19 @@ def _trace_duration(timing: Any) -> float:
 def effective_traces(episode: EpisodeHead | vf.Episode) -> list[Any]:
     """Effective traces matching ``EvalEpisodes.effective``: non-errored, non-dropped, trainable."""
     return [trace for trace in episode.traces if not trace.has_error and not trace.is_dropped and trace.agent.trainable]
+
+
+def episode_solved(episode: EpisodeHead | vf.Episode) -> bool:
+    """Whether an episode contains an effective trace that solved its task.
+
+    Respects explicit ``Trace.passed`` verdicts when provided (``True`` solves regardless
+    of reward scale; ``False`` never solves), and falls back to ``reward >= 1.0`` when
+    ``Trace.passed`` is ``None``.
+    """
+    return any(
+        trace.passed is True or (trace.passed is None and float(trace.reward) >= 1.0)
+        for trace in effective_traces(episode)
+    )
 
 
 def extract_episode_score_and_duration(episode: EpisodeHead | vf.Episode) -> tuple[float, float] | None:
@@ -172,6 +185,9 @@ class BaselineLoader:
         durations_by_env_step: dict[str, dict[int, dict[str, list[float]]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(list))
         )
+        solved_by_env_step: dict[str, dict[int, dict[str, bool]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(bool))
+        )
 
         for episode, _ in restored_episodes(list(archived)):
             is_eval, ep_step = _episode_eval_step(episode)
@@ -188,6 +204,8 @@ class BaselineLoader:
             task_hash = task.hash if task.hash is not None else vf.Task(task.data).hash
             rewards_by_env_step[env_name][ep_step][task_hash].append(reward)
             durations_by_env_step[env_name][ep_step][task_hash].append(duration)
+            if episode_solved(episode):
+                solved_by_env_step[env_name][ep_step][task_hash] = True
 
         out: dict[str, dict[str, TaskBaseline]] = {}
         for env_name, steps_map in rewards_by_env_step.items():
@@ -196,11 +214,12 @@ class BaselineLoader:
             chosen_step = step if step is not None else max(steps_map.keys(), key=lambda s: (len(steps_map[s]), s))
             task_rewards = steps_map.get(chosen_step, {})
             task_durations = durations_by_env_step[env_name].get(chosen_step, {})
+            task_solved = solved_by_env_step[env_name].get(chosen_step, {})
             out[env_name] = {
                 task_hash: TaskBaseline(
                     mean_reward=sum(values) / len(values),
                     durations=tuple(task_durations[task_hash]),
-                    max_reward=max(values),
+                    solved=bool(task_solved.get(task_hash, False)),
                 )
                 for task_hash, values in task_rewards.items()
                 if values
@@ -265,11 +284,12 @@ def _normal_upper_tail(z: float) -> float:
 
 def _extract_champion_score(entry: float | TaskBaseline | tuple[float, Any], *, pass_at_k: bool = False) -> float:
     if isinstance(entry, TaskBaseline):
-        return entry.solved if pass_at_k else float(entry.mean_reward)
+        return entry.solved_score if pass_at_k else float(entry.mean_reward)
     if isinstance(entry, tuple):
         if pass_at_k:
-            peak = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else float(entry[0])
-            return 1.0 if peak >= 1.0 else 0.0
+            if len(entry) >= 3 and entry[2] is not None:
+                return 1.0 if bool(entry[2]) else 0.0
+            return 1.0 if float(entry[0]) >= 1.0 else 0.0
         return float(entry[0])
     val = float(entry)
     return (1.0 if val >= 1.0 else 0.0) if pass_at_k else val
