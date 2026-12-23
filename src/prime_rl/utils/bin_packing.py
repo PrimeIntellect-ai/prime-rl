@@ -14,9 +14,10 @@ def fill_rows(
     order placed: the row, the item, the offset in it and the length. Rows are found by their free space, which has at
     most ``capacity`` values.
 
-    Items marked ``whole`` are never cut: they go first, in their order, each into the fullest row with room for it;
-    one that fits in no row raises (`whole_misfit` finds it beforehand). With fewer tokens than the rows hold, the rows
-    keep the space left."""
+    Items marked ``whole`` are never cut: they go first, in their order. Beside other items, which fill around them,
+    each goes into the emptiest row, so that they (and the work they bring, such as images) spread evenly over the
+    rows; alone, each goes into the fullest row with room. One that fits in no row raises (`whole_misfit` finds it
+    beforehand). With fewer tokens than the rows hold, the rows keep the space left."""
     lengths = np.asarray(lengths, dtype=np.int64)
     whole = np.zeros(len(lengths), dtype=bool) if whole is None else np.asarray(whole, dtype=bool)
     by_space = {capacity: list(range(num_rows))[::-1]}  # free space -> the rows with that much free space
@@ -36,11 +37,12 @@ def fill_rows(
                 bisect.insort(spaces, space)
             by_space[space].append(row)
 
+    spread = whole.any() and not whole.all()
     order = np.argsort(-lengths, kind="stable")
     order = np.concatenate([np.flatnonzero(whole), order[~whole[order]]])
     rows, left = [], []  # the row of every item in order, -1 if it fits nowhere
     for item, size, keep in zip(order.tolist(), lengths[order].tolist(), whole[order].tolist()):
-        k = bisect.bisect_left(spaces, size)
+        k = len(spaces) - 1 if keep and spread and spaces[-1] >= size else bisect.bisect_left(spaces, size)
         if k == len(spaces):
             if keep:
                 raise ValueError(f"A whole item of {size} tokens fits in no row")
@@ -70,12 +72,13 @@ def fill_rows(
     return pieces[np.argsort(pieces[:, 0], kind="stable")]
 
 
-def whole_misfit(lengths: list[int] | np.ndarray, num_rows: int, capacity: int) -> int:
+def whole_misfit(lengths: list[int] | np.ndarray, num_rows: int, capacity: int, spread: bool = False) -> int:
     """The first of the whole items ``lengths`` that fits in no row when `fill_rows` places them in their order into
-    ``num_rows`` empty rows of ``capacity``, or ``len(lengths)`` if all fit."""
+    ``num_rows`` empty rows of ``capacity`` (into the emptiest row when ``spread``, beside other items; else into the
+    fullest with room), or ``len(lengths)`` if all fit."""
     spaces = [capacity] * num_rows  # every row's free space, sorted
     for index, size in enumerate(np.asarray(lengths).tolist()):
-        k = bisect.bisect_left(spaces, size)
+        k = len(spaces) - 1 if spread and spaces[-1] >= size else bisect.bisect_left(spaces, size)
         if k == len(spaces):
             return index
         bisect.insort(spaces, spaces.pop(k) - size)

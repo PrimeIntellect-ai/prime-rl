@@ -119,6 +119,15 @@ def freeze_language_model(model: nn.Module) -> None:
     get_logger().info(f"Froze {num_frozen} language model parameters")
 
 
+def freeze_multimodal_projector(model: nn.Module) -> None:
+    projector = get_multimodal_projector(model)
+    if projector is None:
+        raise ValueError(f"{type(model).__name__} has no separate multimodal projector to freeze")
+    for param in projector.parameters():
+        param.requires_grad = False
+    get_logger().info("Froze the multimodal projector")
+
+
 def freeze_vision_encoder(vision_encoder: nn.Module) -> None:
     logger = get_logger()
     num_frozen = 0
@@ -1205,6 +1214,8 @@ def setup_model(
         freeze_vision_encoder(frozen_vision_encoder)
     if config.vlm is not None and config.vlm.freeze_language_model:
         freeze_language_model(model)
+    if config.vlm is not None and config.vlm.freeze_projector:
+        freeze_multimodal_projector(model)
 
     # FP32 masters, so that the checkpoint's FP32 values survive loading whatever the optimization dtype
     for module in get_fp32_modules(model):
