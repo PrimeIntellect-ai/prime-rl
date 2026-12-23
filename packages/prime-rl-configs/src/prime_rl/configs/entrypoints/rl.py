@@ -27,9 +27,8 @@ from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
-    FileSystemWeightBroadcastConfig,
-    ModelExpressWeightBroadcastSection,
     WeightBroadcastSection,
+    resolve_weight_broadcast,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -794,17 +793,13 @@ class RLConfig(EntrypointConfig):
     def auto_setup_weight_broadcast(self):
         """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
 
-        Defaults to ModelExpress when no ``weight_broadcast`` is configured. Falls back to the
-        filesystem for LoRA that sends only its adapter (vLLM loads adapters from disk), and for a run
-        that starts no inference (untested over ModelExpress).
+        ``resolve_weight_broadcast`` picks the transport when ``weight_broadcast`` does not name one.
         """
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
-        if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = ModelExpressWeightBroadcastSection()
+        self.weight_broadcast = resolve_weight_broadcast(
+            self.weight_broadcast, sends_adapter, has_inference=self.inference is not None
+        )
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "

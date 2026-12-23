@@ -1,6 +1,6 @@
 from typing import Annotated, Any, Literal, TypeAlias
 
-from pydantic import BeforeValidator, Field
+from pydantic import Field, ValidatorFunctionWrapHandler, WrapValidator
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
@@ -46,11 +46,17 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     the largest tensor. None stages a complete update."""
 
     staging_buffers_count: int = Field(2, ge=1)
-    """Number of receiver buffers. Two overlap the next read with installation."""
+    """Number of receiver buffers. Two overlap the next read with installation. An inference GPU uses fewer when its
+    free memory does not hold them all."""
 
 
-def default_to_modelexpress(section: Any) -> Any:
-    return {"type": "modelexpress", **section} if isinstance(section, dict) else section
+def default_to_modelexpress(section: Any, validate: ValidatorFunctionWrapHandler) -> Any:
+    if not isinstance(section, dict) or "type" in section:
+        return validate(section)
+    config = validate({"type": "modelexpress", **section})
+    # Keep a default type apart from one the user chose: ``resolve_weight_broadcast`` replaces only the former.
+    config.model_fields_set.discard("type")
+    return config
 
 
 WeightBroadcastSection: TypeAlias = Annotated[
@@ -58,10 +64,24 @@ WeightBroadcastSection: TypeAlias = Annotated[
         FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastSection,
         Field(discriminator="type"),
     ],
-    BeforeValidator(default_to_modelexpress),
+    WrapValidator(default_to_modelexpress),
 ]
-"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it. A section without a ``type`` uses
-ModelExpress."""
+"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it. ``resolve_weight_broadcast`` settles the
+type of a section without one."""
+
+
+def resolve_weight_broadcast(
+    section: WeightBroadcastSection | None, sends_adapter: bool, has_inference: bool
+) -> WeightBroadcastSection:
+    """The ``weight_broadcast`` of a run: ``section``, with a default type unless the user chose the type or set a field
+    that only ModelExpress has. The default is ModelExpress, or the filesystem for LoRA that sends only its adapter (vLLM
+    loads adapters from disk) and for a run that starts no inference (untested over ModelExpress)."""
+    if section is not None and not section.model_fields_set <= {"timeout"}:
+        return section
+    fields = {} if section is None else section.model_dump(include={"timeout"})
+    if sends_adapter or not has_inference:
+        return FileSystemWeightBroadcastConfig(**fields)
+    return ModelExpressWeightBroadcastSection(**fields)
 
 
 class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):

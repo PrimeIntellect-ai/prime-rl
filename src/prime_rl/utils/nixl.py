@@ -15,7 +15,8 @@ def allow_transfers_without_network() -> None:
     """
     if SYSFS_NET.exists():
         return
-    from nixl._api import nixl_agent
+    # The wheel of the ``gpu`` extra. ``nixl._api``, which only ``disagg`` installs, is an alias of this module.
+    from nixl_cu13._api import nixl_agent
 
     create_backend = nixl_agent.create_backend
     if getattr(create_backend, "_prime_rl_without_network", False):

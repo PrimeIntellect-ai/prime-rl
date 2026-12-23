@@ -329,10 +329,15 @@ impl Router {
                     },
                 )
             }
-            Err(e) => text(
-                StatusCode::BAD_GATEWAY,
-                format!("upstream {}: {e}", lease.worker().base),
-            ),
+            Err(e) => {
+                if e.is_unreachable() {
+                    lease.avoid_worker();
+                }
+                text(
+                    StatusCode::BAD_GATEWAY,
+                    format!("upstream {}: {e}", lease.worker().base),
+                )
+            }
         }
     }
 
@@ -409,10 +414,15 @@ impl Router {
             };
             let prefill = match self.client.request(prefill).await {
                 Ok(response) => response,
-                Err(e) => match self.retry_turn(&mut attempt, "prefill", &prefill_lease, e) {
-                    Some(response) => return response,
-                    None => continue,
-                },
+                Err(e) => {
+                    if e.is_unreachable() {
+                        prefill_lease.avoid_worker();
+                    }
+                    match self.retry_turn(&mut attempt, "prefill", &prefill_lease, e) {
+                        Some(response) => return response,
+                        None => continue,
+                    }
+                }
             };
             let (prefill_parts, prefill_response) = prefill.into_parts();
             let prefill_response = match prefill_response.collect().await {
@@ -472,10 +482,15 @@ impl Router {
             };
             let response = match self.client.request(decode).await {
                 Ok(response) => response,
-                Err(e) => match self.retry_turn(&mut attempt, "decode", &decode_lease, e) {
-                    Some(response) => return response,
-                    None => continue,
-                },
+                Err(e) => {
+                    if e.is_unreachable() {
+                        decode_lease.avoid_worker();
+                    }
+                    match self.retry_turn(&mut attempt, "decode", &decode_lease, e) {
+                        Some(response) => return response,
+                        None => continue,
+                    }
+                }
             };
             let (mut response_parts, body) = response.into_parts();
             strip_hop_headers(&mut response_parts.headers);

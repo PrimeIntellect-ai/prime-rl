@@ -51,11 +51,14 @@ For quick A/B ablations on the same node, run two RL instances side-by-side in s
 # shell 1, GPUs 0–1, default ports
 CUDA_VISIBLE_DEVICES=0,1 uv run rl @ rl.toml --run.name exp1
 
-# shell 2, GPUs 2–3, its own inference, env worker pool and rollout ports
+# shell 2, GPUs 2–3, its own inference, env worker pool, rollout and weight broadcast ports
 CUDA_VISIBLE_DEVICES=2,3 uv run rl @ rl.toml \
-  --inference.server.port 8001 \
+  --inference.server.port 8200 \
   --env-worker-pool-port 7500 \
   --rollout-transport.port 5556 \
+  --weight-broadcast.port 8002 \
+  --weight-broadcast.metadata-port 5755 \
+  --weight-broadcast.manifest-port 6655 \
   --run.name exp2
 
 # watch both side by side

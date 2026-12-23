@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::{poll_fn, Future};
+use std::io::ErrorKind;
 use std::pin::{pin, Pin};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
@@ -25,11 +26,27 @@ use crate::MAX_BUF_SIZE;
 
 /// Below vLLM's 5 s keep-alive: an engine that closes an idle connection as the router reuses it fails the request.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A host that is gone answers nothing, and the kernel gives up on it only after about two minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum Error {
     Connect(std::io::Error),
     Http(hyper::Error),
+}
+
+impl Error {
+    /// Whether nothing answers at the engine's address. Other connect errors, such as the router's own limit on open
+    /// files, say nothing about the engine.
+    pub fn is_unreachable(&self) -> bool {
+        matches!(self, Error::Connect(e) if matches!(
+            e.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::TimedOut
+        ))
+    }
 }
 
 impl fmt::Display for Error {
@@ -51,8 +68,9 @@ struct Connection {
 
 impl Connection {
     async fn open(authority: &str) -> Result<Self, Error> {
-        let stream = TcpStream::connect(authority)
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(authority))
             .await
+            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
             .map_err(Error::Connect)?;
         stream.set_nodelay(true).map_err(Error::Connect)?;
         let (sender, driver) = http1::Builder::new()
@@ -104,7 +122,7 @@ impl Upstream {
             Some(a) if a.port().is_some() => a.as_str().into(),
             Some(a) => format!("{a}:80").into(),
             None => {
-                let e = std::io::Error::new(std::io::ErrorKind::InvalidInput, "no engine host");
+                let e = std::io::Error::new(ErrorKind::InvalidInput, "no engine host");
                 return Err(Error::Connect(e));
             }
         };

@@ -18,8 +18,8 @@ from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, Ba
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
-    FileSystemWeightBroadcastConfig,
-    ModelExpressWeightBroadcastSection,
+    WeightBroadcastSection,
+    resolve_weight_broadcast,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -136,12 +136,25 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
+        if self.weight_broadcast is not None:
+            self.weight_broadcast = self.resolve_weight_broadcast()
         if self.weight_broadcast is not None and self.weight_broadcast.type != "filesystem" and self.inference is None:
             raise ValueError(
                 f"{self.weight_broadcast.type} weight broadcast requires launcher-managed inference. "
                 "Add an [inference] block or set weight_broadcast.type = 'filesystem'."
             )
         return self
+
+    @property
+    def sends_adapter(self) -> bool:
+        """Whether inference gets the bare LoRA adapter instead of full weights."""
+        lora = self.model.lora
+        return lora is not None and not lora.merge_for_inference
+
+    def resolve_weight_broadcast(self) -> WeightBroadcastSection:
+        return resolve_weight_broadcast(
+            self.weight_broadcast, self.sends_adapter, has_inference=self.inference is not None
+        )
 
     @property
     def inference_world_size(self) -> int:
@@ -326,21 +339,15 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
 
-        lora = self.model.lora
-        sends_adapter = lora is not None and not lora.merge_for_inference
-        if sends_adapter and self.inference is None:
+        if self.sends_adapter and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",
                 stacklevel=2,
             )
 
-        if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = ModelExpressWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and sends_adapter:
+        self.weight_broadcast = self.resolve_weight_broadcast()
+        if self.weight_broadcast.type != "filesystem" and self.sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
                 "Set weight_broadcast.type = 'filesystem', or model.lora.merge_for_inference = true."
