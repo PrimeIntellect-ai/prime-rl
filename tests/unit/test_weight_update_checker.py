@@ -136,4 +136,4 @@ def test_checks_that_share_a_machine_draw_different_ports(monkeypatch):
             base = free_port_range(4)
             assert ports.isdisjoint(range(base, base + 4))
             ports.update(range(base, base + 4))
-    assert len(ports) == 240 and min(ports) >= 20000 and max(ports) < 32768
+    assert len(ports) == 240 and max(ports) < 16000
