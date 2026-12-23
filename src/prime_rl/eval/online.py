@@ -56,6 +56,7 @@ class OnlineEval:
         self.receiver: WeightReceiver | None = None
         self.champions: dict[str, ChampionState] = {}
         self._champion_history: dict[str, list[ChampionState]] = {}
+        self._deferred_pruned: dict[str, list[ChampionState]] = {}
 
     async def run(self) -> None:
         config = self.config
@@ -223,11 +224,14 @@ class OnlineEval:
         re-evaluates ``resume_step``)."""
         path = self._champions_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
-            env_name: [self._serialize_champion(entry) for entry in history]
-            for env_name, history in self._champion_history.items()
-            if history
-        }
+        payload: dict[str, list[dict]] = {}
+        for env_name in dict.fromkeys((*self._champion_history, *self._deferred_pruned)):
+            entries = [
+                *self._champion_history.get(env_name, ()),
+                *self._deferred_pruned.get(env_name, ()),
+            ]
+            if entries:
+                payload[env_name] = [self._serialize_champion(entry) for entry in entries]
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n")
         tmp.replace(path)
@@ -239,19 +243,21 @@ class OnlineEval:
         raw = json.loads(path.read_text())
         resume_step = self.config.resume_step
         retrigger = self.config.retrigger_on_resume
-        pruned = False
         for env_name, raw_entries in raw.items():
             entries = raw_entries if isinstance(raw_entries, list) else [raw_entries]
             eligible: list[ChampionState] = []
+            deferred: list[ChampionState] = []
             for raw_entry in entries:
-                step = raw_entry.get("step")
-                if resume_step is not None and step is not None:
-                    if step > resume_step or (retrigger and step == resume_step):
-                        pruned = True
-                        continue
                 parsed = self._deserialize_champion(raw_entry)
-                if parsed is not None:
-                    eligible.append(parsed)
+                if parsed is None:
+                    continue
+                if resume_step is not None and parsed.step is not None:
+                    if parsed.step > resume_step or (retrigger and parsed.step == resume_step):
+                        deferred.append(parsed)
+                        continue
+                eligible.append(parsed)
+            if deferred:
+                self._deferred_pruned[env_name] = deferred
             if not eligible:
                 continue
             self._champion_history[env_name] = eligible
@@ -262,8 +268,6 @@ class OnlineEval:
                 f"Restored Champion for {env_name} ({step_label}, "
                 f"mean_reward={restored.mean_reward:.4f}, tasks={len(restored.task_scores)}) from {path}"
             )
-        if pruned:
-            self._save_champions()
 
     async def _seed_champions(self) -> None:
         """Restore persisted in-session Champions on resume, and seed any remaining envs from
@@ -280,6 +284,7 @@ class OnlineEval:
             return
         loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, all_names)
         use_pass_at_k = early_stop.pass_at_k_early_stop
+        seeded = False
         for env_name, scores in loaded.items():
             if env_name in self.champions or not scores:
                 continue
@@ -289,11 +294,12 @@ class OnlineEval:
             )
             mean_reward = sum(score_fn(tb) for tb in scores.values()) / len(scores)
             self._record_champion(env_name, ChampionState(step=None, mean_reward=mean_reward, task_scores=scores))
+            seeded = True
             get_logger().info(
                 f"Seeded initial Champion for {env_name} from {early_stop.baseline_dir} "
                 f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, method={early_stop.method})"
             )
-        if self.champions:
+        if seeded:
             await asyncio.to_thread(self._save_champions)
 
     def champion_baselines_for(self, fired: list[str]) -> dict[str, dict[str, TaskBaseline]] | None:
@@ -310,10 +316,15 @@ class OnlineEval:
         if early_stop is None or early_stop.method == "none":
             return
         if batch.early_stopped:
+            if self._deferred_pruned.pop(batch.env_name, None) is not None:
+                self._save_champions()
             return
         if batch.accumulator.cancelled - batch.accumulator.pass_at_k_cancelled > 0:
             return
+        pruned = self._deferred_pruned.pop(batch.env_name, None) is not None
         if not batch.task_scores:
+            if pruned:
+                self._save_champions()
             return
 
         use_pass_at_k = early_stop.pass_at_k_early_stop and batch.accumulator.group_size > 1
@@ -346,6 +357,8 @@ class OnlineEval:
                 f"(prev {prev_label}: {current.mean_reward:.4f} -> {mean_reward:.4f}, "
                 f"delta={delta:+.4f}, tasks={len(batch.task_scores)})"
             )
+        elif pruned:
+            self._save_champions()
 
     async def maybe_run_eval(self, step: int, *, reload_weights: bool = False, force: bool = False) -> None:
         """Fire eligible envs for one checkpoint step and run the full epoch(s),
