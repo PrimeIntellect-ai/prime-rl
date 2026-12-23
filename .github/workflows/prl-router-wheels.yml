@@ -1,0 +1,58 @@
+name: prl-router wheels
+
+# Lints and tests packages/prl-router, then builds its wheels as `wheel-*` artifacts.
+# The router has no version of its own: a release build takes prime-rl's version,
+# and a dev build takes `<next patch>.dev<run number>`.
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref to build. Empty builds the ref of the calling run'
+        type: string
+        default: ''
+      dev:
+        description: 'Build a dev version'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  wheel:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - name: Lint and test
+        working-directory: packages/prl-router
+        run: cargo clippy --release --all-targets -- -D warnings && cargo test --release
+      - name: Set the version
+        env:
+          DEV: ${{ inputs.dev }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' pyproject.toml | head -n1)
+          if [ "$DEV" = "true" ]; then
+            version="${version%.*}.$((${version##*.} + 1))-dev.${GITHUB_RUN_NUMBER}"
+          fi
+          sed -i "0,/^version = .*/s//version = \"$version\"/" packages/prl-router/Cargo.toml
+      - name: Build the manylinux wheel
+        run: >
+          uvx --from 'maturin[zig]>=1.9,<2' maturin build --release --zig
+          --compatibility manylinux_2_28 -m packages/prl-router/Cargo.toml -o dist
+      - name: Check the wheel installs the router
+        run: |
+          uv venv /tmp/check && uv pip install --python /tmp/check dist/*.whl
+          /tmp/check/bin/prl-router --version
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel-${{ matrix.runner }}
+          path: dist/*.whl

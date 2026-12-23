@@ -1912,13 +1912,12 @@ def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
         deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8},
         inference={
             "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
-            "router": {"session_ttl_s": 600},
             "vllm": {"tensor_parallel_size": 1},
         },
         slurm={},
     )
     components = dump_components(config)
-    assert components["router"]["router"]["session_ttl_s"] == 600
+    assert [engine["role"] for engine in components["router"]["engines"]] == ["prefill", "decode"]
     assert {"engine-prefill", "engine-decode"} <= components.keys() and "engine" not in components
     assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None, "nic_affinity": True}
     assert components["engine-prefill"]["server_per_rank"] and components["engine-decode"]["server_per_rank"]
@@ -2795,15 +2794,11 @@ def test_rl_nccl_rendezvous_takes_its_host_from_the_wiring():
 
 def test_sft_inference_takes_its_deployment_from_the_run():
     """The sft launcher starts inference on the run's inference nodes, behind the router."""
-    inference = {"router": {"pd_turn_retries": 0}}
     multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2}
-    config = SFTConfig.model_validate(
-        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
-    )
+    config = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "slurm": {}, "deployment": multi_node})
     assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (2, 1)
-    assert config.components()["router"].router.pd_turn_retries == 0
     assert [engine.servers_per_node for engine in config.components()["router"].engines] == [8]
-    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}})
     assert [engine.servers_per_node for engine in local.components()["router"].engines] == [1]
 
 

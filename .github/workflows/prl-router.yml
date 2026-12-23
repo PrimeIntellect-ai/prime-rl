@@ -1,66 +1,45 @@
-name: prl-router wheels
+name: prl-router
 
-# Builds the prl-router wheels that pyproject.toml pins and attaches them to the
-# `prl-router-v<version>` release. Push that tag (version from
-# packages/prl-router/Cargo.toml) to publish a new router build.
+# Publishes dev wheels for every router change, on pull requests and on main, so a
+# pull request can pin the router it changes. All dev wheels are assets of the
+# `prl-router-dev` prerelease. `release.yml` builds the wheels of a prime-rl release.
 on:
   push:
-    tags:
-      - 'prl-router-v*'
-  pull_request:
-    paths:
+    branches:
+      - main
+    paths: &paths
       - 'packages/prl-router/**'
-      - '.github/workflows/prl-router.yml'
+      - '.github/workflows/prl-router*.yml'
+  pull_request:
+    paths: *paths
 
 permissions:
   contents: read
 
 jobs:
-  wheel:
-    strategy:
-      matrix:
-        runner: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
-      - name: Lint and test
-        working-directory: packages/prl-router
-        run: cargo clippy --release --all-targets -- -D warnings && cargo test --release
-      - name: Build the manylinux wheel
-        run: >
-          uvx --from 'maturin[zig]>=1.9,<2' maturin build --release --zig
-          --compatibility manylinux_2_28 -m packages/prl-router/Cargo.toml -o dist
-      - name: Check the wheel installs the router
-        run: |
-          uv venv /tmp/check && uv pip install --python /tmp/check dist/*.whl
-          /tmp/check/bin/prl-router --version
-      - uses: actions/upload-artifact@v7
-        with:
-          name: wheel-${{ matrix.runner }}
-          path: dist/*.whl
+  wheels:
+    uses: ./.github/workflows/prl-router-wheels.yml
+    with:
+      dev: true
 
-  release:
-    if: startsWith(github.ref, 'refs/tags/prl-router-v')
-    needs: wheel
+  publish:
+    # The token of a pull request from a fork cannot write releases.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: wheels
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           path: dist
+          pattern: wheel-*
           merge-multiple: true
-      - name: Check the tag matches the crate version
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' packages/prl-router/Cargo.toml | head -1)
-          test "${GITHUB_REF_NAME}" = "prl-router-v${version}"
-      - name: Publish the release
+      # No --clobber: uv.lock pins the hash of a published wheel.
+      - name: Upload the dev wheels
         env:
           GH_TOKEN: ${{ github.token }}
-        run: >
-          gh release create "$GITHUB_REF_NAME" dist/*.whl --latest=false
-          --title "$GITHUB_REF_NAME" --notes "prl-router wheels for linux x86_64 and aarch64."
+        run: |
+          gh release upload prl-router-dev dist/*.whl --repo "$GITHUB_REPOSITORY"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/prl-router-dev"
+          (cd dist && printf -- "- $url/%s\n" *.whl) >> "$GITHUB_STEP_SUMMARY"

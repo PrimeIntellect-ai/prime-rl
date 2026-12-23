@@ -109,7 +109,8 @@ async fn start_router(args: &[&str]) -> RouterProcess {
     for _ in 0..5 {
         let (port, metrics_port) = (free_port().to_string(), free_port().to_string());
         let mut child = Command::new(env!("CARGO_BIN_EXE_prl-router"))
-            .args(["--host", "127.0.0.1", "--port", &port, "--threads", "2"])
+            .args(["--host", "127.0.0.1", "--port", &port])
+            .env("TOKIO_WORKER_THREADS", "2")
             .args(["--prometheus-port", &metrics_port])
             .args(args)
             .stdout(Stdio::null())

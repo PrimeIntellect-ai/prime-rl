@@ -21,7 +21,7 @@ one data-parallel rank of it with `--intra-node-data-parallel-size`.
   Ties go round-robin. These requests pin nothing.
 - **Unpin.** `POST /finish_session?session_id=<id>` unpins a session and its
   sub-sessions (`<id>:<agent>`). A session that has no request in flight for
-  `--session-ttl-secs` is also unpinned.
+  two hours is also unpinned.
 
 ### Disaggregated prefill/decode
 
@@ -32,7 +32,8 @@ router then runs each `/v1/chat/completions`, `/v1/completions` and
 1. A prefill engine computes the prompt's KV and one token.
 2. A decode engine pulls that KV over NIXL and generates the rest.
 
-Both steps stick to the session. The router adds the prompt's routed experts
+Both steps stick to the session. After a connection error, the router reruns
+the turn up to two times. The router adds the prompt's routed experts
 from prefill to decode's response. Some requests run whole on a decode engine:
 requests that ask for prompt logprobs, and requests with several prompts or
 `n` > 1. All other paths go to a decode engine as they are.
@@ -96,7 +97,8 @@ prl-router --port 8000 \
   --pd-bidirectional-ttl-secs 600
 ```
 
-Run `prl-router --help` for every flag. In prime-rl, the `router` component
+Run `prl-router --help` for every flag. The router runs one worker thread per
+core; `TOKIO_WORKER_THREADS` overrides it. In prime-rl, the `router` component
 builds this command from the run's config.
 
 ## Development
@@ -118,17 +120,24 @@ The tests are in two places:
   HTTP: fan-out and retries, P/D turns, session stickiness, connection reuse,
   aborted and broken streams, and metrics.
 
-The `prl-router wheels` workflow runs clippy and the tests on every pull
-request that changes this directory.
+The `prl-router` workflow runs clippy and the tests on every change to this
+directory.
 
 ## Release
 
 prime-rl installs the router as a wheel (`bindings = "bin"` in
 `pyproject.toml`), so the `prl-router` executable lands in the environment's
-`bin` directory. To publish a new build:
+`bin` directory. CI builds manylinux wheels for x86_64 and aarch64 and sets
+their version. The `0.0.0` in `Cargo.toml` is a placeholder.
 
-1. Bump `version` in `Cargo.toml`.
-2. Push the tag `prl-router-v<version>`. The workflow builds manylinux wheels
-   for x86_64 and aarch64 and attaches them to that release.
-3. Point the `prl-router` wheel URLs in prime-rl's `pyproject.toml` at the new
-   release, then run `uv lock`.
+- **Dev builds.** Every change to this directory, on a pull request or on
+  main, publishes `<next patch>.dev<N>` wheels to the
+  [`prl-router-dev`](https://github.com/PrimeIntellect-ai/prime-rl/releases/tag/prl-router-dev)
+  prerelease. Pull requests from forks only build.
+- **Releases.** The router is released with prime-rl. `release.yml` builds it
+  at the release tag with prime-rl's version, and attaches the wheels to that
+  GitHub release.
+
+prime-rl pins a dev build. To use a changed router in prime-rl, push the
+change, then point the `prl-router` URLs in prime-rl's `pyproject.toml` at the
+wheels that the `prl-router` run lists in its summary, and run `uv lock`.

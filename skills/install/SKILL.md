@@ -114,7 +114,7 @@ cargo build --release --manifest-path packages/prl-router/Cargo.toml
 export PRL_ROUTER_BIN=$PWD/packages/prl-router/target/release/prl-router
 ```
 
-`uv run router` runs `$PRL_ROUTER_BIN`, else `prl-router` in the environment, else `prl-router` on the `PATH`. To ship a changed router, bump its version in `packages/prl-router/Cargo.toml` and push the tag `prl-router-v<version>`: `.github/workflows/prl-router.yml` publishes the wheels, then move the pins.
+`uv run router` runs `$PRL_ROUTER_BIN`, else `prl-router` in the environment, else `prl-router` on the `PATH`. To ship a changed router, push the change to a PR. `.github/workflows/prl-router.yml` publishes dev wheels to the `prl-router-dev` prerelease and lists their URLs in its run summary. Then move the pins in `[tool.uv.sources]` to those URLs and run `uv lock`.
 
 ## Key files
 

@@ -1,6 +1,6 @@
 [package]
 name = "prl-router"
-version = "0.1.4"
+version = "0.0.0"
 edition = "2021"
 description = "Minimal sticky least-loaded router fronting prime-rl vLLM engines"
 license = "Apache-2.0"
