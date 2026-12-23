@@ -56,15 +56,14 @@ class LoRAGroupedExperts(LoRAModule):
             for name, weight in weights.items()
         }
 
-    def merged_weights(self) -> dict[str, torch.Tensor]:
+    @staticmethod
+    def merge(base_layer: GroupedExperts, adapter: dict[str, torch.Tensor], scaling: float) -> dict[str, torch.Tensor]:
+        projections = [proj for proj in ("gate_proj", "up_proj", "down_proj") if f"{proj}_lora_A" in adapter]
         return {
             proj: merge_lora_weight(
-                getattr(self.base_layer, proj),
-                getattr(self, f"{proj}_lora_A"),
-                getattr(self, f"{proj}_lora_B"),
-                self.scaling,
+                getattr(base_layer, proj), adapter[f"{proj}_lora_A"], adapter[f"{proj}_lora_B"], scaling
             )
-            for proj in self.projections
+            for proj in projections
         }
 
     def _project(self, proj: str, x: torch.Tensor, lora_x: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
@@ -129,13 +128,16 @@ class LoRAGptOssGroupedExperts(LoRAModule):
             "lora_B.weight": flat_b(_full(self.down_lora_B)),
         }
 
-    def merged_weights(self) -> dict[str, torch.Tensor]:
-        base, gate_up_A, gate_up_B = self.base_layer, _full(self.gate_up_lora_A), _full(self.gate_up_lora_B)
+    @staticmethod
+    def merge(base_layer: GroupedExperts, adapter: dict[str, torch.Tensor], scaling: float) -> dict[str, torch.Tensor]:
+        gate_up_A, gate_up_B = _full(adapter["gate_up_lora_A"]), _full(adapter["gate_up_lora_B"])
         # The adapter's gate and up rows are interleaved, as in ``forward``
         return {
-            "gate_proj": merge_lora_weight(base.gate_proj, gate_up_A, gate_up_B[:, ::2], self.scaling),
-            "up_proj": merge_lora_weight(base.up_proj, gate_up_A, gate_up_B[:, 1::2], self.scaling),
-            "down_proj": merge_lora_weight(base.down_proj, self.down_lora_A, self.down_lora_B, self.scaling),
+            "gate_proj": merge_lora_weight(base_layer.gate_proj, gate_up_A, gate_up_B[:, ::2], scaling),
+            "up_proj": merge_lora_weight(base_layer.up_proj, gate_up_A, gate_up_B[:, 1::2], scaling),
+            "down_proj": merge_lora_weight(
+                base_layer.down_proj, adapter["down_lora_A"], adapter["down_lora_B"], scaling
+            ),
         }
 
     def forward(

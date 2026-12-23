@@ -40,8 +40,8 @@ METADATA = pickle.dumps(
         storage_data={MetadataIndex(f"w{rank}"): _StorageInfo(f"__{rank}_0.distcp", 0, 1) for rank in range(2)},
     )
 )
-# The ModelFiles and a LoRA run's adapter manifest next to the trainer checkpoint
-MODEL_FILES = {"config.json": b"{}", "adapter/manifest.json": b"{}"}
+# The ModelFiles and the manifest next to the trainer checkpoint
+MODEL_FILES = {"config.json": b"{}", "manifest.json": b"{}"}
 
 
 @pytest.fixture

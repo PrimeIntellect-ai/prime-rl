@@ -276,13 +276,12 @@ def test_prepare_init_checkpoint_remote_step_fetches_model_files(
     model_cfg = TrainerModelConfig(name=step_url, init={"type": init_type})
     tok_cfg = TokenizerConfig(name=tokenizer_name)
 
-    init_ckpt = prepare_init_checkpoint(model_cfg, tok_cfg)
+    prepare_init_checkpoint(model_cfg, tok_cfg)
 
     local_dir = ckpt_store.remote_model_files_dir(step_url)
     assert model_cfg.name == str(local_dir)
     assert tok_cfg.name == ("Qwen/Qwen3-0.6B" if tokenizer_name == "Qwen/Qwen3-0.6B" else str(local_dir))
     assert (local_dir / "config.json").is_file()
-    assert init_ckpt == (f"{step_url}/trainer" if init_type == "pretrained" else None)
 
 
 def test_prepare_init_checkpoint_local_step_and_regular_model(tmp_path: Path) -> None:
@@ -291,13 +290,13 @@ def test_prepare_init_checkpoint_local_step_and_regular_model(tmp_path: Path) ->
 
     local_model = TrainerModelConfig(name=str(step_dir))
     local_tok = TokenizerConfig(name=str(step_dir))
-    assert prepare_init_checkpoint(local_model, local_tok) == step_dir / "trainer"
+    prepare_init_checkpoint(local_model, local_tok)
     assert local_model.name == str(step_dir)
     assert local_tok.name == str(step_dir)
 
     hf_model = TrainerModelConfig(name="Qwen/Qwen3-0.6B")
     hf_tok = TokenizerConfig(name="Qwen/Qwen3-0.6B")
-    assert prepare_init_checkpoint(hf_model, hf_tok) is None
+    prepare_init_checkpoint(hf_model, hf_tok)
     assert hf_model.name == "Qwen/Qwen3-0.6B"
 
 

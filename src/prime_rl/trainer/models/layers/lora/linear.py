@@ -16,8 +16,9 @@ class LoRALinear(LoRAModule):
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
         return {"lora_A.weight": self.lora_A.detach(), "lora_B.weight": self.lora_B.detach()}
 
-    def merged_weights(self) -> dict[str, torch.Tensor]:
-        return {"weight": merge_lora_weight(self.base_layer.weight, self.lora_A, self.lora_B, self.scaling)}
+    @staticmethod
+    def merge(base_layer: nn.Linear, adapter: dict[str, torch.Tensor], scaling: float) -> dict[str, torch.Tensor]:
+        return {"weight": merge_lora_weight(base_layer.weight, adapter["lora_A"], adapter["lora_B"], scaling)}
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x2d = x.view(-1, x.shape[-1])

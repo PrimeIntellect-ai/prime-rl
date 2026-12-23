@@ -21,6 +21,7 @@ from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import (
     Progress,
     prepare_init_checkpoint,
+    setup_model_source,
     prepare_resumed_model_files,
     setup_ckpt_manager,
     setup_model_files,
@@ -96,7 +97,7 @@ from prime_rl.trainer.utils import (
     setup_torch_distributed,
 )
 from prime_rl.trainer.world import get_world
-from prime_rl.trainer.lora import get_lora_state, setup_checkpoint_adapter
+from prime_rl.trainer.lora import get_lora_state
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl import monitors
 from prime_rl.utils.config import cli
@@ -212,7 +213,7 @@ def train(config: TrainerConfig):
         checkpoint_step,
         require_orchestrator=require_orchestrator,
     )
-    init_ckpt = prepare_init_checkpoint(config.model, config.tokenizer, resuming=checkpoint_step is not None)
+    prepare_init_checkpoint(config.model, config.tokenizer)
     # Configurable to support ROCm/AMD GPUs where reduced precision
     # matmul corrupts softmax over large vocabularies. Override via config
     # (e.g. matmul_precision = "highest") on ROCm.
@@ -231,9 +232,14 @@ def train(config: TrainerConfig):
     if config.model.vlm is not None and processor is None:
         raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
-    adapter = setup_checkpoint_adapter(config.model.lora, config.ckpt, source_model_name)
     ckpt_manager = setup_ckpt_manager(
-        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
+        config.output_dir,
+        config.ckpt,
+        model_files,
+        resume=config.resume,
+        remote_steps=remote_steps,
+        lora=config.model.lora,
+        model_name=source_model_name,
     )
     ckpt_manager.finish_on_sigterm()
 
@@ -265,11 +271,22 @@ def train(config: TrainerConfig):
     controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
-    from_checkpoint = init_ckpt is not None
-    # A LoRA run on an HF model loads its base before a resume too, so it can resume from adapter-only checkpoints
-    base_from_model_name = adapter is not None and adapter.base_from_model_name
-    loading_from_ckpt_later = (checkpoint_step is not None and not base_from_model_name) or from_checkpoint
-    model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
+    # The weights come from model.name's source: an HF root loads here, a root step and the LoRA steps on top of it
+    # load below. A resume reads a full fine-tune's weights from its own checkpoint, and a LoRA run's adapter, or its
+    # base too from a step that holds it.
+    # TODO(0.17.0): once no LoRA step predates manifests, this is `checkpoint_step is not None and lora is None`
+    base_in_checkpoint = checkpoint_step is not None and (
+        config.model.lora is None or ckpt_manager.resumes_base_from_checkpoint(checkpoint_step, external_local_path)
+    )
+    load_source = config.model.init.type == "pretrained" and not base_in_checkpoint
+    source = setup_model_source(source_model_name) if load_source else None
+    root_from_hf = load_source and not source.root_is_step
+    model = setup_model(
+        config.model,
+        parallel_dims,
+        loading_from_checkpoint_later=not root_from_hf and (checkpoint_step is not None or load_source),
+        hf_weights=source.root if root_from_hf else None,
+    )
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
     materialize_images = None
@@ -332,6 +349,8 @@ def train(config: TrainerConfig):
     progress = Progress()
     if checkpoint_step is not None:
         controller.progress.report("restoring_checkpoint", step=checkpoint_step)
+        if load_source:
+            ckpt_manager.load_source(source, model, [optimizer])
         ckpt_manager.load(
             checkpoint_step,
             model,
@@ -345,10 +364,10 @@ def train(config: TrainerConfig):
             f"Resuming from step {checkpoint_step} "
             f"(total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
         )
-    elif config.model.lora is not None and config.model.lora.init_from is not None:
-        ckpt_manager.init_adapter(config.model.lora.init_from, model, [optimizer])
-    elif from_checkpoint:
-        ckpt_manager.load_weights(init_ckpt, model, [optimizer])
+    elif load_source:
+        ckpt_manager.load_source(source, model, [optimizer])
+        if config.model.lora is not None and config.model.lora.init_from is not None:
+            ckpt_manager.init_adapter(config.model.lora.init_from, model, [optimizer])
     else:
         logger.info("Starting from scratch")
 

@@ -513,15 +513,15 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus perma
 
 The master rank deletes past checkpoints in a background thread, so training steps do not wait for the deletion. If the deletions fall behind the saves, the trainer logs a warning and waits for them, and the end of training waits for any deletions still running.
 
-A LoRA run's checkpoint step also holds `step_<N>/adapter/manifest.json`, which describes the adapter in the trainer checkpoint. The trainer writes it before `trainer/.metadata`, so every complete step has it. To get the adapter in the PEFT format, export it with `tools/convert_dcp_to_bf16.py` (see [Exporting Checkpoints](#exporting-checkpoints)). The manifest records:
+Every checkpoint step also holds `step_<N>/manifest.json`. The trainer writes it before `trainer/.metadata`, so every complete step has it. The manifest records:
 
-- the base model: its name, plus its Hub commit when the trainer loaded it from the Hub cache, or the SHA-256 of each safetensors file when `model.name` is a local directory;
-- the adapter's rank, alpha, target modules and dtype (a list if its parameters mix dtypes);
-- its layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
-- whether the trainer checkpoint holds the base (`adapter_only`);
+- a new `id`, which every save of the step changes;
+- the kind of step: `full`, whose trainer checkpoint holds all weights, or `lora`, whose trainer checkpoint holds only the adapter, its optimizer state and the progress;
+- for a LoRA step, the base the adapter applies to: an HF model (a Hub id or a local directory), identified by the SHA-256 of each of its safetensors files, or another checkpoint step, identified by the `id` of its manifest;
+- for a LoRA step, the adapter's rank, alpha, target modules, dtype (a list if its parameters mix dtypes) and layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
 - the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
 
-With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress, so its size follows the adapter instead of the base. A LoRA run on an HF model loads the base from `model.name` when it resumes, so it can resume from either kind of step. It first checks that `model.name` is the base recorded in the step's manifest and stops if it is not; it then reads only the adapter, optimizer state and progress from the step, even one that holds the base. A step saved before the manifest existed loads the base it holds. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
+A LoRA checkpoint never holds the frozen base, so its size follows the adapter. A LoRA run loads its base from `model.name` when it resumes. It first checks that the base is the one recorded in the step's manifest and stops if it is not, for example after new weights on the Hub or a new save of a base step. A step saved before steps had a manifest resumes without the check. To get the adapter in the PEFT format, export it with `tools/convert_dcp_to_bf16.py` (see [Exporting Checkpoints](#exporting-checkpoints)).
 
 ### Asynchronous Checkpoints
 
@@ -666,7 +666,7 @@ Both types work with every entrypoint, and a `[model.init]` table without `type`
 
 The trainer sends its weights to inference (RL, SFT online evals) at startup. When those weights are not HF weights stored at `model.name` (`scratch`, or a checkpoint step directory as `model.name`, which the inference server recognizes when it starts), the inference server starts with placeholder weights (`inference.vllm.load_format = "dummy"`) instead of loading them from disk.
 
-- LoRA needs HF weights at `model.name`. Without `model.lora.merge_for_inference`, the trainer sends only the adapter, so inference loads the base weights itself.
+- LoRA needs HF weights at `model.name` unless `model.lora.merge_for_inference` is set. Without it, the trainer sends only the adapter, so inference loads the base weights itself.
 - A speculative draft with its own `model` still loads from disk. A `draft_model` draft (vLLM loads it with the target's load format) and a draft that reads its weights from `model.name` (MTP, DSpark without a `model`) are rejected.
 - Setting `inference.vllm.load_format` explicitly overrides this.
 
@@ -768,7 +768,7 @@ Frozen fields include the model, tokenizer, renderer, transports, monitors, logg
 
 ### Exporting Checkpoints
 
-Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). For a LoRA run, it exports the adapter instead: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as a filesystem weight broadcast writes them. This works for steps saved with or without `ckpt.adapter_only`.
+Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). For a LoRA run, it exports the adapter instead: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as a filesystem weight broadcast writes them. The adapter applies to the step's base, so for a LoRA run on a checkpoint step, export that step too.
 
 ```bash
 # stream one decoder layer at a time on CPU
