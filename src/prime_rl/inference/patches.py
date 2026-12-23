@@ -1352,23 +1352,28 @@ def _patch_fi1s_cutedsl() -> None:
 def _patch_qwen4_mtp_aux_output() -> None:
     """Clear aux_output_config on Qwen4 MTP draft VllmConfig so MTP works with enable_return_routed_experts (R3)."""
     try:
+        import vllm.models.qwen4_exp.nvidia.mtp as q4_mtp
         from vllm.config import AuxOutputConfig
         from vllm.config.utils import replace as vllm_replace
-        import vllm.models.qwen4_exp.nvidia.mtp as q4_mtp
     except ImportError:
         return
 
     orig = q4_mtp._make_draft_vllm_config
-    if getattr(orig, '_prime_rl_aux_patched', False):
+    if getattr(orig, "_prime_rl_aux_patched", False):
         return
 
     def _patched(vllm_config, *args, **kwargs):
-        if getattr(vllm_config, 'aux_output_config', None) is not None and vllm_config.aux_output_config.enable_return_routed_experts:
+        if (
+            getattr(vllm_config, "aux_output_config", None) is not None
+            and vllm_config.aux_output_config.enable_return_routed_experts
+        ):
             vllm_config = vllm_replace(vllm_config, aux_output_config=AuxOutputConfig())
         return orig(vllm_config, *args, **kwargs)
 
     _patched._prime_rl_aux_patched = True
     q4_mtp._make_draft_vllm_config = _patched
+
+
 def monkey_patch_trtllm_bf16_swiglu_clamp():
     """INTERIM workaround for a vLLM bug; remove once vLLM's BF16 TRTLLM experts forward ``swiglu_limit`` for SiLU.
 
