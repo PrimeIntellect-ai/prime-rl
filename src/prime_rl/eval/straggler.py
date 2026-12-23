@@ -82,8 +82,9 @@ def episode_duration_s(episode: EpisodeHead) -> float:
                 ends.append(float(span_end))
             phase_total += float(span.duration)
         phase_sums.append(phase_total)
-    wall_span = max(ends) - min(starts) if starts and ends else 0.0
-    return max(wall_span, sum(phase_sums))
+    if starts and ends and (wall_span := max(ends) - min(starts)) > 0.0:
+        return wall_span
+    return max(phase_sums, default=0.0)
 
 
 def sorted_quantile(sorted_values: Sequence[float], q: float) -> float:

@@ -348,7 +348,7 @@ class EvalRunner:
                     if watch_poll:
                         timeout = (
                             max(0.0, min(POLL_INTERVAL_S, next_watchdog_at - time.monotonic()))
-                            if self.straggler_watchdog is not None
+                            if self.straggler_watchdog is not None and cancellation_task is None
                             else POLL_INTERVAL_S
                         )
                         item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=timeout)

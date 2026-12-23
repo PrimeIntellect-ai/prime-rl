@@ -815,10 +815,10 @@ class Dispatcher:
                     restore=restore.path if restore is not None else None,
                     request_id=meta.dispatch_id,
                 )
-                meta.finished_at = time.monotonic()
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
             finally:
+                meta.finished_at = time.monotonic()
                 cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
                 try:
                     await asyncio.shield(cleanup)
