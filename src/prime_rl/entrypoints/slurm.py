@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from prime_rl.configs.base import LAUNCH_FILE, Launch
+from prime_rl.configs.base import LAUNCH_FILE, EntrypointConfig, Launch
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.entrypoints.node_agent import node_map
 from prime_rl.utils.config import find_package_resource
@@ -30,6 +30,12 @@ def load_slurm_template(slurm: SlurmConfig) -> "Template":
         template_dirs.append(bundled_templates)
     env = Environment(loader=FileSystemLoader(template_dirs), keep_trailing_newline=True)
     return env.get_template(slurm.template_path.name)
+
+
+def check_launcher(config: EntrypointConfig) -> None:
+    """Without SLURM, a launcher starts every component on its own node."""
+    if config.slurm is None and config.deployment.type != "single_node":
+        raise ValueError(f"deployment.type = '{config.deployment.type}' spans nodes: add [slurm] to launch it.")
 
 
 def submit_sbatch(script_path: Path, log_message: str) -> None:

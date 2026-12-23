@@ -1,6 +1,7 @@
 from pathlib import Path
 
 from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.entrypoints import slurm
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.node_agent import local_agent
 from prime_rl.entrypoints.slurm import load_slurm_template, node_agent_template_vars, submit_sbatch
@@ -86,6 +87,7 @@ def inference_local(config: InferenceConfig):
 
 
 def inference(config: InferenceConfig):
+    slurm.check_launcher(config)
     if config.slurm is not None:
         inference_slurm(config)
     else:

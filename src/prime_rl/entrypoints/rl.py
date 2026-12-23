@@ -5,6 +5,7 @@ from pathlib import Path
 
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.entrypoints import slurm
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
 from prime_rl.entrypoints.node_agent import local_agent
@@ -169,6 +170,7 @@ def prepare_attempt(config: RLConfig) -> None:
 
 
 def rl(config: RLConfig):
+    slurm.check_launcher(config)
     ensure_run_id()
     check_run_dir(config, config.ckpt.output_dir if config.ckpt else None)
     get_logger().info("Starting RL run")
