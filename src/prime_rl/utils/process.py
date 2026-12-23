@@ -206,16 +206,23 @@ def wait_for_port(
 
 def stop_process_groups(processes: list[subprocess.Popen], timeout: float = 60) -> None:
     """Stop every process group of ``processes``: SIGTERM, then SIGKILL what is left after ``timeout``."""
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        for process in processes:
+    for process in processes:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + timeout
+    for process in processes:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=max(deadline - time.monotonic(), 0))
+    while time.monotonic() < deadline and any(group_alive(process.pid) for process in processes):
+        time.sleep(0.1)
+    if not any(process.poll() is None or group_alive(process.pid) for process in processes):
+        return
+    for process in processes:
+        if process.poll() is None or group_alive(process.pid):
             with contextlib.suppress(ProcessLookupError):
-                os.killpg(process.pid, sig)
-        deadline = time.monotonic() + timeout
-        for process in processes:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                process.wait(timeout=max(deadline - time.monotonic(), 0))
-        if not any(group_alive(process.pid) for process in processes):
-            return
+                os.killpg(process.pid, signal.SIGKILL)
+    for process in processes:
+        process.wait()
 
 
 def group_alive(pgid: int) -> bool:
