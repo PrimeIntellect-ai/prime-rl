@@ -67,6 +67,44 @@ class FakeSource:
         }
 
 
+def _attach_images(messages: list[dict], images: list[Any], marker: str) -> list[dict]:
+    """Put a row's images into its messages as image parts: at each ``marker`` in the text, in order, or before the
+    text of the first user message if the text has no markers."""
+
+    def parts(content: Any) -> list[dict]:
+        return [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+
+    images = list(images)
+    num_markers = sum(
+        part.get("text", "").count(marker)
+        for message in messages
+        for part in parts(message.get("content") or [])
+        if part.get("type") == "text"
+    )
+    if num_markers == 0:
+        first_user = next(i for i, message in enumerate(messages) if message["role"] == "user")
+        messages = [dict(message) for message in messages]
+        image_parts = [{"type": "image", "image": image} for image in images]
+        messages[first_user]["content"] = image_parts + parts(messages[first_user].get("content") or [])
+        return messages
+    if num_markers != len(images):
+        raise ValueError(f"A row has {num_markers} {marker!r} markers for {len(images)} images")
+    attached = []
+    for message in messages:
+        content = []
+        for part in parts(message.get("content") or []):
+            if part.get("type") != "text" or marker not in part.get("text", ""):
+                content.append(part)
+                continue
+            for index, piece in enumerate(part["text"].split(marker)):
+                if index > 0:
+                    content.append({"type": "image", "image": images.pop(0)})
+                if piece:
+                    content.append({"type": "text", "text": piece})
+        attached.append({**message, "content": content})
+    return attached
+
+
 def _drop_null_fields(value: Any, path: tuple[str, ...] = ()) -> Any:
     """Recursively strip ``None``-valued keys from dict structures.
 
@@ -210,6 +248,8 @@ class HFSource:
             # Strip nulls before deserializing so genuine nulls inside tool-call
             # argument strings survive.
             messages = [_drop_null_fields(m) for m in messages]
+            if example.get(columns.images):
+                messages = _attach_images(messages, example[columns.images], columns.image_marker)
             return deserialize_tool_calls(messages)
 
         messages = resolve_messages(example)
@@ -265,8 +305,10 @@ class HFSource:
             processed = [self.process_images([load_image_part(media.part)]) for media in sample.media]
             images = [kwargs for kwargs, _ in processed]
             lengths = [length for _, (length,) in processed]
-            *columns, image_ends = _expand_images(sample, lengths)
-            input_ids, loss_mask, mm_token_type_ids = (column.tolist() for column in columns)
+            input_ids, loss_mask, is_image, image_ends = _expand_images(sample, lengths)
+            # Image tokens are inputs: never train the model to predict a placeholder.
+            loss_mask = loss_mask & ~is_image.astype(bool)
+            input_ids, loss_mask, mm_token_type_ids = (column.tolist() for column in (input_ids, loss_mask, is_image))
 
         # Causal shift: model predicts next token from current.
         target_ids = input_ids[1:]

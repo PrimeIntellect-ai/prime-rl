@@ -66,8 +66,8 @@ def load_image_part(part: Mapping[str, Any]) -> Image.Image:
     ``http(s):`` URL."""
     keys = ("image", "image_url", "input_image", "url", "path")
     source = next((part[key] for key in keys if part.get(key) is not None), None)
-    if isinstance(source, Mapping):
-        source = source.get("url")
+    if isinstance(source, Mapping):  # an OpenAI image_url, or a Hugging Face image: {"bytes": ..., "path": ...}
+        source = next((source[key] for key in ("url", "bytes", "path") if source.get(key) is not None), None)
     if source is None:
         raise ValueError(f"Image without a source: {dict(part)}")
     if isinstance(source, Image.Image):
