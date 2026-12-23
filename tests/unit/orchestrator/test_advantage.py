@@ -321,6 +321,19 @@ def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
         assert sum(weights) == pytest.approx(1.0)
 
 
+def test_grpo_sequence_loss_aggregation_weights_equal_per_rollout():
+    """Each rollout's rl weights total 1/G_q and the group's weights total 1, removing length bias within the group."""
+    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="sequence"), clients=None)
+    for lengths in ([10, 30], [100, 300]):
+        group = [received(episode) for episode in _make_group(rewards=[1.0, 0.0], completion_lengths=lengths)]
+        asyncio.run(algo.score_group(group))
+        rollout_sums = [
+            sum(w for sample in train_trace(episode.traces[0]) for w in sample.rl_weights) for episode in group
+        ]
+        assert rollout_sums == pytest.approx([1.0 / len(lengths)] * len(lengths))
+        assert sum(rollout_sums) == pytest.approx(1.0)
+
+
 # --------------------------------------------------------------------------
 # GRPO linear length penalty: pass_rate-scaled penalty before the baseline.
 # --------------------------------------------------------------------------

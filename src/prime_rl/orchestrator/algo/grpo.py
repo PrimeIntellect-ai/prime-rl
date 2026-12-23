@@ -122,9 +122,18 @@ class GRPOAlgorithm(Algorithm):
             baseline = (lengths * shaped_rewards).sum() / lengths.sum()
         for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
             assign_reward_advantage(trace, shaped_reward, baseline.item())
-        num_tokens = sum(trace.trainable_tokens for trace in traces)
-        if self.loss_aggregation == "prompt" and num_tokens:
-            # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
-            # rl loss by the sum of rl weights, i.e. the number of groups.
-            for trace in traces:
-                assign_rl_weight(trace, 1.0 / num_tokens)
+        if self.loss_aggregation == "prompt":
+            num_tokens = sum(trace.trainable_tokens for trace in traces)
+            if num_tokens:
+                # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
+                # rl loss by the sum of rl weights, i.e. the number of groups.
+                for trace in traces:
+                    assign_rl_weight(trace, 1.0 / num_tokens)
+        elif self.loss_aggregation == "sequence":
+            num_traces = len(traces)
+            if num_traces:
+                # rl weight 1/(G_q * L_{q,i}) per token: each rollout's weights sum to 1/G_q and each
+                # group's weights sum to 1, removing length bias both within and across groups.
+                for trace in traces:
+                    if trace.trainable_tokens:
+                        assign_rl_weight(trace, 1.0 / (num_traces * trace.trainable_tokens))
