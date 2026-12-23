@@ -345,6 +345,27 @@ def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_p
     )
 
 
+@pytest.mark.skipif(torch.cuda.device_count() < 4, reason="needs two trainer GPUs and two inference GPUs")
+def test_modelexpress_update_is_bit_exact_with_a_shared_host_table(tmp_path: Path):
+    """The replicas map one n-gram table in CPU memory. The first one writes it in place, for all of them."""
+    run_check(
+        next(case for case in CASES if case.name == "qwen3_8_flash_next"),
+        tmp_path,
+        trainer_gpus="0,1",
+        engines=[
+            {
+                "gpus": "2,3",
+                "vllm": {
+                    "enforce_eager": False,
+                    "data_parallel_size": 2,
+                    "engram_config": {"cpu_offload": True, "dp_shared_memory": True},
+                },
+            }
+        ],
+        extra_args=[*STAGING, "--forward"],
+    )
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 4 or not on_sm100(), reason="needs four Blackwell GPUs")
 def test_modelexpress_distributed_quantized_update_is_bit_exact(tmp_path: Path, monkeypatch):
     case = next(case for case in CASES if case.name == "deepseek_v4")

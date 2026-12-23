@@ -16,6 +16,8 @@ from modelexpress_rl import (
 from torch import nn
 from vllm.logger import init_logger
 
+from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
+from prime_rl.inference.vllm.slice_reads import patch_slice_reads
 from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
@@ -69,6 +71,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
         patch_untrained_weight_capture()
+        patch_slice_reads()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
         # PrimeRL config class registered on import above, not vLLM's own config class.
         model_config = self.model_runner.model_config
@@ -76,6 +79,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
         model = cast(nn.Module, self.model_runner.get_model())
         drop_unbuilt_parameters(model)
+        install_host_tables_in_place(model)
         if staging_buffer_bytes is not None:
             # vLLM has allocated its KV cache by now, so this is the memory outside its budget.
             free_bytes, _ = getattr(torch, self.device.type).mem_get_info(self.device)

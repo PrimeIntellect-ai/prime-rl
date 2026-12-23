@@ -12,6 +12,7 @@ from prime_rl.transports.weights.base import (
     RECEIVER_READY_MARKER,
     SENDER_READY_MARKER,
     VERSION_MARKER,
+    MarkerPoll,
     modelexpress_host,
 )
 from prime_rl.transports.weights.receiver.base import WeightReceiver
@@ -36,6 +37,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
     async def receive(self, step: int) -> None:
         step_dir = self.step_dir(step)
         installed = None
+        poll = MarkerPoll()
         # A trainer restarted mid-broadcast offers the version again under a new id: serve every offer. Only a trainer
         # that outlived the transfer finishes it, so weights read from a dying one never count as installed.
         while not marker_exists(step_dir / FINISHED_MARKER):
@@ -48,7 +50,8 @@ class ModelExpressWeightReceiver(WeightReceiver):
                     pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
                     pending.write_text(uid)
                     pending.replace(step_dir / INSTALLED_MARKER)
-            await asyncio.sleep(0.05)
+                poll.restart()
+            await poll.sleep()
         if installed is None:
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"

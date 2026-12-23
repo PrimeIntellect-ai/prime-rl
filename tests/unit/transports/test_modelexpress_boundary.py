@@ -411,7 +411,7 @@ def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
+def test_only_the_first_replica_writes_a_shared_ngram_table(monkeypatch, rank):
     """Data-parallel replicas map one Qwen3.8 n-gram table, and vLLM loads it on the first replica only."""
     import torch
     from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
@@ -440,8 +440,16 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
         for index, (_, weight) in enumerate(weights)
     ]
     shards = [(f"shard_{index}", torch.float32, (4, 2)) for index in range(2)]
-    capture = capture_weights(table, build_lazy_weights(shards), source_replay=True)
-    assert [copy.param_name for copy in capture.copies] == ["weight", "weight"]
+
+    def captured():
+        return [
+            copy.param_name for copy in capture_weights(table, build_lazy_weights(shards), source_replay=True).copies
+        ]
+
+    assert captured() == ["weight", "weight"] * (rank == 0)
+    # Replicas that could not share the table each hold their own
+    del table.weight.shared_host_file
+    assert captured() == ["weight", "weight"]
     assert not barriers
 
     # A load from disk keeps vLLM's behavior
@@ -449,6 +457,35 @@ def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
     table.weight.shared_host_file = object()
     table.load_weights([(name, torch.ones(shape)) for name, _, shape in shards])
     assert table.weight.sum() == (16 if rank == 0 else 0) and barriers == ["replicas", "replicas"]
+
+
+def test_host_ngram_table_stays_live_during_an_update():
+    import torch
+    from vllm.model_executor.model_loader.reload.layerwise import (
+        initialize_layerwise_reload,
+        record_metadata_for_reloading,
+    )
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEDeviceEmbedding, Qwen4ExpPLEPinnedHostEmbedding
+
+    from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
+
+    model = torch.nn.Module()
+    for name, table_cls, leaves in (
+        ("host", Qwen4ExpPLEPinnedHostEmbedding, ["weight"]),
+        ("quantized", Qwen4ExpPLEPinnedHostEmbedding, ["weight", "weight_scale"]),
+        ("device", Qwen4ExpPLEDeviceEmbedding, ["weight"]),
+    ):
+        table = table_cls.__new__(table_cls)
+        torch.nn.Module.__init__(table)
+        for leaf in leaves:
+            table.register_parameter(leaf, torch.nn.Parameter(torch.ones(2)))
+        model.add_module(name, table)
+    live = model.host.weight
+    record_metadata_for_reloading(model)
+    install_host_tables_in_place(model)
+    initialize_layerwise_reload(model)
+    assert model.host.weight is live
+    assert model.quantized.weight.is_meta and model.device.weight.is_meta
 
 
 @pytest.mark.parametrize(
@@ -514,24 +551,66 @@ def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):
     model = torch.nn.Module()
     model.gate = torch.nn.Linear(2, 2)
     model.gate.bias_vl = torch.nn.Parameter(torch.ones(2))
-    live = dict(model.gate._parameters)
+    model.proj = torch.nn.Linear(2, 2)
+    live = {layer: dict(layer._parameters) for layer in (model.gate, model.proj)}
+    searches = []
 
     def materialize(self, owner):
-        for name, parameter in live.items():
+        for name, parameter in live[owner.layer].items():
             setattr(owner.layer, name, torch.nn.Parameter(torch.full_like(parameter, torch.nan)))
 
-    monkeypatch.setattr(untrained_weights, "untrained_groups", lambda model: [{"gate.bias_vl"}])
+    monkeypatch.setattr(
+        untrained_weights, "untrained_groups", lambda model: searches.append(model) or [{"gate.bias_vl"}]
+    )
     monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: None)
     monkeypatch.setattr(_VllmInstaller, "_runtime_alias_slots", _VllmInstaller._runtime_alias_slots)
     monkeypatch.setattr(_InstallExecution, "_begin_source_owner", materialize)
-    monkeypatch.setitem(layerwise.LAYERWISE_INFO, model.gate, SimpleNamespace(kernel_tensors=(live, {})))
+    for layer, tensors in live.items():
+        monkeypatch.setitem(layerwise.LAYERWISE_INFO, layer, SimpleNamespace(kernel_tensors=(tensors, {})))
     untrained_weights.patch_untrained_weight_capture()
 
     runtime = SimpleNamespace(runtime_alias_slots=frozenset({"gate.bias_vl"}))
     execution = SimpleNamespace(_model=model, _captured=SimpleNamespace(engine=SimpleNamespace(runtime=runtime)))
-    _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="gate", layer=model.gate))
-    assert model.gate.bias_vl is not live["bias_vl"] and model.gate.bias_vl.eq(1).all()
+    _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="proj", layer=model.proj))
+    assert not searches and model.proj.weight.isnan().all()
+    for _ in range(2):
+        _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="gate", layer=model.gate))
+    assert len(searches) == 1
+    assert model.gate.bias_vl is not live[model.gate]["bias_vl"] and model.gate.bias_vl.eq(1).all()
     assert model.gate.weight.isnan().all() and model.gate.bias.isnan().all()
+
+
+def test_trainer_computes_each_shard_layout_once(monkeypatch, tmp_path):
+    import torch
+    from modelexpress_rl.train.engines.fsdp import publisher
+    from torch.distributed.device_mesh import init_device_mesh
+    from torch.distributed.tensor import DTensor
+    from torch.distributed.tensor.placement_types import Shard, _StridedShard
+
+    from prime_rl.transports.weights.sender.shard_layouts import remember_shard_layouts
+
+    calls = []
+    compute = publisher.compute_local_shape_and_global_offset
+    monkeypatch.setattr(
+        publisher, "compute_local_shape_and_global_offset", lambda *args: calls.append(args) or compute(*args)
+    )
+    torch.distributed.init_process_group("gloo", init_method=f"file://{tmp_path}/store", rank=0, world_size=1)
+    try:
+        mesh = init_device_mesh("cpu", (1, 1))
+        remember_shard_layouts()
+        remember_shard_layouts()
+        for _ in range(3):
+            # Every broadcast publishes new tensors
+            for rows in (4, 6):
+                placements = [_StridedShard(0, split_factor=1), Shard(0)]
+                table = DTensor.from_local(torch.ones(rows, 2), mesh, placements)
+                layout = publisher.compute_local_shape_and_global_offset(
+                    table.shape, table.device_mesh, table.placements
+                )
+                assert layout == ((rows, 2), (0, 0))
+    finally:
+        torch.distributed.destroy_process_group()
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("has_network", [False, True])
