@@ -1,4 +1,4 @@
-"""Match trainer projection, pooling, cache rounding and inverse rotation in eager workers."""
+"""Match trainer projection, pooling, cache rounding and inverse rotation in vLLM workers."""
 
 import torch
 import triton
@@ -26,6 +26,8 @@ def project(self, x):
 def _insert(X, Slots, Cache, PAGE: tl.constexpr, STRIDE: tl.constexpr, D: tl.constexpr, MX: tl.constexpr):
     row = tl.program_id(0)
     slot = tl.load(Slots + row)
+    if slot < 0:
+        return
     block = slot // PAGE
     off = slot % PAGE
     base = Cache + block.to(tl.int64) * STRIDE
@@ -57,7 +59,81 @@ def _insert(X, Slots, Cache, PAGE: tl.constexpr, STRIDE: tl.constexpr, D: tl.con
             tl.store(addr.to(tl.pointer_type(tl.float32)), scale)
 
 
-def save(self, raw, positions, rot, sm, km):
+@triton.jit
+def _save_state(Raw, Slots, State, PAGE: tl.constexpr, STRIDE: tl.constexpr, W: tl.constexpr):
+    i = tl.program_id(0)
+    s = tl.load(Slots + i)
+    if s < 0:
+        return
+    col = tl.arange(0, W)
+    base = s.to(tl.int64) // PAGE * STRIDE + s % PAGE * W
+    tl.store(State + base + col, tl.load(Raw + i * W + col))
+
+
+@triton.jit
+def _documents(
+    State,
+    Table,
+    Requests,
+    Rows,
+    Ends,
+    KV,
+    Gates,
+    PAGE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    TAB_STRIDE: tl.constexpr,
+    R: tl.constexpr,
+    D: tl.constexpr,
+    WIDTH: tl.constexpr,
+):
+    i = tl.program_id(0)
+    row = tl.load(Rows + i)
+    t = tl.program_id(1)
+    length: tl.constexpr = 2 * R if R == 4 else R
+    dst = (i * length + t) * WIDTH + tl.arange(0, WIDTH)
+    if row < 0:
+        tl.store(KV + dst, 0.0)
+        tl.store(Gates + dst, 0.0)
+        return
+    req = tl.load(Requests + row)
+    pos = tl.load(Ends + i) + 1 - length + t
+    page = tl.load(Table + req * TAB_STRIDE + tl.maximum(pos, 0) // PAGE)
+    # Triton signed remainder can be negative for the first four history rows.
+    offset = (pos % PAGE + PAGE) % PAGE
+    src = page.to(tl.int64) * STRIDE + offset * (2 * WIDTH) + tl.arange(0, WIDTH)
+    # First C4 window has no preceding series.
+    valid = (pos >= 0) | (tl.arange(0, WIDTH) >= D)
+    tl.store(KV + dst, tl.load(State + src, valid, other=0.0))
+    tl.store(Gates + dst, tl.load(State + src + WIDTH, valid, other=-float("inf")))
+
+
+def _emissions(positions, r, ctx, sm):
+    # Logical token positions are shared by all target layers for this forward.
+    plans = ctx.__dict__.setdefault("_parity_emissions", {})
+    nreq = sm.block_table.shape[0]
+    # Index and MLA compressors run concurrently on different auxiliary streams.
+    key = (r, positions.numel(), nreq, id(sm.slot_mapping), torch.cuda.current_stream().cuda_stream)
+    if key not in plans:
+        hits = (sm.slot_mapping >= 0) & ((positions + 1) % r == 0)
+        if ctx.cudagraph_runtime_mode.name == "FULL":
+            # Only FULL_DECODE_ONLY is supported, with at most three draft tokens.
+            assert positions.numel() <= 4 * nreq
+            # At most one emission per request for uniform 1- or 4-token decode.
+            rows = torch.nonzero_static(hits, size=nreq, fill_value=-1).flatten()
+        else:
+            rows = hits.nonzero().flatten()
+            # Decode-only workers warm up with masked slots. Exercise the whole
+            # pooling, norm, RoPE and insertion path before CUDA graph capture.
+            if rows.numel() == 0 and positions.numel() <= 4 * nreq:
+                rows = rows.new_full((nreq,), -1)
+        ends = torch.where(rows >= 0, positions[rows], r - 1)
+        offsets = torch.arange(rows.numel() + 1, dtype=torch.int32, device=positions.device)
+        series = 2 if r == 4 else 1
+        plans[key] = rows, ends, offsets * (series * r), offsets * series
+    return plans[key]
+
+
+def save(self, raw, positions, rot, sm, km, ctx):
     from quack import rmsnorm
     from vllm.utils.deep_gemm import mqa_logits_use_mx_scales
 
@@ -74,31 +150,37 @@ def save(self, raw, positions, rot, sm, km):
     state = self.state_cache.kv_cache
     cache = self._static_forward_context[self.k_cache_prefix].kv_cache
     slots = sm.slot_mapping
-    pos = positions[: slots.numel()]
-    valid = slots >= 0
-    s = slots[valid]
-    state[s // sm.block_size, s % sm.block_size] = raw[: slots.numel()][valid].to(state.dtype)
-    # Each emitted entry is a self-contained cuDNN document, with an
-    # extra window of history only for overlapping C4 entries past the first.
-    rows = (valid & ((pos + 1) % r == 0) & (km.slot_mapping >= 0)).nonzero().flatten()
+    if slots.numel() == 0:
+        return
+    w = series * d
+    assert raw.is_contiguous() and state.stride(1) == 2 * w and sm.block_table.stride(1) == 1
+    _save_state[(slots.numel(),)](raw, slots, state, sm.block_size, state.stride(0), 2 * w)
+    rows, end, cu_tokens, cu_entries = _emissions(positions[: slots.numel()], r, ctx, sm)
     if rows.numel() == 0:
         return
-    end = pos[rows]
-    hist = end[:, None] + torch.arange(1 - series * r, 1, device=pos.device)
-    req = sm.token_to_req_indices[rows]
-    page = sm.block_table[req[:, None], hist.clamp_min(0) // sm.block_size]
-    doc = state[page, hist % sm.block_size].bfloat16()
-    if series == 2:
-        doc[:, :r, :d].masked_fill_((end < r)[:, None, None], 0.0)
-        doc[:, :r, 2 * d : 3 * d].masked_fill_((end < r)[:, None, None], -torch.inf)
-    kv, gate = doc.flatten(0, 1).chunk(2, dim=-1)
-    offsets = torch.arange(rows.numel() + 1, dtype=torch.int32, device=pos.device)
+    kv = torch.empty((rows.numel() * series * r, w), dtype=torch.bfloat16, device=raw.device)
+    gate = torch.empty_like(kv)
+    _documents[(rows.numel(), series * r)](
+        state,
+        sm.block_table,
+        sm.token_to_req_indices,
+        rows,
+        end,
+        kv,
+        gate,
+        sm.block_size,
+        state.stride(0),
+        sm.block_table.stride(0),
+        r,
+        d,
+        w,
+    )
     pool = dsv4_compressor_pool(
-        kv.contiguous(),
-        gate.contiguous(),
+        kv,
+        gate,
         self.ape.bfloat16().float(),  # Match FSDP parameter materialization.
-        offsets * (series * r),
-        offsets * series,
+        cu_tokens,
+        cu_entries,
         r,
         series,
         rows.numel() * series,
@@ -106,7 +188,7 @@ def save(self, raw, positions, rot, sm, km):
     pool = pool[series - 1 :: series].contiguous()
     x = rmsnorm(pool, self.norm.weight, eps=self.rms_norm_eps)
     x = dsv4_rope(x[None, :, None], rot.cos_sin_cache, end + 1 - r)[0, :, 0].contiguous()
-    output_slots = km.slot_mapping[rows].contiguous()
+    output_slots = torch.where(rows >= 0, km.slot_mapping[rows], -1)
     _insert[(rows.numel(), 8 if d == 512 else 1)](
         x,
         output_slots,
@@ -122,9 +204,10 @@ def save(self, raw, positions, rot, sm, km):
 def forward(self, kv_score, positions, rotary_emb):
     from vllm.forward_context import get_forward_context
 
-    meta = get_forward_context().attn_metadata
+    ctx = get_forward_context()
+    meta = ctx.attn_metadata
     if isinstance(meta, dict):
-        save(self, kv_score, positions, rotary_emb, meta[self.state_cache.prefix], meta[self.k_cache_prefix])
+        save(self, kv_score, positions, rotary_emb, meta[self.state_cache.prefix], meta[self.k_cache_prefix], ctx)
 
 
 def install():

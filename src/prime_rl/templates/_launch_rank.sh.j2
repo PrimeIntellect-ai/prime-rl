@@ -33,7 +33,13 @@ launch_inference_rank() {
     fi
     # ADMIN_TOKEN_ENV (NAME=value: the admin token's digest) is set by launchers that
     # guard the engines' admin routes; the engine then refuses to start without it.
-    local -a rank_env=(CUDA_VISIBLE_DEVICES="$gpus" VLLM_RPC_BASE_PATH="$rpcbase")
+    local -a rank_env=(VLLM_RPC_BASE_PATH="$rpcbase")
+    if [ "${FLASH_KL_SERVE:-0}" = 1 ]; then
+        # LLEP needs all eight Slurm-assigned devices visible, with a distinct ordinal per TP1 rank.
+        rank_env+=(FLASH_KL_GPU="$gpus")
+    else
+        rank_env+=(CUDA_VISIBLE_DEVICES="$gpus")
+    fi
     if [ -n "$nixl" ]; then
         rank_env+=(VLLM_NIXL_SIDE_CHANNEL_PORT="$nixl")
         # NIXL_NIC_AFFINITY=1 (P/D): a single-GPU rank sends its NIXL traffic only through the RDMA port nearest its

@@ -1,5 +1,6 @@
 """Paired support evidence carried through vLLM's sampling-mask transport as CSR rows."""
 
+import os
 import time
 
 import numpy as np
@@ -8,6 +9,8 @@ import torch
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.outputs import SamplingMaskLists
+
+from prime_rl.utils.support_lse import support_lse
 
 NEG_INF_BITS = -8388608  # IEEE float32 -inf; plain IDs decode to missing evidence.
 LOG_INTERVAL_S = 60.0
@@ -37,7 +40,8 @@ def _support_stats_kernel(
         s = s * tl.exp(m - shift) + tl.sum(tl.where(keep, tl.exp(x - shift), 0.0))
         m = m_new
     tl.store(counts_ptr + req, count)
-    tl.store(lse_ptr + req, m + tl.log(s))
+    if lse_ptr is not None:
+        tl.store(lse_ptr + req, m + tl.log(s))
 
 
 @triton.jit
@@ -58,16 +62,38 @@ def _support_compact_kernel(
         return
     row = logits_ptr + tl.load(cu_num_logits_ptr + req).to(tl.int64) * row_stride
     pos = tl.load(starts_ptr + req)
-    lse = tl.load(lse_ptr + req)
+    if lse_ptr is not None:
+        lse = tl.load(lse_ptr + req)
     for start in range(0, vocab_size, BLOCK):
         offsets = start + tl.arange(0, BLOCK)
         x = tl.load(row + offsets, mask=offsets < vocab_size, other=-float("inf")).to(tl.float32)
         keep = (x > -float("inf")) & (x < float("inf"))
         keep_i64 = keep.to(tl.int64)
         slot = pos + tl.cumsum(keep_i64, axis=0) - keep_i64
-        bits = ((x - lse).to(tl.int32, bitcast=True) ^ -8388608).to(tl.int64)
-        tl.store(out_ptr + slot, (bits << 32) | offsets.to(tl.int64), mask=keep)
+        entry = offsets.to(tl.int64)
+        if lse_ptr is not None:
+            bits = ((x - lse).to(tl.int32, bitcast=True) ^ -8388608).to(tl.int64)
+            entry = (bits << 32) | entry
+        tl.store(out_ptr + slot, entry, mask=keep)
         pos += tl.sum(keep_i64)
+
+
+@triton.jit
+def _normalize_support_kernel(logits, stride, cu, committed, starts, counts, packed, BLOCK: tl.constexpr):
+    req = tl.program_id(0)
+    count = tl.load(counts + req)
+    if (tl.load(committed + req) == 0) | (count <= 0):
+        return
+    row = logits + tl.load(cu + req).to(tl.int64) * stride
+    start = tl.load(starts + req)
+    end = start + count
+    lse = support_lse(row, start, end, BLOCK, packed)
+    for i in range(start, end, BLOCK):
+        idx = i + tl.arange(0, BLOCK)
+        col = tl.load(packed + idx, mask=idx < end, other=0).to(tl.int32)
+        x = tl.load(row + col, mask=idx < end, other=0).to(tl.float32)
+        bits = ((x - lse).to(tl.int32, bitcast=True) ^ -8388608).to(tl.int64)
+        tl.store(packed + idx, (bits << 32) | col.to(tl.int64), mask=idx < end)
 
 
 class CsrSupports:
@@ -144,7 +170,9 @@ def capture_supports(logits, cu_num_logits, committed, capacity, sampler_rows=No
     kept set) with logprobs normalized over that set, and each sampler-rows request's packed rows."""
     num_reqs, vocab_size = committed.shape[0], logits.shape[1]
     counts = torch.empty(num_reqs, dtype=torch.int64, device=logits.device)
-    lse = torch.empty(num_reqs, dtype=torch.float32, device=logits.device)
+    # Strict replay normalizes after compaction so reduction order matches the fused trainer head.
+    exact = os.environ.get("FLASH_KL_SERVE") == "1"
+    lse = None if exact else torch.empty(num_reqs, dtype=torch.float32, device=logits.device)
     _support_stats_kernel[(num_reqs,)](
         logits, logits.stride(0), cu_num_logits, committed, counts, lse, vocab_size, BLOCK=8192
     )
@@ -158,6 +186,10 @@ def capture_supports(logits, cu_num_logits, committed, capacity, sampler_rows=No
     _support_compact_kernel[(num_reqs,)](
         logits, logits.stride(0), cu_num_logits, committed, starts, counts, lse, flat, vocab_size, BLOCK=8192
     )
+    if exact:
+        _normalize_support_kernel[(num_reqs,)](
+            logits, logits.stride(0), cu_num_logits, committed, starts, counts, flat, BLOCK=256
+        )
     if sampler_rows is not None:
         columns = torch.arange(packed.shape[1], device=packed.device)
         slots = starts[index].unsqueeze(-1) + columns

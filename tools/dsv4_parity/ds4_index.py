@@ -1,6 +1,8 @@
-"""Eager B200 C4 reference for >512 candidate rows, without changing selected width."""
+"""B200 C4 scoring with the trainer's FP32 top-k selection."""
 
 import torch
+import triton
+import triton.language as tl
 
 
 def _query(self, positions, q, rotary_emb, indexer_weights):
@@ -12,33 +14,113 @@ def _query(self, positions, q, rotary_emb, indexer_weights):
     return dsv4_indexer_q_rope_quant(q, rotary_emb.cos_sin_cache, positions, indexer_weights)
 
 
+@triton.jit
+def _gather(
+    P,
+    Table,
+    Cum,
+    Keys,
+    Scale,
+    PAGE: tl.constexpr,
+    STRIDE: tl.constexpr,
+    TAB_STRIDE: tl.constexpr,
+    NREQ: tl.constexpr,
+    SEARCH: tl.constexpr,
+    TILE: tl.constexpr,
+):
+    # One CTA gathers TILE logical keys. The index page packs the data first,
+    # then the four copies of the UE8M0 scale. Never expand a batch to BF16.
+    row = tl.program_id(0) * TILE + tl.arange(0, TILE)
+    last = tl.load(Cum + NREQ)
+    valid = row < last
+    lo = tl.full([TILE], 0, tl.int32)
+    for k in tl.static_range(SEARCH):
+        nxt = lo + (1 << (SEARCH - k - 1))
+        upto = tl.load(Cum + nxt, mask=nxt < NREQ, other=2147483647)
+        lo = tl.where(row >= upto, nxt, lo)
+    off = row - tl.load(Cum + lo)
+    page = tl.load(Table + lo * TAB_STRIDE + off // PAGE, mask=valid, other=0)
+    base = page.to(tl.int64) * STRIDE
+    slot = off % PAGE
+    col = tl.arange(0, 128)
+    data = tl.load(P + base[:, None] + slot[:, None] * 128 + col[None, :], mask=valid[:, None], other=0)
+    e = tl.load(P + base + PAGE * 128 + slot * 4, mask=valid, other=127).to(tl.int32)
+    tl.store(Keys + row[:, None] * 128 + col[None, :], data)
+    tl.store(Scale + row, (e << 23).to(tl.float32, bitcast=True))
+
+
 def select(q, weights, positions, req, block_table, pool, seq_lens, topk):
-    # vLLM packs key bytes then four copies of the UE8M0 exponent per token.
-    # The trainer re-quantizes this BF16 reconstruction with the same power
-    # of two; expansion is exact for all normal model values.
-    from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer_prequantized
+    from prime_rl.trainer.models.kernels.fp8_indexer import _select_topk
 
     rows = (seq_lens // 4).int()
     cum = torch.nn.functional.pad(rows.cumsum(0, dtype=torch.int32), (1, 0))
-    owner = torch.repeat_interleave(torch.arange(rows.numel(), device=q.device), rows)
-    count = owner.numel()
+    count = int(cum[-1])
+    out = torch.empty((q.shape[0], topk), dtype=torch.int32, device=q.device)
     if count == 0:
-        return torch.full((q.shape[0], topk), -1, dtype=torch.int32, device=q.device)
-    local = torch.arange(count, device=q.device) - cum[owner]
-    page = pool.shape[1]
-    block = block_table[owner, local // page]
-    slot = local % page
-    data = pool.flatten(1)
-    assert data.dtype == torch.uint8 and pool.shape[-1] == 132
-    offsets = slot[:, None] * 128 + torch.arange(128, device=q.device)
-    raw = data[block[:, None], offsets].view(torch.float8_e4m3fn)
-    exponent = data[block, page * 128 + slot * 4]
-    scale = (exponent.int() << 23).view(torch.float32)
-    keys = (raw.float() * scale[:, None]).bfloat16()
+        return out.fill_(-1)
+    aligned = (count + 255) // 256 * 256
+    raw = torch.empty((aligned, 128), dtype=torch.uint8, device=q.device)
+    scales = torch.empty((aligned,), dtype=torch.float32, device=q.device)
+    assert pool.dtype == torch.uint8 and pool.shape[-1] == 132 and block_table.stride(1) == 1
+    _gather[(aligned // 16,)](
+        pool,
+        block_table,
+        cum,
+        raw,
+        scales,
+        pool.shape[1],
+        pool.stride(0),
+        block_table.stride(0),
+        rows.numel(),
+        (rows.numel() - 1).bit_length(),
+        16,
+    )
     start = cum[req]
     end = start + ((positions + 1) // 4).int()
-    picks = fp8_indexer_prequantized(q.contiguous(), keys, weights.contiguous(), start, end, topk, amax_floor=1.0e-4)
-    return torch.where((picks >= start[:, None]) & (picks < end[:, None]), picks - start[:, None], -1)
+    # A row only scores the prefix from its own sequence. 256K context
+    # bounds this at 65,536 C4 keys even when other requests are packed.
+    width = min(aligned, 65536)
+    step = min(4096, 134217728 // width)
+    _select_topk(
+        q.contiguous(),
+        raw.view(torch.float8_e4m3fn),
+        scales,
+        weights.contiguous(),
+        start,
+        end,
+        count,
+        step,
+        out,
+        [width] * triton.cdiv(len(q), step),
+    )
+    return torch.where((out >= start[:, None]) & (out < end[:, None]), out - start[:, None], -1)
+
+
+def paged_select(q, weights, pool, decode, topk):
+    """SM100 varlen decode. Use vLLM's per-token compressed lengths and page schedule."""
+    from vllm.utils.deep_gemm import fp8_fp4_paged_mqa_logits
+
+    from prime_rl.trainer.models.kernels.fp8_indexer import UNIT_UE8M0_X4, select_topk
+
+    assert decode.indices is not None and decode.seq_lens.shape == (q.shape[0], 1)
+    assert decode.global_seq_lens is None and pool.dtype == torch.uint8 and pool.shape[-1] == 132
+    q = q.contiguous().unsqueeze(1)
+    scales = torch.full(q.shape[:-1], UNIT_UE8M0_X4, device=q.device, dtype=torch.int32)
+    lengths = decode.seq_lens
+    scores = fp8_fp4_paged_mqa_logits(
+        (q, scales),
+        pool.unsqueeze(2),
+        weights.bfloat16().contiguous(),
+        lengths,
+        decode.block_table,
+        decode.schedule_metadata,
+        max_model_len=65536,  # 256K context / C4, also for padded graph replays.
+        logits_dtype=torch.bfloat16,
+        indices=decode.indices,
+    )
+    # BF16 DeepSelect breaks ties differently. Match the trainer's FP32 selection.
+    picks = select_topk(scores.float(), lengths.flatten(), topk, -1)
+    return picks.masked_fill_(picks >= lengths, -1)
 
 
 def _run(self, hidden_states, index_q, index_q_scale, index_weights, q, kv, positions, out):
@@ -52,7 +134,11 @@ def _run(self, hidden_states, index_q, index_q_scale, index_weights, q, kv, posi
         m = meta[ix.k_cache.prefix]
         n = m.num_prefill_tokens + m.num_decode_tokens
         nreq = swa.num_prefills + swa.num_decodes
-        if n:
+        if n and not m.num_prefill_tokens and m.decode is not None and m.decode.indices is not None:
+            self.topk_indices_buffer[:n].copy_(
+                paged_select(index_q[:n], index_weights[:n], ix.k_cache.kv_cache, m.decode, ix.topk_tokens)
+            )
+        elif n:
             self.topk_indices_buffer[:n].copy_(
                 select(
                     index_q[:n],

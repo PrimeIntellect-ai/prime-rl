@@ -454,3 +454,30 @@ def test_only_sampled_token_logprobs_are_packed_flat(logprobs, logprob_token_ids
     params = SamplingParams(logprobs=logprobs, logprob_token_ids=logprob_token_ids, flat_logprobs=True)
     request = GenerateRequest(model="test", token_ids=[10, 11], sampling_params=params)
     assert _PackedOutputs(_empty_request_outputs(), request).strips_logprobs is packed
+
+
+@pytest.mark.gpu
+def test_flash_support_replay_matches_trainer_exactly(monkeypatch):
+    from prime_rl.inference.vllm.paired_capture import capture_supports
+    from prime_rl.trainer.models.kernels.segment_reduce import segment_logsumexp
+
+    monkeypatch.setenv("FLASH_KL_SERVE", "1")
+    n, vocab = 8, 32769
+    device = "cuda"
+    x = torch.randn(n, vocab, device=device, generator=torch.Generator(device=device).manual_seed(72))
+    counts = torch.tensor([1, 0, 2, 31, 255, 256, 257, 512], device=device)
+    active = torch.arange(512, device=device)[None, :] < counts[:, None]
+    keep = torch.zeros_like(x, dtype=torch.bool).scatter_(1, x.topk(512).indices, active)
+    x.masked_fill_(~keep, -torch.inf)
+    rows, ids = keep.nonzero(as_tuple=True)
+    cu = torch.arange(n + 1, device=device, dtype=torch.int32)
+    cap = capture_supports(x, cu, (counts > 0).int(), n * 512)
+    torch.testing.assert_close(cap.counts, counts)
+    entries = cap.flat[: ids.numel()]
+    assert torch.equal(entries.int().long(), ids)
+    sampler = ((entries >> 32).int() ^ NEG_INF_BITS).view(torch.float32)
+    raw = x[rows, ids]
+    offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
+    trainer = raw - segment_logsumexp(raw, offsets)[rows]
+    assert torch.equal(sampler, trainer)
+    torch.testing.assert_close(sampler, raw - x.logsumexp(-1)[rows], atol=2e-6, rtol=1e-6)

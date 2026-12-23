@@ -2,6 +2,8 @@ import torch
 import triton
 import triton.language as tl
 
+from prime_rl.utils.support_lse import support_lse
+
 
 @triton.jit
 def _segment_reduce_kernel(x_ptr, offsets_ptr, out_ptr, LOGSUMEXP: tl.constexpr, BLOCK: tl.constexpr):
@@ -9,23 +11,12 @@ def _segment_reduce_kernel(x_ptr, offsets_ptr, out_ptr, LOGSUMEXP: tl.constexpr,
     start = tl.load(offsets_ptr + row)
     end = tl.load(offsets_ptr + row + 1)
     if LOGSUMEXP:
-        m = tl.full([BLOCK], float("-inf"), tl.float32)
-    s = tl.zeros([BLOCK], tl.float32)
-    for block_start in range(start, end, BLOCK):
-        idx = block_start + tl.arange(0, BLOCK)
-        if LOGSUMEXP:
-            x = tl.load(x_ptr + idx, mask=idx < end, other=float("-inf"))
-            m_new = tl.maximum(m, x)
-            finite = m_new > float("-inf")
-            s = tl.where(finite, s * tl.exp(m - m_new) + tl.exp(x - m_new), 0.0)
-            m = m_new
-        else:
-            s += tl.load(x_ptr + idx, mask=idx < end, other=0.0)
-    if LOGSUMEXP:
-        row_max = tl.max(m, axis=0)
-        total = tl.sum(tl.where(m > float("-inf"), s * tl.exp(m - row_max), 0.0), axis=0)
-        tl.store(out_ptr + row, row_max + tl.log(total))
+        tl.store(out_ptr + row, support_lse(x_ptr, start, end, BLOCK))
     else:
+        s = tl.zeros([BLOCK], tl.float32)
+        for block_start in range(start, end, BLOCK):
+            idx = block_start + tl.arange(0, BLOCK)
+            s += tl.load(x_ptr + idx, mask=idx < end, other=0.0)
         tl.store(out_ptr + row, tl.sum(s, axis=0))
 
 

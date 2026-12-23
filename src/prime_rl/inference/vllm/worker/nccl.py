@@ -1,3 +1,4 @@
+import os
 from typing import TYPE_CHECKING, Generator, cast
 
 import torch
@@ -126,6 +127,11 @@ class NCCLWeightUpdateWorker(WeightRPCMixin, Worker):
         # DP mode where each worker is a separate process with a singleton
         # DP group (rank_in_group is always 0).
         local_rank = self.device.index
+        if os.environ.get("FLASH_KL_SERVE") == "1":
+            # Each TP1 engine has a separate endpoint. Its offset already includes the GPU.
+            if self.device.index != int(os.environ["FLASH_KL_GPU"]):
+                raise RuntimeError("Flash endpoint on unexpected GPU")
+            local_rank = 0
         global_rank_inference = rank_offset + local_rank
 
         logger.info(
@@ -156,6 +162,10 @@ class NCCLWeightUpdateWorker(WeightRPCMixin, Worker):
             model = model_runner.model
         assert isinstance(model, Module)
 
+        if os.environ.get("FLASH_KL_SERVE") == "1" and not (
+            getattr(model, "_live_parity", False) and model.model.layers[0].ffn._capture is not None
+        ):
+            raise RuntimeError("Missing Flash parity hooks or route capture")
         state_iter = self.nccl_broadcast_receiver.receive_state_dict()
         load_weights_checkpoint_layerwise(
             model,
