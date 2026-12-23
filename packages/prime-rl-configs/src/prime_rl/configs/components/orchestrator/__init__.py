@@ -5,8 +5,6 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
-from verifiers.v1.configs.agent import agent_config_fields
-from verifiers.v1.configs.runtime import NetworkPolicyConfig
 
 from prime_rl.configs.base import (
     AdminTokenUse,
@@ -206,27 +204,7 @@ class OrchestratorSection(BaseConfig):
     @model_validator(mode="after")
     def validate_security_guardrails(self):
         """Enforce opt-in run-level network policy guardrails across training sources."""
-        if not (self.security.require_restricted_network or self.security.require_offline):
-            return self
-        for env_cfg in self.train.source:
-            for agent_name, agent in agent_config_fields(env_cfg.env).items():
-                runtime = agent.runtime
-                if not isinstance(runtime, NetworkPolicyConfig):
-                    raise ValueError(
-                        f"Training source '{env_cfg.resolved_name}' agent '{agent_name}' uses runtime "
-                        f"'{runtime.type}' which does not enforce network policies "
-                        "(orchestrator.security requires a restricted network runtime)."
-                    )
-                if self.security.require_offline and runtime.allow != []:
-                    raise ValueError(
-                        f"Training source '{env_cfg.resolved_name}' agent '{agent_name}' allows external "
-                        f"egress (allow={runtime.allow!r}), violating orchestrator.security.require_offline."
-                    )
-                if not runtime.network_restricted:
-                    raise ValueError(
-                        f"Training source '{env_cfg.resolved_name}' agent '{agent_name}' has unrestricted "
-                        "egress (allow=['*']), violating orchestrator.security.require_restricted_network."
-                    )
+        self.security.validate_sources(self.train.source)
         return self
 
     @model_validator(mode="after")
