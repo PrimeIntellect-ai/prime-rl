@@ -11,6 +11,8 @@ import prime_rl.trainer.pretrain.data as pretrain_data
 from prime_rl.configs.components.trainer.data import PretrainDataConfig
 from prime_rl.trainer.data import setup_dataloader, with_workers
 from prime_rl.trainer.pretrain.data import (
+    TokenDataset,
+    TokenSampler,
     TokenShards,
     detect_separator,
     document_edges,
@@ -19,7 +21,7 @@ from prime_rl.trainer.pretrain.data import (
     setup_token_dataset,
     warn_if_no_document_separator,
 )
-from prime_rl.utils.bin_packing import fill_rows
+from prime_rl.utils.bin_packing import fill_rows, whole_misfit
 
 
 def write_shard(path: Path, documents: list[list[int]]) -> None:
@@ -424,6 +426,63 @@ def test_fill_rows():
     pieces = fill_rows([10, 10, 10, 2], num_rows=2, capacity=16)
     assert np.bincount(pieces[:, 0], pieces[:, 3]).tolist() == [16, 16]
     assert sorted(map(tuple, pieces[:, 1:3].tolist())) == [(0, 0), (1, 0), (2, 0), (2, 6), (3, 0)]
+    # Whole items go first, in their order, and are never cut; the others fill the gaps.
+    pieces = fill_rows([10, 10, 10, 2], num_rows=2, capacity=16, whole=[False, True, False, True])
+    assert pieces[np.isin(pieces[:, 1], [1, 3])].tolist() == [[0, 1, 0, 10], [0, 3, 0, 2]]
+    assert np.bincount(pieces[:, 0], pieces[:, 3]).tolist() == [16, 16]
+    # Whole items alone may leave room; whole_misfit finds the first that fits nowhere.
+    assert fill_rows([9, 9], num_rows=2, capacity=16, whole=[True, True]).tolist() == [[0, 0, 0, 9], [1, 1, 0, 9]]
+    assert whole_misfit([9, 7, 9], 2, 16) == 3 and whole_misfit([9, 9, 7], 1, 16) == 1
+    with pytest.raises(ValueError, match="fits in no row"):
+        fill_rows([9, 9], num_rows=1, capacity=16, whole=[True, True])
+
+
+def test_whole_sources_are_never_cut(tmp_path):
+    """b and c's documents are never cut: each whole piece is its whole document, read once per pass. With a, every row
+    is full and every source holds its share within a few documents; with b and c alone, a step ends short and its rows
+    are padded, unscored, as a document of their own. A replan from a saved cursor gives the same steps. A whole
+    source with a document longer than seq_len fails."""
+    write_source(tmp_path / "a", LENGTHS * 20)
+    write_source(tmp_path / "b", [3, 9, 16, 5, 12, 1, 7, 14] * 20, 10**6)
+    write_source(tmp_path / "c", [11, 4, 15, 8, 2, 13] * 20, 2 * 10**6)
+    shards = [TokenShards([tmp_path / name]) for name in "abc"]
+    for weights in ((0.4, 0.4, 0.2), (0.0, 0.6, 0.4)):
+        sampler = TokenSampler(list("abc"), shards, list(weights), [None] * 3, 8, 16, whole=[False, True, True])
+        planned, cursors = plan(sampler, 12)
+        reads = Counter()
+        for step in planned:
+            for row in range(8):
+                segments = step.row_segments(row)
+                whole = segments[segments[:, 0] > 0]
+                assert (whole[:, 2:4] == whole[:, 4:6]).all()
+                reads.update(map(tuple, whole[:, 1:3].tolist()))
+                assert (segments[:, 3] - segments[:, 2]).sum() == 16 or weights[0] == 0
+        assert set(reads.values()) == {1}
+        tokens = np.array(cursors[-1]["tokens"])
+        assert np.abs(tokens - sampler.weights * tokens.sum()).max() <= 2 * 16
+        resumed = TokenSampler(list("abc"), shards, list(weights), [None] * 3, 8, 16, whole=[False, True, True])
+        step, _ = resumed.plan(cursors[5])
+        assert all(np.array_equal(x, y) for x, y in zip(step, planned[6]))
+    step = min(planned, key=lambda step: step.pieces[:, 2].sum())
+    lengths = [int(step.pieces[step.row_starts[row] : step.row_starts[row + 1], 2].sum()) for row in range(8)]
+    assert sum(lengths) < 8 * 16
+    dataset = TokenDataset(sampler)
+    for row, length in enumerate(lengths):
+        sample = dataset.sample(step.row_segments(row))
+        assert len(sample["input_ids"]) == sum(sample["seq_lens"]) == 16
+        assert sum(sample["seq_lens"][:-1]) == length or length == 16
+        assert not sample["loss_mask"][length - 1 :].any()
+    write_source(tmp_path / "c", [11, 4, 17, 8], 2 * 10**6)
+    with pytest.raises(ValueError, match="Source c: 1 documents are longer than seq_len"):
+        TokenSampler(
+            list("abc"),
+            [*shards[:2], TokenShards([tmp_path / "c"])],
+            [1, 1, 1],
+            [None] * 3,
+            8,
+            16,
+            whole=[False, True, True],
+        )
 
 
 def test_unit_order_needs_no_table():
