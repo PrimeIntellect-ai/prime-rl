@@ -302,7 +302,8 @@ class EvalRunner:
         for env_name in fired:
             self.eval_triggered_at[(env_name, step)] = now
         total_rollouts = self.eval_source.total_queued_rollouts(step=step, env_names=fired)
-        restored_part = f", {len(restored)} restored" if restored else ""
+        total_restored = len(restored) + self.eval_source.total_restored_count(step=step, env_names=fired)
+        restored_part = f", {total_restored} restored" if total_restored else ""
         get_logger().info(
             f"Starting evals in {', '.join(fired)} at step {step} ({total_rollouts} total rollouts{restored_part})"
         )
@@ -328,23 +329,37 @@ class EvalRunner:
                     self.dispatcher.cancel_eval_step(step), name=f"cancel-eval-step-{step}"
                 )
 
+            if pages is None and (newly_restored := self.eval_source.take_restored(step=step)):
+                pages = self._restore_batches(newly_restored)
+
             # Bound both sides during partial replay. The same consumer handles
             # fresh results, failures and cancellations without waiting on an empty queue.
             if pages is not None and (not arrivals or self.dispatcher.out_q.empty()):
                 page = await asyncio.to_thread(next, pages, None)
                 if page is None:
                     pages = None
+                    if newly_restored := self.eval_source.take_restored(step=step):
+                        pages = self._restore_batches(newly_restored)
+                        continue
                 else:
-                    # Write the page once, then account for each episode in order.
-                    await log_arrival(page, "eval", step)
-                    page.reverse()
-                    while page:
-                        episode = page.pop()
-                        if eval_work(episode).step == step and episode_env_name(episode) not in pending:
-                            continue
-                        if (eval_batch := self.eval_sink.add(episode)) is not None:
-                            await self.finalize_eval_batch(eval_batch)
-                            pending.discard(eval_batch.env_name)
+                    # Only log and account for restored episodes whose env is still pending;
+                    # drop any belonging to an env that already finalized (e.g. via early stop).
+                    active_page = [
+                        episode
+                        for episode in page
+                        if not (eval_work(episode).step == step and episode_env_name(episode) not in pending)
+                    ]
+                    if active_page:
+                        # Write the page once, then account for each episode in order.
+                        await log_arrival(active_page, "eval", step)
+                        active_page.reverse()
+                        while active_page:
+                            episode = active_page.pop()
+                            if eval_work(episode).step == step and episode_env_name(episode) not in pending:
+                                continue
+                            if (eval_batch := self.eval_sink.add(episode)) is not None:
+                                await self.finalize_eval_batch(eval_batch)
+                                pending.discard(eval_batch.env_name)
                     if not pending:
                         break
                     arrivals = min(32, self.dispatcher.out_q.qsize())

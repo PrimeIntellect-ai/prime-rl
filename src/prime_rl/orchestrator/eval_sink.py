@@ -111,8 +111,7 @@ class EvalSink:
 
     def _complete(self, key: tuple[str, int]) -> EvalBatch | None:
         acc = self.pending[key]
-        if acc.total_attempts < self.batch_size_for(key[0]):
-            self._check_waves(key)
+        self._check_waves(key)
         if acc.total_attempts >= self.batch_size_for(key[0]):
             return self.process_batch(key)
         return None

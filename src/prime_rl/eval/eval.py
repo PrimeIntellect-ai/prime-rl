@@ -45,8 +45,9 @@ class Eval:
         fired, restored = self.runner.eval_source.trigger(0, completed=landed)
         del landed
         if config.resume:
+            total_restored = len(restored) + self.runner.eval_source.total_restored_count()
             get_logger().info(
-                f"Resuming from the trace stream: {len(restored)} episodes restored, "
+                f"Resuming from the trace stream: {total_restored} episodes restored, "
                 f"{self.runner.eval_source.total_queued_rollouts()} rollouts owed"
             )
 

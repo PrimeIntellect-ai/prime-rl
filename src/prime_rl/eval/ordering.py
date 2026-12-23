@@ -109,10 +109,23 @@ def owen_1d_rqmc_order(
     return ordered
 
 
+def _is_eval_episode(episode: vf.WireEpisode) -> bool:
+    """Return False for explicitly marked training episodes; accept eval or untagged episodes."""
+    run = episode.run
+    if isinstance(run, vf.TrainRunInfo) and isinstance(run.work, vf.TrainWorkInfo):
+        return False
+    return True
+
+
 def _episode_reward(episode: vf.WireEpisode) -> float | None:
     if not episode.traces:
         return None
-    rewards = [float(trace.reward) for trace in episode.traces]
+    effective = [
+        float(trace.reward)
+        for trace in episode.traces
+        if not trace.errors and trace.dropped is None and trace.agent.trainable
+    ]
+    rewards = effective if effective else [float(trace.reward) for trace in episode.traces]
     return sum(rewards) / len(rewards)
 
 
@@ -154,7 +167,7 @@ def load_task_mean_rewards(run_dir: Path) -> dict[str, float]:
                     if not isinstance(record, dict) or "traces" not in record:
                         continue
                     episode = vf.WireEpisode.model_validate(record)
-                    if not episode.ok or episode.id in seen_ids:
+                    if not episode.ok or not _is_eval_episode(episode) or episode.id in seen_ids:
                         continue
                     seen_ids.add(episode.id)
                     reward = _episode_reward(episode)

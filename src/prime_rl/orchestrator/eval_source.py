@@ -85,9 +85,11 @@ class EvalSource(Reconfigurable):
 
         self.queue: deque[TaskRequest] = deque()
         # Per-(env_name, step) queue of unreleased waves. Each wave is a tuple of
-        # ``(requests, total_wave_rollouts)`` where ``total_wave_rollouts`` is the full
-        # planned rollout count for that wave (including any restored episodes on resume).
-        self.future_waves: dict[tuple[str, int], deque[tuple[list[TaskRequest], int]]] = {}
+        # ``(requests, restored_episodes, total_wave_rollouts)`` where ``total_wave_rollouts``
+        # is the full planned rollout count for that wave (restored + owed).
+        self.future_waves: dict[tuple[str, int], deque[tuple[list[TaskRequest], list[SavedEpisode], int]]] = {}
+        # Restored episodes belonging to waves released after Wave 0, drained by ``EvalRunner``.
+        self._released_restored: list[tuple[int, SavedEpisode]] = []
         # Rollout count expected in the currently active wave for each (env_name, step)
         # when wave gating is enabled (sum of restored + owed rollouts in the wave).
         self.active_wave_rollouts: dict[tuple[str, int], int] = {}
@@ -145,33 +147,38 @@ class EvalSource(Reconfigurable):
             return fired, restored
 
         # Wave-gated dispatch: partition each fired env's planned tasks into fixed-size
-        # waves of ``self.wave_size`` tasks, enqueue Wave 0 (round-robin across envs),
-        # and hold subsequent waves in ``self.future_waves`` until released.
+        # waves of ``self.wave_size`` tasks, enqueue Wave 0 (round-robin across envs) and
+        # return only Wave 0's restored episodes. Subsequent waves (and their restored
+        # episodes) stay in ``self.future_waves`` until released so future restored
+        # episodes cannot prematurely satisfy earlier wave boundaries or persist after
+        # an early stop.
         wave0_by_env: list[tuple[str, list[TaskRequest]]] = []
         for env_name in fired:
             group_size = self.group_sizes[env_name]
             plan = plan_rollouts(self.tasks_by_env[env_name], group_size, saved[env_name])
-            waves: deque[tuple[list[TaskRequest], int]] = deque()
+            waves: deque[tuple[list[TaskRequest], list[SavedEpisode], int]] = deque()
             for start in range(0, len(plan), self.wave_size):
                 chunk = plan[start : start + self.wave_size]
                 wave_requests: list[TaskRequest] = []
+                wave_restored: list[SavedEpisode] = []
                 wave_rollouts = 0
                 for task, kept, rollouts in chunk:
                     group = vf.GroupInfo(id=str(uuid.uuid4()))
                     for episode in kept:
                         episode.group = group
-                    restored.extend(kept)
+                    wave_restored.extend(kept)
                     wave_rollouts += len(kept) + rollouts
                     if rollouts > 0:
                         wave_requests.append(
                             TaskRequest(env_name=env_name, task=task, step=step, rollouts=rollouts, group_id=group.id)
                         )
-                waves.append((wave_requests, wave_rollouts))
+                waves.append((wave_requests, wave_restored, wave_rollouts))
 
             key = (env_name, step)
             if waves:
-                wave0_requests, wave0_rollouts = waves.popleft()
+                wave0_requests, wave0_restored, wave0_rollouts = waves.popleft()
                 wave0_by_env.append((env_name, wave0_requests))
+                restored.extend(wave0_restored)
                 self.active_wave_rollouts[key] = wave0_rollouts
                 if waves:
                     self.future_waves[key] = waves
@@ -207,13 +214,29 @@ class EvalSource(Reconfigurable):
             self.future_waves.pop(key, None)
             self.active_wave_rollouts.pop(key, None)
             return 0
-        wave_requests, wave_rollouts = waves.popleft()
+        wave_requests, wave_restored, wave_rollouts = waves.popleft()
         if not waves:
             self.future_waves.pop(key, None)
         self.active_wave_rollouts[key] = wave_rollouts
+        if wave_restored:
+            self._released_restored.extend((step, episode) for episode in wave_restored)
         for request in wave_requests:
             self.queue.append(request)
         return wave_rollouts
+
+    def take_restored(self, *, step: int | None = None) -> list[SavedEpisode]:
+        """Drain and return restored episodes from waves released since the last call."""
+        if not self._released_restored:
+            return []
+        if step is None:
+            episodes = [episode for _, episode in self._released_restored]
+            self._released_restored = []
+            return episodes
+        episodes = [episode for ep_step, episode in self._released_restored if ep_step == step]
+        self._released_restored = [
+            (ep_step, episode) for ep_step, episode in self._released_restored if ep_step != step
+        ]
+        return episodes
 
     def drop_future_waves(self, env_name: str, step: int) -> tuple[list[TaskRequest], int]:
         """Discard all unreleased waves for ``(env_name, step)``.
@@ -228,7 +251,7 @@ class EvalSource(Reconfigurable):
             return [], 0
         dropped: list[TaskRequest] = []
         total_rollouts = 0
-        for wave_requests, wave_rollouts in waves:
+        for wave_requests, _, wave_rollouts in waves:
             dropped.extend(wave_requests)
             total_rollouts += wave_rollouts
         return dropped, total_rollouts
@@ -246,10 +269,11 @@ class EvalSource(Reconfigurable):
         keys = [key for key in self.future_waves if key[1] == step]
         for key in keys:
             waves = self.future_waves.pop(key)
-            for wave_requests, _ in waves:
+            for wave_requests, _, _ in waves:
                 cancelled.extend(wave_requests)
         for key in [k for k in self.active_wave_rollouts if k[1] == step]:
             self.active_wave_rollouts.pop(key, None)
+        self._released_restored = [(ep_step, ep) for ep_step, ep in self._released_restored if ep_step != step]
         return cancelled
 
     def total_queued_rollouts(self, *, step: int | None = None, env_names: Iterable[str] | None = None) -> int:
@@ -261,16 +285,26 @@ class EvalSource(Reconfigurable):
                 total += request.rollouts or 0
         for (env_name, wave_step), waves in self.future_waves.items():
             if (step is None or wave_step == step) and (env_set is None or env_name in env_set):
-                for wave_requests, _ in waves:
+                for wave_requests, _, _ in waves:
                     for request in wave_requests:
                         total += request.rollouts or 0
+        return total
+
+    def total_restored_count(self, *, step: int | None = None, env_names: Iterable[str] | None = None) -> int:
+        """Count of restored episodes still buffered in unreleased future waves."""
+        env_set = set(env_names) if env_names is not None else None
+        total = 0
+        for (env_name, wave_step), waves in self.future_waves.items():
+            if (step is None or wave_step == step) and (env_set is None or env_name in env_set):
+                for _, wave_restored, _ in waves:
+                    total += len(wave_restored)
         return total
 
     def queued_sources(self) -> set[str]:
         """Sources with rollouts still owed by unopened tasks (in the active queue or future waves)."""
         sources = {request.env_name for request in self.queue if request.rollouts}
         for (env_name, _), waves in self.future_waves.items():
-            if any(request.rollouts for wave_requests, _ in waves for request in wave_requests):
+            if any(request.rollouts for wave_requests, _, _ in waves for request in wave_requests):
                 sources.add(env_name)
         return sources
 
