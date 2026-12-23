@@ -40,7 +40,7 @@ prime-rl is a framework for large-scale reinforcement learning. It is designed t
 
 ## Models & Recipes
 
-The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Linked models have a launch-ready [recipe](recipes/README.md) for multi-node RL, SFT and inference.
+The trainer runs custom model implementations with expert parallelism (EP) and context parallelism (CP). Linked models have a [recipe](recipes/README.md) for RL, SFT or both, and some also for inference; the [coverage grid](recipes/README.md#coverage) lists them per GPU type.
 
 | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Provider&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Models | EP | CP |
 |---|---|:-:|:-:|
@@ -54,7 +54,7 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 | <img src="docs/assets/logos/poolside.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Poolside | `Laguna-XS.2`, `Laguna-XS-2.1`, `Laguna-S-2.1`, `Laguna-M.1` | ✅ | ✅ |
 | <img src="docs/assets/logos/arcee.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Arcee | `Trinity-Nano`, `Trinity-Mini`, `Trinity-Large` | ✅ | ✅ |
 | <img src="docs/assets/logos/openai.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;OpenAI | `gpt-oss-20b`, `gpt-oss-120b` | ✅ | ✅ |
-| <img src="docs/assets/logos/prime-intellect.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/) | ✅ | ✅ |
+| <img src="docs/assets/logos/prime-intellect.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/), [`INTELLECT-4`](recipes/intellect-4/) | ✅ | ✅ |
 
 ## Setup
 

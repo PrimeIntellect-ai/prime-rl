@@ -61,11 +61,8 @@ WeightBroadcastSection: TypeAlias = Annotated[
 
 
 class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
-    """``[weight_broadcast]`` over NCCL as a process takes it: the section plus the rendezvous host and the
-    transfer group size."""
-
-    host: str = "localhost"
-    """Rendezvous host: the address the trainer binds, and the trainer's address for the other processes."""
+    """``[weight_broadcast]`` over NCCL as a process takes it: the section plus the transfer group size. The
+    rendezvous is on the first node of the ``trainer`` component in ``PRL_HOSTS``."""
 
     inference_world_size: int = Field(1, ge=1)
     """Inference GPUs across all engines. Each one joins the transfer group."""
@@ -74,6 +71,10 @@ class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
 class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
     """``[weight_broadcast]`` through ModelExpress as a process takes it: the section plus the transfer group
     size."""
+
+    host: str | None = None
+    """ModelExpress server host. None finds the run's own server, the ``modelexpress-server`` component, in
+    ``PRL_HOSTS``."""
 
     inference_world_size: int = Field(1, ge=1)
     """Inference GPUs across all engines. Each one pulls its shards from the server."""
@@ -87,13 +88,13 @@ WeightBroadcastConfig: TypeAlias = Annotated[
 
 
 def weight_broadcast_config(
-    section: WeightBroadcastSection, inference_world_size: int, nccl_host: str = "localhost"
+    section: WeightBroadcastSection, inference_world_size: int, starts_modelexpress_server: bool
 ) -> dict[str, Any]:
-    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size and the
-    NCCL rendezvous host."""
+    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size. A ModelExpress
+    broadcast keeps the section's server host only when the run does not start its own server."""
     config = dump_resolved_config(section)
     if section.type != "filesystem":
         config["inference_world_size"] = inference_world_size
-    if section.type == "nccl":
-        config["host"] = nccl_host
+    if section.type == "modelexpress" and starts_modelexpress_server:
+        config["host"] = None
     return config

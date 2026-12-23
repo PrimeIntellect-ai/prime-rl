@@ -1,10 +1,11 @@
 """What both sides of a weight broadcast share. The trainer imports ``sender``, its consumer ``receiver``."""
 
-import os
 import shutil
 from pathlib import Path
 
+from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path
+from prime_rl.utils.wiring import Wiring
 
 # Broadcast-dir sentinels. Every transport goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
@@ -23,9 +24,14 @@ VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
 
 
-def resolve_weight_broadcast_host(host: str) -> str:
-    """Allow an external orchestrator to wire the weight broadcast peer host via env."""
-    return os.environ.get("PRL_WEIGHT_BROADCAST_HOST") or host
+def trainer_host() -> str:
+    """The host of the trainer's rank 0, where the NCCL weight broadcast meets."""
+    return Wiring.from_env().host("trainer")
+
+
+def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:
+    """The host of the ModelExpress server: the configured one, else the run's own."""
+    return config.host or Wiring.from_env().host("modelexpress-server")
 
 
 def prune_broadcasts_beyond(output_dir: Path, step: int) -> None:

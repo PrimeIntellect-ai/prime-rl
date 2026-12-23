@@ -90,6 +90,8 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "prime_rl::fp8_prequantized_mm",
         "prime_rl::mega_moe_forward",
         "prime_rl::llep_mega_moe_forward",
+        "prime_rl::mxfp8_grouped_mm",
+        "prime_rl::mxfp8_mm",
         "prime_rl::llep_plan",
         "prime_rl::grouped_fp8_gemm",
         "prime_rl::grouped_fp8_gemm_prequantized",

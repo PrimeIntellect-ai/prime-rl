@@ -255,7 +255,7 @@ async def _file(tmp_path, monkeypatch):
 async def _prime(tmp_path, monkeypatch):
     """The real SDK run and uploader threads, with fake endpoints behind them."""
     monkeypatch.setenv("PRIME_RUNS_MODE", "disabled")
-    for var in ("RUN_ID", "PRL_RUN_FINISHER"):
+    for var in ("PRL_RUN_ID", "PRL_RUN_FINISHER"):
         monkeypatch.delenv(var, raising=False)
     traces_api, platform = FakeTracesAPI(), FakePlatform()
     monitor = PrimeMonitor(PrimeMonitorConfig(name="load"))
