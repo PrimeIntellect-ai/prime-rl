@@ -29,6 +29,7 @@ from prime_rl.control.server import serve
 from prime_rl.env.heads import EpisodeHead, episode_head, recorded_head
 from prime_rl.eval import resume
 from prime_rl.eval.control import create_app
+from prime_rl.eval.straggler import StragglerWatchdog
 from prime_rl.orchestrator import live
 from prime_rl.orchestrator.annotations import log_arrival, stamp_effective_traces
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
@@ -41,12 +42,13 @@ from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.types import DispatchFailure, DispatchResult, EvalBatch, GroupCancellation, Policy
 from prime_rl.orchestrator.utils import (
+    episode_env_name,
     eval_work,
     intercept_vf_logging,
     set_default_executor,
     trim_process_memory,
 )
-from prime_rl.utils.async_utils import safe_cancel
+from prime_rl.utils.async_utils import safe_cancel, safe_cancel_all
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.wiring import Wiring
@@ -92,6 +94,9 @@ class EvalRunner:
         self.eval_triggered_at: dict[tuple[str, int], float] = {}
         self.dispatcher_task: asyncio.Task | None = None
         self.control_task: asyncio.Task | None = None
+        self.straggler_watchdog: StragglerWatchdog | None = (
+            StragglerWatchdog(config.straggler_cap) if config.straggler_cap.enabled else None
+        )
 
         # Assigned in setup(); None-initialized so stop() can tear down a
         # partially completed setup with plain attribute checks.
@@ -142,7 +147,11 @@ class EvalRunner:
         self.eval_source = EvalSource(
             self.eval_envs, intervals=intervals, skip_first_step=skip_first_step, is_resumed=is_resumed
         )
-        self.eval_sink = EvalSink(eval_envs=self.eval_envs)
+        self.eval_sink = EvalSink(
+            eval_envs=self.eval_envs,
+            straggler_cap_enabled=config.straggler_cap.enabled,
+            tail_quantile=config.straggler_cap.tail_quantile,
+        )
         self.policy = Policy(version=0, model_name=config.model)
 
         # Pessimistic per-episode token cost for the controller's starting cap,
@@ -276,63 +285,130 @@ class EvalRunner:
         del restored
         cancellation_task: asyncio.Task[int] | None = None
         newer_step: int | None = None
+        straggler_tasks: set[asyncio.Task[bool]] = set()
+        capping_tasks: set[asyncio.Task] = set()
+        watch_poll = superseding_step is not None or self.straggler_watchdog is not None
+        next_watchdog_at = time.monotonic() + POLL_INTERVAL_S
 
-        while pending:
-            if (
-                cancellation_task is None
-                and superseding_step is not None
-                and (newer_step := superseding_step()) is not None
-            ):
-                get_logger().warning(
-                    f"Checkpoint {newer_step} is ready - cancelling unfinished eval episodes for step {step}"
-                )
-                cancellation_task = asyncio.create_task(
-                    self.dispatcher.cancel_eval_step(step), name=f"cancel-eval-step-{step}"
-                )
+        try:
+            while pending:
+                for done in [task for task in straggler_tasks if task.done()]:
+                    straggler_tasks.discard(done)
+                    done.result()
 
-            # Bound both sides during partial replay. The same consumer handles
-            # fresh results, failures and cancellations without waiting on an empty queue.
-            if pages is not None and (not arrivals or self.dispatcher.out_q.empty()):
-                page = await asyncio.to_thread(next, pages, None)
-                if page is None:
-                    pages = None
-                else:
-                    # Write the page once, then account for each episode in order.
-                    await log_arrival(page, "eval", step)
-                    page.reverse()
-                    while page:
-                        if (eval_batch := self.eval_sink.add(page.pop())) is not None:
-                            await self.finalize_eval_batch(eval_batch)
-                            pending.discard(eval_batch.env_name)
-                    arrivals = min(32, self.dispatcher.out_q.qsize())
-                    if not arrivals or not pending:
-                        continue
-            if pages is not None:
-                arrivals -= 1
+                if (
+                    cancellation_task is None
+                    and superseding_step is not None
+                    and (newer_step := superseding_step()) is not None
+                ):
+                    get_logger().warning(
+                        f"Checkpoint {newer_step} is ready - cancelling unfinished eval episodes for step {step}"
+                    )
+                    cancellation_task = asyncio.create_task(
+                        self.dispatcher.cancel_eval_step(step), name=f"cancel-eval-step-{step}"
+                    )
 
-            try:
-                if superseding_step is not None:
-                    item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=POLL_INTERVAL_S)
-                else:
-                    item = await self.dispatcher.out_q.get()
-            except asyncio.TimeoutError:
-                if cancellation_task is not None and cancellation_task.done():
-                    cancellation_task.result()
-                continue
+                if self.straggler_watchdog is not None and (poll_now := time.monotonic()) >= next_watchdog_at:
+                    self._check_stragglers(step, capping_tasks, straggler_tasks)
+                    next_watchdog_at = poll_now + POLL_INTERVAL_S
 
-            batch = drain_ready(item, self.dispatcher.out_q)
-            if self.heart is not None:
-                for result in batch:
-                    if isinstance(result, EpisodeHead):
-                        self.heart.beat()
-            await self.land_ready(batch, step, pending)
-            del batch, item
+                # Bound both sides during partial replay. The same consumer handles
+                # fresh results, failures and cancellations without waiting on an empty queue.
+                if pages is not None and (not arrivals or self.dispatcher.out_q.empty()):
+                    page = await asyncio.to_thread(next, pages, None)
+                    if page is None:
+                        pages = None
+                    else:
+                        # Write the page once, then account for each episode in order.
+                        await log_arrival(page, "eval", step)
+                        page.reverse()
+                        while page:
+                            restored_episode = page.pop()
+                            if self.straggler_watchdog is not None:
+                                self.straggler_watchdog.observe_episode(
+                                    restored_episode,
+                                    env_name=episode_env_name(restored_episode),
+                                    step=step,
+                                )
+                            if (eval_batch := self.eval_sink.add(restored_episode)) is not None:
+                                await self.finalize_eval_batch(eval_batch)
+                                pending.discard(eval_batch.env_name)
+                        arrivals = min(32, self.dispatcher.out_q.qsize())
+                        if not arrivals or not pending:
+                            continue
+                if pages is not None:
+                    arrivals -= 1
+
+                try:
+                    if watch_poll:
+                        timeout = (
+                            max(0.0, min(POLL_INTERVAL_S, next_watchdog_at - time.monotonic()))
+                            if self.straggler_watchdog is not None
+                            else POLL_INTERVAL_S
+                        )
+                        item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=timeout)
+                    else:
+                        item = await self.dispatcher.out_q.get()
+                except asyncio.TimeoutError:
+                    if cancellation_task is not None and cancellation_task.done():
+                        cancellation_task.result()
+                    continue
+
+                batch = drain_ready(item, self.dispatcher.out_q)
+                if self.heart is not None:
+                    for result in batch:
+                        if isinstance(result, EpisodeHead):
+                            self.heart.beat()
+                await self.land_ready(batch, step, pending)
+                del batch, item
+        except BaseException:
+            if straggler_tasks:
+                await safe_cancel_all(list(straggler_tasks))
+            raise
+
+        if straggler_tasks:
+            await asyncio.gather(*straggler_tasks)
 
         if cancellation_task is not None:
             cancelled = await cancellation_task
             get_logger().warning(
                 f"Cancelled {cancelled} unfinished eval episodes for step {step}; advancing to checkpoint {newer_step}"
             )
+
+    def _check_stragglers(
+        self,
+        step: int,
+        capping_tasks: set[asyncio.Task],
+        straggler_tasks: set[asyncio.Task[bool]],
+    ) -> None:
+        """Check in-flight eval rollouts against their causal duration caps and cancel stragglers."""
+        if self.straggler_watchdog is None or self.dispatcher is None:
+            return
+        exceeded = self.straggler_watchdog.check_inflight(
+            list(self.dispatcher.inflight.items()),
+            step=step,
+            now=time.monotonic(),
+        )
+        for task, meta, decision in exceeded:
+            if task in capping_tasks:
+                continue
+            capping_tasks.add(task)
+            get_logger().info(
+                f"Capping straggler eval rollout | env={meta.env_name} step={meta.step} "
+                f"task={meta.task.key} group={str(meta.group_id)[:8]} "
+                f"elapsed={decision.elapsed_s:.1f}s cap={decision.threshold_s:.1f}s ({decision.source})"
+            )
+            cancel_task = asyncio.create_task(
+                self.dispatcher.cancel_episode(
+                    task,
+                    reason="capped_early",
+                    cap_threshold_s=decision.threshold_s,
+                    elapsed_s=decision.elapsed_s,
+                ),
+                name=f"cap-straggler-{meta.dispatch_id[:8]}",
+            )
+            straggler_tasks.add(cancel_task)
+            cancel_task.add_done_callback(lambda _done, ep_task=task: capping_tasks.discard(ep_task))
 
     async def land(self, episode: EpisodeHead, pending: set[str]) -> None:
         await self.land_ready([episode], eval_work(episode).step, pending)
@@ -346,6 +422,12 @@ class EvalRunner:
             elif isinstance(item, DispatchFailure):
                 eval_batch = self.eval_sink.fail(item)
             else:
+                if self.straggler_watchdog is not None:
+                    self.straggler_watchdog.observe_episode(
+                        item,
+                        env_name=episode_env_name(item),
+                        step=eval_work(item).step,
+                    )
                 eval_batch = self.eval_sink.add(item)
             if eval_batch is not None:
                 await self.finalize_eval_batch(eval_batch)
@@ -355,6 +437,8 @@ class EvalRunner:
         """Persist + log one completed eval epoch through the monitors, mirroring the
         orchestrator: effective trace annotations plus the ``eval/{env}/...`` metric dict.
         Aggregation runs in worker threads."""
+        if self.straggler_watchdog is not None:
+            self.straggler_watchdog.clear_epoch(batch.env_name, batch.step)
         acc = batch.accumulator
         if acc.total_attempts == 0:
             get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
@@ -380,12 +464,19 @@ class EvalRunner:
     def log_eval_batch(self, batch: EvalBatch, *, elapsed: float) -> None:
         acc = batch.accumulator
         s = acc.summary_means()
+        straggler_part = (
+            f" | Hybrid {s['reward_hybrid']:.4f} | "
+            f"Capped {acc.capped_early}/{acc.total_attempts} ({s['straggler_capped_rate']:.1%})"
+            if acc.has_straggler_metrics
+            else ""
+        )
         if acc.cancelled:
             get_logger().warning(
                 f"Partially evaluated {batch.env_name} (Step {batch.step}) | "
                 f"{format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
                 f"Error {s['error']:.1%} | "
                 f"Completed {acc.num_episodes}/{acc.total_attempts} | Cancelled {acc.cancelled}/{acc.total_attempts}"
+                f"{straggler_part}"
             )
             return
         get_logger().success(
@@ -393,7 +484,7 @@ class EvalRunner:
             f"{format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
             f"Turns {s['turns']:.1f} | Branches {s['branches']:.1f} | "
             f"Error {s['error']:.1%} | Truncation {s['truncation']:.1%} | "
-            f"Timeout {s['timeout']:.1%}"
+            f"Timeout {s['timeout']:.1%}{straggler_part}"
         )
 
     def collect_pipeline_view(self) -> tuple[str, dict[str, float]]:

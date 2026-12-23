@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
+from prime_rl.eval.straggler import CappedRollout, compute_hybrid_reward, episode_duration_s
 from prime_rl.orchestrator.algo.routing import is_trainable
 from prime_rl.orchestrator.credit import trace_shaped_reward
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
@@ -725,12 +726,21 @@ class EvalAccumulator:
     immediately dropping the head instead of retaining all episodes across the epoch.
     """
 
-    def __init__(self, env_name: str, group_size: int) -> None:
+    def __init__(
+        self,
+        env_name: str,
+        group_size: int,
+        *,
+        straggler_cap_enabled: bool = False,
+        tail_quantile: float = 0.75,
+    ) -> None:
         self.env_name = env_name
         self.group_size = group_size
+        self.straggler_cap_enabled = straggler_cap_enabled
+        self.tail_quantile = tail_quantile
         self.prefix = f"eval/{env_name}"
         self.window = MetricWindow()
-        self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
+        self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = self.capped_early = 0
         self.failure_types: dict[str, int] = {}
         self.effective_trace_ids: list[str] = []
         self.policy_versions: set[int] = set()
@@ -740,6 +750,9 @@ class EvalAccumulator:
         self._eff_groups: dict[str, dict[str, list[tuple[bool | None, float]]]] = {}
         self._agents_all: set[str] = set()
         self._agents_eff: set[str] = set()
+        # Causal survival-imputation inputs: uncensored (group_id, duration_s, reward) and capped rollouts.
+        self._uncensored_episodes: list[tuple[str | None, float, float]] = []
+        self._capped_rollouts: list[CappedRollout] = []
         # Running sums for console log line and prime_runs.metrics.from_episodes.
         self._eff_reward: list[float] = [0.0, 0.0]  # [sum, count]
         self._eff_truncated: list[float] = [0.0, 0.0]
@@ -751,9 +764,13 @@ class EvalAccumulator:
 
     @property
     def total_attempts(self) -> int:
-        return self.num_episodes + self.num_failures + self.cancelled
+        return self.num_episodes + self.num_failures + self.cancelled + self.capped_early
 
-    def add_episode(self, episode: EpisodeHead) -> None:
+    @property
+    def has_straggler_metrics(self) -> bool:
+        return self.straggler_cap_enabled or self.capped_early > 0
+
+    def add_episode(self, episode: EpisodeHead, *, duration_s: float | None = None) -> None:
         self.num_episodes += 1
         self.num_not_ok += int(not episode.ok)
         span = eval_work(episode).policy
@@ -791,9 +808,11 @@ class EvalAccumulator:
                     pair[0] += v
                     pair[1] += 1
 
+        eff_rewards: list[float] = []
         for record in ep_eff.records:
             trace = record.trace
             reward = float(trace.reward)
+            eff_rewards.append(reward)
             agent = trace.agent.name
             self._agents_eff.add(agent)
             self.effective_trace_ids.append(trace.id)
@@ -804,6 +823,10 @@ class EvalAccumulator:
             if group_id is not None:
                 self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append((verdict(trace), reward))
 
+        if episode.ok and eff_rewards:
+            ep_duration = duration_s if duration_s is not None else episode_duration_s(episode)
+            self._uncensored_episodes.append((group_id, ep_duration, sum(eff_rewards) / len(eff_rewards)))
+
     def add_failure(self, failure: DispatchFailure) -> None:
         self.num_failures += 1
         self.failure_types[failure.error.type] = self.failure_types.get(failure.error.type, 0) + 1
@@ -812,11 +835,34 @@ class EvalAccumulator:
     def add_cancellation(self, count: int) -> None:
         self.cancelled += count
 
+    def add_capped_early(self, cancellation: GroupCancellation) -> None:
+        """Record rollout(s) cancelled early by the causal straggler watchdog."""
+        self.capped_early += cancellation.count
+        if cancellation.policy_version is not None:
+            self.policy_versions.add(cancellation.policy_version)
+        for _ in range(cancellation.count):
+            self._capped_rollouts.append(
+                CappedRollout(
+                    group_id=cancellation.group_id,
+                    task_key=cancellation.task_key,
+                    cap_threshold_s=cancellation.cap_threshold_s,
+                    elapsed_s=cancellation.elapsed_s,
+                )
+            )
+
+    def hybrid_reward(self) -> float:
+        """Causal ``y_hybrid`` survival-imputed mean reward over uncensored and capped rollouts."""
+        return compute_hybrid_reward(
+            self._uncensored_episodes,
+            self._capped_rollouts,
+            tail_quantile=self.tail_quantile,
+        )
+
     def summary_means(self) -> dict[str, float]:
         """Scalar means for the console log line."""
         dist = self.window.distributions
         err_counts, err_total = self.window.rates.get(f"{self.prefix}/all/has_error", ({}, 0))
-        return {
+        summary = {
             "reward": self._eff_reward[0] / self._eff_reward[1] if self._eff_reward[1] else 0.0,
             "turns": Stat(dist.get(f"{self.prefix}/effective/num_turns", ())).mean(),
             "branches": Stat(dist.get(f"{self.prefix}/effective/num_branches", ())).mean(),
@@ -824,6 +870,12 @@ class EvalAccumulator:
             "truncation": self._eff_truncated[0] / self._eff_truncated[1] if self._eff_truncated[1] else 0.0,
             "timeout": self._all_timeout[0] / self._all_timeout[1] if self._all_timeout[1] else 0.0,
         }
+        if self.has_straggler_metrics:
+            total = self.total_attempts
+            summary["reward_hybrid"] = self.hybrid_reward()
+            summary["straggler_capped_count"] = float(self.capped_early)
+            summary["straggler_capped_rate"] = self.capped_early / total if total else 0.0
+        return summary
 
     def to_wandb(self) -> dict[str, float]:
         out = self.window.to_dict()
@@ -855,13 +907,23 @@ class EvalAccumulator:
             if self.cancelled:
                 out[f"{fail_prefix}/cancelled/count"] = float(self.cancelled)
                 out[f"{fail_prefix}/cancelled/mean"] = self.cancelled / total
+            if self.has_straggler_metrics:
+                out[f"{self.prefix}/reward_hybrid"] = self.hybrid_reward()
+                out[f"{self.prefix}/straggler_capped_count"] = float(self.capped_early)
+                out[f"{self.prefix}/straggler_capped_rate"] = self.capped_early / total
         return out
 
     def prime_summary(self) -> dict[str, Any]:
         """Run summary in the exact shape of ``prime_runs.metrics.from_episodes``."""
         totals, metrics = self._prime[True] if self._prime[True][0][1] else self._prime[False]
+        avg_metrics = {k: s / c for k, (s, c) in metrics.items()}
+        if self.has_straggler_metrics:
+            total = self.total_attempts
+            avg_metrics["reward_hybrid"] = self.hybrid_reward()
+            avg_metrics["straggler_capped_count"] = float(self.capped_early)
+            avg_metrics["straggler_capped_rate"] = self.capped_early / total if total else 0.0
         return {
             "avg_reward": totals[0] / totals[1] if totals[1] else 0.0,
-            "avg_metrics": {k: s / c for k, (s, c) in metrics.items()},
+            "avg_metrics": avg_metrics,
             "avg_error": self.num_not_ok / self.num_episodes if self.num_episodes else 0.0,
         }
