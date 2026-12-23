@@ -231,19 +231,38 @@ def test_a_run_on_one_machine_dials_the_address_its_servers_bind():
 
 def test_verified_image_router_binary(tmp_path, monkeypatch):
     import hashlib
+    from pathlib import Path
 
-    from prime_rl.components import router
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from prime_rl import inline_router_build as build
 
     data = b"router fixture"
     digest = hashlib.sha256(data).hexdigest()
-    monkeypatch.setattr(router, "INLINE_ROUTER_SHA256", digest)
-    monkeypatch.setattr(router.tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(build, "SHA256", digest)
+    monkeypatch.setattr(build, "SIZE", len(data))
+    monkeypatch.setattr(build, "VOLUME", tmp_path)
+    monkeypatch.setattr(build.tempfile, "tempdir", str(tmp_path))
     source = tmp_path / digest / "vllm-router"
     source.parent.mkdir()
     source.write_bytes(data)
-    executable = router.Path(router.stage_inline_router(tmp_path))
+    executable = Path(build.stage(tmp_path, []))
     assert executable.read_bytes() == data
     assert executable.stat().st_mode & 0o777 == 0o700
-    source.write_bytes(b"unexpected build")
+    app = FastAPI()
+    build.install_route(app)
+    with TestClient(app) as client:
+        assert client.get(build.PATH).content == data
+        assert client.get(build.PATH + "/other").status_code == 404
+        assert client.get(build.PATH + "?path=other").content == data
+        monkeypatch.setattr(build, "fetch", lambda engines, timeout: client.get(build.PATH).content)
+        assert Path(build.stage(tmp_path / "empty", ["http://worker"])).read_bytes() == data
+        source.write_bytes(b"unexpected build")
+        with pytest.raises(RuntimeError, match="integrity check"):
+            client.get(build.PATH)
     with pytest.raises(RuntimeError, match="integrity check"):
-        router.stage_inline_router(tmp_path)
+        build.stage(tmp_path, [])
+    monkeypatch.setattr(build, "fetch", lambda engines, timeout: b"malformed")
+    with pytest.raises(RuntimeError, match="integrity check"):
+        build.stage(tmp_path / "empty", ["http://worker"])

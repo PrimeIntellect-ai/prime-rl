@@ -235,6 +235,9 @@ def custom_build_app(args: Namespace, supported_tasks: tuple, model_config=None)
     drop_unused_routes(app)
     app.include_router(router)
     app.include_router(admin_router)
+    from prime_rl.inline_router_build import install_route
+
+    install_route(app)
     return app
 
 
