@@ -1,0 +1,136 @@
+[
+  {
+    "mode": "upstream",
+    "T": 2048,
+    "wall_s": 12.69,
+    "sweeps": {
+      "gemm_tuned": 4,
+      "mod_dgated_epi_0f87edbf6a611f70": 1,
+      "mod_linear_act_epi_ee8d483c9adb3cd3": 1
+    },
+    "bench_calls": {
+      "gemm_tuned": 42,
+      "mod_dgated_epi_0f87edbf6a611f70": 7,
+      "mod_linear_act_epi_ee8d483c9adb3cd3": 7
+    },
+    "counts": [
+      240,
+      255,
+      269,
+      273,
+      234,
+      268,
+      244,
+      265
+    ]
+  },
+  {
+    "mode": "upstream",
+    "T": 2304,
+    "wall_s": 1.8905,
+    "sweeps": {
+      "gemm_tuned": 2
+    },
+    "bench_calls": {
+      "gemm_tuned": 14
+    },
+    "counts": [
+      285,
+      278,
+      256,
+      288,
+      300,
+      293,
+      305,
+      299
+    ]
+  },
+  {
+    "mode": "upstream",
+    "T": 2560,
+    "wall_s": 1.9127,
+    "sweeps": {
+      "gemm_tuned": 2
+    },
+    "bench_calls": {
+      "gemm_tuned": 14
+    },
+    "counts": [
+      307,
+      320,
+      297,
+      335,
+      330,
+      321,
+      332,
+      318
+    ]
+  },
+  {
+    "mode": "upstream",
+    "T": 3072,
+    "wall_s": 1.9701,
+    "sweeps": {
+      "gemm_tuned": 2
+    },
+    "bench_calls": {
+      "gemm_tuned": 14
+    },
+    "counts": [
+      347,
+      380,
+      384,
+      368,
+      401,
+      398,
+      386,
+      408
+    ]
+  },
+  {
+    "mode": "upstream",
+    "T": 5000,
+    "wall_s": 8.5303,
+    "sweeps": {
+      "gemm_tuned": 4,
+      "mod_dgated_epi_0f87edbf6a611f70": 1,
+      "mod_linear_act_epi_ee8d483c9adb3cd3": 1
+    },
+    "bench_calls": {
+      "gemm_tuned": 42,
+      "mod_dgated_epi_0f87edbf6a611f70": 7,
+      "mod_linear_act_epi_ee8d483c9adb3cd3": 7
+    },
+    "counts": [
+      609,
+      597,
+      627,
+      636,
+      630,
+      640,
+      618,
+      643
+    ]
+  },
+  {
+    "mode": "upstream",
+    "T": 6000,
+    "wall_s": 2.2062,
+    "sweeps": {
+      "gemm_tuned": 2
+    },
+    "bench_calls": {
+      "gemm_tuned": 14
+    },
+    "counts": [
+      792,
+      724,
+      786,
+      734,
+      742,
+      729,
+      726,
+      767
+    ]
+  }
+]
