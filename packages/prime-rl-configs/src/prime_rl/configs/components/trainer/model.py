@@ -224,7 +224,7 @@ class TrainerModelConfig(BaseModelConfig):
     init: InitConfig = PretrainedInit()
     """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""
 
-    seq_len: int = 2048
+    seq_len: int = Field(2048, ge=1)
     """Sequence length the model is trained on."""
 
     attn: AttnImplementation = "auto"

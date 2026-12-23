@@ -622,7 +622,7 @@ class RLConfig(EntrypointConfig):
     max_steps: int | None = None
     """Maximum training steps of the trainer and the orchestrator. If None, the run does not stop on its own."""
 
-    seq_len: int | None = None
+    seq_len: int | None = Field(None, ge=1)
     """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
 
     weight_broadcast: WeightBroadcastSection | None = None
