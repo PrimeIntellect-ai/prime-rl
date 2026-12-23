@@ -91,7 +91,8 @@ def test_pd_router_retries_turns_on_connection_errors():
     assert "--pd-turn-retries" not in router_command(RouterConfig(worker_urls=["http://w:1"]))
 
 
-def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeypatch):
+@pytest.mark.parametrize("image_token_id", [None, 42])
+def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeypatch, image_token_id):
     config = RLConfig.model_validate(
         {
             "trainer": {},
@@ -100,7 +101,7 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
             "inference": {
                 "deployment": {
                     "type": "disaggregated",
-                    "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 300},
+                    "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 300, "image_token_id": image_token_id},
                 },
                 "router": {"type": "vllm-router", "policy": "consistent_hash"},
             },
@@ -126,6 +127,7 @@ def test_multi_node_router_takes_only_the_engine_urls_at_start(tmp_path, monkeyp
         "--pd-bidirectional-kv",
         "--pd-bidirectional-ttl-secs",
         "270",
+        *(["--pd-bidirectional-image-token-id", "42"] if image_token_id is not None else []),
     ]
     for flag, value in [("--host", "0.0.0.0"), ("--port", "8000"), ("--policy", "consistent_hash")]:
         assert command[command.index(flag) + 1] == value
