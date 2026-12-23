@@ -774,8 +774,9 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             chain_root_of[member] = root
 
     agent_end = trace.timing.agent.end
-    max_call_end = max((call.time.end for _, call in selected), default=0.0)
+    has_non_cancelled = any(not c for c in is_cancelled)
     leaf_awaits_by_call: dict[int, set[int]] = {}
+    leaf_await_reaches_agent_end = [False] * n
     for idx in range(n):
         if not has_continuation[idx] and not has_return[idx] and tools_per_call[idx]:
             is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
@@ -790,13 +791,21 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                         downstream_of.setdefault(launcher, set()).add(idx)
                     ev = tools_per_call[idx][ti]
                     if ev.latency_s is None and job_duration_s is not None:
-                        tools_per_call[idx][ti] = ev.model_copy(update={"latency_s": job_duration_s})
-                    bg_gap = (
-                        _adjusted_gap(selected[launcher][1].time.end, agent_end, freezes)
-                        if is_root_agent and agent_end > selected[launcher][1].time.end > 0.0
-                        else 0.0
+                        ev = ev.model_copy(update={"latency_s": job_duration_s})
+                        tools_per_call[idx][ti] = ev
+                    launcher_end = selected[launcher][1].time.end
+                    full_bg_gap = (
+                        _adjusted_gap(launcher_end, agent_end, freezes) if agent_end > launcher_end > 0.0 else 0.0
                     )
+                    bg_gap = full_bg_gap if is_root_agent else 0.0
                     edges.append(Edge(src=launcher, dst=None, actual_gap_s=bg_gap, tool_refs=[(idx, ti)]))
+                    if agent_end > 0.0 and not (has_non_cancelled and is_cancelled[idx]):
+                        if (
+                            ev.latency_s is not None
+                            and launcher_end > 0.0
+                            and (agent_end <= launcher_end + 1e-6 or ev.latency_s >= full_bg_gap - 1e-6)
+                        ) or (ev.latency_s is None and bg_gap > 0.0):
+                            leaf_await_reaches_agent_end[idx] = True
             if leaf_awaits:
                 leaf_awaits_by_call[idx] = leaf_awaits
 
@@ -813,23 +822,44 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             if blocking_refs:
                 leaf_blocking_refs[idx] = blocking_refs
 
-    descendant_has_trailing = [False] * n
-    for idx in range(n - 1, -1, -1):
-        for dst in downstream_of.get(idx, ()):
-            if dst > idx and (dst in leaf_blocking_refs or dst in leaf_awaits_by_call or descendant_has_trailing[dst]):
-                descendant_has_trailing[idx] = True
-                break
+    descendant_reaches_agent_end = [False] * n
+    reaches_agent_end = [False] * n
+    if agent_end > 0.0:
+        for idx in range(n - 1, -1, -1):
+            desc_reaches = any(dst > idx and reaches_agent_end[dst] for dst in downstream_of.get(idx, ()))
+            descendant_reaches_agent_end[idx] = desc_reaches
+            if has_non_cancelled and is_cancelled[idx]:
+                reaches_agent_end[idx] = desc_reaches
+                continue
+            call_end = selected[idx][1].time.end
+            self_reaches = (call_end > 0.0 and agent_end <= call_end + 1e-6) or leaf_await_reaches_agent_end[idx]
+            if not self_reaches and idx in leaf_blocking_refs:
+                blocking_refs = leaf_blocking_refs[idx]
+                trailing_gap = _adjusted_gap(call_end, agent_end, freezes) if agent_end > call_end > 0.0 else 0.0
+                is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
+                if call_end > 0.0 and any(
+                    (lat := tools_per_call[idx][ti].latency_s) is not None and lat >= trailing_gap - 1e-6
+                    for _, ti in blocking_refs
+                ):
+                    self_reaches = True
+                elif (
+                    is_root_agent
+                    and not desc_reaches
+                    and trailing_gap > 0.0
+                    and any(tools_per_call[idx][ti].latency_s is None for _, ti in blocking_refs)
+                ):
+                    self_reaches = True
+            reaches_agent_end[idx] = desc_reaches or self_reaches
 
     for idx, blocking_refs in leaf_blocking_refs.items():
         call = selected[idx][1]
         is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
         is_in_trace_delegator = idx in spawned_by or idx in other_cross_sources
         if is_root_agent:
-            if idx in downstream_of and (
-                (max_call_end > 0.0 and agent_end <= max_call_end + 1e-6) or descendant_has_trailing[idx]
-            ):
-                # Downstream consumer(s) ran up to agent_end (or hold their own trailing tool);
-                # avoid charging downstream wall-clock time as an unmodeled parent tool gap.
+            if descendant_reaches_agent_end[idx]:
+                # Downstream consumer(s) ran up to agent_end (or hold their own trailing tool
+                # reaching agent_end); avoid charging downstream wall-clock time as an unmodeled
+                # parent tool gap.
                 edges.append(
                     Edge(
                         src=idx,

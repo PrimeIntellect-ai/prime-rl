@@ -1475,3 +1475,125 @@ def test_root_leaf_with_downstream_consumers_and_background_mixed_leaf_tools():
     )
     # q0(1.0) + spawn_gap(0.5) + bg(1.0) + web_search(4.0) = 6.5s (not dropped to 0.0 and not stretched to 100.0).
     assert evaluate_budget(extract_execution_graph(b3.build()), cfg_partial).time == pytest.approx(6.5)
+
+
+def test_root_leaf_trailing_gap_preserved_when_descendants_finish_early():
+    """Root-leaf trailing-gap suppression only fires when one of the leaf's own transitive
+    descendants actually accounts for reaching timing.agent.end:
+    1. A spawned subagent leaf finishing early with its own blocking tool does not zero a root's
+       hung sibling tool.
+    2. A downstream terminal background-job await finishing early does not zero the launcher's
+       hung sibling tool.
+    3. An unrelated concurrent root agent ending at agent_end does not zero this root leaf's
+       hung sibling tool when this leaf's own descendant finished early.
+    4. Conversely, a downstream root peer whose own unmodeled trailing tool extends to agent_end
+       still suppresses the delegating root's trailing gap.
+    """
+    cfg = LengthPenaltyConfig(model=ModelPricingConfig(output_tokens_per_second=100.0))
+
+    # 1. Root p0 [0, 1] spawns subagent c0 [1.5, 5.0] (which ends on a blocking bash tool) AND
+    #    runs a hung sibling bash tool until agent_end=50.0.
+    b1 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u1 = b1.add_user(None, "p0")
+    p0 = b1.add_turn(
+        u1,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="sp1", name="spawn_agent", arguments="{}"),
+            ToolCall(id="hung1", name="bash", arguments='{"cmd":"sleep 999"}'),
+        ],
+    )
+    c1_u = b1.add_user(None, "c0")
+    b1.add_turn(
+        c1_u,
+        input_tokens=100,
+        output_tokens=100,
+        start=1.5,
+        end=5.0,
+        tool_calls=[ToolCall(id="cb1", name="bash", arguments='{"cmd":"echo hi"}')],
+        links=[(p0, "subagent_call")],
+    )
+    # p0(1.0) + hung sibling bash(49.0) = 50.0s.
+    assert evaluate_budget(extract_execution_graph(b1.build()), cfg).time == pytest.approx(50.0)
+
+    # 2. Root p0 [0, 1] launches bg2 AND runs a hung sibling bash tool; concurrent peer c0 [0.5, 3]
+    #    terminally awaits bg2 with job_duration_s=2.0 (finishing at t=3.0, long before agent_end=50.0).
+    b2 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u2 = b2.add_user(None, "launcher")
+    b2.add_turn(
+        u2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="tc_launch2", name="start_bg", arguments="{}"),
+            ToolCall(id="hung2", name="bash", arguments='{"cmd":"sleep 999"}'),
+        ],
+    )
+    uc2 = b2.add_user(None, "awaiter")
+    b2.add_turn(
+        uc2,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.5,
+        end=3.0,
+        tool_calls=[ToolCall(id="tc_wait2", name="wait_bg", arguments="{}")],
+    )
+    t2 = b2.build()
+    t2.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "tc_launch2", "kind": "start_bg", "job_id": "bg2"},
+        {"tool_call_id": "tc_wait2", "kind": "wait_bg", "awaits_job_id": "bg2", "job_duration_s": 2.0},
+    ]
+    # p0(1.0) + max(bg2(2.0), hung sibling bash(49.0)) = 50.0s.
+    assert evaluate_budget(extract_execution_graph(t2), cfg).time == pytest.approx(50.0)
+
+    # 3. Root p0 [0, 1] spawns c0 [1.5, 5.0] AND runs a hung sibling bash tool; an unrelated
+    #    concurrent root agent x0 [0.5, 50.0] ends at agent_end=50.0.
+    b3 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u3 = b3.add_user(None, "p0")
+    p3 = b3.add_turn(
+        u3,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="sp3", name="spawn_agent", arguments="{}"),
+            ToolCall(id="hung3", name="bash", arguments='{"cmd":"sleep 999"}'),
+        ],
+    )
+    ux = b3.add_user(None, "unrelated-root")
+    b3.add_turn(ux, input_tokens=100, output_tokens=100, start=0.5, end=50.0)
+    c3_u = b3.add_user(None, "c0")
+    b3.add_turn(c3_u, input_tokens=100, output_tokens=100, start=1.5, end=5.0, links=[(p3, "subagent_call")])
+    # x0 is not a descendant of p0, so p0(1.0) + hung sibling bash(49.0) = 50.0s.
+    assert evaluate_budget(extract_execution_graph(b3.build()), cfg).time == pytest.approx(50.0)
+
+    # 4. Root p0 [0, 1] hands off to root peer b0 [2, 48] whose own unmodeled trailing tool runs
+    #    to agent_end=50.0 -> p0 suppresses its trailing gap and b0 bills [48, 50] = 2.0s.
+    b4 = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u4 = b4.add_user(None, "p0")
+    p4 = b4.add_turn(
+        u4,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[ToolCall(id="h4", name="handoff", arguments="{}")],
+    )
+    ub4 = b4.add_user(None, "b0")
+    b4.add_turn(
+        ub4,
+        input_tokens=100,
+        output_tokens=100,
+        start=2.0,
+        end=48.0,
+        tool_calls=[ToolCall(id="peer_bash", name="bash", arguments='{"cmd":"sleep 2"}')],
+        links=[(p4, "handoff")],
+    )
+    # p0(1.0) + 0 + b0(1.0) + peer_bash(2.0) = 4.0s (NOT p0(1.0) + 49.0 = 50.0s).
+    assert evaluate_budget(extract_execution_graph(b4.build()), cfg).time == pytest.approx(4.0)
