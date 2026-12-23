@@ -64,7 +64,7 @@ from prime_rl.trainer.models.layers.fp8_linear import (
     all_gather_linear_weight_in_fp8,
     replace_linear_with_fp8_blockwise_linear,
 )
-from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
+from prime_rl.trainer.models.layers.lm_head import LossGroups, TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
@@ -1236,6 +1236,8 @@ def forward(
     seq_lens_are_pre_shard: bool = False,
     # How many labels are scored, counted on the host: the LM head then skips the other positions.
     num_labels: int | None = None,
+    # Groups (and weights) of the labels: the LM head then also returns each group's loss sum.
+    loss_groups: LossGroups | None = None,
 ) -> PrimeLmOutput:
     kwargs = {
         "input_ids": input_ids,
@@ -1246,6 +1248,8 @@ def forward(
     }
     if num_labels is not None:
         kwargs["num_labels"] = num_labels
+    if loss_groups is not None:
+        kwargs["loss_groups"] = loss_groups
 
     if mm_kwargs:
         kwargs.update(mm_kwargs)
