@@ -18,7 +18,7 @@ from transformers.tokenization_utils import PreTrainedTokenizer
 
 from prime_rl.configs.components.trainer.data import PretrainDataConfig
 from prime_rl.trainer.data import SKIP_DATALOADER, StatefulIterableDataset, due, mixture_changed
-from prime_rl.utils.bin_packing import fill_rows
+from prime_rl.utils.bin_packing import fill_rows, whole_misfit
 from prime_rl.utils.distributed import all_gather_bytes
 from prime_rl.utils.logger import get_logger
 
@@ -195,7 +195,10 @@ class TokenSampler:
     fixed seeded subset) in passes, each in a keyed order (`permute`). Units are taken in order of due time, their
     source's tokens since the mixture last changed over its weight (weighted fair queuing); the unit that crosses the
     step's end is cut, and `fill_rows` packs the step into full rows, each in a seeded order. A resumed run can change
-    the mixture (`resume`). ``cache_dir`` keeps the long-document table and the subsets."""
+    the mixture (`resume`). ``cache_dir`` keeps the long-document table and the subsets.
+
+    The documents of ``whole`` sources are never cut (`take`): a step whose whole documents leave room that no cuttable
+    unit fills, as with whole sources alone, ends short, and its rows are padded (`TokenDataset.sample`)."""
 
     def __init__(
         self,
@@ -209,6 +212,7 @@ class TokenSampler:
         max_steps: int | None = None,
         cache_dir: Path | None = None,
         resume: tuple[dict, int] | None = None,
+        whole: list[bool] | None = None,
     ):
         self.names, self.sources, self.repetitions = names, sources, repetitions
         self.batch_size, self.seq_len, self.seed = batch_size, seq_len, seed
@@ -225,6 +229,13 @@ class TokenSampler:
         # The further pieces of all sources before every source's first.
         self.source_pieces = self.pieces_before[np.searchsorted(self.long_documents, self.source_documents)]
         self.num_units = self.num_documents + np.diff(self.source_pieces)
+        self.whole = np.zeros(len(sources), dtype=bool) if whole is None else np.array(whole, dtype=bool)
+        long = np.diff(np.searchsorted(self.long_documents, self.source_documents))
+        for source in np.flatnonzero(self.whole & (long > 0)):
+            raise ValueError(
+                f"Source {names[source]}: {long[source]:,} documents are longer than seq_len ({seq_len}), but its "
+                "documents are never cut"
+            )
         self.keys = mix(np.uint64(seed) + np.array([zlib.crc32(name.encode()) for name in names], dtype=np.uint64))
         self.subset_keys = mix(self.keys ^ np.uint64(SUBSET_KEY))
         self.offered = (None, None)
@@ -366,7 +377,8 @@ class TokenSampler:
         doc_begins = np.array([indexes[file][doc - 1] if doc else 0 for file, doc in zip(files, local)], np.int64)
         begins = doc_begins + pieces * self.seq_len
         ends = np.minimum(begins + self.seq_len, doc_ends)
-        return np.stack([sources, files, begins, ends, doc_begins, doc_ends], axis=1)
+        # As an array: an empty list would make the units float.
+        return np.stack([sources, np.array(files, dtype=np.int64), begins, ends, doc_begins, doc_ends], axis=1)
 
     def plan(self, cursor: dict) -> tuple["Step", dict]:
         """The step that starts at ``cursor``, and the cursor at the start of the next step."""
@@ -401,25 +413,27 @@ class TokenSampler:
             before = np.cumsum(lengths) - lengths
             before -= np.repeat(before[np.cumsum(counts) - counts], counts)
             order = np.argsort(due(tokens[owners] + before, mix_start[owners], weights[owners]), kind="stable")
-            ends = np.cumsum(lengths[order])
-            taken = order[: np.searchsorted(ends, budget) + 1]
+            taken, end = self.take(order, owners, lengths, budget)
             exhausted = np.bincount(owners[taken], minlength=len(weights))[sources] == counts
             if not exhausted.any():
                 break
             wanted = np.where(exhausted, 2 * counts, counts)
         reads += np.bincount(owners[taken], minlength=len(weights))
         self.offered = (reads.tolist(), np.delete(offered, taken, axis=0))
-        # The last unit is cut at the step's end; its rest starts the next step. Empty units take no place.
+        # The last unit is cut at the step's end; its rest starts the next step. Empty units take no place. A step
+        # that ends short cuts nothing.
         chosen = offered[taken]
-        cut = int(ends[len(taken) - 1]) - budget
-        next_rest = chosen[-1].copy()
-        next_rest[2] = next_rest[3] - cut
-        next_rest[1] -= self.first_files[next_rest[0]]
-        chosen[-1, 3] -= cut
+        cut = max(end - budget, 0)
+        if cut:
+            assert not self.whole[chosen[-1, 0]], "a whole unit is cut"
+            next_rest = chosen[-1].copy()
+            next_rest[2] = next_rest[3] - cut
+            next_rest[1] -= self.first_files[next_rest[0]]
+            chosen[-1, 3] -= cut
         chosen = chosen[chosen[:, 3] > chosen[:, 2]]
         np.add.at(tokens, chosen[:, 0], chosen[:, 3] - chosen[:, 2])
         units = np.concatenate([rest, chosen])
-        pieces = fill_rows(units[:, 3] - units[:, 2], self.batch_size, self.seq_len)
+        pieces = fill_rows(units[:, 3] - units[:, 2], self.batch_size, self.seq_len, self.whole[units[:, 0]])
         # The pieces of every row in a random order.
         shuffled = pieces[np.lexsort((np.random.default_rng([self.seed, rows, 1]).random(len(pieces)), pieces[:, 0]))]
         row_starts = np.searchsorted(shuffled[:, 0], np.arange(self.batch_size + 1))
@@ -436,10 +450,33 @@ class TokenSampler:
         }
         return Step(units, shuffled[:, 1:], row_starts), cursor
 
+    def take(self, order: np.ndarray, owners: np.ndarray, lengths: np.ndarray, budget: int) -> tuple[np.ndarray, int]:
+        """The units of ``order`` (in due order, of sources ``owners`` and ``lengths`` tokens) that a step of
+        ``budget`` tokens takes, and their tokens. A whole unit that would cross the step's end, or fit in no row
+        beside the whole units before it (`whole_misfit`), is passed over with its source's later units: the step
+        reads no unit of that source beyond, and the next one starts with it."""
+        sources, lengths = owners[order], lengths[order]
+        whole = self.whole[sources]
+        passed = np.zeros(len(order), dtype=bool)
+        while True:
+            ends = np.cumsum(np.where(passed, 0, lengths))
+            last = min(int(np.searchsorted(ends, budget)), len(order) - 1)
+            head = np.arange(last + 1)
+            placed = head[whole[head] & ~passed[head]]
+            over = placed[ends[placed] > budget]
+            misfit = whole_misfit(lengths[placed], self.batch_size, self.seq_len)
+            over = np.append(over, placed[misfit : misfit + 1])
+            if not len(over):
+                return order[head[~passed[head]]], int(ends[last])
+            first = over.min()
+            passed[first:] |= sources[first:] == sources[first]
+
     def progress(self, cursor: dict) -> dict[str, float]:
         """Every source's tokens read, the unique tokens among them (at most its set's), their repetitions, and the
-        mean length of its pieces in the rows of the step before ``cursor``; and the same over all sources."""
+        mean length and share of its pieces in the rows of the step before ``cursor``; and the same over all sources,
+        with the step's share of padding when it has whole sources."""
         unique = [min(tokens, limit) for tokens, limit in zip(cursor["tokens"], self.set_tokens.tolist())]
+        step_tokens = self.batch_size * self.seq_len
         metrics = {}
         for name, tokens, unique_tokens, count, piece_tokens in zip(
             self.names, cursor["tokens"], unique, cursor["pieces"], cursor["piece_tokens"]
@@ -447,12 +484,15 @@ class TokenSampler:
             metrics[f"progress/{name}/num_tokens"] = tokens
             metrics[f"progress/{name}/unique_tokens"] = unique_tokens
             metrics[f"progress/{name}/repetitions"] = tokens / unique_tokens if unique_tokens else 0.0
+            metrics[f"progress/{name}/step_share"] = piece_tokens / step_tokens
             if count:
                 metrics[f"progress/{name}/mean_segment_length"] = piece_tokens / count
         metrics["progress/unique_tokens"] = sum(unique)
         metrics["progress/repetitions"] = sum(cursor["tokens"]) / sum(unique) if sum(unique) else 0.0
         if sum(cursor["pieces"]):
             metrics["progress/mean_segment_length"] = sum(cursor["piece_tokens"]) / sum(cursor["pieces"])
+        if self.whole.any():
+            metrics["progress/step_padding"] = 1 - sum(cursor["piece_tokens"]) / step_tokens
         return metrics
 
     def inputs(self) -> dict:
@@ -578,6 +618,13 @@ class TokenDataset(StatefulIterableDataset):
         target_ids[unscored] = 0
         loss_mask = np.ones(len(input_ids), dtype=bool)
         loss_mask[unscored] = False
+        # A row of a step that ended short is padded with its own tokens, unscored, as a document of its own.
+        padding = self.sampler.seq_len - len(input_ids)
+        if padding:
+            input_ids = np.append(input_ids, np.resize(input_ids, padding))
+            target_ids = np.append(target_ids, np.zeros(padding, dtype=np.int64))
+            loss_mask = np.append(loss_mask, np.zeros(padding, dtype=bool))
+            lengths = np.append(lengths, padding)
         if self.eod_mask_token is not None:
             loss_mask &= input_ids != self.eod_mask_token
         seq_lens = lengths.tolist() if self.document_masking else [self.sampler.seq_len]
