@@ -12,6 +12,7 @@ from datetime import timedelta
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import torch
 from torch.profiler import profile, ProfilerActivity
+from transformers import AutoConfig
 from prime_rl.trainer.ckpt import (
     Progress,
     prepare_init_checkpoint,
@@ -277,6 +278,20 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         if world.rank != 0:
             dataset = setup_dataset()
         check_ranks_see_same_data(dataset.sampler)
+        if dataset.mm.any():
+            if config.model.vlm is None:
+                raise ValueError("The data has multimodal sources (folders with mm.json), so set [model.vlm]")
+            model_config = AutoConfig.from_pretrained(
+                config.model.name, trust_remote_code=config.model.trust_remote_code
+            )
+            for name, fmt in zip(dataset.sampler.names, dataset.mm_formats):
+                if fmt is not None:
+                    fmt.check(model_config, name)
+            if config.data.num_workers < 2:
+                logger.warning(
+                    "The dataloader workers decode and resize the images of multimodal sources: set data.num_workers "
+                    "to 4-8 so that they keep up"
+                )
         if config.data.eod_mask_loss:
             dataset.eod_mask_token = detect_separator(dataset.sampler.shards, tokenizer)
         else:
