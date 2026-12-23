@@ -1195,21 +1195,14 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 2
     assert config.inference.backend_port == 8101
-    client, _ = wire_inference_client(
-        config.orchestrator_config().model.client, None, config.orchestrator_config().inference, Wiring()
+    client = wire_inference_client(
+        config.orchestrator_config().model.client, config.orchestrator_config().inference, Wiring()
     )
-    assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
+    assert client.base_url == "http://localhost:8001/v1"
 
 
-@pytest.mark.parametrize(
-    "client",
-    [
-        {"model": {"client": {"base_url": "http://localhost:8001/v1"}}},
-        {"model": {"client": {"admin_base_url": ["http://localhost:8100/v1"]}}},
-        {"model": {"client": {"admin_base_url": ["http://localhost:8100/v1"]}}, "inference_metrics_roles": ["decode"]},
-    ],
-)
-def test_a_run_that_starts_inference_rejects_hand_set_endpoints(client):
+def test_a_run_that_starts_inference_rejects_hand_set_endpoints():
+    client = {"model": {"client": {"base_url": "http://localhost:8001/v1"}}}
     """The processes find the servers the run starts, so a hand-set URL can only disagree with them."""
     with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
         rl_config(inference={}, orchestrator=client)
@@ -1473,9 +1466,6 @@ def test_modelexpress_under_pd_transfers_to_every_prefill_and_decode_gpu():
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 16
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 16
-    orchestrator = config.orchestrator_config()
-    _, roles = wire_inference_client(orchestrator.model.client, None, orchestrator.inference, Wiring())
-    assert roles == ["prefill"] * 8 + ["decode"] * 8
 
 
 def test_ac_none_disables_ac_offloading():
@@ -1890,92 +1880,6 @@ def test_pd_role_connectors():
         )
 
 
-def test_pd_bidirectional_kv_transfer():
-    deployment = {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 600}}
-    config = InferenceConfig(deployment=deployment, slurm={})
-    assert config.deployment.bidirectional_kv_transfer.effective_router_ttl_s == 570
-
-    for role in ("prefill", "decode"):
-        connector = config.engine_config(role=role).build_kv_transfer_config()
-        assert connector["kv_connector"] == "NixlConnector"
-        assert connector["kv_connector_extra_config"] == {
-            "num_threads": 1,
-            "bidirectional_kv_xfer": True,
-            "decoder_kv_blocks_ttl": 600,
-        }
-
-    # The per-role engine configs drop `deployment`; bidirectional transfer survives through the persisted TTL.
-    role = EngineConfig(**dump_resolved_config(config.engine_config(role="decode")))
-    assert role.build_kv_transfer_config()["kv_connector_extra_config"]["decoder_kv_blocks_ttl"] == 600
-
-    with pytest.raises(ValidationError, match="shorter than decode_blocks_ttl_s"):
-        InferenceConfig(
-            deployment={**deployment, "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 60, "router_ttl_s": 60}},
-            slurm={},
-        )
-    with pytest.raises(ValidationError, match="requires the vllm-router"):
-        InferenceConfig(deployment=deployment, slurm={}, router={"type": "llm-d"})
-    with pytest.raises(ValidationError, match="HiSparse"):
-        InferenceConfig(deployment=deployment, slurm={}, hisparse={"host_pool_gib": 160})
-
-    # One-way P/D is unchanged: no bidirectional flags.
-    config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
-    decode = config.engine_config(role="decode").build_kv_transfer_config()
-    assert decode["kv_connector_extra_config"] == {"num_threads": 1}
-
-
-def test_pd_spill_to_store_runs_the_store_connector_in_capacity_only_mode():
-    store = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
-    deployment = {
-        "type": "disaggregated",
-        "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 20, "spill_to_store": {}},
-    }
-    config = InferenceConfig(deployment=deployment, kv_cache_offload=store, slurm={})
-    # The router keeps handles past the lease, so a late turn reaches prefill and is fetched from the store.
-    assert config.deployment.bidirectional_kv_transfer.effective_router_ttl_s == 3600
-
-    for role in ("prefill", "decode"):
-        role_config = EngineConfig(**dump_resolved_config(config.engine_config(role=role)))
-        nixl, mooncake = role_config.build_kv_transfer_config()["kv_connector_extra_config"]["connectors"]
-        assert nixl["kv_connector_extra_config"] == {
-            "num_threads": 1,
-            "bidirectional_kv_xfer": True,
-            "decoder_kv_blocks_ttl": 20,
-            "prime_rl_spill_lead_s": 10.0,
-            "prime_rl_spill_fetch_wait_s": 6.0,
-        }
-        # vLLM's store connector only mounts the client: no lookups, no loads, no saves (not even decode's).
-        assert mooncake == {
-            "kv_connector": "MooncakeStoreConnector",
-            "kv_role": "kv_consumer",
-            "kv_connector_extra_config": {"lookup_async": True, "enable_lookup": False},
-        }
-
-    with pytest.raises(ValidationError, match="needs a Mooncake kv_cache_offload"):
-        InferenceConfig(deployment=deployment, slurm={})
-    with pytest.raises(ValidationError, match="longer than"):
-        InferenceConfig(
-            deployment={
-                **deployment,
-                "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 10, "spill_to_store": {}},
-            },
-            kv_cache_offload=store,
-            slurm={},
-        )
-
-    # Without the spill the store connector keeps its usual role under P/D.
-    plain = InferenceConfig(
-        deployment={"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
-        kv_cache_offload=store,
-        slurm={},
-    )
-    mooncake = plain.engine_config(role="decode").build_kv_transfer_config()["kv_connector_extra_config"]["connectors"][
-        1
-    ]
-    assert mooncake["kv_role"] == "kv_both" and mooncake["kv_connector_extra_config"]["save_decode_cache"] is True
-    assert "enable_lookup" not in mooncake["kv_connector_extra_config"]
-
-
 def test_pd_role_engines_bake_in_their_role_vllm_and_env():
     from prime_rl.configs.base import dump_components
 
@@ -2032,14 +1936,12 @@ def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
         deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8},
         inference={
             "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
-            "router": {"type": "vllm-router", "policy": "consistent_hash", "request_timeout_secs": 600},
             "vllm": {"tensor_parallel_size": 1},
         },
         slurm={},
     )
     components = dump_components(config)
-    assert components["router"]["router"]["policy"] == "consistent_hash"
-    assert components["router"]["router"]["request_timeout_secs"] == 600
+    assert [engine["role"] for engine in components["router"]["engines"]] == ["prefill", "decode"]
     assert {"engine-prefill", "engine-decode"} <= components.keys() and "engine" not in components
     assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None, "nic_affinity": True}
     assert components["engine-prefill"]["server_per_rank"] and components["engine-decode"]["server_per_rank"]
@@ -2085,25 +1987,6 @@ def test_pd_role_engines_set_multi_node_dp_sizes():
         8,
         8,
     )
-
-
-def test_served_eval_accepts_uniform_per_rank_roles_for_internal_dp():
-    from prime_rl.configs.components.online_eval import ServedEvalConfig
-
-    source = [{"env": {"taskset": {"id": "harbor"}}}]
-    cfg = ServedEvalConfig(
-        source=source,
-        client={"admin_base_url": ["http://p0:8100/v1", "http://p1:8100/v1", "http://d0:8200/v1"]},
-        inference_metrics_roles=["prefill"] * 16 + ["decode"] * 8,
-    )
-    assert len(cfg.inference_metrics_roles) == 24
-
-    with pytest.raises(ValidationError, match="inference_metrics_roles"):
-        ServedEvalConfig(
-            source=source,
-            client={"admin_base_url": ["http://p0:8100/v1", "http://d0:8200/v1"]},
-            inference_metrics_roles=["prefill", "decode", "prefill", "decode"],
-        )
 
 
 CUSTOM_RENDERER_SOURCE = """
@@ -2632,42 +2515,6 @@ def test_env_worker_pool_config_keeps_paths_as_given_and_adds_only_what_is_set(t
     assert stored.store_dir == Path("/tmp/store")
 
 
-def _dynamo_orchestrator(sampling: dict, dynamo: bool = True) -> dict:
-    return {
-        "model": {"client": {"dynamo": {"enabled": dynamo, "discovery_url": "http://frontend:8001"}}},
-        "train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}, "sampling": sampling}]},
-        "renderer": {"name": "qwen3"},
-    }
-
-
-@pytest.mark.parametrize(
-    ("sampling", "match"),
-    [
-        ({"top_p": 0.9}, "truncated sampling"),
-        ({"top_k": 20}, "truncated sampling"),
-        ({"logprobs": 5}, "a logprob head"),
-    ],
-)
-def test_dynamo_rejects_sampling_its_sidecar_cannot_serve(sampling: dict, match: str):
-    with pytest.raises(ValidationError, match=f"Dynamo engines cannot serve {match}"):
-        OrchestratorConfig.model_validate(_dynamo_orchestrator(sampling))
-
-
-def test_dynamo_serves_plain_sampling_and_other_engines_serve_truncated_sampling():
-    OrchestratorConfig.model_validate(_dynamo_orchestrator({"temperature": 0.7}))
-    OrchestratorConfig.model_validate(_dynamo_orchestrator({"top_p": 0.9}, dynamo=False))
-
-
-def test_dynamo_rejects_score_centering_at_launch():
-    with pytest.raises(ValidationError, match="Dynamo engines cannot serve a logprob head"):
-        RLConfig.model_validate(
-            {
-                "trainer": {"loss": {"type": "icepop", "score_centering": True}},
-                "orchestrator": _dynamo_orchestrator({}),
-            }
-        )
-
-
 RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
 
 
@@ -2691,7 +2538,6 @@ def test_rl_sections_keep_the_values_the_user_wrote():
     )
     assert config.inference == InferenceSection.model_validate({"vllm": {"model": config.inference.vllm.model}})
     assert config.orchestrator.policy_samplings[0].logprobs is None
-    assert config.orchestrator.model.client.admin_base_url is None
 
     engine = config.engine_configs()["engine"]
     assert engine.vllm.enable_lora and engine.vllm.enable_return_routed_experts and engine.enable_return_sampling_mask
@@ -2712,12 +2558,12 @@ def test_sft_sections_keep_the_values_the_user_wrote():
             "deployment": {"num_train_gpus": 1, "num_infer_gpus": 2},
         }
     )
-    assert not config.inference.vllm.enable_lora and config.eval.client.admin_base_url is None
+    assert not config.inference.vllm.enable_lora
     engine = config.engine_configs()["engine"]
     assert (engine.vllm.enable_lora, engine.vllm.max_lora_rank, engine.vllm.data_parallel_size) == (True, 8, 2)
     online_eval = config.online_eval_config()
-    client, _ = wire_inference_client(online_eval.client, None, online_eval.inference, Wiring())
-    assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
+    client = wire_inference_client(online_eval.client, online_eval.inference, Wiring())
+    assert client.base_url == "http://localhost:8001/v1"
 
     scratch = SFTConfig.model_validate(
         {
@@ -2733,7 +2579,6 @@ def test_sft_sections_keep_the_values_the_user_wrote():
 
 PD_INFERENCE = {
     "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
-    "router": {"type": "vllm-router"},
     "vllm": {"tensor_parallel_size": 1},
 }
 MULTI_NODE_PD = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8}
@@ -2770,17 +2615,7 @@ def test_rl_checks_settings_that_must_agree_on_the_built_configs():
     with pytest.raises(ValidationError, match="With speculative decoding, sampler logprobs"):
         rl_config(trainer=SCORE_CENTERING, inference=pd, deployment=MULTI_NODE_PD, slurm={})
 
-    with pytest.raises(ValidationError, match="llm-d router backend does not support routed-expert return"):
-        rl_config(
-            trainer={"enable_router_replay": True},
-            inference={
-                "router": {"type": "llm-d"},
-                "deployment": {"type": "multi_node", "num_nodes": 2},
-                "vllm": {"tensor_parallel_size": 2},
-            },
-            deployment=MULTI_NODE_TP2,
-            slurm={},
-        )
+    rl_config(trainer={"enable_router_replay": True}, inference=PD_INFERENCE, deployment=MULTI_NODE_PD, slurm={})
 
 
 def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():
@@ -2934,7 +2769,7 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar", "server_per_rank"},
+            {"weight_broadcast", "pd_kv_transfer", "server_per_rank"},
         ),
         (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),
@@ -2999,16 +2834,12 @@ def test_rl_nccl_rendezvous_takes_its_host_from_the_wiring():
 
 
 def test_sft_inference_takes_its_deployment_from_the_run():
-    """The sft launcher starts inference on the run's inference nodes, behind either router backend."""
-    inference = {"router": {"type": "llm-d"}}
+    """The sft launcher starts inference on the run's inference nodes, behind the router."""
     multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2}
-    config = SFTConfig.model_validate(
-        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
-    )
+    config = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "slurm": {}, "deployment": multi_node})
     assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (2, 1)
-    assert config.components()["router"].router.type == "llm-d"
     assert [engine.servers_per_node for engine in config.components()["router"].engines] == [8]
-    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}})
     assert [engine.servers_per_node for engine in local.components()["router"].engines] == [1]
 
 
@@ -3193,27 +3024,9 @@ ENTRYPOINTS = {
 }
 
 
-PD_BIDIRECTIONAL = {
-    "deployment": {
-        "type": "disaggregated",
-        "num_prefill_replicas": 1,
-        "num_decode_replicas": 1,
-        "bidirectional_kv_transfer": {},
-    }
-}
-
-
-@pytest.mark.parametrize("policy", [None, "fail"])
-def test_bidirectional_prefill_recomputes_unless_a_policy_is_set(policy):
-    inference = {**PD_BIDIRECTIONAL, "kv_load_failure_policy": policy}
-    config = rl_config(deployment=MULTI_NODE_RL, inference=inference, slurm={})
-    assert config.engine_configs()["engine-prefill"].kv_load_failure_policy == (policy or "recompute")
-    assert config.engine_configs()["engine-decode"].kv_load_failure_policy == policy
-
-
 ROUND_TRIPS = {
     **ENTRYPOINTS,
-    "rl-pd-bidirectional": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_BIDIRECTIONAL, slurm={}),
+    "rl-pd": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_INFERENCE, slurm={}),
     "rl-llep": lambda: rl_config(trainer={"model": {"moe": {"dispatch": {"type": "mega_moe", "llep": {}}}}}),
     "rl-lora": lambda: rl_config(inference={}, trainer={"model": {"lora": {"rank": 8}}}),
     "rl-kv-offload": lambda: rl_config(inference={"kv_cache_offload": {"type": "native", "cpu": {"num_bytes": 1000}}}),
@@ -3388,17 +3201,6 @@ def test_num_infer_nodes_total_disaggregated_and_zero():
     assert (cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (3, 2)
     assert cfg.placement()["engine-prefill"] == Placement(replicas=2, nodes=1, gpus_per_node=8)
     assert cfg.placement()["engine-decode"] == Placement(replicas=4, nodes=1, gpus_per_node=8)
-    from prime_rl.orchestrator.clients import wire_inference_client
-    from prime_rl.utils.wiring import Wiring
-
-    orchestrator = cfg.orchestrator_config()
-    _, roles = wire_inference_client(
-        orchestrator.model.client,
-        orchestrator.inference_metrics_roles,
-        orchestrator.inference,
-        Wiring.local(cfg.placement()),
-    )
-    assert (len(roles), roles.count("prefill"), roles.count("decode")) == (48, 16, 32)
 
     with pytest.raises(ValidationError, match="divisible"):
         rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 5}, inference=pd3, slurm={})
@@ -3520,15 +3322,15 @@ def test_launch_lists_the_metrics_ports_of_the_services():
     from prime_rl.configs.base import Placement
 
     mooncake = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
-    llmd = InferenceConfig(slurm={}, kv_cache_offload=mooncake, router={"type": "llm-d"})
-    launch = launch_of(llmd)
+    inference = InferenceConfig(slurm={}, kv_cache_offload=mooncake)
+    launch = launch_of(inference)
     metrics = {key: [port.port for port in where.ports if port.metrics] for key, where in launch.components.items()}
-    assert metrics["router"] == [llmd.components()["router"].prometheus_port]
+    assert metrics["router"] == [29000]
     assert metrics["mooncake"] == [9003]
-    assert metrics["engine"] == [llmd.engine_config().server.port]
+    assert metrics["engine"] == [inference.engine_config().server.port]
     # Peer engines reach the prefixes stored on a node through its Mooncake clients.
     client = next(port for port in launch.components["engine"].ports if port.name == "mooncake-client")
     assert (client.port, client.count) == (50052, 8)
-    # Without a configured port, the llm-d EPP serves its metrics on its default.
-    router = llmd.components()["router"].model_copy(update={"prometheus_port": None})
-    assert [port.port for port in router.ports(Placement()) if port.metrics] == [9090]
+    # A router without a metrics port lists only its client port.
+    router = inference.components()["router"].model_copy(update={"prometheus_port": None})
+    assert [port.port for port in router.ports(Placement()) if port.metrics] == []

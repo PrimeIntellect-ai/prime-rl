@@ -66,7 +66,7 @@ from prime_rl.orchestrator.ckpt import (
     wait_for_writer,
 )
 from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
-from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane, wire_inference_client
+from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, wire_inference_client
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
@@ -289,10 +289,9 @@ class Orchestrator:
             eval_client_type="openai_chat_completions",
             renderer_config=config.renderer,
             renderer_model_name=renderer_model_name,
+            release_sessions=True,
         )
-        self.admin_plane = setup_admin_plane(
-            config.model.client, config.model.name, roles=config.inference_metrics_roles
-        )
+        self.admin_plane = AdminPlane(config.model.client)
         if config.speculative_decoding is not None:
             # A draft restored from live updates loads with the startup policy.
             self.draft_loader = DraftLoader(self.admin_plane, self.launch_draft, config.speculative_decoding.draft)
@@ -479,8 +478,7 @@ class Orchestrator:
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor when collection is on.
         self.inference_metrics = InferenceMetricsCollector(
-            self.admin_plane.clients,
-            roles=config.inference_metrics_roles,
+            self.admin_plane,
             on_load=self.concurrency.observe,
             log_metrics=config.collect_inference_metrics,
         )
@@ -1739,9 +1737,9 @@ def prepare_resume_path(
 
 def wire_orchestrator(config: OrchestratorConfig, wiring: Wiring) -> OrchestratorConfig:
     """``config`` with the policy client pointed at the run's inference on the hosts of ``wiring``."""
-    client, roles = wire_inference_client(config.model.client, config.inference_metrics_roles, config.inference, wiring)
+    client = wire_inference_client(config.model.client, config.inference, wiring)
     model = dump_resolved_config(config.model) | {"client": dump_resolved_config(client)}
-    return copy_validated(config, model=model, inference_metrics_roles=roles)
+    return copy_validated(config, model=model)
 
 
 @clean_exit

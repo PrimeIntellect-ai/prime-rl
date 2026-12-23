@@ -45,13 +45,10 @@ class EngineEndpoints(BaseConfig):
 
 
 class InferenceEndpoints(BaseConfig):
-    """Where a client finds the run's inference: the router, and the engines behind it for admin requests."""
+    """Where a client finds the run's router."""
 
     router_port: int = Field(ge=1, le=65535)
     """Port of the router, which runs on the first node of the ``router`` component."""
 
     router_host: str | None = None
     """The address the router binds, if the config names one."""
-
-    engines: list[EngineEndpoints]
-    """The engines behind the router."""

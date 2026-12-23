@@ -1,11 +1,10 @@
 from pathlib import Path
-from typing import Literal
 
 from pydantic import Field, model_validator
 
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
-from prime_rl.configs.blocks.client import VLLMClientConfig, resolve_client_roles
+from prime_rl.configs.blocks.client import VLLMClientConfig
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
@@ -26,10 +25,6 @@ class ServedEvalConfig(EvalSourcesConfig):
     """Adaptive in-flight episode concurrency, sized by the same controller as
     ``[orchestrator.concurrency]``. Set ``min_inflight = max_inflight`` to pin it."""
 
-    inference_metrics_roles: list[Literal["prefill", "decode"]] | None = None
-    """P/D role of each ``client.admin_base_url`` entry, in the same order: labels inference
-    metrics and lets the concurrency controller read prefill and decode engines apart."""
-
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch: at most this many episodes start per minute. Each
     episode counts once, so a group of ``group_size`` episodes counts ``group_size``
@@ -47,20 +42,6 @@ class ServedEvalConfig(EvalSourcesConfig):
     ``heartbeat.min_interval`` seconds. When episodes stop landing, the pings stop
     and the heartbeat goes stale on Better Stack after its grace period. Size that
     period + grace above the longest legitimate gap between episodes."""
-
-    @model_validator(mode="after")
-    def validate_inference_metrics_roles(self):
-        if self.inference_metrics_roles is not None:
-            admin_urls = self.client.admin_base_url or []
-            try:
-                resolve_client_roles(len(admin_urls), self.inference_metrics_roles)
-            except ValueError as err:
-                raise ValueError(
-                    f"inference_metrics_roles has {len(self.inference_metrics_roles)} role(s) but "
-                    f"client.admin_base_url has {len(admin_urls)} URL(s): give one role per admin URL "
-                    "(or one uniform block per pod under internal DP)"
-                ) from err
-        return self
 
     @property
     def env_addresses(self) -> dict[tuple[str, str], str | None]:
@@ -138,9 +119,8 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     trainer's, so the process logs to the trainer's W&B and Prime runs."""
 
     inference: InferenceEndpoints | None = None
-    """The run's router and engines. When set, ``client`` keeps a default ``base_url`` only until the process
-    starts: it then points at the router, and ``admin_base_url`` (if unset) at every engine API server, on the
-    hosts in ``PRL_HOSTS``."""
+    """The run's router. When set, ``client`` keeps a default ``base_url`` only until the process starts: it then
+    points at the router, on its host in ``PRL_HOSTS``."""
 
     env_worker_pool_ports: dict[str, int] = {}
     """Port of each env worker pool the run starts, keyed ``envs/eval/<source name>``. Each pool's replicas run on

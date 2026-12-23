@@ -1,0 +1,50 @@
+name: prl-router
+
+# Publishes dev wheels for every router change, on pull requests and on main, so a
+# pull request can pin the router it changes. All dev wheels are assets of the
+# `prl-router-dev` prerelease. `release.yml` builds the wheels of a prime-rl release.
+on:
+  push:
+    branches:
+      - main
+    paths: &paths
+      - 'packages/prl-router/**'
+      - '.github/workflows/prl-router*.yml'
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    uses: ./.github/workflows/prl-router-wheels.yml
+    with:
+      dev: true
+
+  publish:
+    # The token of a pull request from a fork cannot write releases.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: wheels
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: wheel-*
+          merge-multiple: true
+      # A rerun builds the same version again. It keeps the wheels that are up, because uv.lock pins their hashes.
+      - name: Upload the dev wheels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          published=$(gh release view prl-router-dev --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          for wheel in dist/*.whl; do
+            if ! grep -qxF "$(basename "$wheel")" <<< "$published"; then
+              gh release upload prl-router-dev "$wheel" --repo "$GITHUB_REPOSITORY"
+            fi
+          done
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/prl-router-dev"
+          (cd dist && printf -- "- $url/%s\n" *.whl) >> "$GITHUB_STEP_SUMMARY"

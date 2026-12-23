@@ -8,7 +8,7 @@ from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig, La
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
-from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
+from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.engine.kv_cache import (
     MOONCAKE_CLIENT_PORT,
     MOONCAKE_MAX_CLIENTS,
@@ -162,9 +162,6 @@ class EngineConfig(EngineSection, ComponentConfig):
     def ports(self, placement: Placement) -> list[LaunchPort]:
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
-        if self.pd_sidecar is not None:
-            port = self.server.port + self.pd_sidecar.port_offset
-            ports.append(LaunchPort(name="pd-sidecar", port=port, count=servers))
         if self.pd_kv_transfer is not None:
             ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
         if self.group_spans_nodes:
@@ -182,9 +179,6 @@ class EngineConfig(EngineSection, ComponentConfig):
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
 
-    pd_sidecar: PDSidecarConfig | None = None
-    """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
-    disaggregated deployment behind llm-d."""
     server_per_rank: bool = False
     """Run one API server process per local data parallel rank, each on its own ``tensor_parallel_size`` GPUs and
     on ``server.port + k``, behind the router. The process of each node starts its node's servers and finds the
