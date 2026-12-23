@@ -55,6 +55,7 @@ class OnlineEval:
         self.last_step = config.resume_step or 0
         self.receiver: WeightReceiver | None = None
         self.champions: dict[str, ChampionState] = {}
+        self._champion_history: dict[str, list[ChampionState]] = {}
 
     async def run(self) -> None:
         config = self.config
@@ -181,24 +182,51 @@ class OnlineEval:
     def _champions_path(self) -> Path:
         return get_file_monitor_dir(self.config.output_dir) / "champions.json"
 
+    def _record_champion(self, env_name: str, champion: ChampionState) -> None:
+        self.champions[env_name] = champion
+        history = [entry for entry in self._champion_history.get(env_name, []) if entry.step != champion.step]
+        history.append(champion)
+        self._champion_history[env_name] = history
+
+    @staticmethod
+    def _serialize_champion(champ: ChampionState) -> dict:
+        return {
+            "step": champ.step,
+            "mean_reward": champ.mean_reward,
+            "task_scores": {
+                task_hash: {
+                    "mean_reward": tb.mean_reward,
+                    "durations": list(tb.durations),
+                    "solved": tb.solved,
+                }
+                for task_hash, tb in champ.task_scores.items()
+            },
+        }
+
+    @staticmethod
+    def _deserialize_champion(entry: dict) -> ChampionState | None:
+        scores = {
+            task_hash: TaskBaseline(
+                mean_reward=float(tb["mean_reward"]),
+                durations=tuple(float(d) for d in tb.get("durations", ())),
+                solved=bool(tb["solved"]) if tb.get("solved") is not None else None,
+            )
+            for task_hash, tb in entry.get("task_scores", {}).items()
+        }
+        if not scores:
+            return None
+        return ChampionState(step=entry.get("step"), mean_reward=float(entry["mean_reward"]), task_scores=scores)
+
     def _save_champions(self) -> None:
-        """Persist current in-session Champions so resumed ``OnlineEval`` runs keep them."""
+        """Persist in-session Champion history so resumed ``OnlineEval`` runs can restore
+        the exact Champion active before ``resume_step`` (even when ``retrigger_on_resume``
+        re-evaluates ``resume_step``)."""
         path = self._champions_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            env_name: {
-                "step": champ.step,
-                "mean_reward": champ.mean_reward,
-                "task_scores": {
-                    task_hash: {
-                        "mean_reward": tb.mean_reward,
-                        "durations": list(tb.durations),
-                        "solved": tb.solved,
-                    }
-                    for task_hash, tb in champ.task_scores.items()
-                },
-            }
-            for env_name, champ in self.champions.items()
+            env_name: [self._serialize_champion(entry) for entry in history]
+            for env_name, history in self._champion_history.items()
+            if history
         }
         tmp = path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2) + "\n")
@@ -211,29 +239,31 @@ class OnlineEval:
         raw = json.loads(path.read_text())
         resume_step = self.config.resume_step
         retrigger = self.config.retrigger_on_resume
-        for env_name, entry in raw.items():
-            step = entry.get("step")
-            if resume_step is not None and step is not None:
-                if step > resume_step or (retrigger and step == resume_step):
-                    continue
-            scores = {
-                task_hash: TaskBaseline(
-                    mean_reward=float(tb["mean_reward"]),
-                    durations=tuple(float(d) for d in tb.get("durations", ())),
-                    solved=bool(tb["solved"]) if tb.get("solved") is not None else None,
-                )
-                for task_hash, tb in entry.get("task_scores", {}).items()
-            }
-            if not scores:
+        pruned = False
+        for env_name, raw_entries in raw.items():
+            entries = raw_entries if isinstance(raw_entries, list) else [raw_entries]
+            eligible: list[ChampionState] = []
+            for raw_entry in entries:
+                step = raw_entry.get("step")
+                if resume_step is not None and step is not None:
+                    if step > resume_step or (retrigger and step == resume_step):
+                        pruned = True
+                        continue
+                parsed = self._deserialize_champion(raw_entry)
+                if parsed is not None:
+                    eligible.append(parsed)
+            if not eligible:
                 continue
-            self.champions[env_name] = ChampionState(
-                step=step, mean_reward=float(entry["mean_reward"]), task_scores=scores
-            )
-            step_label = f"step {step}" if step is not None else "baseline_dir"
+            self._champion_history[env_name] = eligible
+            restored = eligible[-1]
+            self.champions[env_name] = restored
+            step_label = f"step {restored.step}" if restored.step is not None else "baseline_dir"
             get_logger().info(
                 f"Restored Champion for {env_name} ({step_label}, "
-                f"mean_reward={entry['mean_reward']:.4f}, tasks={len(scores)}) from {path}"
+                f"mean_reward={restored.mean_reward:.4f}, tasks={len(restored.task_scores)}) from {path}"
             )
+        if pruned:
+            self._save_champions()
 
     async def _seed_champions(self) -> None:
         """Restore persisted in-session Champions on resume, and seed any remaining envs from
@@ -258,7 +288,7 @@ class OnlineEval:
                 (lambda tb: tb.solved_score) if (use_pass_at_k and group_size > 1) else (lambda tb: tb.mean_reward)
             )
             mean_reward = sum(score_fn(tb) for tb in scores.values()) / len(scores)
-            self.champions[env_name] = ChampionState(step=None, mean_reward=mean_reward, task_scores=scores)
+            self._record_champion(env_name, ChampionState(step=None, mean_reward=mean_reward, task_scores=scores))
             get_logger().info(
                 f"Seeded initial Champion for {env_name} from {early_stop.baseline_dir} "
                 f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, method={early_stop.method})"
@@ -291,8 +321,9 @@ class OnlineEval:
         mean_reward = sum(score_fn(tb) for tb in batch.task_scores.values()) / len(batch.task_scores)
         current = self.champions.get(batch.env_name)
         if current is None:
-            self.champions[batch.env_name] = ChampionState(
-                step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)
+            self._record_champion(
+                batch.env_name,
+                ChampionState(step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)),
             )
             self._save_champions()
             get_logger().info(
@@ -305,8 +336,9 @@ class OnlineEval:
         if improved:
             delta = batch.paired_delta if batch.paired_delta is not None else mean_reward - current.mean_reward
             prev_label = f"step {current.step}" if current.step is not None else "baseline_dir"
-            self.champions[batch.env_name] = ChampionState(
-                step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)
+            self._record_champion(
+                batch.env_name,
+                ChampionState(step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)),
             )
             self._save_champions()
             get_logger().success(
