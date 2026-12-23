@@ -1,0 +1,24 @@
+#   uv run rl @ recipes/deepseek-v4-flash-0731/rl.toml @ recipes/deepseek-v4-flash-0731/gpu/rl/b200.toml @ recipes/data/rl/fake.toml @ benchmarks/scripts/nvfp4-weight-quant/e2e/ab.toml --dry-run
+max_steps = 20
+ckpt = "None"
+dashboard = false
+
+[deployment]
+num_train_nodes = 1
+
+[trainer.model]
+ep = 1
+
+[trainer.model.debug]
+num_layers = 3
+force_balanced_routing = true
+
+[trainer.model.quantization]
+recipe = "mxfp8_rceil"
+quantized_all_gather = false
+
+[trainer.model.moe.compute]
+type = "nvfp4"
+
+[trainer.data.fake]
+batch_size = 20
