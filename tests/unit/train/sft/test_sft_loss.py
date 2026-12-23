@@ -3,7 +3,7 @@ import torch
 import torch.nn.functional as F
 
 from prime_rl.trainer.models.layers import lm_head as lm_head_module
-from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX, FusedOutputLinear, VanillaOutputLinear
+from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX, FusedOutputLinear, LossGroups, VanillaOutputLinear
 
 B, S, H, V = 2, 7, 8, 37
 UPSTREAM = 0.25  # stands in for the 1 / grad_accum_steps scaling in the SFT loop
@@ -50,6 +50,39 @@ def test_lm_head_labels_without_temperature_returns_summed_cross_entropy(head, c
     torch.testing.assert_close(out["loss"], reference, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(hidden.grad, ref_hidden_grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(lm_head.weight.grad, ref_weight_grad, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("head", list(HEADS))
+@pytest.mark.parametrize("chunk_size", [1, 5, 64])
+@pytest.mark.parametrize("scored_only", [False, True])
+def test_lm_head_loss_groups_sum_per_group_and_weight_the_loss(head, chunk_size, scored_only):
+    hidden, weight, target_ids, loss_mask = _inputs()
+    group_ids = torch.randint(0, 3, (B, S))
+    label_weights = torch.rand(B, S) + 0.5
+
+    ref_hidden = hidden.detach().clone().requires_grad_(True)
+    ref_weight = weight.detach().clone().requires_grad_(True)
+    token_ce = F.cross_entropy((ref_hidden @ ref_weight.t()).view(-1, V), target_ids.view(-1), reduction="none")
+    token_ce = token_ce * loss_mask.view(-1)
+    reference = (token_ce * label_weights.view(-1)).sum()
+    (reference * UPSTREAM).backward()
+    ref_groups = torch.zeros(3).index_add_(0, group_ids.view(-1), token_ce.detach())
+
+    lm_head = HEADS[head](chunk_size)
+    lm_head.weight = torch.nn.Parameter(weight.clone())
+    hidden = hidden.clone().requires_grad_(True)
+    out = lm_head(
+        hidden,
+        target_ids.masked_fill(~loss_mask, IGNORE_INDEX),
+        num_labels=int(loss_mask.sum()) if scored_only else None,
+        loss_groups=LossGroups(group_ids, 3, label_weights),
+    )
+    (out["loss"] * UPSTREAM).backward()
+
+    torch.testing.assert_close(out["loss"], reference.detach(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(out["group_loss"], ref_groups, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(hidden.grad, ref_hidden.grad, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(lm_head.weight.grad, ref_weight.grad, rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.parametrize("chunk_size", [1, 5, 64])
