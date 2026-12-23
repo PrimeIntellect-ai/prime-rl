@@ -25,8 +25,8 @@ PUBLISH_TIMEOUT_S = 60
 TENSOR_FIELDS = ("dtype", "shape", "stride", "storage_offset", "hashed_shape", "device", "sha256")
 
 
-# Below the range that outgoing connections take theirs from
-PORTS = range(20000, 32768)
+# Below the ports that outgoing connections take: from 32768 on Linux, from 16000 in gVisor (Modal)
+PORTS = range(10000, 16000)
 PORTS_PER_CI_JOB = 256
 _drawn_ports: set[int] = set()
 
