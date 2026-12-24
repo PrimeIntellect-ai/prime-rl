@@ -103,6 +103,7 @@ class EvalRunner:
     def __init__(self, config: EvalConfig | SFTOnlineEvalConfig, *, run_dir: Path, run_name: str | None) -> None:
         self.config = config
         self.early_stop = config.early_stop
+        self.early_stop_baseline = config.early_stop_baseline
         self.run_dir = run_dir
         self.run_name = run_name
         self.defer_workers = isinstance(config, EvalConfig) and config.resume is not None
@@ -163,26 +164,26 @@ class EvalRunner:
             self.eval_envs, intervals=intervals, skip_first_step=skip_first_step, is_resumed=is_resumed
         )
         self.eval_sink = EvalSink(eval_envs=self.eval_envs, early_stop=config.early_stop)
-        if isinstance(config, EvalConfig) and config.early_stop is not None and config.early_stop.method != "none":
-            if config.early_stop.baseline_dir is not None:
+        if isinstance(config, EvalConfig) and config.early_stop:
+            if config.early_stop_baseline is not None:
                 self.champion_baselines = await asyncio.to_thread(
-                    load_champion_baselines, config.early_stop.baseline_dir, self.eval_envs.names
+                    load_champion_baselines, config.early_stop_baseline, self.eval_envs.names
                 )
                 for env_name in self.eval_envs.names:
                     n_base = len(self.champion_baselines.get(env_name, {}))
                     if n_base == 0:
                         get_logger().warning(
-                            f"Early-stop baseline at {config.early_stop.baseline_dir} had 0 matching tasks for "
+                            f"Early-stop baseline at {config.early_stop_baseline} had 0 matching tasks for "
                             f"{env_name} - sequential early stopping disabled for this env"
                         )
                     else:
                         get_logger().info(
                             f"Loaded {n_base} Champion baseline task(s) for {env_name} "
-                            f"from {config.early_stop.baseline_dir} (method={config.early_stop.method})"
+                            f"from {config.early_stop_baseline} (posterior_eol)"
                         )
             else:
                 get_logger().warning(
-                    f"early_stop.method={config.early_stop.method!r} set without baseline_dir in standalone eval "
+                    "early_stop=True set without early_stop_baseline in standalone eval "
                     "- sequential early stopping disabled"
                 )
         self.policy = Policy(version=0, model_name=config.model)
@@ -288,13 +289,6 @@ class EvalRunner:
             cancel_tasks.discard(done_task)
             done_task.result()
 
-        for group_id in self.eval_sink.drain_pass_at_k_cancellations():
-            task = asyncio.create_task(
-                self.dispatcher.drop_eval_group(group_id, reason="pass_at_k_early_stop"),
-                name=f"pass-at-k-cancel-{group_id[:8]}",
-            )
-            cancel_tasks.add(task)
-
         for env_name, stop_step, _result in self.eval_sink.drain_early_stops():
             if env_name not in pending:
                 continue
@@ -318,21 +312,15 @@ class EvalRunner:
         rejoin in plan order alongside new arrivals. When ``superseding_step`` returns
         a newer checkpoint, the unfinished episodes of this epoch are cancelled so the
         caller can move on to it."""
-        if self.early_stop is not None:
+        if self.early_stop:
             baselines = champion_baselines if champion_baselines is not None else self.champion_baselines
             for env_name in fired:
                 planned_groups = self.eval_source.planned_groups.get((env_name, step), [])
                 if not planned_groups:
                     continue
                 gatekeeper: PairedGatekeeper | None = None
-                if self.early_stop.method != "none" and (champ := baselines.get(env_name)):
-                    use_pass_at_k = self.early_stop.pass_at_k_early_stop and self.eval_sink.group_size_for(env_name) > 1
-                    gatekeeper = PairedGatekeeper(
-                        self.early_stop,
-                        champ,
-                        population_size=len(planned_groups),
-                        use_pass_at_k_score=use_pass_at_k,
-                    )
+                if champ := baselines.get(env_name):
+                    gatekeeper = PairedGatekeeper(champ, population_size=len(planned_groups))
                 self.eval_sink.register_epoch(env_name, step, planned_groups=planned_groups, gatekeeper=gatekeeper)
 
         for env_name in fired:
@@ -468,15 +456,13 @@ class EvalRunner:
         existing[batch.env_name] = {
             "env_name": batch.env_name,
             "step": batch.step,
-            "method": self.early_stop.method if self.early_stop is not None else "none",
+            "method": "posterior_eol",
             "promoted": True,
             "paired_delta": batch.paired_delta,
             "paired_se": batch.paired_se,
             "tasks_evaluated": batch.tasks_evaluated,
             "tasks_total": batch.tasks_total,
-            "baseline_dir": str(self.early_stop.baseline_dir)
-            if self.early_stop is not None and self.early_stop.baseline_dir is not None
-            else None,
+            "baseline_dir": str(self.early_stop_baseline) if self.early_stop_baseline is not None else None,
         }
         marker_path.write_text(json.dumps(existing, indent=2) + "\n")
         return marker_path
@@ -497,7 +483,7 @@ class EvalRunner:
         def epoch_metrics() -> dict[str, float]:
             metrics = acc.to_wandb()
             metrics[f"eval/{batch.env_name}/policy_version"] = float(batch.step)
-            if self.early_stop is not None and (
+            if self.early_stop and (
                 batch.early_stopped or batch.paired_delta is not None or batch.tasks_total is not None
             ):
                 prefix = f"eval/{batch.env_name}/early_stop"
@@ -550,7 +536,7 @@ class EvalRunner:
                 f"Completed {acc.num_episodes}/{acc.total_attempts} | Cancelled {acc.cancelled}/{acc.total_attempts}"
             )
             return
-        if acc.cancelled - acc.pass_at_k_cancelled > 0:
+        if acc.cancelled:
             get_logger().warning(
                 f"Partially evaluated {batch.env_name} (Step {batch.step}) | "
                 f"{format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
@@ -558,11 +544,11 @@ class EvalRunner:
                 f"Completed {acc.num_episodes}/{acc.total_attempts} | Cancelled {acc.cancelled}/{acc.total_attempts}"
             )
             return
-        suffix = ""
-        if batch.promoted and batch.paired_delta is not None:
-            suffix += f" | Promoted (delta={batch.paired_delta:+.4f})"
-        if acc.pass_at_k_cancelled:
-            suffix += f" | pass@k skipped {acc.pass_at_k_cancelled}/{acc.total_attempts}"
+        suffix = (
+            f" | Promoted (delta={batch.paired_delta:+.4f})"
+            if batch.promoted and batch.paired_delta is not None
+            else ""
+        )
         get_logger().success(
             f"Evaluated {batch.env_name} (Step {batch.step}) | "
             f"{format_time(elapsed):>7} | Reward {s['reward']:.4f} | "

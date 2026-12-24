@@ -38,7 +38,7 @@ class Progress:
 
 WorkKind = Literal["train", "eval"]
 
-CancelReason = Literal["overload", "superseded", "shutdown", "stale", "early_stop", "pass_at_k_early_stop"]
+CancelReason = Literal["overload", "superseded", "shutdown", "stale", "early_stop"]
 
 
 @dataclass

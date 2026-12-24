@@ -12,13 +12,7 @@ from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, HeartbeatConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
-from prime_rl.configs.components.orchestrator.sources import (
-    EvalEarlyStopConfig as EvalEarlyStopConfig,
-)
-from prime_rl.configs.components.orchestrator.sources import (
-    EvalSourcesConfig,
-    ScheduledEvalConfig,
-)
+from prime_rl.configs.components.orchestrator.sources import EvalSourcesConfig, ScheduledEvalConfig
 
 
 class ServedEvalConfig(EvalSourcesConfig):
@@ -54,9 +48,22 @@ class ServedEvalConfig(EvalSourcesConfig):
     and the heartbeat goes stale on Better Stack after its grace period. Size that
     period + grace above the longest legitimate gap between episodes."""
 
-    early_stop: EvalEarlyStopConfig | None = None
-    """Optional paired sequential checkpoint gatekeeping and pass@k sibling early-stop config.
-    Disabled by default (``None``)."""
+    early_stop: bool = False
+    """Enable paired sequential checkpoint early stopping (Posterior EOL). In ``OnlineEval``,
+    tracks the in-session full-population champion automatically across weight broadcasts; in
+    standalone ``eval``, pair with ``early_stop_baseline``."""
+
+    early_stop_baseline: Path | None = None
+    """Run directory (or trace-stream directory) of the champion baseline for paired sequential
+    early stopping. Setting this path automatically enables ``early_stop``: in standalone
+    ``eval`` it provides the champion scores, and in ``OnlineEval`` it optionally seeds the
+    initial champion before the first completed epoch."""
+
+    @model_validator(mode="after")
+    def enable_early_stop_from_baseline(self):
+        if self.early_stop_baseline is not None:
+            self.early_stop = True
+        return self
 
     @model_validator(mode="after")
     def validate_inference_metrics_roles(self):

@@ -198,7 +198,6 @@ class OnlineEval:
                 task_hash: {
                     "mean_reward": tb.mean_reward,
                     "durations": list(tb.durations),
-                    "solved": tb.solved,
                 }
                 for task_hash, tb in champ.task_scores.items()
             },
@@ -210,7 +209,6 @@ class OnlineEval:
             task_hash: TaskBaseline(
                 mean_reward=float(tb["mean_reward"]),
                 durations=tuple(float(d) for d in tb.get("durations", ())),
-                solved=bool(tb["solved"]) if tb.get("solved") is not None else None,
             )
             for task_hash, tb in entry.get("task_scores", {}).items()
         }
@@ -271,55 +269,48 @@ class OnlineEval:
 
     async def _seed_champions(self) -> None:
         """Restore persisted in-session Champions on resume, and seed any remaining envs from
-        ``early_stop.baseline_dir`` when configured."""
-        early_stop = self.config.early_stop
-        if early_stop is None or early_stop.method == "none":
+        ``early_stop_baseline`` when configured."""
+        if not self.config.early_stop:
             return
         if self.config.resume_step is not None:
             await asyncio.to_thread(self._load_saved_champions)
-        if early_stop.baseline_dir is None:
+        baseline_dir = self.config.early_stop_baseline
+        if baseline_dir is None:
             return
         all_names = self.runner.eval_envs.names
         if all(name in self.champions for name in all_names):
             return
-        loaded = await asyncio.to_thread(load_champion_baselines, early_stop.baseline_dir, all_names)
-        use_pass_at_k = early_stop.pass_at_k_early_stop
+        loaded = await asyncio.to_thread(load_champion_baselines, baseline_dir, all_names)
         seeded = False
         for env_name, scores in loaded.items():
             if env_name in self.champions or not scores:
                 continue
-            group_size = self.runner.eval_sink.group_size_for(env_name)
-            score_fn = (
-                (lambda tb: tb.solved_score) if (use_pass_at_k and group_size > 1) else (lambda tb: tb.mean_reward)
-            )
-            mean_reward = sum(score_fn(tb) for tb in scores.values()) / len(scores)
+            mean_reward = sum(tb.mean_reward for tb in scores.values()) / len(scores)
             self._record_champion(env_name, ChampionState(step=None, mean_reward=mean_reward, task_scores=scores))
             seeded = True
             get_logger().info(
-                f"Seeded initial Champion for {env_name} from {early_stop.baseline_dir} "
-                f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, method={early_stop.method})"
+                f"Seeded initial Champion for {env_name} from {baseline_dir} "
+                f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, posterior_eol)"
             )
         if seeded:
             await asyncio.to_thread(self._save_champions)
 
     def champion_baselines_for(self, fired: list[str]) -> dict[str, dict[str, TaskBaseline]] | None:
         """Return current Champion per-task baselines for the fired environments."""
-        early_stop = self.config.early_stop
-        if early_stop is None or early_stop.method == "none":
+        if not self.config.early_stop:
             return None
         return {env_name: self.champions[env_name].task_scores for env_name in fired if env_name in self.champions}
 
     def update_champion(self, batch: EvalBatch) -> None:
         """Promote a full-population ``EvalBatch`` to the in-session Champion when it improves
         on the current Champion (or initializes the Champion on the first complete epoch)."""
-        early_stop = self.config.early_stop
-        if early_stop is None or early_stop.method == "none":
+        if not self.config.early_stop:
             return
         if batch.early_stopped:
             if self._deferred_pruned.pop(batch.env_name, None) is not None:
                 self._save_champions()
             return
-        if batch.accumulator.cancelled - batch.accumulator.pass_at_k_cancelled > 0:
+        if batch.accumulator.cancelled > 0:
             return
         pruned = self._deferred_pruned.pop(batch.env_name, None) is not None
         if not batch.task_scores:
@@ -327,9 +318,7 @@ class OnlineEval:
                 self._save_champions()
             return
 
-        use_pass_at_k = early_stop.pass_at_k_early_stop and batch.accumulator.group_size > 1
-        score_fn = (lambda tb: tb.solved_score) if use_pass_at_k else (lambda tb: tb.mean_reward)
-        mean_reward = sum(score_fn(tb) for tb in batch.task_scores.values()) / len(batch.task_scores)
+        mean_reward = sum(tb.mean_reward for tb in batch.task_scores.values()) / len(batch.task_scores)
         current = self.champions.get(batch.env_name)
         if current is None:
             self._record_champion(

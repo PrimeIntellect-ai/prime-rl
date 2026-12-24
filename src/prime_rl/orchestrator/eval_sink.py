@@ -1,13 +1,13 @@
-"""Evaluation-side incremental epoch aggregation.
+"""Evaluation sink — assembles per-environment eval epochs from completed episodes.
 
 Each arriving episode, dispatch failure, or cancellation is folded into an
 ``EvalAccumulator`` immediately so the sink retains only compact numeric
 statistics rather than every ``EpisodeHead`` for the whole epoch.
 
-When an ``EvalEarlyStopConfig`` is provided, the sink also tracks per-group
-completion in deterministic planned task order so paired sequential gatekeeping
-evaluates only on complete multiples of ``check_every_tasks`` (guarding against
-async completion-time bias) and optionally triggers ``pass@k`` sibling cancellation.
+When ``early_stop=True``, the sink also tracks per-group completion in
+deterministic planned task order so paired sequential gatekeeping evaluates
+only on complete multiples of ``CHECK_EVERY_TASKS`` (guarding against async
+completion-time bias).
 """
 
 from __future__ import annotations
@@ -17,12 +17,12 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from prime_rl.configs.components.orchestrator.sources import EvalEarlyStopConfig
 from prime_rl.eval.gatekeeper import (
+    CHECK_EVERY_TASKS,
+    MIN_TASKS,
     GatekeeperResult,
     PairedGatekeeper,
     TaskBaseline,
-    episode_solved,
     extract_episode_score_and_duration,
 )
 from prime_rl.orchestrator.envs import EvalEnvs
@@ -46,14 +46,12 @@ class _EpochState:
     group_attempts: list[int] = field(init=False)
     group_rewards: list[list[float]] = field(init=False)
     group_durations: list[list[float]] = field(init=False)
-    group_solved: list[bool] = field(init=False)
     prefix_completed: int = 0
     last_checked_prefix: int = 0
     early_stop_disabled: bool = False
     stop_result: GatekeeperResult | None = None
     win_result: GatekeeperResult | None = None
     promoted: bool = False
-    pass_at_k_cancelled: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         n = len(self.planned_groups)
@@ -61,7 +59,6 @@ class _EpochState:
         self.group_attempts = [0] * n
         self.group_rewards = [[] for _ in range(n)]
         self.group_durations = [[] for _ in range(n)]
-        self.group_solved = [False] * n
 
     def advance_prefix(self) -> None:
         n = len(self.planned_groups)
@@ -69,15 +66,13 @@ class _EpochState:
             self.prefix_completed += 1
 
     def scored_prefix(self, count: int) -> list[tuple[str, float]]:
-        use_pass_at_k = self.gatekeeper is not None and self.gatekeeper.use_pass_at_k_score
         pairs: list[tuple[str, float]] = []
         for idx in range(min(count, len(self.planned_groups))):
             rewards = self.group_rewards[idx]
             if not rewards:
                 continue
             _, task_hash = self.planned_groups[idx]
-            score = (1.0 if self.group_solved[idx] else 0.0) if use_pass_at_k else (sum(rewards) / len(rewards))
-            pairs.append((task_hash, score))
+            pairs.append((task_hash, sum(rewards) / len(rewards)))
         return pairs
 
     def completed_groups_count(self) -> int:
@@ -86,20 +81,16 @@ class _EpochState:
     def task_baselines(self) -> dict[str, TaskBaseline]:
         rewards_by_hash: dict[str, list[float]] = defaultdict(list)
         durations_by_hash: dict[str, list[float]] = defaultdict(list)
-        solved_by_hash: dict[str, bool] = defaultdict(bool)
         for idx, (_, task_hash) in enumerate(self.planned_groups):
             rewards = self.group_rewards[idx]
             if not rewards:
                 continue
             rewards_by_hash[task_hash].extend(rewards)
             durations_by_hash[task_hash].extend(self.group_durations[idx])
-            if self.group_solved[idx]:
-                solved_by_hash[task_hash] = True
         return {
             task_hash: TaskBaseline(
                 mean_reward=sum(values) / len(values),
                 durations=tuple(durations_by_hash[task_hash]),
-                solved=bool(solved_by_hash.get(task_hash, False)),
             )
             for task_hash, values in rewards_by_hash.items()
         }
@@ -112,14 +103,13 @@ class EvalSink:
         self,
         *,
         eval_envs: EvalEnvs,
-        early_stop: EvalEarlyStopConfig | None = None,
+        early_stop: bool = False,
     ) -> None:
         self.eval_envs = eval_envs
         self.early_stop = early_stop
         self.pending: dict[tuple[str, int], EvalAccumulator] = {}
         self._epochs: dict[tuple[str, int], _EpochState] = {}
         self._pending_early_stops: list[tuple[str, int, GatekeeperResult]] = []
-        self._pending_group_cancellations: list[str] = []
 
     def register_epoch(
         self,
@@ -149,11 +139,6 @@ class EvalSink:
         out, self._pending_early_stops = self._pending_early_stops, []
         return out
 
-    def drain_pass_at_k_cancellations(self) -> list[str]:
-        """Return and clear pending ``group_id``s to cancel for ``pass_at_k_early_stop``."""
-        out, self._pending_group_cancellations = self._pending_group_cancellations, []
-        return out
-
     def _accumulator(self, key: tuple[str, int]) -> EvalAccumulator:
         acc = self.pending.get(key)
         if acc is None:
@@ -163,16 +148,14 @@ class EvalSink:
         return acc
 
     def _maybe_check_gatekeeper(self, state: _EpochState) -> None:
-        cfg = self.early_stop
-        if cfg is None or cfg.method == "none":
+        if not self.early_stop:
             return
         if state.gatekeeper is None or state.early_stop_disabled or state.stop_result is not None:
             return
 
-        step_size = cfg.check_every_tasks
-        while (next_k := state.last_checked_prefix + step_size) <= state.prefix_completed:
+        while (next_k := state.last_checked_prefix + CHECK_EVERY_TASKS) <= state.prefix_completed:
             state.last_checked_prefix = next_k
-            if next_k < cfg.min_tasks:
+            if next_k < MIN_TASKS:
                 continue
             scored = state.scored_prefix(next_k)
             result = state.gatekeeper.evaluate(scored)
@@ -180,7 +163,7 @@ class EvalSink:
                 state.stop_result = result
                 self._pending_early_stops.append((state.env_name, state.step, result))
                 get_logger().info(
-                    f"Early-stop gatekeeper ({result.method}) triggered for {state.env_name} "
+                    f"Early-stop gatekeeper (posterior_eol) triggered for {state.env_name} "
                     f"(Step {state.step}): decision={result.decision} at {result.n_paired}/{result.population_size} "
                     f"paired tasks | delta={result.delta_hat:+.4f} se={result.se_wor:.4f} | {result.reason}"
                 )
@@ -190,7 +173,7 @@ class EvalSink:
                 state.win_result = result
                 state.promoted = True
                 get_logger().success(
-                    f"Early-stop gatekeeper ({result.method}) for {state.env_name} (Step {state.step}): "
+                    f"Early-stop gatekeeper (posterior_eol) for {state.env_name} (Step {state.step}): "
                     f"challenger_won at {result.n_paired}/{result.population_size} paired tasks "
                     f"| delta={result.delta_hat:+.4f} se={result.se_wor:.4f} ({result.reason}) "
                     "- disabling early-stop to complete 100% of tasks"
@@ -212,27 +195,13 @@ class EvalSink:
                     reward, duration = extracted
                     state.group_rewards[idx].append(reward)
                     state.group_durations[idx].append(duration)
-                solved = episode_solved(episode)
-                if solved:
-                    state.group_solved[idx] = True
-                if (
-                    self.early_stop is not None
-                    and self.early_stop.pass_at_k_early_stop
-                    and state.group_size > 1
-                    and group_id not in state.pass_at_k_cancelled
-                    and state.group_attempts[idx] < state.group_size
-                    and solved
-                ):
-                    state.pass_at_k_cancelled.add(group_id)
-                    self._pending_group_cancellations.append(group_id)
                 state.advance_prefix()
                 self._maybe_check_gatekeeper(state)
 
         return self._complete(key)
 
     def fail(self, failure: DispatchFailure) -> EvalBatch | None:
-        """Count a request failure toward its eval epoch without manufacturing a
-        verifier episode."""
+        """Count a dispatch failure toward its eval epoch so the batch still finalizes."""
         if failure.kind != "eval":
             raise ValueError(f"EvalSink cannot process a {failure.kind} dispatch failure")
         key = (failure.env_name, failure.step)
@@ -253,25 +222,18 @@ class EvalSink:
         if cancellation.kind != "eval":
             raise ValueError(f"EvalSink cannot process a {cancellation.kind} group cancellation")
         key = (cancellation.env_name, cancellation.step)
-        self._accumulator(key).add_cancellation(
-            cancellation.count, reason=cancellation.reason, group_id=cancellation.group_id
-        )
+        self._accumulator(key).add_cancellation(cancellation.count)
 
         state = self._epochs.get(key)
-        if state is not None:
-            if cancellation.reason == "superseded":
-                state.early_stop_disabled = True
-            elif cancellation.reason == "pass_at_k_early_stop":
-                idx = state.group_index.get(cancellation.group_id)
-                if idx is not None:
-                    state.group_attempts[idx] += cancellation.count
-                    state.advance_prefix()
-                    self._maybe_check_gatekeeper(state)
+        if state is not None and cancellation.reason == "superseded":
+            state.early_stop_disabled = True
 
         return self._complete(key)
 
     def _complete(self, key: tuple[str, int]) -> EvalBatch | None:
-        if self.pending[key].total_attempts >= self.batch_size_for(key[0]):
+        env_name, _ = key
+        acc = self.pending.get(key)
+        if acc is not None and acc.total_attempts >= self.batch_size_for(env_name):
             return self.process_batch(key)
         return None
 
@@ -319,8 +281,7 @@ class EvalSink:
         paired_se: float | None = None
         tasks_evaluated = state.completed_groups_count()
         promoted = False
-        unplanned_cancellations = acc.cancelled - acc.pass_at_k_cancelled
-        if state.gatekeeper is not None and unplanned_cancellations == 0:
+        if state.gatekeeper is not None and acc.cancelled == 0:
             final_res = state.gatekeeper.evaluate(state.scored_prefix(tasks_total))
             if final_res.n_paired > 0:
                 paired_delta = final_res.delta_hat

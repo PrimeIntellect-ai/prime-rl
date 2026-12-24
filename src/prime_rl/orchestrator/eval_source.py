@@ -121,12 +121,6 @@ class EvalSource(Reconfigurable):
         )
         return cancelled
 
-    def cancel_group(self, group_id: str) -> list[TaskRequest]:
-        """Remove and return any queued example matching ``group_id``."""
-        cancelled = [request for request in self.queue if request.group_id == group_id]
-        self.queue = deque(request for request in self.queue if request.group_id != group_id)
-        return cancelled
-
     def queued_sources(self) -> set[str]:
         """Sources with rollouts still owed by unopened tasks."""
         return {request.env_name for request in self.queue if request.rollouts}

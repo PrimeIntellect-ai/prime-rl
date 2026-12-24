@@ -1257,45 +1257,6 @@ class Dispatcher:
             await self.emit(cancellation)
         return sum(cancellation.count for cancellation in cancellations)
 
-    async def drop_eval_group(self, group_id: str, *, reason: CancelReason = "pass_at_k_early_stop") -> int:
-        """Cancel any remaining queued, unscheduled, or in-flight rollouts for one eval group."""
-        if self.eval_envs is None:
-            return 0
-
-        cancellations: list[GroupCancellation] = []
-        claimed_tasks: list[asyncio.Task] = []
-        gid = uuid.UUID(group_id)
-        async with self.scheduling_lock:
-            queued = self.eval_source.cancel_group(group_id) if self.eval_source is not None else []
-            cancellation, claimed = self._claim_group(gid, reason=reason)
-            if cancellation is not None:
-                cancellations.append(cancellation)
-            claimed_tasks.extend(claimed)
-
-        for request in queued:
-            count = (
-                request.rollouts
-                if request.rollouts is not None
-                else self.eval_envs.get(request.env_name).config.group_size
-            )
-            self.metrics.record_cancellation(kind="eval", env_name=request.env_name, n=count)
-            cancellations.append(
-                GroupCancellation(
-                    kind="eval",
-                    env_name=request.env_name,
-                    group_id=group_id,
-                    step=request.step,
-                    count=count,
-                    reason=reason,
-                )
-            )
-
-        if claimed_tasks:
-            await self._cancel_claimed(claimed_tasks)
-        for cancellation in cancellations:
-            await self.emit(cancellation)
-        return sum(cancellation.count for cancellation in cancellations)
-
     # ── metrics ────────────────────────────────────────────────────────────
 
     def gauges(self) -> dict[str, float]:

@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from prime_rl.orchestrator.algo.routing import is_trainable
 from prime_rl.orchestrator.credit import trace_shaped_reward
-from prime_rl.orchestrator.types import CancelReason, DispatchFailure, GroupCancellation
+from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation
 from prime_rl.orchestrator.utils import (
     compute_pass_metrics,
     episode_env_name,
@@ -731,8 +731,6 @@ class EvalAccumulator:
         self.prefix = f"eval/{env_name}"
         self.window = MetricWindow()
         self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
-        self.pass_at_k_cancelled = 0
-        self._pass_at_k_groups: set[str] = set()
         self.failure_types: dict[str, int] = {}
         self.effective_trace_ids: list[str] = []
         self.policy_versions: set[int] = set()
@@ -811,18 +809,8 @@ class EvalAccumulator:
         self.failure_types[failure.error.type] = self.failure_types.get(failure.error.type, 0) + 1
         self.policy_versions.add(failure.policy_version)
 
-    def add_cancellation(
-        self,
-        count: int,
-        *,
-        reason: CancelReason | None = None,
-        group_id: str | None = None,
-    ) -> None:
+    def add_cancellation(self, count: int) -> None:
         self.cancelled += count
-        if reason == "pass_at_k_early_stop":
-            self.pass_at_k_cancelled += count
-            if group_id is not None:
-                self._pass_at_k_groups.add(group_id)
 
     def summary_means(self) -> dict[str, float]:
         """Scalar means for the console log line."""
@@ -842,41 +830,22 @@ class EvalAccumulator:
         for agent in sorted(self._agents_all):
             prefix = f"{self.prefix}/all/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            # When pass@k early stopping cancelled siblings, unobserved rollouts make
-            # solved_all / solved_some unknowable without inflating solved_all.
-            if not self._pass_at_k_groups:
-                counts, num_groups = solve_counts(
-                    group_passed(*zip(*pairs, strict=True)) for pairs in self._all_groups.get(agent, {}).values()
-                )
-                if num_groups:
-                    for key, count in counts.items():
-                        out[f"{prefix}/{key}"] = count / num_groups
+            counts, num_groups = solve_counts(
+                group_passed(*zip(*pairs, strict=True)) for pairs in self._all_groups.get(agent, {}).values()
+            )
+            if num_groups:
+                for key, count in counts.items():
+                    out[f"{prefix}/{key}"] = count / num_groups
 
         for agent in sorted(self._agents_eff):
             prefix = f"{self.prefix}/effective/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
-            if self._pass_at_k_groups:
-                # Sibling cancellation truncates solved groups only; intermediate pass@k / pass^k
-                # for k < group_size would be biased, whereas pass@group_size is exact.
-                group_solved: list[float] = []
-                for group_id, pairs in self._eff_groups.get(agent, {}).items():
-                    if group_id in self._pass_at_k_groups:
-                        group_solved.append(1.0)
-                        continue
-                    passed = group_passed(*zip(*pairs, strict=True))
-                    if passed is not None:
-                        group_solved.append(1.0 if any(passed) else 0.0)
-                if group_solved:
-                    out[f"{prefix}/pass@{self.group_size}"] = sum(group_solved) / len(group_solved)
-            else:
-                verdicts = (
-                    group_passed(*zip(*pairs, strict=True)) for pairs in self._eff_groups.get(agent, {}).values()
-                )
-                if per_example := [compute_pass_metrics(passed) for passed in verdicts if passed is not None]:
-                    for key in sorted({k for r in per_example for k in r}):
-                        out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
-                            key in r for r in per_example
-                        )
+            verdicts = (group_passed(*zip(*pairs, strict=True)) for pairs in self._eff_groups.get(agent, {}).values())
+            if per_example := [compute_pass_metrics(passed) for passed in verdicts if passed is not None]:
+                for key in sorted({k for r in per_example for k in r}):
+                    out[f"{prefix}/{key}"] = sum(r[key] for r in per_example if key in r) / sum(
+                        key in r for r in per_example
+                    )
 
         if total := self.total_attempts:
             fail_prefix = f"{self.prefix}/all"
