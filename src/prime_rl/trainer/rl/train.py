@@ -724,6 +724,8 @@ def train(config: TrainerConfig):
 
         return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
 
+    # A resume can start past the end: from the final step's checkpoint, or with a lowered ``max_steps``
+    past_end = config.max_steps is not None and progress.step > config.max_steps
     while True:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
@@ -752,6 +754,13 @@ def train(config: TrainerConfig):
             logger.debug(
                 f"Broadcast startup policy weights (v{startup_version}) in {format_time(time.perf_counter() - t0)}"
             )
+
+        # The orchestrator ships no batch past the end; it only waits for the startup broadcast
+        if past_end:
+            logger.warning(
+                f"Nothing left to train: resumed after step {start_step - 1} with max_steps={config.max_steps}"
+            )
+            break
 
         # Warm up while the first batch is still being generated
         if progress.step == start_step and config.warmup:
@@ -1025,15 +1034,16 @@ def train(config: TrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
-        controller.progress.report("saving_checkpoint", step=progress.step)
-        logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress)
-        ckpt_manager.wait()
-        dataloader.commit(progress.step, release=is_data_master)
-        if not paused:
-            ckpt_manager.maybe_clean()
+        if not past_end:
+            controller.progress.report("saving_checkpoint", step=progress.step)
+            logger.info(f"Saving final checkpoint at step {progress.step}")
+            ckpt_manager.save(progress.step, model, [optimizer], progress)
+            ckpt_manager.wait()
+            dataloader.commit(progress.step, release=is_data_master)
+            if not paused:
+                ckpt_manager.maybe_clean()
         ckpt_manager.close()
-        if step_action is not None:
+        if step_action is not None and not past_end:
             controller.mark_saved(progress.step)
 
     if gradient_manager is not None:
@@ -1041,7 +1051,8 @@ def train(config: TrainerConfig):
     micro_batch_workers.close()
 
     logger.info(f"Peak memory: {max_peak_memory:.1f} GiB")
-    logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {progress.step}")
+    last_step = progress.step - 1 if past_end else progress.step
+    logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {last_step}")
     asyncio.run(monitors.finalize(paused=paused))
     if paused and world.is_master:
         # The run's owner reads the committed pause from the control API, then stops the run.
