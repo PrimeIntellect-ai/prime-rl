@@ -22,7 +22,6 @@ pad_to_seq_len = true
 [renderer]
 name = "inkling-2"
 reasoning_effort = "low"
-tool_parser = "inkling2"
 
 [slurm]
 

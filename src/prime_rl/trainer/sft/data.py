@@ -7,7 +7,7 @@ import numpy as np
 import torch
 from datasets import Dataset, load_dataset
 from renderers import AutoRendererConfig, RendererConfig, merge_chat_template_kwargs
-from renderers.base import MultiModalData, PlaceholderRange, Renderer, build_training_sample, create_renderer
+from renderers.base import RenderedTrainingSample, Renderer, build_training_sample, create_renderer
 from torch import Tensor
 from torchdata.stateful_dataloader import StatefulDataLoader
 from transformers.tokenization_utils import PreTrainedTokenizer
@@ -22,6 +22,7 @@ from prime_rl.trainer.data import (
     mixture_changed,
     with_workers,
 )
+from prime_rl.trainer.vlm import ProcessImages, load_image_part
 from prime_rl.utils.chat_template import deserialize_tool_calls, normalize_messages
 from prime_rl.utils.logger import get_logger
 
@@ -66,19 +67,6 @@ class FakeSource:
         }
 
 
-def _flatten_mm_items(mm_items: dict[str, list[dict[str, Any]]]) -> dict[str, Tensor]:
-    """Fold per-item renderer outputs into model-forward tensors."""
-    out: dict[str, Tensor] = {}
-    for items in mm_items.values():
-        for item in items:
-            for key, value in item.items():
-                if not isinstance(value, (np.ndarray, Tensor)):
-                    continue
-                tensor = torch.as_tensor(value)
-                out[key] = torch.cat([out[key], tensor], dim=0) if key in out else tensor
-    return out
-
-
 def _drop_null_fields(value: Any, path: tuple[str, ...] = ()) -> Any:
     """Recursively strip ``None``-valued keys from dict structures.
 
@@ -99,32 +87,17 @@ def _drop_null_fields(value: Any, path: tuple[str, ...] = ()) -> Any:
     return value
 
 
-def _find_image_safe_cut(budget: int, mm: MultiModalData | None) -> int:
-    """Return the largest cut at most ``budget`` outside placeholder runs."""
-    if mm is None or not mm.mm_placeholders:
-        return budget
-    cut = budget
-    for ranges in mm.mm_placeholders.values():
-        for placeholder in ranges:
-            if placeholder.offset < cut < placeholder.offset + placeholder.length:
-                cut = placeholder.offset
-    return cut
+def _expand_images(sample: RenderedTrainingSample, lengths: list[int]) -> tuple[np.ndarray, ...]:
+    """Repeat the token of the ``i``-th image ``lengths[i]`` times.
 
-
-def _truncate_mm_data(mm: MultiModalData, cut: int) -> MultiModalData:
-    """Drop multimodal items whose placeholder ranges extend past ``cut``."""
-    new_placeholders: dict[str, list[PlaceholderRange]] = {}
-    new_items: dict[str, list[dict[str, Any]]] = {}
-    new_hashes: dict[str, list[str]] = {}
-    for content_type, ranges in mm.mm_placeholders.items():
-        keep = [index for index, placeholder in enumerate(ranges) if placeholder.offset + placeholder.length <= cut]
-        if not keep:
-            continue
-        new_placeholders[content_type] = [ranges[index] for index in keep]
-        new_items[content_type] = [mm.mm_items[content_type][index] for index in keep]
-        if content_type in mm.mm_hashes:
-            new_hashes[content_type] = [mm.mm_hashes[content_type][index] for index in keep]
-    return MultiModalData(mm_hashes=new_hashes, mm_placeholders=new_placeholders, mm_items=new_items)
+    Returns the token ids, the loss mask, which tokens belong to an image, and where each image ends."""
+    offsets = [media.offset for media in sample.media]
+    repeats = np.ones(len(sample.token_ids), dtype=np.int64)
+    repeats[offsets] = lengths
+    is_image = np.zeros(len(sample.token_ids), dtype=np.int64)
+    is_image[offsets] = 1
+    columns = (np.repeat(column, repeats) for column in (sample.token_ids, sample.loss_mask, is_image))
+    return *columns, np.cumsum(repeats)[offsets]
 
 
 class RendererResolver:
@@ -140,12 +113,10 @@ class RendererResolver:
         self,
         tokenizer: PreTrainedTokenizer,
         config: RendererConfig,
-        processor: Any | None = None,
         columns: dict[str, str] | None = None,
     ):
         self.tokenizer = tokenizer
         self.config = config
-        self.processor = processor
         self.columns = SFTColumnsConfig().renderer if columns is None else columns
         self.renderers: dict[RendererConfig, Renderer] = {}
 
@@ -165,8 +136,6 @@ class RendererResolver:
         renderer = self.renderers.get(config)
         if renderer is None:
             renderer = create_renderer(self.tokenizer, config)
-            if self.processor is not None and hasattr(renderer, "_processor"):
-                renderer._processor = self.processor
             if not getattr(renderer, "is_prefix_stable", False):
                 get_logger().warning(
                     f"SFT renderer {type(renderer).__name__} does not guarantee prefix stability. "
@@ -192,7 +161,7 @@ class HFSource:
         seq_len: int = 128,
         loss_mask_config: LossMaskConfig = LossMaskConfig(),
         max_examples: int | None = None,
-        multimodal: bool = False,
+        process_images: ProcessImages | None = None,
         columns: SFTColumnsConfig = SFTColumnsConfig(),
     ):
         self.logger = get_logger()
@@ -212,7 +181,7 @@ class HFSource:
         self.seed = seed
         self.seq_len = seq_len
         self.loss_mask_config = loss_mask_config
-        self.multimodal = multimodal
+        self.process_images = process_images
         if max_examples is not None:
             self.size = min(self.size, max_examples)
             self.dataset = self.dataset.take(max_examples)
@@ -281,16 +250,23 @@ class HFSource:
             content_sft_roles=content_sft_roles or None,
             ensure_final_stop=True,
             message_loss_mask=example.get(self.columns.message_loss_mask),
+            process_multimodal=False,
         )
         input_ids = list(sample.token_ids)
         loss_mask = list(sample.loss_mask)
-        mm = sample.multi_modal_data
-        mm_token_type_ids = list(sample.mm_token_type_ids) if sample.mm_token_type_ids is not None else None
-        if mm is not None and mm.mm_items and not self.multimodal:
-            raise ValueError(
-                "Renderer produced multimodal data but [model.vlm] is not set. "
-                "Set [model.vlm] to train on multimodal samples."
-            )
+        images: list[dict[str, Tensor]] = []
+        mm_token_type_ids: list[int] | None = None
+        if sample.media:
+            if self.process_images is None:
+                raise ValueError("Set [model.vlm] on a model with image support to train on samples with images.")
+            if any(media.kind != "image" for media in sample.media):
+                raise ValueError("SFT supports images only, but the sample has other media")
+            # One at a time, so that truncation can drop the last ones.
+            processed = [self.process_images([load_image_part(media.part)]) for media in sample.media]
+            images = [kwargs for kwargs, _ in processed]
+            lengths = [length for _, (length,) in processed]
+            *columns, image_ends = _expand_images(sample, lengths)
+            input_ids, loss_mask, mm_token_type_ids = (column.tolist() for column in columns)
 
         # Causal shift: model predicts next token from current.
         target_ids = input_ids[1:]
@@ -299,24 +275,23 @@ class HFSource:
         if mm_token_type_ids is not None:
             mm_token_type_ids = mm_token_type_ids[:-1]
 
-        was_mm_truncated = False
-        if mm is not None and len(input_ids) > self.seq_len:
-            was_mm_truncated = True
-            cut = _find_image_safe_cut(self.seq_len, mm)
+        if images and len(input_ids) > self.seq_len:
+            # Never cut through an image: the model needs all of its tokens.
+            cut = self.seq_len
+            kept = int(np.searchsorted(image_ends, cut, side="right"))
+            if kept < len(images):
+                cut = min(cut, int(image_ends[kept]) - lengths[kept])
             self.logger.debug(
                 f"Truncating example {example.get('__index', '')} from "
                 f"{len(input_ids)} → {cut} tokens (budget={self.seq_len})"
             )
+            images = images[:kept]
             input_ids = input_ids[:cut]
             target_ids = target_ids[:cut]
             loss_mask = loss_mask[:cut]
-            if mm_token_type_ids is not None:
-                mm_token_type_ids = mm_token_type_ids[:cut]
-            if mm.mm_items:
-                mm = _truncate_mm_data(mm, cut)
-
-        if was_mm_truncated and not set(renderer.get_stop_token_ids()) & set(target_ids):
-            return None
+            mm_token_type_ids = mm_token_type_ids[:cut]
+            if not set(renderer.get_stop_token_ids()) & set(target_ids):
+                return None
 
         if sum(loss_mask[: self.seq_len]) == 0:
             self.logger.warning(
@@ -332,13 +307,7 @@ class HFSource:
             "A renderer stop token must be present in target_ids"
         )
 
-        mm_kwargs: dict[str, Tensor] | None = None
-        if mm is not None and mm.mm_items:
-            mm_kwargs = _flatten_mm_items(mm.mm_items)
-            if any("video" in key for key in mm_kwargs):
-                raise ValueError("Video SFT is not supported; sample contains video inputs")
-        if mm_token_type_ids is not None:
-            assert len(mm_token_type_ids) == len(input_ids)
+        mm_kwargs = {key: torch.cat([image[key] for image in images]) for key in images[0]} if images else None
 
         return {
             "input_ids": np.array(input_ids, dtype=np.int64),
@@ -598,8 +567,7 @@ def setup_sft_dataset(
     max_epochs: int | None = None,
     raw_datasets: dict[str, Dataset] | None = None,
     renderer_config: RendererConfig | None = None,
-    processor: Any | None = None,
-    multimodal: bool = False,
+    process_images: ProcessImages | None = None,
 ) -> SFTDataset:
     if config.fake is not None:
         fake = FakeSource(
@@ -624,9 +592,7 @@ def setup_sft_dataset(
                     "(e.g. [renderer] name = 'qwen3.8'), not renderer.name = 'auto'"
                 )
             source_renderer_config = merge_chat_template_kwargs(renderer_config, source.renderer)
-        renderers = RendererResolver(
-            tokenizer, source_renderer_config, processor=processor, columns=source.columns.renderer
-        )
+        renderers = RendererResolver(tokenizer, source_renderer_config, columns=source.columns.renderer)
         sources.append(
             HFSource(
                 raw_datasets[source.name],
@@ -636,7 +602,7 @@ def setup_sft_dataset(
                 seed=config.seed,
                 seq_len=config.seq_len,
                 loss_mask_config=config.loss_mask,
-                multimodal=multimodal,
+                process_images=process_images,
                 columns=source.columns,
             )
         )
