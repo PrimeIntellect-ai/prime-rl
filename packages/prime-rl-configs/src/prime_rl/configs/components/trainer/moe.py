@@ -356,3 +356,77 @@ class MoERuntimeConfig(BaseConfig):
                 'model.moe.dispatch.llep requires the bf16 model.moe.compute.backend = "gathered" on every layer.'
             )
         return self
+
+
+class MoEBalanceConfigBase(BaseConfig):
+    """Shared optional auxiliary routing losses and kernel settings for MoE load balancing."""
+
+    fast_router_kernels: bool = False
+    """Use faster router kernels with the same results: the ``histogram`` estimator counts required biases in one fused
+    Triton kernel per MoE layer (atomic adds), and ``router_topk`` takes one warp per token."""
+
+    seq_aux_coeff: float = Field(0.0, ge=0.0)
+    """Coefficient of DeepSeek-V3 / Trinity Large's sequence-wise balance loss (``alpha * sum_i f_i P_i`` per packed
+    row, from unbiased top-k selections, summed over CP shards when context parallelism is enabled). 0 disables it."""
+
+    lei_coeff: float = Field(0.0, ge=0.0)
+    """Coefficient of Load-Error Injection (arXiv 2609.28053): pushes router gate gradients by each expert's bounded
+    relative load error without changing routing. 0 disables it."""
+
+    lei_bound: float = Field(1.0, gt=0.0)
+    """Bound ``B`` in Load-Error Injection's ``tanh(max_e |error_e| / B) / (max_e |error_e| / B)`` scaling."""
+
+
+class AuxLossFreeBalanceConfig(MoEBalanceConfigBase):
+    """Auxiliary-loss-free load balancing (Wang et al. 2024 / DeepSeek-V3): updates each expert's router selection
+    bias after every optimizer step by ``update_rate * sign(mean_load - expert_load)``."""
+
+    type: Literal["aux_loss_free"] = "aux_loss_free"
+
+    update_rate: float = Field(1e-3, ge=0.0)
+    """Step size ``gamma`` applied to the sign of each expert's load violation."""
+
+    center_bias: bool = True
+    """Subtract the mean bias across experts after each update to prevent global drift."""
+
+
+class SMEBUBalanceConfig(MoEBalanceConfigBase):
+    """Soft-clamped Momentum Expert Bias Updates (SMEBU, Arcee Trinity Large, arXiv 2602.17004): normalizes each
+    expert's load violation by the mean load, soft-clamps with ``tanh(scale * v)``, mean-centers the update, and
+    smooths it with exponential momentum before adding to ``selection_bias``."""
+
+    type: Literal["smebu"] = "smebu"
+
+    update_rate: float = Field(5e-4, ge=0.0)
+    """Step size ``lambda`` scaling the soft-clamped violation before momentum smoothing."""
+
+    momentum: float = Field(0.5, ge=0.0, lt=1.0)
+    """Exponential moving average coefficient ``beta`` on the bias updates (0 disables momentum)."""
+
+    scale: float = Field(2.0, gt=0.0)
+    """Slope ``kappa`` inside ``tanh(kappa * (mean_load - expert_load) / mean_load)``."""
+
+
+class QuantileBalanceConfig(MoEBalanceConfigBase):
+    """Quantile Balancing (QB-H from Kimi K3 and Exact Quantile Balancing from arXiv 2609.28053): sets each expert's
+    router selection bias after every optimizer step to the ``top_k / num_experts`` quantile of the bias it would have
+    needed to be selected on each token of the step, mean-centered across experts."""
+
+    type: Literal["quantile"] = "quantile"
+
+    quantile_estimator: Literal["histogram", "exact"] = "histogram"
+    """``histogram`` (QB-H, Kimi K3) accumulates a per-expert histogram on ``[b_min - 1, b_max + 1]`` and interpolates
+    the quantile (requires scores in ``[0, 1]``, i.e. ``sigmoid`` or ``softmax``). ``exact`` (QB-E, arXiv 2609.28053)
+    counts exact BF16 values per expert and finds the exact quantile via two 256-bin radix all-reduces."""
+
+    quantile_bins: int = Field(1024, ge=2)
+    """Number of histogram bins per expert for ``quantile_estimator = "histogram"``."""
+
+    seq_aux_coeff: float = Field(1e-4, ge=0.0)
+    """Weight of DeepSeek-V3's sequence-wise balance loss (DeepSeek-V3's default ``1e-4``). 0 turns it off."""
+
+
+MoEBalanceConfig: TypeAlias = Annotated[
+    AuxLossFreeBalanceConfig | SMEBUBalanceConfig | QuantileBalanceConfig,
+    Field(discriminator="type"),
+]

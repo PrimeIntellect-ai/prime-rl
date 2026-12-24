@@ -44,6 +44,11 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         "prime_kernels::select_indexed_blocks",
         "prime_kernels::indexed_attention_plan",
         "prime_rl::record_moe_routing_statistics",
+        "prime_rl::router_topk",
+        "prime_rl::record_quantile_histogram",
+        "prime_rl::record_quantile_histogram_fused",
+        "prime_rl::record_quantile_counts",
+        "prime_rl::record_seq_balance_stats",
         # The per-rank dispatch's asynchronous host copy of its counts (`model.moe.dispatch.token_copies`).
         "prime_rl::host_copy_start",
         "prime_rl::host_copy_wait",
