@@ -25,11 +25,9 @@ class EvalSink:
         *,
         eval_envs: EvalEnvs,
         straggler_cap_enabled: bool = False,
-        tail_quantile: float = 0.75,
     ) -> None:
         self.eval_envs = eval_envs
         self.straggler_cap_enabled = straggler_cap_enabled
-        self.tail_quantile = tail_quantile
         self.pending: dict[tuple[str, int], EvalAccumulator] = {}
 
     def _accumulator(self, key: tuple[str, int]) -> EvalAccumulator:
@@ -40,7 +38,6 @@ class EvalSink:
                 env_name,
                 group_size=self.group_size_for(env_name),
                 straggler_cap_enabled=self.straggler_cap_enabled,
-                tail_quantile=self.tail_quantile,
             )
             self.pending[key] = acc
         return acc
@@ -98,6 +95,5 @@ class EvalSink:
             env_name,
             group_size=self.group_size_for(env_name),
             straggler_cap_enabled=self.straggler_cap_enabled,
-            tail_quantile=self.tail_quantile,
         )
         return EvalBatch(env_name=env_name, step=step, accumulator=acc)

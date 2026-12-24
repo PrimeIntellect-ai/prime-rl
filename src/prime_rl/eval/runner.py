@@ -150,7 +150,6 @@ class EvalRunner:
         self.eval_sink = EvalSink(
             eval_envs=self.eval_envs,
             straggler_cap_enabled=config.straggler_cap.enabled,
-            tail_quantile=config.straggler_cap.tail_quantile,
         )
         self.policy = Policy(version=0, model_name=config.model)
 

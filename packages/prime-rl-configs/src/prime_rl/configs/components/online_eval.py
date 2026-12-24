@@ -21,26 +21,8 @@ class StragglerCapConfig(BaseConfig):
     enabled: bool = False
     """Enable causal straggler capping and hybrid score reporting during evaluation."""
 
-    sibling_multiplier: float = Field(2.0, gt=0)
-    """Cap an in-flight rollout at this multiple of the median duration of finished siblings in its group."""
-
-    min_siblings: int = Field(1, ge=1)
-    """Minimum number of finished siblings in the same group before the sibling cap activates."""
-
-    global_median_multiplier: float = Field(2.5, gt=0)
-    """Multiplier on the per-environment running median duration for the global causal cap."""
-
-    global_q90_multiplier: float = Field(1.25, gt=0)
-    """Multiplier on the per-environment running 90th-percentile duration for the global causal cap."""
-
-    warmup: int = Field(12, ge=1)
-    """Minimum number of finished episodes in an environment before the global causal cap activates."""
-
     hard_cap_s: float | None = Field(None, gt=0)
     """Optional hard per-rollout elapsed wall-clock ceiling in seconds (None = no hard ceiling)."""
-
-    tail_quantile: float = Field(0.75, ge=0.0, le=1.0)
-    """Duration quantile of uncensored episodes used to compute the tail pass rate for hybrid imputation."""
 
 
 class ServedEvalConfig(EvalSourcesConfig):

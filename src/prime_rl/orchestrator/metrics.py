@@ -732,12 +732,10 @@ class EvalAccumulator:
         group_size: int,
         *,
         straggler_cap_enabled: bool = False,
-        tail_quantile: float = 0.75,
     ) -> None:
         self.env_name = env_name
         self.group_size = group_size
         self.straggler_cap_enabled = straggler_cap_enabled
-        self.tail_quantile = tail_quantile
         self.prefix = f"eval/{env_name}"
         self.window = MetricWindow()
         self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = self.capped_early = 0
@@ -853,11 +851,7 @@ class EvalAccumulator:
     def hybrid_reward(self) -> float | None:
         """Causal ``y_hybrid`` survival-imputed mean reward over uncensored and capped rollouts,
         or ``None`` when no uncensored effective episode exists to estimate the tail pass rate."""
-        return compute_hybrid_reward(
-            self._uncensored_episodes,
-            self._capped_rollouts,
-            tail_quantile=self.tail_quantile,
-        )
+        return compute_hybrid_reward(self._uncensored_episodes, self._capped_rollouts)
 
     def summary_means(self) -> dict[str, float]:
         """Scalar means for the console log line."""

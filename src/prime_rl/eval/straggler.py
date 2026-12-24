@@ -9,7 +9,7 @@ When finalizing an evaluation epoch, rollouts capped early are imputed rather th
 graded as zero: each capped rollout receives
 ``(sum(uncensored_sibling_rewards) + p_tail) / (n_uncensored_siblings + 1)``,
 where ``p_tail`` is the mean reward of uncensored episodes whose duration is at or
-above the configured ``tail_quantile``.
+above ``TAIL_QUANTILE``.
 """
 
 from __future__ import annotations
@@ -26,6 +26,13 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.types import InflightEpisode
 
 DURATION_PHASES = ("boot", "setup", "agent", "finalize", "scoring")
+
+SIBLING_MULTIPLIER = 2.0
+MIN_SIBLINGS = 1
+GLOBAL_MEDIAN_MULTIPLIER = 2.5
+GLOBAL_Q90_MULTIPLIER = 1.25
+WARMUP_EPISODES = 12
+TAIL_QUANTILE = 0.75
 
 CapSource = Literal["sibling", "global", "hard"]
 
@@ -106,7 +113,7 @@ def compute_hybrid_reward(
     uncensored: Sequence[tuple[str | None, float, float]],
     capped: Sequence[CappedRollout],
     *,
-    tail_quantile: float = 0.75,
+    tail_quantile: float = TAIL_QUANTILE,
 ) -> float | None:
     """Compute the causal ``y_hybrid`` survival-imputed mean reward for an eval epoch.
 
@@ -226,16 +233,16 @@ class StragglerWatchdog:
         state = self._state.get((env_name, step))
         if state is not None:
             siblings = state.sibling_durations.get(group_id)
-            if siblings is not None and len(siblings) >= cfg.min_siblings:
+            if siblings is not None and len(siblings) >= MIN_SIBLINGS:
                 sib_median = sorted_quantile(siblings, 0.5)
-                candidates.append((cfg.sibling_multiplier * sib_median, "sibling"))
+                candidates.append((SIBLING_MULTIPLIER * sib_median, "sibling"))
 
-            if len(state.durations) >= cfg.warmup:
+            if len(state.durations) >= WARMUP_EPISODES:
                 running_median = sorted_quantile(state.durations, 0.5)
                 running_q90 = sorted_quantile(state.durations, 0.9)
                 global_cap = max(
-                    cfg.global_median_multiplier * running_median,
-                    cfg.global_q90_multiplier * running_q90,
+                    GLOBAL_MEDIAN_MULTIPLIER * running_median,
+                    GLOBAL_Q90_MULTIPLIER * running_q90,
                 )
                 candidates.append((global_cap, "global"))
 
