@@ -3,6 +3,7 @@
 import atexit
 import os
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -20,6 +21,7 @@ from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in
 from prime_rl.inference.vllm.slice_reads import patch_slice_reads
 from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
+from prime_rl.utils.sparse_weights import PULLING
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
@@ -38,6 +40,12 @@ def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> i
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
+    # The policy version in the live weights, None if unknown, as after a load from disk
+    _held_version: int | None = None
+    _sparse = None
+    _sparse_failure: str | None = None
+    _pull: Future
+
     def liveness_probe(self) -> None:
         return None
 
@@ -92,6 +100,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                     requested_buffers,
                     free_bytes / 1024**3,
                 )
+        self._server_url = f"{host}:{port}"
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(
@@ -100,7 +109,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                     convert_native_to_hf=(lambda tensors: apply_prime_to_hf(tensors, chain)) if chain else None,
                 ),
                 model_name=model_config.served_model_name,
-                server_url=f"{host}:{port}",
+                server_url=self._server_url,
                 source_order=(WeightSource.TRAINER,),
                 worker_id=worker_id,
                 staging_buffer_bytes=staging_buffer_bytes,
@@ -110,12 +119,58 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         atexit.register(self._generator.close)
 
     @torch.no_grad()
-    def update_weights_from_modelexpress(self, version_uid: str) -> None:
+    def update_weights_from_modelexpress(self, version_uid: str, policy_version: int | None = None) -> None:
         if not version_uid:
             raise ValueError("modelexpress requires version_uid")
+        self._held_version = None
         version = WeightVersionRef(version_uid)
         staged = self._generator.stage_weight(version=version)
         try:
             self._generator.apply_weight(staged)
         finally:
             staged.release()
+        self._held_version = policy_version
+
+    def start_sparse_pull(self, version_uid: str, policy_version: int) -> str | None:
+        """Start to read what a version changed, next to the engine. Returns ``sparse_pull_refusal``."""
+        from prime_rl.inference.vllm.worker.sparse_weights import SparseWeights
+
+        self._pull = Future()
+        if self._sparse is None and self._sparse_failure is None:
+            try:
+                model = cast(nn.Module, self.model_runner.get_model())
+                self._sparse = SparseWeights(model, self._server_url, self.device, version_uid)
+                self._pull_pool = ThreadPoolExecutor(1)
+            except Exception as error:
+                # On every worker of a tensor-parallel group alike, so that none tries again without the others
+                self._sparse_failure = str(error) or repr(error)
+        if self._sparse_failure is None:
+            self._pull = self._pull_pool.submit(self._sparse.pull, version_uid, policy_version, self._held_version)
+        else:
+            self._pull.set_exception(RuntimeError(self._sparse_failure))
+        return self.sparse_pull_refusal()
+
+    def sparse_pull_refusal(self) -> str | None:
+        """Why this worker cannot apply the version it reads: None once it can, ``PULLING`` until it knows."""
+        if not self._pull.done():
+            return PULLING
+        error = self._pull.exception()
+        if error is not None:
+            logger.warning("Cannot apply a sparse weight update", exc_info=error)
+        return None if error is None else str(error) or repr(error)
+
+    def apply_sparse_weights(self, policy_version: int) -> str | None:
+        """Apply the version that this worker read. Returns why the live weights are wrong now, or None."""
+        from prime_rl.inference.sparse_reader import Refused
+
+        self._held_version = None
+        try:
+            self._sparse.apply()
+        except Exception as error:
+            logger.warning("The live weights are not the trainer's after a sparse update", exc_info=error)
+            if not isinstance(error, Refused):
+                # The next one would fail too
+                self._sparse_failure = f"an earlier sparse update failed: {error}"
+            return str(error) or repr(error)
+        self._held_version = policy_version
+        return None

@@ -2,7 +2,6 @@
 
 import ast
 import sys
-import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -313,25 +312,10 @@ def test_an_inference_gpu_stages_through_the_buffers_that_fit(free_gib, buffers)
 
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
-def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome):
-    from prime_rl.utils.pathing import marker_exists
+def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, monkeypatch, outcome):
+    import prime_rl.transports.weights.sender.modelexpress as sender_module
+    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 
-    source = ast.parse((ROOT / "src/prime_rl/transports/weights/sender/modelexpress.py").read_text())
-    sender = next(
-        node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "ModelExpressWeightSender"
-    )
-    broadcast = next(node for node in sender.body if isinstance(node, ast.FunctionDef) and node.name == "_broadcast")
-    publication = next(
-        index
-        for index, node in enumerate(broadcast.body)
-        if isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and isinstance(node.value.func, ast.Attribute)
-        and node.value.func.attr == "publish_version"
-    )
-    # Execute the real acknowledgment block without importing the GPU runtime.
-    module = ast.parse("def acknowledge(self, step_dir, version): pass")
-    module.body[0].body = broadcast.body[publication + 1 :]
     messages = []
     calls = []
     rank = 0
@@ -342,16 +326,9 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
             return value
         return messages[0]
 
-    namespace = {
-        "time": time,
-        "broadcast_bytes": broadcast_bytes,
-        "dist": SimpleNamespace(
-            barrier=lambda: calls.append((rank, "barrier")),
-        ),
-        "INSTALLED_MARKER": ".installed",
-        "marker_exists": marker_exists,
-    }
-    exec(compile(ast.fix_missing_locations(module), "<installation acknowledgment>", "exec"), namespace)
+    monkeypatch.setattr(sender_module, "broadcast_bytes", broadcast_bytes)
+    monkeypatch.setattr(sender_module, "transfer_state_dict", lambda model: {})
+    monkeypatch.setattr(sender_module, "dist", SimpleNamespace(barrier=lambda: calls.append((rank, "barrier"))))
     installed = tmp_path / ".installed"
     if outcome == "read_error":
         installed.mkdir()
@@ -360,24 +337,24 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     error_type = {"timeout": TimeoutError, "wrong_uid": RuntimeError, "read_error": IsADirectoryError}
     errors = []
     for rank in (0, 1):
-        sender = SimpleNamespace(
-            world=SimpleNamespace(is_master=rank == 0),
-            timeout=0,
-            _trainer=SimpleNamespace(release_version=lambda **kwargs: calls.append((rank, "release"))),
-            _tensors={},
+        sender = sender_module.ModelExpressWeightSender(
+            tmp_path, ModelExpressWeightBroadcastConfig(timeout=0), model_name="model-a"
         )
+        sender.world = SimpleNamespace(is_master=rank == 0)
+        sender._trainer = SimpleNamespace(release_version=lambda **kwargs: calls.append((rank, "release")))
+        sender._offer = lambda step, step_dir: SimpleNamespace(version_id="version-a")
         step_dir = tmp_path if rank == 0 else tmp_path / "non_master_local_fs"
         if outcome == "success":
-            namespace["acknowledge"](sender, step_dir, SimpleNamespace(version_id="version-a"))
+            sender._broadcast(None, 1, step_dir)
         else:
-            expected_error = error_type[outcome] if rank == 0 else RuntimeError
-            with pytest.raises(expected_error) as exc:
-                namespace["acknowledge"](sender, step_dir, SimpleNamespace(version_id="version-a"))
+            with pytest.raises(error_type[outcome] if rank == 0 else RuntimeError) as exc:
+                sender._broadcast(None, 1, step_dir)
             errors.append(str(exc.value))
     assert len(messages) == 1
     assert calls == ([(0, "release"), (0, "barrier"), (1, "release"), (1, "barrier")] if outcome == "success" else [])
     if errors:
-        assert errors[1] == "Inference weight installation failed on trainer rank zero"
+        rank_zero_failed = "Inference weight installation failed on trainer rank zero"
+        assert errors[1] == (errors[0] if outcome == "wrong_uid" else rank_zero_failed)
 
 
 def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):

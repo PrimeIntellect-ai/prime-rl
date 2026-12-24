@@ -51,11 +51,7 @@ class ModelExpressWeightSender(WeightSender):
         self._mesh_id: str | None = None
         self._tensors: dict[str, torch.Tensor] = {}
 
-    def _initialize(self, model: nn.Module) -> None:
-        tensors = self._tensors
-        tensors.update(transfer_state_dict(model))
-        keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
-        overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+    def _initialize(self, overrides: dict[str, torch.dtype]) -> None:
         host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
@@ -74,7 +70,7 @@ class ModelExpressWeightSender(WeightSender):
             )
         )
         atexit.register(self._trainer.close)
-        metadata = self._trainer.bind_tensors(tensors)
+        metadata = self._trainer.bind_tensors(self._tensors)
         local_worker = json.dumps(
             [self._trainer.worker_id, metadata.logical_shard_id, metadata.metadata_endpoint],
             separators=(",", ":"),
@@ -105,14 +101,26 @@ class ModelExpressWeightSender(WeightSender):
 
     @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
+        # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
+        # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
+        # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
+        # broadcast.
+        self._tensors.update(transfer_state_dict(model))
         if self._trainer is None:
-            self._initialize(model)
-        else:
-            # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
-            # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
-            # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
-            # broadcast.
-            self._tensors.update(transfer_state_dict(model))
+            keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
+            overrides = {name: torch.float32 for name in self._tensors if keep_fp32 is not None and keep_fp32(name)}
+            self._initialize(overrides)
+        version = self._offer(step, step_dir)
+        if self._wait_for_receiver(version, step_dir) != version.version_id:
+            raise RuntimeError("Inference acknowledged a different weight version")
+        self._release(version)
+        # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
+        # splits) would otherwise stay allocated through every training step.
+        self._tensors.clear()
+        dist.barrier()
+
+    def _offer(self, step: int, step_dir: Path, kind: str = "") -> WeightVersionRef:
+        """Publish the bound tensors as a new version and tell the receiver its id, followed by ``kind``."""
         assert self._trainer is not None
         offered = None
         if self.world.is_master:
@@ -127,14 +135,18 @@ class ModelExpressWeightSender(WeightSender):
             offered = version.version_id
             marker = step_dir / VERSION_MARKER
             pending = marker.with_suffix(".pending")
-            pending.write_text(version.version_id)
+            pending.write_text(version.version_id + kind)
             pending.replace(marker)
         offered = broadcast_bytes(offered.encode() if offered is not None else None).decode()
         version = WeightVersionRef(offered)
         self._trainer.publish_version(version=version)
 
+        return version
+
+    def _wait_for_receiver(self, version: WeightVersionRef, step_dir: Path) -> str:
+        """What the receiver answered to the offer, on every rank: the version's id once it is installed."""
         # Installation acknowledgment is a PrimeRL outcome, not MX retirement.
-        installation_failed = False
+        answer = ""
         installation_error = None
         if self.world.is_master:
             try:
@@ -146,18 +158,16 @@ class ModelExpressWeightSender(WeightSender):
                             f"Inference did not install version {version.version_id} within {self.timeout}s"
                         )
                     time.sleep(MARKER_POLL_INTERVAL)
-                if installed.read_text() != version.version_id:
-                    raise RuntimeError("Inference acknowledged a different weight version")
+                answer = installed.read_text()
             except Exception as exc:
-                installation_failed = True
                 installation_error = exc
-        installation_failed = broadcast_bytes(bytes([installation_failed]) if self.world.is_master else None) == b"\x01"
-        if installation_failed:
-            if installation_error is not None:
-                raise installation_error
+        answer = broadcast_bytes(answer.encode() if self.world.is_master else None).decode()
+        if installation_error is not None:
+            raise installation_error
+        if not answer:
             raise RuntimeError("Inference weight installation failed on trainer rank zero")
+        return answer
+
+    def _release(self, version: WeightVersionRef) -> None:
+        assert self._trainer is not None
         self._trainer.release_version(version=version)
-        # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
-        # splits) would otherwise stay allocated through every training step.
-        self._tensors.clear()
-        dist.barrier()
