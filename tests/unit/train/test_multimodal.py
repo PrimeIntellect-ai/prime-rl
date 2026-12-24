@@ -30,3 +30,19 @@ def test_qwen_images_materialize_and_validate_expansion():
     assert set(materialize_qwen_vl_images(_refs(2), processor)) == {"pixel_values", "image_grid_thw"}
     with pytest.raises(ValueError, match="placeholder lengths differ"):
         materialize_qwen_vl_images(_refs(1), processor)
+
+
+def test_shuffle_images_swaps_only_same_size_images():
+    from prime_rl.trainer.vlm import shuffle_images
+
+    grids = torch.tensor([[1, 2, 2], [1, 1, 2], [1, 2, 2], [1, 2, 2]])
+    blocks = [torch.full((int(grid.prod()), 3), index) for index, grid in enumerate(grids)]
+    shuffled, moved = shuffle_images({"pixel_values": torch.cat(blocks), "image_grid_thw": grids}, seed=0)
+    assert moved == 3
+    lengths = grids.prod(-1).tolist()
+    out = torch.split(shuffled["pixel_values"], lengths)
+    assert out[1].unique().tolist() == [1]  # no partner of its size: unchanged
+    sources = [block[0, 0].item() for block in out]
+    assert sorted(sources[i] for i in (0, 2, 3)) == [0, 2, 3]
+    assert all(sources[i] != i for i in (0, 2, 3))
+    assert shuffled["image_grid_thw"] is grids

@@ -73,6 +73,7 @@ from prime_rl.trainer.utils import (
     setup_cpu_offload,
     setup_torch_distributed,
 )
+from prime_rl.trainer import vlm
 from prime_rl.trainer.vlm import setup_processor
 from prime_rl.trainer.world import get_world
 from prime_rl.control.controller import Controller
@@ -414,11 +415,15 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         del out
         return loss_sum, token_count
 
-    def run_eval_loop(data_iter):
-        """Validation forward loop. Returns token-weighted global mean loss."""
+    def run_eval_loop(data_iter, shuffle_images: bool = False):
+        """Validation forward loop. Returns token-weighted global mean loss, the NaN batch count and, with
+        ``shuffle_images``, the mean losses of the rows with a moved image, with their own and with shuffled images."""
         total_loss_sum = torch.tensor(0.0, device="cuda")
         total_token_count = torch.tensor(0, dtype=torch.int64, device="cuda")
         nan_count = torch.tensor(0, device="cuda")
+        # loss with own images, loss with shuffled images, tokens; of the rows where shuffling moved an image
+        image_sums = torch.zeros(3, device="cuda")
+        num_micro_batches = 0
 
         # Variable-length packing yields different per-rank batch counts. Under FSDP
         # every forward is a collective, so all ranks must agree on when to stop —
@@ -439,13 +444,26 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                     total_token_count += token_count
                 else:
                     nan_count += 1
+                if shuffle_images:
+                    # Every rank runs the second forward, which is a collective, also without images to move.
+                    shuffled, moved = micro_batch, 0
+                    if micro_batch.get("mm_kwargs") is not None:
+                        mm_kwargs, moved = vlm.shuffle_images(micro_batch["mm_kwargs"], seed=num_micro_batches)
+                        shuffled = {**micro_batch, "mm_kwargs": mm_kwargs}
+                    shuffled_loss_sum, _ = compute_loss(shuffled)
+                    if moved > 0:
+                        image_sums += torch.stack([loss_sum, shuffled_loss_sum, token_count.float()])
+                num_micro_batches += 1
 
         dist.all_reduce(total_loss_sum, op=dist.ReduceOp.SUM, group=dp_cp_group)
         dist.all_reduce(total_token_count, op=dist.ReduceOp.SUM, group=dp_cp_group)
         dist.all_reduce(nan_count, op=dist.ReduceOp.SUM)
+        dist.all_reduce(image_sums, op=dist.ReduceOp.SUM, group=dp_cp_group)
 
         mean_loss = (total_loss_sum / total_token_count).item() if total_token_count.item() > 0 else float("nan")
-        return mean_loss, nan_count.item()
+        own, shuffled, tokens = image_sums.tolist()
+        image_losses = (own / tokens, shuffled / tokens) if tokens > 0 else (float("nan"), float("nan"))
+        return mean_loss, nan_count.item(), image_losses
 
     def run_sft_validation(step: int) -> dict[str, float]:
         val_dataset = setup_sft_dataset(
@@ -460,14 +478,21 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             multimodal=multimodal,
         )
         val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
-        mean_loss, nan_count = run_eval_loop(val_dataloader)
+        shuffle_images = config.val.shuffle_images
+        mean_loss, nan_count, (image_loss, shuffled_image_loss) = run_eval_loop(val_dataloader, shuffle_images)
         if nan_count > 0:
             logger.warning(f"Validation at step {step}: {nan_count} batches had NaN loss")
         if mean_loss != mean_loss:
             logger.warning(f"Validation at step {step} had no valid tokens")
         else:
             logger.success(f"Validation | Step {step} | Loss {mean_loss:.4f}")
-        return {"val/loss": mean_loss, "val/perplexity": math.exp(min(mean_loss, 20))}
+        metrics = {"val/loss": mean_loss, "val/perplexity": math.exp(min(mean_loss, 20))}
+        if shuffle_images:
+            logger.info(
+                f"Validation | Step {step} | Image rows: own {image_loss:.4f}, shuffled {shuffled_image_loss:.4f}"
+            )
+            metrics |= {"val/loss_images": image_loss, "val/loss_shuffled_images": shuffled_image_loss}
+        return metrics
 
     def run_validation(step: int) -> None:
         # No train/eval switch: no dropout in these models, and toggling would trigger torch.compile recompilation
