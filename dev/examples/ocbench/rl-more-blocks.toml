@@ -1,0 +1,48 @@
+# Continues from the one-block policy on two to four blocks. Towers and the wall stay out of
+# training, to test the policy on new kinds of tasks.
+#
+#   uv run rl @ dev/examples/ocbench/rl-one-block.toml @ dev/examples/ocbench/rl-more-blocks.toml
+#
+# Pass the one-block policy's weights with `--model.name <dir>`.
+[monitors.wandb]
+name = "ocbench-more-blocks"
+
+[[orchestrator.train.source]]
+name = "more-blocks"
+select.include.idx = ["0:12288"]
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block-double-task1", "block-triple-task1", "block-quadruple-task1"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.taskset.task.rewards.progress.weight = 0.5
+env.agent.max_total_tokens = 15000
+env.agent.max_turns = 100
+
+[orchestrator.eval]
+interval = 10
+
+[[orchestrator.eval.source]]
+name = "two-blocks-unseen"
+select.include.idx = ["4096:4144"]
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block-double-task1"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.agent.max_total_tokens = 15000
+env.agent.max_turns = 100
+
+[[orchestrator.eval.source]]
+name = "three-blocks-unseen"
+select.include.idx = ["4096:4144"]
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block-triple-task1"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.agent.max_total_tokens = 15000
+env.agent.max_turns = 100
+
+[[orchestrator.eval.source]]
+name = "four-blocks-unseen"
+select.include.idx = ["4096:4144"]
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block-quadruple-task1"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.agent.max_total_tokens = 15000
+env.agent.max_turns = 100
