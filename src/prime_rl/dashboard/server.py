@@ -579,7 +579,7 @@ class MetricColumns:
 
     version = None
     _tr = tuple(
-        "perf optim loss entropy system mismatch_kl kl_ent_ratio is_masked masked_ unmasked_ max_vio routing_ ref_kl val".split()
+        "perf optim loss entropy system mismatch_kl mismatch_rel kl_ent_ratio is_masked masked_ unmasked_ max_vio routing_ ref_kl val".split()
     )
 
     def __init__(self, path):

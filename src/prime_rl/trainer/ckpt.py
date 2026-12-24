@@ -120,6 +120,7 @@ class Progress:
     step: int = 1
     total_tokens: int = 0
     total_samples: int = 0
+    mismatch_baseline: str = ""
 
 
 @dataclass
@@ -667,6 +668,8 @@ class AppState(Stateful):
             state_dict["optimizers"] = optimizer_state_dict
         if self.progress is not None:
             progress_state_dict = asdict(self.progress)
+            if self.saved_keys is not None:
+                progress_state_dict = _filter_saved_state(progress_state_dict, self.saved_keys, "app.progress")
             state_dict["progress"] = progress_state_dict
         if (
             self.optimizer_state

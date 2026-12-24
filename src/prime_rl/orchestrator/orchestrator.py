@@ -917,13 +917,16 @@ class Orchestrator:
                     rollouts = [s.rollout for s in staleness]
                     in_flight = [s.in_flight for s in staleness]
                     in_queue = [s.in_queue for s in staleness]
+                    rollout_mean = sum(rollouts) / len(rollouts)
+                    in_queue_mean = sum(in_queue) / len(in_queue)
                     metrics |= {
-                        "staleness/rollout/mean": sum(rollouts) / len(rollouts),
+                        "staleness/rollout/mean": rollout_mean,
                         "staleness/rollout/max": float(max(rollouts)),
                         "staleness/rollout/in_flight/mean": sum(in_flight) / len(in_flight),
                         "staleness/rollout/in_flight/max": float(max(in_flight)),
-                        "staleness/rollout/in_queue/mean": sum(in_queue) / len(in_queue),
+                        "staleness/rollout/in_queue/mean": in_queue_mean,
                         "staleness/rollout/in_queue/max": float(max(in_queue)),
+                        "staleness/rollout/in_queue_share": in_queue_mean / rollout_mean if rollout_mean > 0 else 0.0,
                     }
                     if num_tokens := sum(s.token_count for s in staleness):
                         metrics["staleness/token/mean"] = sum(s.token_sum for s in staleness) / num_tokens
@@ -931,9 +934,13 @@ class Orchestrator:
                     metrics[f"batch/{env_name}"] = env_pool.num_traces / effective.num_traces
                 return metrics
 
+            inflight_train = self.dispatcher.inflight_train_count
+            batch_size = self.train_sink.batch_size
             source_metrics = self.train_source.metrics()
             metrics = await asyncio.to_thread(shipped_metrics)
             metrics = rollout_metrics | metrics | source_metrics
+            if batch_size > 0:
+                metrics["staleness/empty_buffer_floor"] = inflight_train / batch_size
             metrics["time/wait_for_policy"] = wait_for_policy_time
             await monitors.log(metrics, step=step)
 

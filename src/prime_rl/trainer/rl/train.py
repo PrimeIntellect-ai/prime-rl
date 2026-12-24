@@ -61,6 +61,7 @@ from prime_rl.trainer.rl.loss import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.trainer.rl.annotations import AnnotationWriter
+from prime_rl.trainer.rl.mismatch import MismatchBaseline
 from prime_rl.trainer.rl.warmup import warmup
 from prime_rl.trainer.model import (
     forward,
@@ -351,6 +352,11 @@ def train(config: TrainerConfig):
         ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
         logger.info("Starting from scratch")
+
+    mismatch_baseline = MismatchBaseline.from_json(
+        progress.mismatch_baseline,
+        warmup_steps=getattr(config.scheduler, "warmup_steps", 0),
+    )
 
     # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
     # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
@@ -985,6 +991,8 @@ def train(config: TrainerConfig):
         mismatch_kl_mean = tensor_metrics.get("mismatch_kl/all/mean")
         if mismatch_kl_mean is not None and entropy_mean > 0:
             tensor_metrics["kl_ent_ratio/mean"] = mismatch_kl_mean / entropy_mean
+        tensor_metrics.update(mismatch_baseline.update(progress.step, tensor_metrics))
+        progress.mismatch_baseline = mismatch_baseline.to_json()
 
         tensor_metrics["step"] = progress.step
         asyncio.run(monitors.log(filter_rl_trainer_tensor_stats_for_wandb(tensor_metrics), step=progress.step))
