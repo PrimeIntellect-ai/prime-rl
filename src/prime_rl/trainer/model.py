@@ -1187,6 +1187,11 @@ def setup_model(
 
     # the right order is AC -> Compile -> FSDP
     if config.ac is not None:
+        if config.ac.mode == "attn" and config.compile is None:
+            logger.warning(
+                'model.ac.mode = "attn" without model.compile still retains attention Q/K/V inputs in the attention '
+                "op's autograd context; enable model.compile to rematerialize Q/K/V projections at long context."
+            )
         if config.ac.token_chunk_size is not None and parallel_dims.ep not in (1, parallel_dims.cp):
             # Every chunk runs the EP all-to-alls. An EP group wider than CP spans ranks holding different rows,
             # whose chunk counts can differ, so one rank would wait on a collective its peers never start.
