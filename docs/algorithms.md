@@ -405,7 +405,7 @@ $$r' = r - (\lambda_{\text{cost}} \cdot C + \lambda_{\text{time}} \cdot T)$$
 
 optionally capped at `max_penalty` (defaults to `1.0`; set to `null` for an unclipped linear penalty). Neither term is normalized by the group mean/max or scaled by pass rate, avoiding late-stage cost collapse.
 
-- **Total cost ($C$):** additive across every committed model call (main agent, subagents, compaction) plus every tool call. By default (`input_cost_per_million = 1.0`, `cached_input_cost_per_million = 0.0`, `output_cost_per_million = 1.0`, `tools.default_cost = 0.0`), `cost` emulates the legacy per-token cost in millions of `(new_input + output)` tokens. Set `model` / `model_overrides` (including `cached_input_cost_per_million`) and `tools.costs` for full API-style billing across cached prefix reads, heterogeneous subagent models, and tools (with harness-level `trace.info["tool_events"]` overrides).
+- **Total cost ($C$):** additive across every committed model call (main agent, subagents, compaction) plus every tool call. By default (`input_cost_per_million = 1.0`, `cached_input_cost_per_million = 0.0`, `output_cost_per_million = 1.0`, `overhead_cost = 0.0`, `tools.default_cost = 0.0`), `cost` emulates the legacy per-token cost in millions of `(new_input + output)` tokens. Set `model` / `model_overrides` (including `cached_input_cost_per_million` and per-call `overhead_cost`) and `tools.costs` for full API-style billing across cached prefix reads, per-request overhead, heterogeneous subagent models, and tools (with harness-level `trace.info["tool_events"]` overrides). `overhead_cost` penalizes total turns additively (including off-critical-path subagents), whereas `overhead_seconds` penalizes sequential round trips on the critical path (rewarding both parallel tool calling and async subagents even when tools are fast).
 - **Critical-path time ($T$):** longest path over the rollout's causal execution DAG (`semantic_parents` when present, falling back to physical `MessageNode.parent` + wall-clock containment for unlinked branches), combining modeled model-call latency (`overhead_seconds`, `input_tokens_per_second`, `cached_input_tokens_per_second`, `output_tokens_per_second`) with hybrid tool latency: turns where every tool resolves to a modeled latency (via `tools.latencies`, harness-supplied `ToolEvent.latency_s`, or `tools.default_latency_seconds`) use modeled batch latency (`max` across tool calls in the turn); otherwise they use the checkpoint-freeze-adjusted wall-clock gap. Parallel tools and off-critical-path async subagents/background jobs do not double-count latency.
 
 A rollout whose stop condition is in `skip_stop_conditions` (default `["max_turn_tokens"]`) keeps its reward as is; groups where no rollout passed and no reward is above 0 are not charged.
@@ -421,7 +421,8 @@ skip_stop_conditions = ["max_turn_tokens"]
 input_cost_per_million = 1.0
 cached_input_cost_per_million = 0.1
 output_cost_per_million = 4.0
-overhead_seconds = 0.5
+overhead_cost = 0.0        # optional fixed cost per model call (additive across all turns)
+overhead_seconds = 0.5     # fixed per-call TTFT / round-trip latency on the critical path
 input_tokens_per_second = 20000.0
 cached_input_tokens_per_second = 200000.0
 output_tokens_per_second = 100.0
