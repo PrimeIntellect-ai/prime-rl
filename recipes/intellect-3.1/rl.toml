@@ -10,7 +10,6 @@ seq_len = 131072
 [model]
 name = "PrimeIntellect/INTELLECT-3-Base"
 
-# The base model has no renderer of its own.
 [orchestrator.renderer]
 name = "intellect-3"
 
