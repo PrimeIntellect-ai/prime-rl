@@ -299,12 +299,6 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_multi_node_requires_slurm(self):
-        if self.deployment.type in ("multi_node", "disaggregated") and self.slurm is None:
-            raise ValueError("Must use SLURM for multi-node / disaggregated deployment.")
-        return self
-
-    @model_validator(mode="after")
     def auto_setup_slurm_job_name(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = "inference"

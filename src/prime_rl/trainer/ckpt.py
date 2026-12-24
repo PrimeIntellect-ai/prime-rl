@@ -468,25 +468,74 @@ def _loaded_state_entries(loaded_group: dict) -> dict:
 SAVED_PARAM_GROUPS = "app.optimizers.param_groups"
 
 
+def _saved_param_group_count(saved_keys: set[str]) -> int:
+    return sum(key.startswith(f"{SAVED_PARAM_GROUPS}.") and key.endswith(".params") for key in saved_keys)
+
+
+def _has_split_no_decay_group(live_groups: list[dict]) -> bool:
+    """Whether the trailing live param group is a zero-decay AdamW group split off from an earlier AdamW group."""
+    return (
+        len(live_groups) >= 2
+        and live_groups[-1].get("algorithm") == "adamw"
+        and any(group.get("algorithm") == "adamw" for group in live_groups[:-1])
+    )
+
+
 def _saved_param_group_entries(optimizer_state_dict: dict[str, Any], saved_keys: set[str]) -> dict[str, Any]:
     """``optimizer_state_dict`` with only the param group entries that the checkpoint holds (``saved_keys``): DCP fails
     on an entry the checkpoint lacks, and this run's value fills it after the load."""
+    saved = _saved_param_group_count(saved_keys)
     groups = [
         {key: value for key, value in group.items() if f"{SAVED_PARAM_GROUPS}.{index}.{key}" in saved_keys}
-        for index, group in enumerate(optimizer_state_dict["param_groups"])
+        for index, group in enumerate(optimizer_state_dict["param_groups"][:saved])
     ]
+    if (
+        saved == len(optimizer_state_dict["param_groups"]) + 1
+        and f"{SAVED_PARAM_GROUPS}.{len(groups)}.algorithm" in saved_keys
+    ):
+        # Load the trailing saved group's algorithm so load_state_dict can verify it was an AdamW no_decay split.
+        groups.append({"algorithm": ""})
     return {**optimizer_state_dict, "param_groups": groups}
 
 
 def _check_param_group_count(saved_keys: set[str], optimizers: list[OptimizerLike]) -> None:
-    """Raise unless the checkpoint holds as many param groups as this run's optimizers."""
-    saved = sum(key.startswith(f"{SAVED_PARAM_GROUPS}.") and key.endswith(".params") for key in saved_keys)
-    live = sum(len(optimizer.param_groups) for optimizer in optimizers)
-    if saved != live:
+    """Raise unless the checkpoint holds as many param groups as this run's optimizers, allowing a trailing
+    ``no_decay`` AdamW group to be split out of or merged back into the AdamW group."""
+    saved = _saved_param_group_count(saved_keys)
+    live_groups = [group for optimizer in optimizers for group in optimizer.param_groups]
+    live = len(live_groups)
+    if saved == live:
+        return
+    if saved == live - 1 and _has_split_no_decay_group(live_groups):
+        return
+    if (
+        saved == live + 1
+        and any(group.get("algorithm") == "adamw" for group in live_groups)
+        and f"{SAVED_PARAM_GROUPS}.{live}.algorithm" in saved_keys
+        and f"{SAVED_PARAM_GROUPS}.{live}.tau" not in saved_keys
+    ):
+        return
+    raise ValueError(
+        f"The optimizer has {live} param groups and the checkpoint {saved}, so its optimizer state does not apply: "
+        "resume with ckpt.skip_optimizer"
+    )
+
+
+def _align_loaded_param_groups(loaded_groups: list[dict], live_groups: list[dict]) -> list[dict]:
+    """Align ``loaded_groups`` with ``live_groups`` when a trailing AdamW ``no_decay`` group was split out of or
+    merged back into the AdamW group."""
+    if len(loaded_groups) == len(live_groups) - 1 and _has_split_no_decay_group(live_groups):
+        adamw = next((group for group in loaded_groups if group.get("algorithm") == "adamw"), None)
+        if adamw is not None:
+            return [*loaded_groups, dict(adamw)]
+    if len(loaded_groups) == len(live_groups) + 1:
+        if loaded_groups[-1].get("algorithm") == "adamw":
+            return loaded_groups[:-1]
         raise ValueError(
-            f"The optimizer has {live} param groups and the checkpoint {saved}, so its optimizer state does not apply: "
-            "resume with ckpt.skip_optimizer"
+            f"The optimizer has {len(live_groups)} param groups and the checkpoint {len(loaded_groups)}, "
+            "so its optimizer state does not apply: resume with ckpt.skip_optimizer"
         )
+    return loaded_groups
 
 
 def _check_param_group_algorithms(loaded_groups: list[dict], live_groups: list[dict]) -> None:
@@ -530,6 +579,20 @@ def _storage_key(tensor: torch.Tensor) -> tuple:
     return local.untyped_storage()._cdata, local.storage_offset(), tuple(local.shape)
 
 
+def _filter_saved_state(state: dict[str, Any], saved_keys: set[str], prefix: str) -> dict[str, Any]:
+    """Filter a nested state dict down to leaves present in ``saved_keys`` so DCP load skips missing optional keys."""
+    filtered: dict[str, Any] = {}
+    for key, value in state.items():
+        full_key = f"{prefix}.{key}"
+        if isinstance(value, dict):
+            sub = _filter_saved_state(value, saved_keys, full_key)
+            if sub:
+                filtered[key] = sub
+        elif full_key in saved_keys:
+            filtered[key] = value
+    return filtered
+
+
 class AppState(Stateful):
     """
     A wrapper for checkpointing the trainer with sharded weights and optimizer
@@ -548,9 +611,11 @@ class AppState(Stateful):
         masters_in_optimizer_state: bool = False,
         saved_keys: set[str] | None = None,
         frozen_params: bool = True,
+        moe_balancer: Stateful | None = None,
     ):
         self.model = model
         self.progress = progress
+        self.moe_balancer = moe_balancer
         self.optimizer_state = optimizer_state
         """False leaves the optimizer state out (``ckpt.skip_optimizer``, ``model.init`` from a step directory). The
         model weights that full offload keeps in its optimizer, its FP32 masters, still load."""
@@ -603,6 +668,15 @@ class AppState(Stateful):
         if self.progress is not None:
             progress_state_dict = asdict(self.progress)
             state_dict["progress"] = progress_state_dict
+        if (
+            self.optimizer_state
+            and self.moe_balancer is not None
+            and (balancer_state := self.moe_balancer.state_dict())
+        ):
+            if self.saved_keys is None:
+                state_dict["moe_balancer"] = balancer_state
+            elif filtered := _filter_saved_state(balancer_state, self.saved_keys, "app.moe_balancer"):
+                state_dict["moe_balancer"] = filtered
         return state_dict
 
     def _state_dict_options(self) -> StateDictOptions:
@@ -663,7 +737,7 @@ class AppState(Stateful):
             # The in-place load reaches tensors only: restore the param groups' state too (Muon keeps its step
             # count there), in the live groups, since full offload's checkpoint optimizer holds copies.
             live_groups = [group for optimizer in self.optimizers for group in optimizer.param_groups]
-            loaded_groups = optimizer_state_dict["param_groups"]
+            loaded_groups = _align_loaded_param_groups(optimizer_state_dict["param_groups"], live_groups)
             _check_param_group_algorithms(loaded_groups, live_groups)
             _warn_changed_param_groups(loaded_groups, live_groups)
             for group, loaded in zip(live_groups, loaded_groups, strict=True):
@@ -675,10 +749,12 @@ class AppState(Stateful):
             # The runtime state dict read back here keys the fused parameters' state by their
             # physical names; the loaded logical entries are packed into it.
             _, runtime_optimizer_state_dict = get_state_dict(self.model, checkpoint_optimizers)
-            loaded_groups = optimizer_state_dict.get("param_groups", [])
             live_groups = runtime_optimizer_state_dict.get("param_groups", [])
+            loaded_groups = _align_loaded_param_groups(optimizer_state_dict.get("param_groups", []), live_groups)
             _check_param_group_algorithms(loaded_groups, live_groups)
             _warn_changed_param_groups(loaded_groups, live_groups)
+            if optimizer_state_dict:
+                optimizer_state_dict = {**optimizer_state_dict, "param_groups": loaded_groups}
             optimizer_state_dict = join_loaded_optimizer_state_for_runtime(
                 self.model, optimizer_state_dict, runtime_optimizer_state_dict
             )
@@ -699,6 +775,8 @@ class AppState(Stateful):
         if self.progress is not None:
             for key, value in state_dict["progress"].items():
                 setattr(self.progress, key, value)
+        if self.optimizer_state and self.moe_balancer is not None and "moe_balancer" in state_dict:
+            self.moe_balancer.load_state_dict(state_dict["moe_balancer"])
 
 
 @dataclass(frozen=True)
@@ -765,6 +843,9 @@ def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str
 class CheckpointManager:
     """Saves and loads trainer checkpoints. Every step directory also holds the ``ModelFiles``."""
 
+    _stopping = False
+    _closed = False
+
     def __init__(
         self,
         output_dir: Path,
@@ -789,8 +870,10 @@ class CheckpointManager:
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
         self.busy = 0
-        """How many saves and waits are running; a stop signal waits for them."""
+        """How many saves, waits, and closes are running; a stop signal waits for them."""
         self.stop_signal: int | None = None
+        self._stopping = False
+        self._closed = False
         # The master deletes past checkpoints in its own thread
         self.deleter: ThreadPoolExecutor | None = None
         # The deleter runs in order, so the last deletion's future covers all earlier ones
@@ -863,6 +946,12 @@ class CheckpointManager:
     def close(self) -> None:
         """Wait for the pending save and the deletions, then for the sync process to run its queued commands and
         exit."""
+        if self._closed:
+            return
+        with self._finishing():
+            self._close()
+
+    def _close(self) -> None:
         self.wait()
         if self.deleter is not None:
             self.deleter.shutdown(wait=True)
@@ -873,6 +962,7 @@ class CheckpointManager:
         if self.remote is not None:
             # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
             torch.distributed.barrier(group=get_dcp_group())
+        self._closed = True
 
     def _stop_sync(self) -> None:
         if self.sync is None:
@@ -999,6 +1089,7 @@ class CheckpointManager:
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
         stale_remote: tuple[int, str | None] | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> tuple[Staging | None, Future] | None:
         """Save the trainer checkpoint to a given path. With ``async_save``, returns what ``_async_save`` does.
         ``stale_remote`` is another timeline's step this save replaces in the remote, and the version of its
@@ -1006,7 +1097,9 @@ class CheckpointManager:
         self.logger.debug(f"Saving training checkpoint to {path}")
         start_time = time.perf_counter()
 
-        app_state = AppState(model, optimizers, progress, frozen_params=not self._adapter_only)
+        app_state = AppState(
+            model, optimizers, progress, frozen_params=not self._adapter_only, moe_balancer=moe_balancer
+        )
         # A copy, so a background write holds this step's position of the local dataloader
         dataloader_state = copy.deepcopy(dataloader.state_dict()) if dataloader is not None else None
         self._build_mapping(model)
@@ -1162,6 +1255,7 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
+        moe_balancer: Stateful | None = None,
         *,
         base_loaded: bool = False,
     ):
@@ -1169,7 +1263,15 @@ class CheckpointManager:
         self.logger.debug(f"Loading training checkpoint from {path}")
         start_time = time.perf_counter()
 
-        _load_app_state(path, model, optimizers, progress, model_only=self.skip_optimizer, base_loaded=base_loaded)
+        _load_app_state(
+            path,
+            model,
+            optimizers,
+            progress,
+            model_only=self.skip_optimizer,
+            base_loaded=base_loaded,
+            moe_balancer=moe_balancer,
+        )
 
         # Load the dataloader
         if dataloader is not None:
@@ -1214,6 +1316,7 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
+        moe_balancer: Stateful | None = None,
         *,
         base_loaded: bool = False,
     ) -> None:
@@ -1246,6 +1349,7 @@ class CheckpointManager:
             base_loaded=base_loaded,
             storage_reader=reader,
             metadata=metadata,
+            moe_balancer=moe_balancer,
         )
         if dataloader is not None:
             self._load_remote_dataloader(remote_source, dataloader)
@@ -1314,6 +1418,7 @@ class CheckpointManager:
         progress: Progress | None,
         dataloader: StatefulDataLoader | None = None,
         path: Path | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> None:
         """Load the trainer checkpoint for a given step (in-place). ``path`` overrides
         where the checkpoint is read from (an external run's local ``step_<N>/trainer``)."""
@@ -1322,7 +1427,15 @@ class CheckpointManager:
             base_loaded = self._check_resumed_base(
                 partial(_read_remote_bytes, remote_source.remote, manifest_key), remote_source.label
             )
-            self.load_from_remote(remote_source, model, optimizers, progress, dataloader, base_loaded=base_loaded)
+            self.load_from_remote(
+                remote_source,
+                model,
+                optimizers,
+                progress,
+                dataloader,
+                base_loaded=base_loaded,
+                moe_balancer=moe_balancer,
+            )
             source_label: Path | str = remote_source.label
         else:
             ckpt_path = path if path is not None else self.get_ckpt_path(step)
@@ -1331,7 +1444,9 @@ class CheckpointManager:
             check_model_config(self.model_files.config, ckpt_path.parent)
             manifest_path = ckpt_path.parent / ADAPTER_DIR / ADAPTER_MANIFEST
             base_loaded = self._check_resumed_base(partial(_read_local_bytes, manifest_path), str(ckpt_path.parent))
-            self.load_from_path(ckpt_path, model, optimizers, progress, dataloader, base_loaded=base_loaded)
+            self.load_from_path(
+                ckpt_path, model, optimizers, progress, dataloader, base_loaded=base_loaded, moe_balancer=moe_balancer
+            )
             source_label = ckpt_path
         if progress is not None and progress.step != step:
             raise RuntimeError(
@@ -1345,13 +1460,18 @@ class CheckpointManager:
         signal.signal(signal.SIGTERM, self._on_stop_signal)
 
     def _on_stop_signal(self, signum: int, frame: Any) -> None:
+        if self._stopping:
+            return
         if self.busy:
-            # The save or wait that runs stops the process when it finishes
+            # The save, wait, or close that runs stops the process when it finishes
             self.stop_signal = signum
             return
         self._stop(signum)
 
     def _stop(self, signum: int) -> None:
+        self._stopping = True
+        if signal.getsignal(signal.SIGTERM) == self._on_stop_signal:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if self.pending is not None:
             self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
         if self.sync is not None:
@@ -1365,7 +1485,7 @@ class CheckpointManager:
 
     @contextmanager
     def _finishing(self):
-        """Run a save or wait to its end, even when a stop signal arrives during it."""
+        """Run a save, wait, or close to its end, even when a stop signal arrives during it."""
         self.busy += 1
         try:
             yield
@@ -1415,12 +1535,13 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress,
         dataloader: StatefulDataLoader | None = None,
+        moe_balancer: Stateful | None = None,
     ) -> None:
         """Save the full checkpoint state for a specified step. With ``async_save``, this returns once the state is
         staged (without optimizer offload, once staging started) and the write finishes in the background: call
         ``wait_for_staging`` before the next optimizer step and ``wait`` before relying on the checkpoint."""
         with self._finishing():
-            self._save(step, model, optimizers, progress, dataloader)
+            self._save(step, model, optimizers, progress, dataloader, moe_balancer)
 
     def _save(
         self,
@@ -1429,6 +1550,7 @@ class CheckpointManager:
         optimizers: list[OptimizerLike],
         progress: Progress,
         dataloader: StatefulDataLoader | None,
+        moe_balancer: Stateful | None = None,
     ) -> None:
         # One save in flight: the previous write must finish before its host buffers are reused
         self.wait()
@@ -1437,7 +1559,15 @@ class CheckpointManager:
         stale_remote = (step, self.stale_orchestrator_versions.get(step)) if step in self.stale_remote_steps else None
         self.stale_remote_steps.discard(step)
         self.stale_orchestrator_versions.pop(step, None)
-        futures = self.save_to_path(ckpt_path, model, optimizers, progress, dataloader, stale_remote=stale_remote)
+        futures = self.save_to_path(
+            ckpt_path,
+            model,
+            optimizers,
+            progress,
+            dataloader,
+            stale_remote=stale_remote,
+            moe_balancer=moe_balancer,
+        )
         if futures is None:
             self._register(step)
         else:
@@ -1811,6 +1941,7 @@ def _load_app_state(
     base_loaded: bool,
     storage_reader: StorageReader | None = None,
     metadata: Metadata | None = None,
+    moe_balancer: Stateful | None = None,
 ) -> None:
     """Load a trainer checkpoint into ``model``, ``optimizers`` and ``progress``. ``base_loaded`` says that a LoRA
     model holds the checkpoint's frozen base already, checked against its manifest: then only the rest is read, even
@@ -1839,6 +1970,7 @@ def _load_app_state(
         masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
         saved_keys=saved_keys,
         frozen_params=frozen_params,
+        moe_balancer=moe_balancer,
     )
     dcp_load(
         state_dict={"app": app_state},
