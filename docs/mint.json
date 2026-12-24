@@ -11,6 +11,7 @@
                 "inference",
                 "scaling",
                 "model-express",
+                "sparse-weight-updates",
                 "algorithms",
                 "ipo",
                 "advanced",

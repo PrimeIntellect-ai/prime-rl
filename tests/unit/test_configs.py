@@ -2113,12 +2113,15 @@ def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
     assert config.resolved_inference().vllm.enable_lora is not merge
 
 
-def test_merged_lora_rejects_modelexpress_in_place_staging():
-    with pytest.raises(ValidationError, match="IN_PLACE"):
+@pytest.mark.parametrize(
+    ("option", "message"), [({"staging_mode": "IN_PLACE"}, "IN_PLACE"), ({"sparse": True}, "sparse")]
+)
+def test_merged_lora_rejects_modelexpress_options_that_need_the_trainers_own_weights(option, message):
+    with pytest.raises(ValidationError, match=message):
         TrainerConfig.model_validate(
             {
                 "model": {"lora": {"merge_for_inference": True}},
-                "weight_broadcast": {"type": "modelexpress", "staging_mode": "IN_PLACE"},
+                "weight_broadcast": {"type": "modelexpress", **option},
             }
         )
 

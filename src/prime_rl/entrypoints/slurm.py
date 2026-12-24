@@ -39,6 +39,12 @@ def load_slurm_template(slurm: SlurmConfig) -> "Template":
     return env.get_template(slurm.template_path.name)
 
 
+def check_launcher(config: EntrypointConfig) -> None:
+    """Without SLURM, a launcher starts every component on its own node."""
+    if config.slurm is None and config.deployment.type != "single_node":
+        raise ValueError(f"deployment.type = '{config.deployment.type}' spans nodes: add [slurm] to launch it.")
+
+
 def job_nodes(config: EntrypointConfig) -> int:
     """The nodes of the SLURM job of ``config``: one for a single-node deployment, else the nodes that its
     placement gives a component of its own."""

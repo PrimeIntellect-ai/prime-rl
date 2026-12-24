@@ -23,6 +23,8 @@ from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
+
+    from prime_rl.inference.vllm.worker.sparse_weights import SparseWeights
 else:
     Worker = object
 
@@ -38,6 +40,8 @@ def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> i
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
+    _sparse: "SparseWeights | None" = None
+
     def liveness_probe(self) -> None:
         return None
 
@@ -119,3 +123,23 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
             self._generator.apply_weight(staged)
         finally:
             staged.release()
+
+    def start_sparse_pull(self, server_url: str, version_uid: str, policy_version: int) -> None:
+        """Start to read what a version changed, next to the engine."""
+        from prime_rl.inference.vllm.worker.sparse_weights import SparseWeights
+
+        if self._sparse is not None and not self._sparse.reader.memory.is_from_trainer_of(version_uid):
+            self._sparse.close()
+            self._sparse = None
+        if self._sparse is None:
+            model = cast(nn.Module, self.model_runner.get_model())
+            self._sparse = SparseWeights(model, server_url, self.device, version_uid)
+        self._sparse.start_pull(version_uid, policy_version)
+
+    def sparse_pull_done(self) -> bool:
+        """Whether the read has ended. Raises what it raised."""
+        return self._sparse.pull_done()
+
+    def apply_sparse_weights(self) -> None:
+        """Bring the live weights to the version that this worker read last."""
+        self._sparse.apply()

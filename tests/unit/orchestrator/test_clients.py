@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import json
 from pathlib import Path
@@ -152,6 +153,19 @@ def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attem
 
     transfers = [request for request in requests if request.url.path.startswith("/admin/update_weights")]
     assert len(transfers) == attempts
+
+
+@pytest.mark.parametrize("applies", [True, False])
+def test_a_sparse_update_pauses_only_to_apply_and_never_resumes_with_wrong_weights(applies):
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 200], [200, 200], [200, 200 if applies else 500], [200, 200]])
+
+    with contextlib.nullcontext() if applies else pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1))
+
+    paths = ["pull_sparse_weights", "pause", "apply_sparse_weights", *["resume"] * applies]
+    assert [request.url.path for request in requests] == [f"/admin/{path}" for path in paths]
+    assert json.loads(requests[0].content) == {"server_url": "mx:8001", "version_uid": "v1", "weight_version": 1}
 
 
 def test_wait_for_ready_checks_the_model_on_every_engine():

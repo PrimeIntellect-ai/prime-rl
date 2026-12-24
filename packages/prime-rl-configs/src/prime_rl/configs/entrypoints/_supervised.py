@@ -129,12 +129,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
 
     @model_validator(mode="after")
-    def validate_deployment(self):
-        if self.deployment.type == "multi_node" and self.slurm is None:
-            raise ValueError("Must use SLURM for multi-node deployment.")
-        return self
-
-    @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
         if self.weight_broadcast is not None:
             self.weight_broadcast = self.resolve_weight_broadcast()

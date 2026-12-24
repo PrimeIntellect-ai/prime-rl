@@ -49,6 +49,17 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     """Number of receiver buffers. Two overlap the next read with installation. An inference GPU uses fewer when its
     free memory does not hold them all."""
 
+    sparse: bool = False
+    """Send only the weights that a step changed. The engines read them from the trainer's host memory while they serve,
+    and pause to apply them. An engine that does not hold the version before, such as one that just started, reads all
+    weights from there while it is paused."""
+
+    sparse_buffer_fraction: float = Field(0.05, gt=0, le=1)
+    """Size of the buffers for changes to bf16 weights, as a share of the bf16 weights that a trainer rank sends. Each
+    change takes 4 bytes of page-locked host memory. If a step changes more weights than a buffer holds, the engines
+    read all weights from the trainer's copy instead. The trainer log says how much of the buffers each update needs.
+    Buffers for fp32 weights always have room for all of them."""
+
 
 def default_to_modelexpress(section: Any, validate: ValidatorFunctionWrapHandler) -> Any:
     if not isinstance(section, dict) or "type" in section:

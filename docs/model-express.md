@@ -20,6 +20,7 @@ staging_buffers_count = 2          # the default; overlaps the next read with th
 A run without a `[weight_broadcast]` section uses MX, or the filesystem in two cases (see [Limitations](#limitations)).
 
 - `staging_mode`: `COPY_TO_HOST` (default) snapshots trainer shards into host memory. `COPY_TO_DEVICE` uses extra GPU memory. `IN_PLACE` copies nothing, but requires the trainer tensors to stay unchanged and already have the transfer dtype until inference has installed them.
+- `sparse` (default false): send only the values that a step changed, see [Sparse Weight Updates](sparse-weight-updates.md). `staging_mode` and the staging buffers are not used then.
 - `metadata_port` (default 5655): base port of the trainer's NIXL metadata listener. Each trainer GPU listens on this port plus its local device id.
 - `manifest_port` (default 6555): base port of the trainer's gRPC server that describes its shards. Each trainer GPU serves on this port plus its local device id.
 - `staging_buffer_bytes` × `staging_buffers_count` bounds the extra receiver memory per inference GPU. A buffer is never larger than the GPU's shard, and it must hold the largest tensor. A GPU whose free memory does not hold all buffers plus 1 GiB, such as an 80 GB GPU at the default `gpu_memory_utilization`, uses fewer, down to one. With `staging_buffer_bytes = "None"` each GPU stages a full copy of its shard, which can OOM at high `gpu_memory_utilization`.
@@ -50,6 +51,8 @@ uv run python tools/check_weight_update_bit_exact.py MODEL_DIR OUTPUT_DIR \
 `--trainer-gpus` selects the FSDP ranks. `--inference-gpus` selects the engine devices, and `--vllm` can set the TP and DP layout explicitly. `--transport filesystem` exercises filesystem installs. Use an empty output directory for `report.json`, per-worker fingerprints, and logs. The temporary checkpoints need disk space for two additional copies of the model.
 
 For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": "2,3", "role": "prefill", "vllm": {...}, "config": {"pd_kv_transfer": {}}}'` instead of `--inference-gpus` and `--vllm`. With `--trainer-hosts` and `hosts` in each `--engine`, the processes run on other nodes, and an engine with several hosts spans them, through `--remote-launcher` (`srun` by default). `--model '{"lora": {"merge_for_inference": true}}'` checks updates of merged LoRA adapters.
+
+`--sparse` takes four real optimizer steps, sends each as a sparse update, and compares the engines with cold loads of the trained weights. `--engine-restarts-at 2` kills the first engine before the third update and starts it again: it must read all weights, and the other engines only the changes.
 
 The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run every architecture from one trainer GPU to one engine GPU, on H100 and B200. The nightly `modelexpress` suite in `regression.yml` runs them from four trainer GPUs to four engine GPUs in several layouts.
 

@@ -253,6 +253,45 @@ def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Pat
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
 
 
+SPARSE_CASES = ["llama", "qwen3_moe", "glm_moe_dsa"]
+
+
+@pytest.mark.parametrize("name", SPARSE_CASES)
+def test_sparse_update_is_bit_exact_after_every_optimizer_step(name: str, tmp_path: Path):
+    """The engine reads only what each step changed, and must hold what a cold load of the trained weights gives."""
+    case = next(case for case in CASES if case.name == name)
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse"])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 3, reason="needs one trainer GPU and two inference GPUs")
+def test_only_an_engine_that_restarted_reads_all_weights_of_a_sparse_update(tmp_path: Path):
+    case = next(case for case in CASES if case.name == "qwen3_moe")
+    engines = [{"gpus": "1"}, {"gpus": "2"}]
+    run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse", "--engine-restarts-at", "2"])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
+@pytest.mark.parametrize(
+    ("name", "model", "engine"),
+    [
+        pytest.param("llama", *DENSE_LAYOUTS["fsdp4-tp4"], id="llama-fsdp4-tp4"),
+        pytest.param("llama", *DENSE_LAYOUTS["hsdp2-tp2_dp2"], id="llama-hsdp2-tp2_dp2"),
+        pytest.param("qwen3_moe", *MOE_LAYOUTS["ep4-dp4_ep"], id="qwen3_moe-ep4-dp4_ep"),
+        pytest.param("qwen3_moe", *MOE_LAYOUTS["ep2-tp2_dp2_ep"], id="qwen3_moe-ep2-tp2_dp2_ep"),
+        pytest.param("glm_moe_dsa", *MOE_LAYOUTS["hsdp2_ep2-tp4_ep"], id="glm_moe_dsa-hsdp2_ep2-tp4_ep"),
+    ],
+)
+def test_sparse_update_is_bit_exact_across_layouts(name: str, model: dict, engine: dict, tmp_path: Path):
+    run_check(
+        next(case for case in CASES if case.name == name),
+        tmp_path,
+        trainer_gpus="0,1,2,3",
+        engines=[{"gpus": "4,5,6,7", "vllm": {"enforce_eager": False, **engine}}],
+        model_override=model,
+        extra_args=["--sparse", *STAGING, "--forward"],
+    )
+
+
 def layout_params():
     for case in CASES:
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
