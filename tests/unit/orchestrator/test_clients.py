@@ -154,6 +154,39 @@ def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attem
     assert len(transfers) == attempts
 
 
+@pytest.mark.parametrize(
+    ("refusing", "paths"),
+    [
+        (None, ["pull_sparse_weights", "pause", "apply_sparse_weights", "resume"]),
+        # The engines serve on until they get the step in full
+        ("pull_sparse_weights", ["pull_sparse_weights"]),
+        # Wrong weights are never served
+        ("apply_sparse_weights", ["pull_sparse_weights", "pause", "apply_sparse_weights"]),
+    ],
+)
+def test_a_sparse_update_pauses_only_to_apply_and_reports_a_refusal(refusing, paths):
+    admin_plane = AdminPlane(ClientConfig())
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/engines":
+            return httpx.Response(200, json={"engines": ENGINES})
+        requests.append(request)
+        refused = "it holds v0" if request.url.path == f"/admin/{refusing}" else None
+        results = [
+            {"index": i, **engine, "status": 200, "elapsed_s": 0.5, "body": {"refused": refused if i else None}}
+            for i, engine in enumerate(ENGINES)
+        ]
+        return httpx.Response(200, json={"results": results})
+
+    admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=httpx.MockTransport(handle))
+    applied = asyncio.run(admin_plane.update_sparse_weights(version_uid="v1", step=1))
+
+    assert applied is (refusing is None)
+    assert [request.url.path for request in requests] == [f"/admin/{path}" for path in paths]
+    assert json.loads(requests[0].content) == {"version_uid": "v1", "weight_version": 1}
+
+
 def test_wait_for_ready_checks_the_model_on_every_engine():
     admin_plane = AdminPlane(ClientConfig())
     fake_router(admin_plane, body={"data": [{"id": "m"}]})

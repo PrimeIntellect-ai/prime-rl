@@ -424,6 +424,38 @@ class AdminPlane:
             resume_times = await self._resume()
             self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
+    async def update_sparse_weights(self, *, version_uid: str, step: int) -> bool:
+        """Install a version that holds only what changed. The engines pull and check it while they serve, and pause to
+        apply it. False if one of them cannot, for example because it missed the version before: every engine then
+        needs the step in full. If one failed while applying, all stay paused until then."""
+        async with self._modelexpress_lock:
+            payload = {"version_uid": version_uid, "weight_version": step}
+
+            async def on_engines(path: str) -> tuple[list[float], bool]:
+                results = await self.fanout("POST", path, json=payload, timeout_s=UPDATE_WEIGHTS_TIMEOUT_S, retry=None)
+                refusals = {result["body"]["refused"] for result in results} - {None}
+                if refusals:
+                    get_logger().warning(f"An engine cannot apply the changes of policy v{step}: {sorted(refusals)}")
+                return _elapsed(results), not refusals
+
+            pull_times, pulled = await on_engines("/pull_sparse_weights")
+            if not pulled:
+                return False
+            pause_times = await self._pause(step)
+            transfer_times, applied = await on_engines("/apply_sparse_weights")
+            if not applied:
+                return False
+            if self.after_transfer is not None:
+                await self.after_transfer()
+            resume_times = await self._resume()
+            self.update_times = {
+                "pull": pull_times,
+                "pause": pause_times,
+                "transfer": transfer_times,
+                "resume": resume_times,
+            }
+            return True
+
     async def initialize_modelexpress(
         self,
         host: str,

@@ -109,6 +109,8 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
                 "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
                 "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
             )
+        if broadcast.type == "modelexpress" and broadcast.sparse:
+            raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
         return self
 
     @model_validator(mode="after")

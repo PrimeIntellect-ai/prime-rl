@@ -24,6 +24,11 @@ FINISHED_MARKER = ".finished"
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
 
+# After the version in ``.mx_version``: it holds only what changed since the version before. After the version in
+# ``.installed``: an engine could not apply that, so the trainer offers the step again in full.
+SPARSE_KIND = " sparse"
+REFUSED = " refused"
+
 # Seconds between two looks for a marker. The trainer is blocked during a broadcast, and an update waits for several
 # markers in a row.
 MARKER_POLL_INTERVAL = 0.01
