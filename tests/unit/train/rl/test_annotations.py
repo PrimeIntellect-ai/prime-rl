@@ -118,6 +118,8 @@ def _flush_worker(rank: int, world_size: int, cp: int) -> None:
     monitors.log_annotations = capture
 
     writer = AnnotationWriter(_fake_parallel_dims(cp, rank, leaders_group), world, float_decimals=3)
+    writer.warmup()
+    assert logged == [] and writer._pending == []
     # CP peers see the same micro batches as their leader.
     for step in range(2):
         writer.export(*_micro_batch(rank - rank % cp, step))
