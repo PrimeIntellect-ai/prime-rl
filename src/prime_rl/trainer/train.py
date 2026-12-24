@@ -571,6 +571,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         loss_tokens = torch.zeros((), dtype=torch.float64, device="cuda")
 
         def summed_loss(micro_batch: dict) -> torch.Tensor:
+            if balancer is not None:
+                balancer.set_loss_mask(micro_batch["loss_mask"])
             loss_sum, token_count = compute_loss(micro_batch)
             loss_tokens.add_(token_count)
             return loss_sum
