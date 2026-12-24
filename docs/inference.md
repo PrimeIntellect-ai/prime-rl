@@ -124,7 +124,19 @@ tensor_parallel_size = 2
 data_parallel_size = 8
 ```
 
-This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`. In multi-node RL runs, `[inference.deployment]` sets the per-replica node count (default `1` if omitted), while `[deployment]` `num_infer_nodes` sets the total inference nodes — so multi-node EP in RL requires setting `[inference.deployment]` with `type = "multi_node"` and `num_nodes = 2` (and `deployment.num_infer_nodes` to a multiple of `2`).
+This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`. In multi-node `rl`, `sft` and `pretrain` runs, `[inference.deployment]` sets the per-replica node count (default `1` if omitted), while `[deployment]` `num_infer_nodes` sets the total inference nodes — so multi-node EP in these runs requires setting `[inference.deployment]` with `type = "multi_node"` and `num_nodes = 2` (and `deployment.num_infer_nodes` to a multiple of `2`).
+
+A standalone `inference` job runs `deployment.num_replicas` replicas of `deployment.num_nodes` nodes. For example, two EP-8 engines on two nodes behind one router:
+
+```toml
+[deployment]
+type = "multi_node"
+num_nodes = 1     # nodes of one engine
+num_replicas = 2  # the job runs on num_nodes * num_replicas nodes
+
+[vllm]
+enable_expert_parallel = true
+```
 
 ## P/D Disaggregation
 
@@ -333,7 +345,7 @@ The engine admin routes are `POST /update_draft_weights` with `{"weight_dir": "/
 
 ### Optimized P/D disaggregation deployment
 
-For optimal P/D disaggregation deployment, we automatically set the decode `all2all_backend` to `deepep_low_latency` and the prefill `all2all_backend` to `deepep_high_throughput`. We currently don't support customizing all2all backends for P/D disaggragation out of the box. You can do this by overriding the slurm template only.
+For optimal P/D disaggregation deployment, we automatically set the decode `all2all_backend` to `deepep_low_latency` and the prefill `all2all_backend` to `deepep_high_throughput`. To use another backend for a role, set `all2all_backend` in `inference.deployment.prefill_vllm_overrides` or `inference.deployment.decode_vllm_overrides`.
 
 For KV cache transfer, we utilize the NIXL connector. This is the default and only currently supported connector.
 

@@ -32,6 +32,7 @@ from prime_rl.configs.components.env_worker_pool import (
     EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
+    env_worker_pool_placement,
     env_worker_pool_ports,
 )
 from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
@@ -40,8 +41,7 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
 from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
-from prime_rl.configs.entrypoints.inference import ServingSection, engine_endpoints
-from prime_rl.utils.config import find_package_resource
+from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
 
 
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
@@ -74,7 +74,7 @@ SupervisedDeploymentConfig: TypeAlias = Annotated[
 class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     """The launch fields of the ``sft`` and ``pretrain`` entrypoints: online-eval inference, deployment, SLURM."""
 
-    inference: ServingSection | None = None
+    inference: InferenceSection | None = None
     """Inference server for online evals. If None (with ``eval`` set), the launcher
     does not start a server and evals connect to ``eval.client.base_url``."""
 
@@ -130,12 +130,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
 
     @model_validator(mode="after")
-    def validate_deployment(self):
-        if self.deployment.type == "multi_node" and self.slurm is None:
-            raise ValueError("Must use SLURM for multi-node deployment.")
-        return self
-
-    @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
         if self.weight_broadcast is not None and self.weight_broadcast.type != "filesystem" and self.inference is None:
             raise ValueError(
@@ -154,7 +148,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             return 1
         return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
 
-    def resolved_inference(self) -> ServingSection | None:
+    def resolved_inference(self) -> InferenceSection | None:
         """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init and LoRA,
         and the engine layout of the deployment."""
         if self.inference is None:
@@ -169,7 +163,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             set_max_lora_rank(inference.vllm, lora.rank)
         inference = copy_validated(inference)
         if self.deployment.type == "multi_node":
-            inference.fit_engines(self.deployment.gpus_per_node)
+            inference.fit_replica_engines(self.deployment.gpus_per_node)
         else:
             inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
         return inference
@@ -300,24 +294,27 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         deployment = self.deployment
         if deployment.type == "single_node":
             placement = {"trainer": Placement(gpus_per_node=deployment.num_train_gpus)}
-            engine = Placement(gpus_per_node=deployment.num_infer_gpus)
         else:
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
-            engine = Placement(nodes=max(deployment.num_infer_nodes, 1), gpus_per_node=deployment.gpus_per_node)
         if self.eval is None:
             return placement
-        first = "engine" if self.inference is not None else "trainer"
+        if self.inference is None:
+            engines = {}
+        elif deployment.type == "single_node":
+            engines = self.inference.engine_placement(1, 1, deployment.num_infer_gpus)
+        else:
+            engines = self.inference.replica_placement(deployment.num_infer_nodes, deployment.gpus_per_node)
+        first = next(iter(engines), "trainer")
         placement["online-eval"] = Placement(colocate=[first])
         if self.modelexpress_server_config() is not None:
             placement["modelexpress-server"] = Placement(colocate=["trainer"])
-        if self.inference is not None:
-            placement["engine"] = engine
+        placement.update(engines)
         if self.mooncake_master_config() is not None:
             placement["mooncake"] = Placement(colocate=[first])
         if self.router_config() is not None:
             placement["router"] = Placement(colocate=[first])
         for name in self.env_worker_pool_configs():
-            placement[name] = Placement(colocate=[first])
+            placement[name] = env_worker_pool_placement(engines, first)
         return placement
 
     @model_validator(mode="after")
@@ -354,6 +351,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             reject_derived_endpoints(
                 self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
             )
+            self.inference.reject_num_replicas()
+            if self.inference.deployment.type == "disaggregated":
+                raise ValueError("Online evals do not support a disaggregated inference.deployment.")
 
         if self.deployment.type == "multi_node":
             # Dedicated nodes in the SFT allocation run the inference pool, router,
@@ -365,6 +365,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 )
             if self.deployment.num_infer_nodes < 1:
                 raise ValueError("Online evals on a multi-node deployment require deployment.num_infer_nodes >= 1.")
+            if self.deployment.num_infer_nodes % self.inference.nodes_per_replica != 0:
+                raise ValueError(
+                    f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must be divisible by the "
+                    f"nodes of one inference replica, inference.deployment.num_nodes ({self.inference.nodes_per_replica})."
+                )
             if self.inference.vllm.model != self.model.name:
                 raise ValueError(
                     f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "
@@ -395,6 +400,8 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             )
             return self
 
+        if self.inference.nodes_per_replica > 1:
+            raise ValueError("inference.deployment.num_nodes > 1 needs deployment.type = 'multi_node'.")
         if self.deployment.num_infer_gpus < 1:
             raise ValueError(
                 "Online evals with an [inference] block need GPUs for it: set deployment.num_infer_gpus (for example 1)."
@@ -417,16 +424,9 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     ### Auto-setup and validate shared configs
 
     @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
+    def auto_setup_slurm_job_name(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = self.run.name
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                if self.deployment.type == "single_node":
-                    self.slurm.template_path = templates_dir / "single_node_sft.sbatch.j2"
-                else:
-                    self.slurm.template_path = templates_dir / "multi_node_sft.sbatch.j2"
         return self
 
     @model_validator(mode="after")

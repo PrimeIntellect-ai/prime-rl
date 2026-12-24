@@ -44,6 +44,11 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         "prime_kernels::select_indexed_blocks",
         "prime_kernels::indexed_attention_plan",
         "prime_rl::record_moe_routing_statistics",
+        "prime_rl::router_topk",
+        "prime_rl::record_quantile_histogram",
+        "prime_rl::record_quantile_histogram_fused",
+        "prime_rl::record_quantile_counts",
+        "prime_rl::record_seq_balance_stats",
         # The per-rank dispatch's asynchronous host copy of its counts (`model.moe.dispatch.token_copies`).
         "prime_rl::host_copy_start",
         "prime_rl::host_copy_wait",
@@ -51,6 +56,8 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         # counts exchange would no longer feed the dispatch all-to-all, so inductor could order the two differently
         # on ranks with different sequence lengths, leaving the ranks in mismatched collectives.
         "prime_rl_collectives::all_to_all_counts",
+        # LLEP's plan on the gathered dispatch (`per_rank/llep.py`), for the same reason: it exchanges the counts.
+        "prime_rl_moe::llep_plan",
     }
 )
 
@@ -90,6 +97,8 @@ DEFAULT_SELECTIVE_SAVE_OPERATIONS = frozenset(
         "prime_rl::fp8_prequantized_mm",
         "prime_rl::mega_moe_forward",
         "prime_rl::llep_mega_moe_forward",
+        "prime_rl::mxfp8_grouped_mm",
+        "prime_rl::mxfp8_mm",
         "prime_rl::llep_plan",
         "prime_rl::grouped_fp8_gemm",
         "prime_rl::grouped_fp8_gemm_prequantized",

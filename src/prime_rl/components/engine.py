@@ -29,6 +29,9 @@ AUTOTUNE_CACHE_VAR = "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
 NVSHMEM_LIB = Path("/tmp/deepep_build/nvshmem/lib")
 RANK_SERVER = "--rank-server"
 """The first argument of an engine command that starts one API server of a ``server_per_rank`` engine."""
+SHUTDOWN_MARGIN_S = 15
+"""Rank servers are killed this long before the launcher kills the engine, so no server outlives it: each runs in a
+session of its own, out of reach of the launcher's signal to the engine's process group."""
 
 
 @dataclass(frozen=True)
@@ -106,10 +109,11 @@ def serve_per_rank(config: EngineConfig) -> int:
     gpus = get_physical_gpu_ids()
     servers = rank_servers(config, wiring, gpus)
     processes: list[subprocess.Popen] = []
+    stop_timeout = max(config.stop_grace_s() - SHUTDOWN_MARGIN_S, 0)
 
     def stop(signum, frame):
-        stop_process_groups(processes)
-        sys.exit(128 + signum)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
 
     previous_handler = signal.signal(signal.SIGTERM, stop)
     try:
@@ -135,8 +139,11 @@ def serve_per_rank(config: EngineConfig) -> int:
                     return code or 1
             time.sleep(1)
     finally:
-        stop_process_groups(processes)
-        signal.signal(signal.SIGTERM, previous_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        try:
+            stop_process_groups(processes, timeout=stop_timeout)
+        finally:
+            signal.signal(signal.SIGTERM, previous_handler)
 
 
 def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict[str, str]:
@@ -149,10 +156,11 @@ def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict
     base = os.environ.get(AUTOTUNE_CACHE_VAR) or (run_dir and run_dir / "flashinfer-autotune")
     if base:
         env[AUTOTUNE_CACHE_VAR] = str(Path(base) / (wiring.component or "engine") / f"node_{wiring.node_rank}")
-    if config.pd_kv_transfer is not None:
+    if config.pd_kv_transfer is not None or config.group_spans_nodes:
         # NIC names vary across clusters (bond0, eth0, ...). Without a match, gloo picks an interface itself.
         if interface := interface_of(wiring.own_ip):
             env["GLOO_SOCKET_IFNAME"] = interface
+    if config.pd_kv_transfer is not None:
         env["UCX_NET_DEVICES"] = rdma_net_devices()
     return env
 

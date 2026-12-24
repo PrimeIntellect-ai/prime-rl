@@ -64,13 +64,22 @@ def test_engine_nodes_keep_autotune_files_per_node_on_shared_storage(tmp_path: P
     assert engine_module.node_env(EngineConfig(), Wiring({"engine": ["localhost"]}, "engine", 0), tmp_path) == {}
 
 
-def test_pd_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatch):
+def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatch):
+    """P/D engines bind both. An expert-parallel engine needs gloo between nodes only if its group spans them."""
     monkeypatch.setattr(engine_module, "interface_of", lambda ip: "bond0")
     monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "mlx5_0:1,mlx5_1:1")
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-decode"]
     env = engine_module.node_env(config, Wiring({"engine-decode": ["node-a"]}, "engine-decode", 0), tmp_path)
     assert env["GLOO_SOCKET_IFNAME"] == "bond0"
     assert env["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
+
+    for nodes, replicas, gloo in ((2, 1, "bond0"), (1, 2, None)):
+        deployment = {"type": "multi_node", "num_nodes": nodes, "num_replicas": replicas}
+        config = InferenceConfig(deployment=deployment, vllm={"enable_expert_parallel": True}, slurm={})
+        wiring = Wiring({"engine": ["node-a", "node-b"]}, "engine", 1)
+        env = engine_module.node_env(config.components()["engine"], wiring, tmp_path)
+        assert env.get("GLOO_SOCKET_IFNAME") == gloo
+        assert "UCX_NET_DEVICES" not in env
 
 
 def test_a_process_takes_its_env_from_its_config_then_its_launcher_then_the_defaults(monkeypatch):
@@ -130,7 +139,7 @@ def test_an_engine_starts_its_per_rank_servers_as_rank_servers(monkeypatch):
     server = engine_module.RankServer(config, [0], {})
     monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
     monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
-    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes: None)
+    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes, timeout=None: None)
     monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
     assert engine_module.serve_per_rank(config) == 1
     [command] = commands
@@ -185,7 +194,7 @@ def test_a_rank_server_takes_its_nearest_nic_unless_its_launcher_or_config_sets_
     server = engine_module.RankServer(config, [0], {})
     monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
     monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
-    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes: None)
+    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes, timeout=None: None)
     monkeypatch.setattr(engine_module, "nic_env", lambda gpu: {"UCX_NET_DEVICES": "mlx5_0:1", "UCX_MAX_RMA_RAILS": "1"})
     monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
     engine_module.serve_per_rank(config)

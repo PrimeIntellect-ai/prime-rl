@@ -423,6 +423,20 @@ def test_cat_dataset_packs_multimodal_samples():
     assert packed["mm_kwargs"]["image_grid_thw"].tolist() == [[1, 1, 2], [1, 1, 3]]
 
 
+def test_cat_dataset_state_has_its_own_images(build_dummy_dataset, dummy_renderer):
+    """A dataloader worker moves the tensors of the state it sends to shared memory while it packs the same sample."""
+    images = {"pixel_values": torch.ones(2, 3), "image_grid_thw": torch.tensor([[1, 1, 2]])}
+    source = HFSource(build_dummy_dataset("a", 1), lambda _: dummy_renderer)
+    dataset = CatDataset(SFTDataset([source]), seq_len=4, pad_to_multiple_of=1)
+    dataset.pending_sample = _sft_sample([1, 2], mm_kwargs=images, mm_token_type_ids=[0, 1])
+
+    sent = dataset.state_dict()["pending_sample"]["mm_kwargs"]
+
+    for key, image in images.items():
+        assert torch.equal(sent[key].share_memory_(), image)
+        assert not image.is_shared()
+
+
 def test_cat_dataset_packs_text_and_multimodal_samples_together():
     dataset = CatDataset(
         [

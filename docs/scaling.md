@@ -109,7 +109,7 @@ transport = "bf16"
 
 For DeepEP, set `type = "deepep"` and tune `num_sms` in the same dispatch table. Routed-expert precision is selected separately with `[trainer.model.moe.compute]` (`bf16`, `deepgemm_fp8`, or `mxfp8`).
 
-Mega MoE (`type = "mega_moe"`) fuses dispatch, the SwiGLU expert MLP, and combine into one persistent kernel per direction, overlapping the expert-parallel communication with the GEMMs. `precision` selects the expert GEMMs: `bf16` (default, SM90+), `mxfp8` (SM100), `mxfp8_qat` (MXFP8 forward, BF16 backward on the forward's dequantized weights: quantization-aware training, SM100), `fp8` (blockwise FP8 forward and backward, SM90), `fp8_bwd` (BF16 forward, blockwise FP8 backward, SM90), or `nvfp4` (NVFP4 forward with the numerics of vLLM's online `nvfp4_per_token` MoE, MXFP8 backward on the forward's NVFP4 operands, SM100; `four_over_six = true` picks activation block scales with 4/6, and in RL the engines must run that MoE quantization with the same setting); `[trainer.model.moe.compute]` does not apply to those layers. The kernels come from prime-mega-moe, Prime Intellect's closed-source DeepGEMM fork, built as a `deep_gemm` wheel that replaces the public one (`uv pip install --no-deps <wheel>` after syncing). Without it, selecting `mega_moe` fails at startup with a message naming the missing kernels. Mega MoE needs EP > 1, nvcc 13 on `CUDA_HOME` for the runtime JIT, gated experts without biases, `hidden_size` divisible by 256 and `moe_intermediate_size` by 128 (by 256 with `nvfp4`).
+Mega MoE (`type = "mega_moe"`) fuses dispatch, the SwiGLU expert MLP, and combine into one persistent kernel per direction, overlapping the expert-parallel communication with the GEMMs. `precision` selects the expert GEMMs: `bf16` (default, SM90+), `mxfp8` (SM100), `mxfp8_qat` (MXFP8 forward, BF16 backward on the forward's dequantized weights: quantization-aware training, SM100), `fp8` (blockwise FP8 forward and backward, SM90), `fp8_bwd` (BF16 forward, blockwise FP8 backward, SM90), or `nvfp4` (NVFP4 forward with the numerics of vLLM's online `nvfp4_per_token` MoE, MXFP8 backward on the forward's NVFP4 operands, SM100; `four_over_six = true` picks activation block scales with 4/6, and in RL the engines must run that MoE quantization with the same setting); `[trainer.model.moe.compute]` does not apply to those layers. With `precision = "mxfp8"`, `quantized_all_gather = true` makes FSDP all-gather the experts' weights as the MXFP8 operands the kernels read, cast on every all-gather (about as many bytes as BF16); it needs the `gate_up` fusion, and a one-rank FSDP mesh keeps the BF16 all-gather. The kernels come from prime-mega-moe, Prime Intellect's closed-source DeepGEMM fork, built as a `deep_gemm` wheel that replaces the public one (`uv pip install --no-deps <wheel>` after syncing). Without it, selecting `mega_moe` fails at startup with a message naming the missing kernels. Mega MoE needs EP > 1, nvcc 13 on `CUDA_HOME` for the runtime JIT, gated experts without biases, `hidden_size` divisible by 256 and `moe_intermediate_size` by 128 (by 256 with `nvfp4`).
 
 The kernels are persistent grids that synchronize across ranks, so an NCCL kernel on another stream (FSDP all-gathers, gradient reductions) has to fit in the SMs they leave free, or the two deadlock. `num_reserved_sms` is how many SMs they leave free. `NCCL_MAX_CTAS` caps the CTAs (one per SM) a NCCL kernel launches. In the worst case each NCCL kernel uses all `NCCL_MAX_CTAS`, so at most `num_reserved_sms // NCCL_MAX_CTAS` NCCL kernels can run concurrently. FSDP overlaps an all-gather and a reduce-scatter, and HSDP (`dp_replicate > 1`) adds an all-reduce, so the trainer sets `NCCL_MAX_CTAS` to `num_reserved_sms // 2` (`// 3` under HSDP) when it is unset, and refuses to start if it is set higher than that. The default 16 reserved SMs (8 CTAs, 5 under HSDP) are enough for FSDP's collectives; every reserved SM is taken from the GEMMs, so raise `num_reserved_sms` only if NCCL needs more. The symmetric buffer is sized once at startup from `max_tokens_per_rank`, which defaults to a rank's share of the micro batch under context parallelism (`model.seq_len / model.cp` for RL, `data.micro_batch_size * data.seq_len / model.cp` for SFT); a smaller value is rejected at startup.
 
@@ -134,6 +134,18 @@ lam = 1.1          # below this busiest/mean rank load, nothing moves
 max_foreign = 8    # experts a rank can compute for others (weights + fp32 gradients of memory each)
 max_recv = 1.3     # routes a rank's buffers hold, as a multiple of its own routes
 chunk_tokens = 16384  # optional: tokens per rank per kernel call (long sequences)
+```
+
+The `torch` dispatch runs LLEP on the gathered experts too: with `model.moe.compute.backend = "gathered"` (BF16) on every MoE layer and the expert-parallel group inside one node, `[trainer.model.moe.dispatch.llep]` plans the same way, dispatches every route to the rank that computes it, and pushes the moved experts' weights to their helpers on the copy engines (no SMs) as the layer starts; each grouped GEMM runs once on the rank's own experts and once on the experts it holds for others. Outputs and gradients are those of the same routes computed on the experts' own ranks, and a moved expert's weight gradient is summed in fp32 and rounded once. It runs with or without `copy_engine = true`, and needs the prime-mega-moe build with LLEP support and a CUDA 13.0 driver. `alpha` defaults to 1.0 here, since the busiest rank's GEMMs set the layer time; `max_recv` and `chunk_tokens` are Mega MoE's.
+
+```toml
+[trainer.model.moe.dispatch]
+type = "torch"
+token_copies = "per_rank"
+copy_engine = true
+
+[trainer.model.moe.dispatch.llep]
+max_foreign = 8    # experts a rank can compute for others (bf16 weights + fp32 gradients of memory each)
 ```
 
 ### Context Parallelism
@@ -197,15 +209,40 @@ With Muon, gradient clipping stays available. A Muon matrix takes 10 bytes per p
 
 With expert parallelism, FSDP shards each rank's experts over the remaining data-parallel ranks. Under full offload, when the expert count does not divide evenly (e.g. 32 experts over 6 ranks would shard 6/6/6/6/6/2), the expert weights are sharded on their last dimension that does, other than a fused parameter's packing dimension, so every rank holds an even share of the host RAM. The other offload modes keep FSDP's dim-0 layout.
 
-### Muon
+### Muon and Dimuon
 
-`optim.type = "muon"` updates matrices with the orthogonalized (Newton-Schulz) Nesterov momentum and the remaining parameters with AdamW. Orthogonalization needs whole matrices, and the optimizer gets them without any setting:
+`optim.type = "muon"` updates weight matrices with orthogonalized (Newton-Schulz) Nesterov momentum (update RMS `0.18`) and remaining parameters with AdamW. `optim.type = "dimuon"` implements [Dimuon](https://github.com/anpaure/dimuon) (Tinker's optimizer): EMA momentum (`mu = 0.9`, no Nesterov), diagonal row/column conditioners from the previous momentum around Newton-Schulz (`damping = 1e-4`), and fixed per-matrix Frobenius update norm (RMS `0.18`).
 
-- Expert stacks sharded only along the expert dim (EP, or FSDP over the experts) already hold whole matrices on every rank and are orthogonalized in place, batched over the experts.
-- Matrices that FSDP shards along a row or column dim are gathered onto one rank of their shard group with uneven all-to-alls, orthogonalized there and scattered back. Ranks own matrices by Newton-Schulz FLOPs, matrices move in buckets of a few layers, and the next bucket gathers while the current one is orthogonalized. The all-to-alls run on Muon's own NCCL communicators, next to FSDP's.
-- Newton-Schulz runs in bf16, batched over all matrices of one shape, on QuACK's symmetric GEMM where available (`quack` extra, SM80+).
+- Expert stacks sharded only along the expert dim orthogonalize in place; FSDP-sharded matrices gather/scatter in FLOP-balanced buckets on dedicated NCCL communicators, with batched Newton-Schulz (QuACK symmetric GEMM on SM80+ where available).
+- Packed parameters (runtime fusions, `GroupedLinear`) orthogonalize per logical matrix, prime-rl attention modules always orthogonalize Q, K, and output gates per head while keeping V and O whole (DeepSeek-V4.1; HuggingFace models and LoRA adapters stay whole), vision encoders (`visual`, `vision_tower`, `vision_model`) stay on AdamW, and biases / 1-D non-norm scales always get zero weight decay.
 
-Packed parameters (runtime fusions) are orthogonalized per logical matrix. `optim.newton_schulz_schedule` picks the Newton-Schulz coefficient schedule and `optim.update_rms` the RMS of each update (0.2, which matches AdamW's learning rates).
+Options (no model-named presets — set the knobs directly):
+
+- **`[optim.newton_schulz]`**: `method = "default" | "quintic" | "polar_express"`, `steps`, `refine_steps` (trailing `(2.0, -1.5, 0.5)` steps), `dtype = "bf16" | "fp16"`.
+  - Default Muon: `default`, `steps = 5`, `dtype = "bf16"` · DeepSeek-V4.1: `quintic`, `steps = 8`, `refine_steps = 2`, `dtype = "bf16"` · Polar Express: `polar_express`, `steps = 5`, `dtype = "bf16"` · Step 3.5 Flash: `polar_express`, `steps = 6`, `dtype = "fp16"` · Dimuon default: `polar_express`, `steps = 5`, `dtype = "fp16"`.
+- **`optim.decay_norms`**: apply weight decay to normalization weights (default `true`, matching DeepSeek-V4.1; set `false` for no weight decay on norms).
+- **`optim.sinkhorn_embeddings`**: use Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1: 11 iterations, `tau = 1e-3`, `5x` LR on n-gram tables) instead of AdamW for embeddings, LM head, and n-gram tables.
+- **`optim.bf16_momentum`**: store matrix (and Sinkhorn) momentum buffers in BF16 between steps while accumulating in FP32 during the step.
+
+```toml
+# DeepSeek-V4.1 Muon recipe
+[optim]
+type = "muon"
+sinkhorn_embeddings = true
+
+[optim.newton_schulz]
+method = "quintic"
+steps = 8
+refine_steps = 2
+dtype = "bf16"
+```
+
+```toml
+# Dimuon (defaults to Tinker's mu = 0.9, nesterov = false, 5-step fp16 Polar Express, damping = 1e-4)
+[optim]
+type = "dimuon"
+bf16_momentum = true
+```
 
 ### LM Head Chunking
 
@@ -318,7 +355,7 @@ Full multi-node configs ship under [`recipes/`](https://github.com/PrimeIntellec
 - [`nemotron-3.5-super/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/nemotron-3.5-super) — 4 trainer + 4 inference node RL on a 120B hybrid-Mamba MoE at 256k context.
 - [`glm-5.3/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/recipes/glm-5.3) — RL, SFT and P/D-disaggregated FP8 inference for GLM-5.3.
 
-For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), fronted by a single global router on node 0. Point clients at the router URL the launcher prints.
+For inference-only multi-node, set `[deployment] type = "multi_node"` on an inference TOML — each node runs an independent vLLM replica (TP and DP must fit within one node), fronted by a single global router on node 0. With `vllm.enable_expert_parallel`, one engine spans all `num_nodes` nodes instead ([Wide-EP](inference.md#wide-ep)). `num_replicas` runs several such replicas of `num_nodes` nodes in one job. Point clients at the router URL the launcher prints.
 
 ### ModelExpress weight broadcast
 
@@ -332,7 +369,7 @@ For unusual partitions, module loads, or environment setup, supply your own Jinj
 uv run rl @ my_config.toml --slurm.template-path path/to/my_template.sbatch.j2
 ```
 
-The default templates live under [`src/prime_rl/templates/`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates) — copy one as a starting point.
+Every entrypoint renders the default template, [`src/prime_rl/templates/job.sbatch.j2`](https://github.com/PrimeIntellect-ai/prime-rl/tree/main/src/prime_rl/templates/job.sbatch.j2). Copy it as a starting point. A template gets `num_nodes`, the nodes of the job, and `entrypoint`. `rl`, `sft` and `pretrain` also pass `prl_run_id`, and `inference` passes `router_port`.
 
 ## Benchmarking
 
