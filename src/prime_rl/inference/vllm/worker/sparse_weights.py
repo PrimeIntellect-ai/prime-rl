@@ -6,16 +6,19 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import copy
 from math import prod
-from typing import Iterator, NamedTuple
+from typing import Callable, Iterator, NamedTuple
 
 import numpy as np
 import torch
 import triton
 import triton.language as tl
+from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn import Module
+from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import convert_to_unquantized_kernel_format
+from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
 
 from prime_rl.inference.sparse_reader import PageChanges, SparseReader, TrainerMemory
 from prime_rl.inference.vllm.untrained_weights import untrained_groups
@@ -25,6 +28,9 @@ logger = init_logger("vllm.prime_rl.sparse_weights")
 
 WIRE_DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I64": torch.int64, "I32": torch.int32}
 _TL_BITS = {2: tl.int16, 4: tl.int32, 8: tl.int64}
+
+NARROWED = {torch.float32: torch.bfloat16, torch.int64: torch.int32}
+"""The narrower dtype in which vLLM keeps some of the weights that the trainer sends in this one."""
 
 # Changes per program that checks or applies them, and elements per program that sums the live weights
 CHUNK = 1024
@@ -192,23 +198,49 @@ def expert_arrangements(backend, moe_config, shapes: list[tuple[int, int]], devi
     return found
 
 
-def latent_attentions(model: Module) -> Iterator[tuple[str, Module]]:
-    """The MLA attention layers. They keep matrices that vLLM derives from ``kv_b_proj`` after loading."""
-    for name, module in model.named_modules():
-        if hasattr(module, "kv_b_proj") and hasattr(module, "process_weights_after_loading"):
-            yield name, module
+class InPlaceWrites(TorchDispatchMode):
+    """Calls ``on_copy`` with target and source instead of every copy into a tensor, and ``on_write`` with every other
+    operation that is about to change a tensor in place, and that tensor."""
+
+    def __init__(
+        self,
+        on_copy: Callable[[torch.Tensor, torch.Tensor], None],
+        on_write: Callable[[str, torch.Tensor], None],
+    ):
+        super().__init__()
+        self.on_copy = on_copy
+        self.on_write = on_write
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.ops.aten.copy_.default:
+            self.on_copy(*args[:2])
+            return args[0]
+        for index, argument in enumerate(func._schema.arguments):
+            if argument.alias_info is not None and argument.alias_info.is_write:
+                value = args[index] if index < len(args) else kwargs.get(argument.name)
+                for tensor in value if isinstance(value, (list, tuple)) else [value]:
+                    self.on_write(func._schema.name, tensor)
+        return func(*args, **kwargs)
+
+
+def extent(tensor: torch.Tensor) -> tuple[int, int]:
+    """The first element of a tensor in its storage, and the one after its last."""
+    last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
+    return tensor.storage_offset(), tensor.storage_offset() + last + 1
 
 
 def never_written(model: Module, written: set[str]) -> set[str]:
     """The parameters that would silently keep old values, as the checksums only cover those that are ``written``.
 
-    Not among them are the ones without memory, which the engine does not use, the matrices that an update derives
-    anew, and the weights that the trainer may leave out."""
+    Not among them are the ones without memory, which the engine does not use, the matrices that latent attention
+    derives from ``kv_b_proj``, and the weights that the trainer may leave out."""
     params = dict(model.named_parameters(remove_duplicate=False))
     storages = {name: param.untyped_storage()._cdata for name, param in params.items()}
     filled = {storages[name] for name in written}
     written = {name for name, storage in storages.items() if storage in filled}
-    derived = tuple(f"{name}.{matrix}" for name, _ in latent_attentions(model) for matrix in ("W_UK_T", "W_UV"))
+    latent = [name for name, module in model.named_modules() if hasattr(module, "kv_b_proj")]
+    derived = tuple(f"{name}.{matrix}" for name in latent for matrix in ("W_UK_T", "W_UV"))
     kept = {name for name, param in params.items() if not param.is_meta and not name.startswith(derived)} - written
     return kept.difference(*(group for group in untrained_groups(model) if group.isdisjoint(written)))
 
@@ -216,10 +248,11 @@ def never_written(model: Module, written: set[str]) -> set[str]:
 class CheckpointWrites:
     """Where the live vLLM parameters keep each element of the checkpoint's tensors.
 
-    Built once by running the model's own loader on placeholder tensors with ``Tensor.copy_`` replaced by a recorder, so
-    it covers the loader's name mapping, packing (qkv, gate and up, experts) and slicing. Every copy must be of a block
-    of rows and columns. Of what vLLM does to parameters after loading, it knows how experts are rearranged for their
-    kernel; other changes show in the checksums, which then never match."""
+    Built once by running the model's own loader on placeholder tensors, with every copy recorded instead of done, so it
+    covers the loader's name mapping, packing (qkv, gate and up, experts) and slicing. Every copy must be of a block
+    of rows and columns, and the loader may not change weights in another way than to fill padding. Of what vLLM does to
+    parameters after loading, it knows how experts are rearranged for their kernel; other changes show in the checksums,
+    which then never match."""
 
     def __init__(self, model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]):
         device = next(param.device for param in model.parameters() if not param.is_meta)
@@ -227,52 +260,75 @@ class CheckpointWrites:
         for name, param in model.named_parameters():
             if param.storage_offset() == 0 and param.is_contiguous():
                 params.setdefault(param.untyped_storage()._cdata, (len(params), name, param))
-        sources: dict[int, str] = {}
+        # Weak references, so that nothing that the loader computes gets the address of a placeholder that is gone
+        sources: dict[StorageWeakRef, str] = {}
         records: dict[str, list[Write]] = defaultdict(list)
+        copied: dict[int, list[tuple[int, int]]] = defaultdict(list)
 
-        def record_copy(target: torch.Tensor, source: torch.Tensor, non_blocking: bool = False) -> torch.Tensor:
+        def record_copy(target: torch.Tensor, source: torch.Tensor) -> None:
             if target.is_meta:
                 # vLLM leaves parameters that it does not use without storage, such as vision weights of a text-only
                 # engine
-                return target
-            name = sources.get(source.untyped_storage()._cdata)
+                return
+            name = sources.get(StorageWeakRef(source.untyped_storage()))
             index, param_name, _ = params.get(target.untyped_storage()._cdata, (None, None, None))
             if name is None or index is None or source.shape != target.shape:
-                raise NotImplementedError(f"The engine's loader does more than copy blocks of {name} into {param_name}")
-            if source.dtype != target.dtype and (source.dtype, target.dtype) != (torch.bfloat16, torch.float32):
+                raise NotImplementedError(
+                    f"The engine's loader does more than copy blocks of {name or 'the checkpoint'} into {param_name}"
+                )
+            is_widened = (source.dtype, target.dtype) == (torch.bfloat16, torch.float32)
+            if source.dtype != target.dtype and not is_widened and NARROWED.get(source.dtype) != target.dtype:
                 raise NotImplementedError(
                     f"The engine keeps {name} as {target.dtype} in {param_name}, not as {source.dtype}"
                 )
+            copied[target.untyped_storage()._cdata].append(extent(target))
             shape = tensors[name][0]
             width = shape[-1] if shape else 1
+            is_part_of_row = source.is_contiguous() and source.numel() <= width
+            block = (1, -1) if is_part_of_row else (-1, source.shape[-1])
             try:
-                source, target = (x.view(-1, x.shape[-1] if x.dim() > 1 else x.numel()) for x in (source, target))
+                source, target = source.view(block), target.view(block)
             except RuntimeError as error:
                 raise NotImplementedError(f"The engine's loader reorders {name}") from error
-            if source.stride(1) != 1 or (source.shape[0] > 1 and source.stride(0) != width):
-                raise NotImplementedError(f"The engine's loader reorders {name}")
             row, col = divmod(source.storage_offset(), width)
             rows, cols = source.shape
+            if source.stride(1) != 1 or (rows > 1 and source.stride(0) != width) or col + cols > width:
+                raise NotImplementedError(f"The engine's loader reorders {name}")
             records[name].append(Write(row, rows, col, cols, index, target.storage_offset(), *target.stride()))
-            return target
 
         def placeholders() -> Iterator[tuple[str, torch.Tensor]]:
             for name, (shape, dtype) in tensors.items():
                 tensor = torch.empty(shape, dtype=dtype, device=device)
-                sources[tensor.untyped_storage()._cdata] = name
+                sources[StorageWeakRef(tensor.untyped_storage())] = name
                 yield name, tensor
 
-        original = torch.Tensor.copy_
-        torch.Tensor.copy_ = record_copy
-        try:
+        owners = {
+            tensor.untyped_storage()._cdata: name
+            for name, tensor in (*model.named_parameters(), *model.named_buffers())
+        }
+
+        def check_write(operation: str, tensor: torch.Tensor) -> None:
+            storage = tensor.untyped_storage()._cdata
+            name = owners.get(storage) or sources.get(StorageWeakRef(tensor.untyped_storage()))
+            if name is None or not tensor.numel():
+                return
+            start, end = extent(tensor)
+            is_padding = storage in owners and all(end <= first or last <= start for first, last in copied[storage])
+            if not is_padding or operation not in ("aten::fill_", "aten::zero_"):
+                raise NotImplementedError(f"The engine's loader changes {name} in place, not only by copying")
+
+        with InPlaceWrites(record_copy, check_write):
             model.load_weights(placeholders())
-        finally:
-            torch.Tensor.copy_ = original
         self.model = model
         self.param_names = [name for _, name, _ in params.values()]
         if kept := never_written(model, {self.param_names[x.param] for writes in records.values() for x in writes}):
             raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")
         self.records = dict(records)
+        live = dict(model.named_parameters())
+        sent = {(self.param_names[write.param], tensors[name][1]) for name in records for write in records[name]}
+        self.wide = {name: live[name].to(dtype) for name, dtype in sent if NARROWED.get(dtype) == live[name].dtype}
+        """Copies, in the dtype that the trainer sends, of the parameters that the engine keeps in a narrower one.
+        Updates write these, and the checksums are of their values."""
         self.names = {name: index for index, name in enumerate(records)}
         self.elements = {name: sum(write.rows * write.cols for write in writes) for name, writes in records.items()}
         self.arrangements = {
@@ -291,9 +347,9 @@ class CheckpointWrites:
         # (Bytes of a value on the wire, bytes of the parameter's elements) -> the tensors' names
         self.sizes: dict[tuple[int, int], list[str]] = defaultdict(list)
         self.kept_sizes = np.zeros(len(records), np.int64)
-        dtypes = [param.dtype for _, _, param in params.values()]
+        targets = self.targets()
         for name, writes in records.items():
-            kept = {dtypes[write.param].itemsize for write in writes}
+            kept = {targets[self.param_names[write.param]].itemsize for write in writes}
             if len(kept) > 1:
                 raise NotImplementedError(f"The engine keeps {name} in several dtypes")
             self.kept_sizes[self.names[name]] = kept.pop()
@@ -321,10 +377,20 @@ class CheckpointWrites:
             for name, writes in self.records.items()
         }
 
+    def targets(self) -> dict[str, torch.Tensor]:
+        """What updates write: the live parameters, or their ``wide`` copies."""
+        return {**dict(self.model.named_parameters()), **self.wide}
+
+    def narrow(self) -> None:
+        """Bring the live parameters to what their ``wide`` copies hold."""
+        live = dict(self.model.named_parameters())
+        for name, wide in self.wide.items():
+            live[name].copy_(wide)
+
     def addresses(self) -> torch.Tensor:
         """Where the parameters are."""
-        live = dict(self.model.named_parameters())
-        return torch.tensor([live[name].data_ptr() for name in self.param_names]).to(self.writes.device)
+        targets = self.targets()
+        return torch.tensor([targets[name].data_ptr() for name in self.param_names]).to(self.writes.device)
 
     def types(self, wire: int, kept: int) -> dict:
         """The kernel variant for values of ``wire`` bytes in parameters of ``kept``: bf16 is the upper half of fp32."""
@@ -353,6 +419,37 @@ def split(ids: np.ndarray, counts: np.ndarray, size: int, device) -> tuple[torch
     return torch.from_numpy(ids[owners].astype(np.int64)).to(device), torch.from_numpy(starts).to(device)
 
 
+def sum_over_group(values: torch.Tensor) -> torch.Tensor:
+    """The sum over the workers of the tensor-parallel group."""
+    group = get_tp_group()
+    if group.world_size == 1:
+        return values
+    values = values.clone()
+    torch.distributed.all_reduce(values, group=group.device_group)
+    return values
+
+
+def anywhere(flag: bool, device: torch.device) -> bool:
+    """Whether ``flag`` is set on a worker of the tensor-parallel group."""
+    return bool(sum_over_group(torch.tensor(int(flag), device=device)))
+
+
+@contextmanager
+def together(device: torch.device) -> Iterator[None]:
+    """Raise on every worker of the tensor-parallel group if one of them does, so that none waits for it in a
+    collective."""
+    error = None
+    try:
+        yield
+    except Exception as caught:
+        error = caught
+    failed = anywhere(error is not None, device)
+    if error is not None:
+        raise error
+    if failed:
+        raise RuntimeError("Another worker of the tensor-parallel group failed")
+
+
 class SparseWeights:
     """Brings the live parameters of this worker to the trainer's versions."""
 
@@ -365,13 +462,13 @@ class SparseWeights:
         self.held_version: int | None = None
         """The version in the live parameters, None if that is unknown, as after a load from disk."""
 
-        with self._together():
+        with together(self.device):
             self.reader = SparseReader(TrainerMemory(server_url, device.index, version_uid), version_uid)
             if missing := {layout.dtype for layout in self.reader.layouts} - WIRE_DTYPES.keys():
                 raise NotImplementedError(f"The vLLM worker does not support {sorted(missing)} weights")
             tensors = {name: (shape, WIRE_DTYPES[dtype]) for name, (shape, dtype) in self.reader.tensors.items()}
             self.writes = CheckpointWrites(model, tensors)
-        self.reader.hold(self.writes.rows())
+            self.reader.hold(self.writes.rows())
         self.names = list(tensors)
         # The tensors' numbers here and in ``writes``, which only has the ones that this worker holds
         self.numbers = np.array([self.writes.names.get(name, -1) for name in tensors])
@@ -379,11 +476,13 @@ class SparseWeights:
         # Workers of a tensor-parallel group compare a tensor's checksum if each holds all of it, or all hold it once
         numel = torch.tensor([prod(shape) for shape, _ in tensors.values()], device=device)
         held = torch.tensor([self.writes.elements.get(name, 0) for name in tensors], device=device)
-        self.whole, self.once = held == numel, self._sum_over_group(held) == numel
+        self.whole, self.once = held == numel, sum_over_group(held) == numel
         self.not_compared = [self.names[i] for i in ((held > 0) & ~self.whole & ~self.once).nonzero().flatten()]
         if self.not_compared:
             count, example = len(self.not_compared), self.not_compared[0]
             logger.warning("%d weights are not compared after an update, such as %s", count, example)
+        if wide := self.writes.wide:
+            logger.info("%d weights are in a narrower dtype than the trainer's, such as %s", len(wide), min(wide))
         self.every_offset = torch.arange(PAGE, dtype=torch.int32, device=device).to(torch.int16)
         self._thread = ThreadPoolExecutor(1)
         self._pull: Future
@@ -392,47 +491,21 @@ class SparseWeights:
         self._thread.shutdown()
         self.reader.memory.close()
 
-    def _sum_over_group(self, values: torch.Tensor) -> torch.Tensor:
-        group = get_tp_group()
-        if group.world_size == 1:
-            return values
-        values = values.clone()
-        torch.distributed.all_reduce(values, group=group.device_group)
-        return values
-
-    def _anywhere(self, flag: bool) -> bool:
-        """Whether ``flag`` is set on a worker of the tensor-parallel group."""
-        return bool(self._sum_over_group(torch.tensor(int(flag), device=self.device)))
-
     def _mismatch(self, expected: torch.Tensor) -> str | None:
         """Which live weights of the tensor-parallel group do not have the trainer's checksums, None if all do."""
-        for _, attention in latent_attentions(self.writes.model):
-            attention.process_weights_after_loading()
+        self.writes.narrow()
+        # What the engine computes from the weights once, such as the matrices of latent attention
+        finalize_model_weights(self.writes.model)
         live = torch.zeros_like(expected)
         live[self.held] = self.writes.checksums()
         wrong = self.whole & (live != expected)
-        wrong |= self.once & (self._sum_over_group(live) != expected)
+        wrong |= self.once & (sum_over_group(live) != expected)
         wrong = wrong.nonzero().flatten().tolist()
-        if not self._anywhere(bool(wrong)):
+        if not anywhere(bool(wrong), self.device):
             return None
         if not wrong:
             return "weights of another worker differ from the trainer's"
         return f"{len(wrong)} weights differ from the trainer's, such as {self.names[wrong[0]]}"
-
-    @contextmanager
-    def _together(self) -> Iterator[None]:
-        """Raise on every worker of the tensor-parallel group if one of them does, so that none waits for it in a
-        collective."""
-        error = None
-        try:
-            yield
-        except Exception as caught:
-            error = caught
-        failed = self._anywhere(error is not None)
-        if error is not None:
-            raise error
-        if failed:
-            raise RuntimeError("Another worker of the tensor-parallel group failed")
 
     def start_pull(self, version_uid: str, version: int) -> None:
         """Read what a version changed, in a thread next to the engine."""
@@ -508,18 +581,18 @@ class SparseWeights:
         from what is here. Returns only if the checksums are then the trainer's."""
         version_uid, version, pages, expected = self._pulled
         self.held_version = None
-        addresses = self.writes.addresses()
         mismatch = "its changes do not lead on from the weights here"
-        if not self._anywhere(pages is None):
-            self._write(pages, addresses)
+        if not anywhere(pages is None, self.device):
+            self._write(pages, self.writes.addresses())
             mismatch = self._mismatch(expected)
         for _ in range(MAX_FULL_READS):
             if mismatch is None:
                 break
             logger.info("Reading all weights of v%d: %s", version, mismatch)
             start = time.perf_counter()
-            with self._together():
-                self._read_all_from_trainer(version_uid, addresses)
+            with together(self.device):
+                # The post-load hooks may have moved parameters
+                self._read_all_from_trainer(version_uid, self.writes.addresses())
             logger.info("Read all weights of v%d in %.3fs", version, time.perf_counter() - start)
             mismatch = self._mismatch(expected)
         if mismatch is not None:

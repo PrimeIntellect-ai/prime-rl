@@ -253,14 +253,14 @@ def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Pat
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
 
 
-SPARSE_CASES = ["llama", "qwen3_moe", "glm_moe_dsa"]
+SPARSE_CASES = ["llama", "qwen3_moe", "glm_moe_dsa", "deepseek_v4", "deepseek_v41"]
 
 
 @pytest.mark.parametrize("name", SPARSE_CASES)
 def test_sparse_update_is_bit_exact_after_every_optimizer_step(name: str, tmp_path: Path):
     """The engine reads only what each step changed, and must hold what a cold load of the trained weights gives."""
     case = next(case for case in CASES if case.name == name)
-    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse"])
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse", "--forward"])
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 3, reason="needs one trainer GPU and two inference GPUs")
