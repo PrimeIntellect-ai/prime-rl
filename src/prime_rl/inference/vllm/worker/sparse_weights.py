@@ -458,24 +458,24 @@ class SparseWeights:
         """Find where this engine keeps the trainer's tensors. Runs the model's loader, so nothing else may use the
         model."""
         self.device = device
-        self.stream = torch.cuda.Stream(device)
         self.held_version: int | None = None
         """The version in the live parameters, None if that is unknown, as after a load from disk."""
 
         with together(self.device):
+            self.stream = torch.cuda.Stream(device)
             self.reader = SparseReader(TrainerMemory(server_url, device.index, version_uid), version_uid)
             if missing := {layout.dtype for layout in self.reader.layouts} - WIRE_DTYPES.keys():
                 raise NotImplementedError(f"The vLLM worker does not support {sorted(missing)} weights")
             tensors = {name: (shape, WIRE_DTYPES[dtype]) for name, (shape, dtype) in self.reader.tensors.items()}
             self.writes = CheckpointWrites(model, tensors)
             self.reader.hold(self.writes.rows())
-        self.names = list(tensors)
-        # The tensors' numbers here and in ``writes``, which only has the ones that this worker holds
-        self.numbers = np.array([self.writes.names.get(name, -1) for name in tensors])
-        self.held = torch.tensor([self.names.index(name) for name in self.writes.names], device=device)
+            self.names = list(tensors)
+            # The tensors' numbers here and in ``writes``, which only has the ones that this worker holds
+            self.numbers = np.array([self.writes.names.get(name, -1) for name in tensors])
+            self.held = torch.tensor([self.names.index(name) for name in self.writes.names], device=device)
+            numel = torch.tensor([prod(shape) for shape, _ in tensors.values()], device=device)
+            held = torch.tensor([self.writes.elements.get(name, 0) for name in tensors], device=device)
         # Workers of a tensor-parallel group compare a tensor's checksum if each holds all of it, or all hold it once
-        numel = torch.tensor([prod(shape) for shape, _ in tensors.values()], device=device)
-        held = torch.tensor([self.writes.elements.get(name, 0) for name in tensors], device=device)
         self.whole, self.once = held == numel, sum_over_group(held) == numel
         self.not_compared = [self.names[i] for i in ((held > 0) & ~self.whole & ~self.once).nonzero().flatten()]
         if self.not_compared:
@@ -493,11 +493,12 @@ class SparseWeights:
 
     def _mismatch(self, expected: torch.Tensor) -> str | None:
         """Which live weights of the tensor-parallel group do not have the trainer's checksums, None if all do."""
-        self.writes.narrow()
-        # What the engine computes from the weights once, such as the matrices of latent attention
-        finalize_model_weights(self.writes.model)
-        live = torch.zeros_like(expected)
-        live[self.held] = self.writes.checksums()
+        with together(self.device):
+            self.writes.narrow()
+            # What the engine computes from the weights once, such as the matrices of latent attention
+            finalize_model_weights(self.writes.model)
+            live = torch.zeros_like(expected)
+            live[self.held] = self.writes.checksums()
         wrong = self.whole & (live != expected)
         wrong |= self.once & (sum_over_group(live) != expected)
         wrong = wrong.nonzero().flatten().tolist()
@@ -583,7 +584,8 @@ class SparseWeights:
         self.held_version = None
         mismatch = "its changes do not lead on from the weights here"
         if not anywhere(pages is None, self.device):
-            self._write(pages, self.writes.addresses())
+            with together(self.device):
+                self._write(pages, self.writes.addresses())
             mismatch = self._mismatch(expected)
         for _ in range(MAX_FULL_READS):
             if mismatch is None:

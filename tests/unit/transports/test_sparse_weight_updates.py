@@ -89,6 +89,9 @@ class LocalMemory:
     def renew(self):
         pass
 
+    def is_from_trainer_of(self, version_uid):
+        return True
+
     def buffer(self, num_bytes):
         self.full_reads += 1
         return SimpleNamespace(memory=torch.empty(num_bytes, dtype=torch.uint8, pin_memory=True))
@@ -229,11 +232,20 @@ def test_a_loader_that_computes_a_weight_is_refused(connect):
         connect(Trainer().cuda(), engine)
 
 
-def test_a_failed_request_of_one_worker_fails_the_update_on_all(monkeypatch):
+@pytest.mark.parametrize("fails", ["request", "write", "post-load hook"])
+def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, fails):
     """No worker of a tensor-parallel group may wait for one that raised."""
     import prime_rl.inference.vllm.worker.sparse_weights as engine_side
     from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
 
+    trainer, engines = Trainer().cuda(), [Engine(ROWS, (0, COLS)).cuda() for _ in range(2)]
+    group = [connect(trainer, engine)[1] for engine in engines]
+    owner, name = {
+        "request": (group[0].reader.memory, "is_from_trainer_of"),
+        "write": (group[0], "_write"),
+        "post-load hook": (engines[0], "process_weights_after_loading"),
+    }[fails]
+    setattr(owner, name, Mock(side_effect=ConnectionError("no answer")))
     barrier, sent = Barrier(2, timeout=30), []
 
     def all_reduce(values, group):
@@ -245,14 +257,14 @@ def test_a_failed_request_of_one_worker_fails_the_update_on_all(monkeypatch):
     monkeypatch.setattr(engine_side, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_group=None))
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
-    def start_pull(request):
-        sparse = SimpleNamespace(reader=SimpleNamespace(memory=SimpleNamespace(is_from_trainer_of=request)))
-        worker = SimpleNamespace(device="cpu", _sparse=sparse)
-        ModelExpressWeightUpdateWorker.start_sparse_pull(worker, "", "", 1)
+    def update(sparse):
+        worker = SimpleNamespace(device=sparse.device, _sparse=sparse)
+        ModelExpressWeightUpdateWorker.start_sparse_pull(worker, "", "", 0)
+        sparse._pull.result()
+        ModelExpressWeightUpdateWorker.apply_sparse_weights(worker)
 
     with ThreadPoolExecutor(2) as threads:
-        failed = threads.submit(start_pull, Mock(side_effect=ConnectionError("no answer")))
-        other = threads.submit(start_pull, Mock(return_value=True))
+        failed, other = [threads.submit(update, sparse) for sparse in group]
     assert isinstance(failed.exception(), ConnectionError)
     with pytest.raises(RuntimeError, match="Another worker of the tensor-parallel group failed"):
         other.result()
