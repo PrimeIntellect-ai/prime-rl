@@ -732,7 +732,8 @@ def train(config: TrainerConfig):
         if gc_handler is not None:
             gc_handler.run(progress.step)
         is_last_step = config.max_steps is not None and progress.step >= config.max_steps
-        step_action = broadcast_step_action(controller, progress.step) if config.control is not None else None
+        takes_action = config.control is not None and not past_end
+        step_action = broadcast_step_action(controller, progress.step) if takes_action else None
         paused = step_action == "pause"
         is_last_step = is_last_step or paused
 
@@ -1043,7 +1044,7 @@ def train(config: TrainerConfig):
             if not paused:
                 ckpt_manager.maybe_clean()
         ckpt_manager.close()
-        if step_action is not None and not past_end:
+        if step_action is not None:
             controller.mark_saved(progress.step)
 
     if gradient_manager is not None:
