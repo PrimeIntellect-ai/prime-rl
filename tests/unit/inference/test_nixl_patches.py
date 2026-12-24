@@ -84,6 +84,7 @@ def test_trim_block_ids_to_tokens():
 
 class _FakeFinish:
     def __init__(self, status, num_tokens, num_computed_tokens, params):
+        self.request_id = "turn-1"
         self.status = status
         self.num_tokens = num_tokens
         self.num_computed_tokens = num_computed_tokens
@@ -129,6 +130,21 @@ def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monke
     ):
         _, params = scheduler.request_finished(request, ([5, 6, 7],))
         assert params["remote_num_tokens"] == request.num_computed_tokens and seen[-1][1] == ([5, 6, 7],)
+
+    # A recurrent state cannot be cut back: hand back nothing when a step ran past the last valid position (async
+    # scheduling after a stop token), and the blocks and state as they are when none did.
+    scheduler.kv_cache_config.kv_cache_groups.append(_group(MambaManager, 16))
+    stopped_heartbeats = []
+    scheduler._stop_heartbeat = stopped_heartbeats.append
+    scheduler._reqs_not_processed, scheduler._reqs_need_save = set(), {"turn-1": None}
+    num_seen = len(seen)
+    request = _FakeFinish(RequestStatus.FINISHED_STOPPED, 39, 39, dict(decode))
+    assert scheduler.request_finished(request, ([5, 6, 7], [9])) == (False, None)
+    assert len(seen) == num_seen and stopped_heartbeats == ["turn-1"]
+    assert scheduler._reqs_not_processed == {"turn-1"} and not scheduler._reqs_need_save
+    request = _FakeFinish(RequestStatus.FINISHED_STOPPED, 39, 38, dict(decode))
+    _, params = scheduler.request_finished(request, ([5, 6, 7], [9]))
+    assert params["remote_num_tokens"] == 38 and seen[-1] == (38, ([5, 6, 7], [9]))
 
 
 def _lease_worker(monkeypatch, leases: dict[str, float]):

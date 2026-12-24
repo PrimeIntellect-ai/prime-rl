@@ -367,6 +367,15 @@ decode_blocks_ttl_s = 480   # how long decode keeps a finished turn's blocks
 
 A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Requires the `vllm-router` router. HiSparse decode instances are not supported.
 
+Hybrid models with recurrent (Mamba or linear-attention) layers also need async scheduling off on decode:
+
+```toml
+[inference.deployment.decode_vllm_overrides]
+async_scheduling = false
+```
+
+With it on, a turn that ends on a stop token has one more step in flight, which advances the recurrent state past the tokens the handle covers. Decode hands back nothing for such a turn and logs a warning, and prefill recomputes the conversation. Turning it off lowers decode throughput, so compare that with what the read-back saves. Models without recurrent layers don't need it. With speculative decoding, turns of hybrid models are not handed back.
+
 ##### Spilling idle turns to a store
 
 Decode pins a finished turn's blocks for the whole `decode_blocks_ttl_s`, so sessions that pause between turns fill decode's KV cache with KV nobody is using, and a turn that returns after the lease (or within the router's 30 s margin before it) is recomputed in full. `spill_to_store` removes that trade-off:

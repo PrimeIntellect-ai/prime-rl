@@ -183,7 +183,7 @@ def trim_block_ids_to_tokens(block_ids, kv_cache_groups, num_tokens: int):
 
 
 def monkey_patch_nixl_bidirectional_spec_decode_coverage():
-    """Bidirectional NIXL with speculative decoding: decode's handle covers only tokens with valid KV.
+    """Bidirectional NIXL: decode's handle covers only tokens with valid KV, and recurrent state that matches them.
 
     When a request finishes, decode exports its retained blocks for the next turn's prefill with
     ``remote_num_tokens = request.num_computed_tokens``. With speculative decoding, the last step also computed the
@@ -196,10 +196,21 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
 
     Report ``num_tokens - 1`` and drop the blocks past it, per KV cache group, before vLLM clips sliding-window
     groups to their in-window tail (clipping a list with an extra trailing block would cut a block the window needs).
-    Without speculative decoding, ``num_computed_tokens`` is already ``num_tokens - 1`` and nothing changes.
+
+    Async scheduling computes past ``num_tokens - 1`` too: a turn that ends on a stop token has a step in flight that
+    feeds the stop token in. Attention KV is cut back as above, but a recurrent (Mamba) state is one running value that
+    has already absorbed the extra tokens, so prefill would continue from it and process them twice. Hand back nothing
+    then: the next turn's prefill recomputes. Reporting ``num_tokens`` instead does not help when routed experts are
+    returned, because vLLM refuses a load that covers the final token, whose routing rows the caller still needs. With
+    ``async_scheduling = false`` on decode and no speculative decoding, ``num_computed_tokens`` is ``num_tokens - 1``
+    and every turn is handed back.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+    from vllm.logger import init_logger
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.request import RequestStatus
+
+    logger = init_logger("vllm.prime_rl")
 
     cls = pull_scheduler.NixlPullConnectorScheduler
     original = cls.request_finished
@@ -216,6 +227,16 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
             and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
             and 0 < valid < request.num_computed_tokens
         ):
+            if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
+                logger.warning_once(
+                    "Not handing finished turns back to prefill: their recurrent state is ahead of their tokens. Set "
+                    "async_scheduling = false in deployment.decode_vllm_overrides to hand them back."
+                )
+                self._stop_heartbeat(request.request_id)
+                # Clear the tracking of a possible send on the workers, as vLLM does for a turn that offers nothing.
+                self._reqs_not_processed.add(request.request_id)
+                self._reqs_need_save.pop(request.request_id, None)
+                return False, None
             block_ids = trim_block_ids_to_tokens(block_ids, self.kv_cache_config.kv_cache_groups, valid)
             computed = request.num_computed_tokens
             request.num_computed_tokens = valid
