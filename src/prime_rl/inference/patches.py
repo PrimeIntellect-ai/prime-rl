@@ -1,5 +1,6 @@
 import math
 import os
+import time
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -260,64 +261,83 @@ def monkey_patch_keep_pause_ignores_held_kv():
     Scheduler.has_finished_requests = has_finished_requests
 
 
-def freeze_send_leases(nixl_worker) -> None:
-    """Record the time each unexpired NIXL send lease has left; expired leases are not recorded, so not revived."""
-    import time
-
-    now = time.perf_counter()
-    nixl_worker._prime_rl_frozen_leases = {
-        req_id: expires - now for req_id, expires in nixl_worker._reqs_to_send.items() if expires > now
-    }
+def extend_leases(leases: dict, paused_at: float, paused_s: float) -> None:
+    """Move the deadline of every lease that had not expired when a pause began by the pause's length."""
+    for key, deadline in leases.items():
+        if deadline > paused_at:
+            leases[key] = deadline + paused_s
 
 
-def thaw_send_leases(nixl_worker) -> None:
-    """Give each lease recorded by ``freeze_send_leases`` that is still outstanding its recorded remaining time from
-    now, keeping a later deadline set by a heartbeat. Leases granted since the freeze stay as they are."""
-    import time
+def freeze_leases(nixl_worker) -> None:
+    nixl_worker._prime_rl_paused_at = time.perf_counter()
 
-    now = time.perf_counter()
-    frozen = getattr(nixl_worker, "_prime_rl_frozen_leases", None) or {}
-    for req_id, remaining in frozen.items():
-        if req_id in nixl_worker._reqs_to_send:
-            nixl_worker._reqs_to_send[req_id] = max(nixl_worker._reqs_to_send[req_id], now + remaining)
-    nixl_worker._prime_rl_frozen_leases = None
+
+def thaw_leases(nixl_worker) -> None:
+    """Extend the leases this worker granted, and those it holds on a prefill engine and renews with heartbeats."""
+    paused_at = nixl_worker._prime_rl_paused_at
+    paused_s = time.perf_counter() - paused_at
+    extend_leases(nixl_worker._reqs_to_send, paused_at, paused_s)
+    extend_leases(nixl_worker._remote_leases, paused_at, paused_s)
+    nixl_worker._prime_rl_last_pause = (paused_at, paused_s)
+
+
+def extend_new_remote_lease(nixl_worker, deadline: float, extension: float) -> float:
+    """The deadline (on our clock) of a remote lease seen for the first time, moved by the last pause if the prefill
+    engine granted the lease before it. A lease is granted for 1.5 heartbeat extensions; prefill is paused too, so none
+    is granted during the pause, and comparing with its middle leaves room for clock error."""
+    paused_at, paused_s = getattr(nixl_worker, "_prime_rl_last_pause", (0.0, 0.0))
+    granted_at = deadline - 1.5 * extension
+    return deadline + paused_s if granted_at < paused_at + paused_s / 2 and paused_at < deadline else deadline
+
+
+def _nixl_connector_halves(connector, name: str) -> list:
+    """The ``name`` half (``connector_worker`` or ``connector_scheduler``) of each NIXL connector, also inside a
+    MultiConnector."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+
+    connectors = getattr(connector, "sub_connectors", None) or [connector]
+    halves = [getattr(connector, name, None) for connector in connectors]
+    return [half for half in halves if isinstance(half, (NixlBaseConnectorWorker, NixlBaseConnectorScheduler))]
 
 
 def _nixl_workers() -> list:
-    """The NIXL connector workers in this worker process, also inside a MultiConnector."""
     from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
 
     if not has_kv_transfer_group():
         return []
-    group = get_kv_transfer_group()
-    connectors = getattr(group, "sub_connectors", None) or [group]
-    workers = [getattr(connector, "connector_worker", None) for connector in connectors]
-    return [worker for worker in workers if isinstance(worker, NixlBaseConnectorWorker)]
+    return _nixl_connector_halves(get_kv_transfer_group(), "connector_worker")
 
 
-def _freeze_nixl_send_leases(_worker) -> None:
+def _freeze_nixl_leases(_worker) -> None:
     for nixl_worker in _nixl_workers():
-        freeze_send_leases(nixl_worker)
+        freeze_leases(nixl_worker)
 
 
-def _thaw_nixl_send_leases(_worker) -> None:
+def _thaw_nixl_leases(_worker) -> None:
     for nixl_worker in _nixl_workers():
-        thaw_send_leases(nixl_worker)
+        thaw_leases(nixl_worker)
 
 
 def monkey_patch_freeze_nixl_leases_during_keep_pause():
-    """NIXL send leases keep their remaining time across a ``keep`` pause.
+    """NIXL leases keep their remaining time across a ``keep`` pause, on both sides.
 
     A worker holds a finished request's blocks for a remote reader until the reader reports the read or the lease
-    expires; the reader extends the lease with heartbeats it sends as it steps. While both engines are paused for a
-    weight update, no heartbeats are sent or processed, and a lease that runs on wall-clock time would expire: on
-    resume the holder would release and reuse blocks the reader still reads.
+    expires; decode extends the lease with heartbeats it sends as it steps, and declines a read whose lease it believes
+    has expired. While both engines are paused for a weight update, no heartbeats are sent or processed, so leases that
+    run on wall-clock time would expire: prefill would release blocks that decode still needs, and decode would decline
+    the reads it had queued.
 
-    A ``keep`` pause records each unexpired lease's remaining time in the engine's workers, and resume restores it from
-    the resume time before the next step reaps expired leases. Outside of a ``keep`` pause, vLLM's wall-clock lease
-    reaper is unchanged, so leases run down during slow steps as they do without this patch.
+    On resume, each engine moves the deadlines that had not passed when its pause began by the length of its pause,
+    before the next step uses them: the leases it granted (in the workers, and in the scheduler for requests that
+    finished in the last step), and the leases it renews on a prefill engine. Decode must never believe in a longer
+    lease than prefill grants, or it would read reused blocks. So prefill has to pause first and resume last, as
+    ``_pause_engines`` and ``_resume_engines`` do, which makes its extension the longer one. For the same reason
+    prefill's view of leases on decode's blocks (bidirectional transfer) is not extended: those reads are declined.
+
+    Outside of a ``keep`` pause, leases run on wall-clock time as they do without this patch.
     """
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
     from vllm.v1.engine.core import EngineCore, EngineCoreProc
 
     for cls in (EngineCore, EngineCoreProc):
@@ -327,9 +347,11 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
 
         def pause_scheduler(self, mode="abort", clear_cache=True, *args, _original=original_pause, **kwargs):
             result = _original(self, mode, clear_cache, *args, **kwargs)
-            if mode == "keep" and self.vllm_config.kv_transfer_config is not None:
-                self.collective_rpc(_freeze_nixl_send_leases)
-                self._prime_rl_leases_frozen = True
+            # A retried pause keeps the time of the first one
+            paused = getattr(self, "_prime_rl_paused_at", None) is not None
+            if mode == "keep" and not paused and self.vllm_config.kv_transfer_config is not None:
+                self.collective_rpc(_freeze_nixl_leases)
+                self._prime_rl_paused_at = time.perf_counter()
             return result
 
         pause_scheduler._prime_rl_freeze_leases = True
@@ -341,12 +363,22 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
 
     def resume_scheduler(self) -> None:
         original_resume(self)
-        if getattr(self, "_prime_rl_leases_frozen", False):
-            self.collective_rpc(_thaw_nixl_send_leases)
-            self._prime_rl_leases_frozen = False
+        paused_at = getattr(self, "_prime_rl_paused_at", None)
+        if paused_at is not None:
+            self.collective_rpc(_thaw_nixl_leases)
+            for nixl_scheduler in _nixl_connector_halves(self.scheduler.connector, "connector_scheduler"):
+                extend_leases(nixl_scheduler._reqs_need_send, paused_at, time.perf_counter() - paused_at)
+            self._prime_rl_paused_at = None
 
     resume_scheduler._prime_rl_freeze_leases = True
     EngineCore.resume_scheduler = resume_scheduler
+
+    original_record = NixlBaseConnectorWorker._record_heartbeat_sent
+
+    def _record_heartbeat_sent(self, key, now, deadline, extension):
+        original_record(self, key, now, extend_new_remote_lease(self, deadline, extension), extension)
+
+    NixlBaseConnectorWorker._record_heartbeat_sent = _record_heartbeat_sent
 
 
 def monkey_patch_release_failed_kv_loads():

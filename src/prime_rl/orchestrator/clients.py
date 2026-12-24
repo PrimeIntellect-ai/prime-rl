@@ -317,7 +317,7 @@ class AdminPlane:
             if self.after_transfer is not None:
                 await self.after_transfer()
         finally:
-            resume_times = await _resume_engines(self.clients)
+            resume_times = await _resume_engines(self.clients, roles=self.roles)
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def update_draft_weights(self, weight_dir: Path) -> None:
@@ -376,7 +376,7 @@ class AdminPlane:
                     raise result
             if self.after_transfer is not None:
                 await self.after_transfer()
-            resume_times = await _resume_engines(self.clients)
+            resume_times = await _resume_engines(self.clients, roles=self.roles)
             self.update_times = {"pause": pause_times, "transfer": results, "resume": resume_times}
 
     async def initialize_modelexpress(
@@ -636,6 +636,16 @@ async def _post_all(admin_clients: list[AsyncClient], path: str, **kwargs) -> li
     return await asyncio.gather(*[post(client) for client in admin_clients])
 
 
+def _split_prefill(
+    admin_clients: list[AsyncClient], roles: list[str | None] | None
+) -> tuple[list[AsyncClient], list[AsyncClient]]:
+    """The prefill engines and the other engines."""
+    resolved_roles = resolve_client_roles(len(admin_clients), roles)
+    prefill = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role == "prefill"]
+    rest = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role != "prefill"]
+    return prefill, rest
+
+
 async def _pause_engines(
     admin_clients: list[AsyncClient], *, step: int, roles: list[str | None] | None = None
 ) -> list[float]:
@@ -648,9 +658,7 @@ async def _pause_engines(
     released blocks."""
     logger = get_logger()
     logger.debug(f"Pausing inference engines to update weights to policy v{step}")
-    resolved_roles = resolve_client_roles(len(admin_clients), roles)
-    prefill = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role == "prefill"]
-    rest = [client for client, role in zip(admin_clients, resolved_roles, strict=True) if role != "prefill"]
+    prefill, rest = _split_prefill(admin_clients, roles)
     pause_times: list[float] = []
     for clients in (prefill, rest):
         pause_times += await _post_all(clients, "/pause", params={"mode": "keep", "clear_cache": "false"})
@@ -658,13 +666,19 @@ async def _pause_engines(
     return pause_times
 
 
-async def _resume_engines(admin_clients: list[AsyncClient]) -> list[float]:
+async def _resume_engines(admin_clients: list[AsyncClient], *, roles: list[str | None] | None = None) -> list[float]:
     """Resume all inference engines after weight update. Returns each engine's resume time.
+
+    Prefill engines resume last. Each engine extends its KV leases by the length of its own pause, and
+    decode must not count on a lease for longer than prefill holds the blocks.
 
     Resuming is idempotent (it just clears the paused flag), so retrying transient
     failures is safe; a dropped /resume would leave engines paused indefinitely.
     """
-    resume_times = await _post_all(admin_clients, "/resume")
+    prefill, rest = _split_prefill(admin_clients, roles)
+    resume_times: list[float] = []
+    for clients in (rest, prefill):
+        resume_times += await _post_all(clients, "/resume")
     get_logger().debug("All inference engines resumed")
     return resume_times
 

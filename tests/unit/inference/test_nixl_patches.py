@@ -141,6 +141,7 @@ def _lease_worker(monkeypatch, leases: dict[str, float]):
     monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
     worker = SimpleNamespace(
         _reqs_to_send=dict(leases),
+        _remote_leases={},
         _reqs_to_process=set(leases),
         consumer_notification_counts_by_req={},
         expected_consumer_notifications_by_req={},
@@ -169,23 +170,35 @@ def test_send_lease_expires_during_slow_steps(monkeypatch):
 
 
 def test_send_lease_keeps_its_remaining_time_across_a_keep_pause(monkeypatch):
-    """A lease with 4 s left still has 4 s left after a two-minute pause, then expires. A heartbeat's later deadline
-    is kept, an already expired lease is not revived, and a lease granted during the pause is left alone."""
-    from prime_rl.inference.patches import freeze_send_leases, thaw_send_leases
+    """A lease with 4 s left still has 4 s left after a two-minute pause, then expires, on the granting and on the
+    renewing side. A lease granted by the step that the pause let finish moves too; an expired one is not revived."""
+    from prime_rl.inference.patches import freeze_leases, thaw_leases
 
-    worker, clock, reap = _lease_worker(monkeypatch, {"held": 1004.0, "renewed": 1002.0, "expired": 999.0})
-    freeze_send_leases(worker)
-    clock[0] = 1120.0
-    worker._reqs_to_send["renewed"] = 1150.0  # a heartbeat applied after the pause
-    worker._reqs_to_send["new"] = 1125.0
+    worker, clock, reap = _lease_worker(monkeypatch, {"held": 1004.0, "expired": 999.0})
+    worker._remote_leases = {("prefill", "held"): 1003.0, ("prefill", "expired"): 998.0}
+    freeze_leases(worker)
+    worker._reqs_to_send["new"] = 1030.0
     worker._reqs_to_process.add("new")
-    thaw_send_leases(worker)
-    assert worker._reqs_to_send == {"held": 1124.0, "renewed": 1150.0, "expired": 999.0, "new": 1125.0}
+    clock[0] = 1120.0
+    thaw_leases(worker)
+    assert worker._reqs_to_send == {"held": 1124.0, "expired": 999.0, "new": 1150.0}
+    assert worker._remote_leases == {("prefill", "held"): 1123.0, ("prefill", "expired"): 998.0}
 
     assert reap(1120.0) == {"expired"}
     assert reap(1123.9) == set()
     assert reap(1124.0) == {"held"}
-    assert reap(1125.0) == {"new"}
+    assert reap(1150.0) == {"new"}
+
+
+def test_a_lease_first_seen_after_a_pause_moves_only_if_granted_before_it():
+    """Prefill grants 30 s and renews by 20 s; decode was paused from 1000 to 1120."""
+    from prime_rl.inference.patches import extend_new_remote_lease
+
+    worker = SimpleNamespace(_prime_rl_last_pause=(1000.0, 120.0))
+    assert extend_new_remote_lease(worker, 1025.0, 20) == 1145.0
+    assert extend_new_remote_lease(worker, 999.0, 20) == 999.0  # expired before the pause
+    assert extend_new_remote_lease(worker, 1151.0, 20) == 1151.0  # granted after it
+    assert extend_new_remote_lease(SimpleNamespace(), 1025.0, 20) == 1025.0
 
 
 @pytest.mark.parametrize("engine_cls", ["EngineCore", "EngineCoreProc"])
@@ -197,6 +210,7 @@ def test_keep_pause_freezes_the_nixl_leases_of_the_engines_workers(monkeypatch, 
 
     import vllm.distributed.kv_transfer as kv_transfer
     from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
     from vllm.v1.engine import core
 
@@ -207,6 +221,7 @@ def test_keep_pause_freezes_the_nixl_leases_of_the_engines_workers(monkeypatch, 
     monkeypatch.setattr(time, "perf_counter", lambda: clock[0])
     nixl_worker = object.__new__(NixlBaseConnectorWorker)
     nixl_worker._reqs_to_send = {"held": 1004.0}
+    nixl_worker._remote_leases = {}
     # vLLM's own MultiConnector, so the test follows how it exposes its children.
     group = object.__new__(MultiConnector)
     group._connectors = [SimpleNamespace(), SimpleNamespace(connector_worker=nixl_worker)]
@@ -215,7 +230,14 @@ def test_keep_pause_freezes_the_nixl_leases_of_the_engines_workers(monkeypatch, 
 
     engine = object.__new__(getattr(core, engine_cls))
     engine.vllm_config = SimpleNamespace(kv_transfer_config=SimpleNamespace())
-    engine.scheduler = SimpleNamespace(set_pause_state=lambda state: None, finish_requests=lambda ids, status: [])
+    # A request that finished in the last step before the pause: its lease has not reached the workers yet.
+    nixl_scheduler = object.__new__(NixlBaseConnectorScheduler)
+    nixl_scheduler._reqs_need_send = {"finished": 1029.0}
+    engine.scheduler = SimpleNamespace(
+        set_pause_state=lambda state: None,
+        finish_requests=lambda ids, status: [],
+        connector=SimpleNamespace(sub_connectors=[SimpleNamespace(connector_scheduler=nixl_scheduler)]),
+    )
     engine._finish_pause = lambda *args, **kwargs: None
     engine._set_kv_cache_reclaimable = lambda reclaimable: None
     engine._checkpoint_state = SimpleNamespace(is_restored=True)
@@ -227,6 +249,7 @@ def test_keep_pause_freezes_the_nixl_leases_of_the_engines_workers(monkeypatch, 
     clock[0] = 1120.0
     engine.resume_scheduler()
     assert nixl_worker._reqs_to_send == {"held": 1124.0}
+    assert nixl_scheduler._reqs_need_send == {"finished": 1149.0}
 
     engine.pause_scheduler(mode="abort", clear_cache=False)
     clock[0] = 1300.0
