@@ -139,7 +139,7 @@ class OrchestratorSection(BaseConfig):
     gc: GCConfig | None = GCConfig()
     """Garbage collection config. Freezes the startup heap, turns off automatic full collections (each one holds the GIL and stalls the event loop for as long as it takes to walk every held episode) and runs one every N steps instead. Young collections still run. Set to null to use Python's default GC behavior."""
 
-    seq_len: int = 2048
+    seq_len: int = Field(2048, ge=1)
     """Training sequence length. Shorter samples are padded; longer samples are truncated."""
 
     max_staleness: Annotated[int, Live()] = Field(16, ge=0)
