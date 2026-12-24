@@ -447,7 +447,7 @@ def mega_moe_experts(gathered: bool, rank: int, local_experts: int):
 def mega_moe_worker(rank: int, world_size: int, init_file: str, llep: bool, compiled: bool) -> None:
     import torch.nn.functional as F
 
-    from prime_rl.configs.components.trainer.moe import LLEPConfig
+    from prime_rl.configs.components.trainer.moe import MegaMoeLLEPConfig
     from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute
     from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute
 
@@ -463,7 +463,7 @@ def mega_moe_worker(rank: int, world_size: int, init_file: str, llep: bool, comp
     num_sms = torch.cuda.get_device_properties(rank).multi_processor_count - 32
     args = (MEGA_E, MEGA_K, MEGA_H, MEGA_I, group, MEGA_T, num_sms)
     compute = (
-        LLEPMegaMoEExpertCompute(*args, LLEPConfig(), precision="mxfp8")
+        LLEPMegaMoEExpertCompute(*args, MegaMoeLLEPConfig(), precision="mxfp8")
         if llep
         else MegaMoEExpertCompute(*args, precision="mxfp8")
     )
