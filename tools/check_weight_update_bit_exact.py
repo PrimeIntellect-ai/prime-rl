@@ -20,6 +20,7 @@ from pathlib import Path
 import httpx
 
 VERSIONS = (0, 1, 0, 2, 0)
+OPTIMIZER_STEPS = 4
 READY_TIMEOUT_S = 1800
 PUBLISH_TIMEOUT_S = 60
 TENSOR_FIELDS = ("dtype", "shape", "stride", "storage_offset", "hashed_shape", "device", "sha256")
@@ -262,27 +263,54 @@ def set_adapters(model, version: int) -> None:
             local.copy_(values)
 
 
-def export_versions(model, plan: dict) -> None:
-    """Write the merged weights of every version as the filesystem transport sends them, for the cold loads."""
+def export_version(model, model_dir: str, path: Path) -> None:
+    """Write the live weights as the filesystem transport sends them, for a cold load."""
     import torch.distributed as dist
 
     from prime_rl.trainer.lora import policy_state_dict
     from prime_rl.trainer.world import get_world
     from prime_rl.utils.weights import convert_state_dict_to_hf, gather_weights_parallel, save_state_dict_parallel
 
-    for version, path in enumerate(plan["checkpoints"]):
-        set_adapters(model, version)
-        if get_world().is_master:
-            Path(path).mkdir()
-            link_config_files(Path(plan["base_model"]), Path(path))
-        dist.barrier()
-        state_dict = gather_weights_parallel(model, policy_state_dict(model))
-        save_state_dict_parallel(convert_state_dict_to_hf(model, state_dict), Path(path))
-        dist.barrier()
+    if get_world().is_master:
+        path.mkdir()
+        link_config_files(Path(model_dir), path)
+    dist.barrier()
+    state_dict = gather_weights_parallel(model, policy_state_dict(model))
+    save_state_dict_parallel(convert_state_dict_to_hf(model, state_dict), path)
+    dist.barrier()
+
+
+def build_optimizer(model, config: dict, parallel_dims):
+    from pydantic import TypeAdapter
+
+    from prime_rl.configs.components.trainer.optim import OptimizerConfig
+    from prime_rl.trainer.optim import setup_optimizer
+
+    config = TypeAdapter(OptimizerConfig).validate_python({"weight_decay": 0, **config})
+    optimizer, _ = setup_optimizer(config, list(model.named_parameters()), parallel_dims)
+    return optimizer
+
+
+def optimizer_step(model, optimizer, step: int) -> None:
+    """Train on random tokens, other ones on each rank."""
+    import torch
+
+    from prime_rl.trainer.model import forward
+    from prime_rl.trainer.world import get_world
+
+    generator = torch.Generator().manual_seed(1000 * step + get_world().rank)
+    vocab_size = model.config.get_text_config().vocab_size
+    tokens = torch.randint(vocab_size, (1, 128), generator=generator).cuda()
+    positions = torch.arange(128, device="cuda")[None]
+    seq_lens = torch.tensor([128], device="cuda")
+    loss = forward(model, tokens, positions, seq_lens=seq_lens, labels=tokens.roll(-1, 1))["loss"]
+    (loss / 128).backward()
+    optimizer.step()
+    optimizer.zero_grad()
 
 
 def train(plan: dict) -> None:
-    """One trainer rank under torchrun. Load each version into the same sharded model."""
+    """One trainer rank under torchrun. Load each version into the same sharded model, or train it."""
     import torch.distributed as dist
 
     from prime_rl.configs.components.trainer.model import TrainerModelConfig
@@ -298,14 +326,17 @@ def train(plan: dict) -> None:
     world = get_world()
     output_dir = Path(plan["output_dir"])
     has_lora = plan["base_model"] is not None
-    configs = [
-        TrainerModelConfig(name=path, **{"compile": None, "ac": None, **plan["model"]})
-        for path in ([plan["base_model"]] if has_lora else plan["checkpoints"])
-    ]
+    # Sparse updates are of real optimizer steps, which write their checkpoints during the run
+    is_trained = plan["staging"]["sparse"]
+    paths = [plan["base_model"]] if has_lora else plan["checkpoints"][: 1 if is_trained else None]
+    configs = [TrainerModelConfig(name=path, **{"compile": None, "ac": None, **plan["model"]}) for path in paths]
     resolve_ep(configs[0])
-    model = setup_model(configs[0], get_parallel_dims(configs[0]))
+    parallel_dims = get_parallel_dims(configs[0])
+    model = setup_model(configs[0], parallel_dims)
     if plan["export"]:
-        export_versions(model, plan)
+        for version, path in enumerate(plan["checkpoints"]):
+            set_adapters(model, version)
+            export_version(model, plan["base_model"], Path(path))
         dist.barrier()
         dist.destroy_process_group()
         return
@@ -320,10 +351,15 @@ def train(plan: dict) -> None:
         dist.all_gather_object(shards, expected_wire_shards(model, plan["wire_fp32"]))
         if world.is_master:
             (output_dir / "expected_wire.json").write_text(json.dumps(shards))
+    if is_trained:
+        optimizer = build_optimizer(model, {"type": "muon", "lr": 1e-6}, parallel_dims)
     sender = setup_weight_sender(output_dir, transport_config(plan), model_name=plan["served_model"])
     for step, version in list(enumerate(plan["steps"]))[plan["first_step"] :]:
         if has_lora:
             set_adapters(model, version)
+        elif step and is_trained:
+            optimizer_step(model, optimizer, step)
+            export_version(model, plan["model_dir"], Path(plan["checkpoints"][step]))
         elif step:
             load_dcp_from_hf(model, configs[version], materialize=False)
         if step == plan["dies_at"]:
@@ -484,7 +520,16 @@ async def restart_trainer(plan: dict, processes, env: dict) -> None:
     start_trainer({**plan, "first_step": plan["dies_at"], "dies_at": None}, processes, env)
 
 
-async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):
+async def consume(
+    plan: dict,
+    processes,
+    engines: list[dict],
+    fingerprints: dict,
+    probes: dict,
+    wire: dict,
+    sparse: dict[int, bool],
+    env: dict,
+):
     from prime_rl.components.router import router_binary
     from prime_rl.configs.blocks.client import VLLMClientConfig
     from prime_rl.orchestrator.clients import AdminPlane
@@ -494,6 +539,12 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
     timeout, output_dir = plan["timeout"], Path(plan["output_dir"])
 
     class AuditedAdminPlane(AdminPlane):
+        async def update_sparse_weights(self, *, version_uid, step):
+            if step == plan["skipped_step"]:
+                return True
+            sparse[step] = await super().update_sparse_weights(version_uid=version_uid, step=step)
+            return sparse[step]
+
         async def update_modelexpress_weights(self, *, version_uid, step=0, on_paused=None):
             expected = json.loads((output_dir / "expected_wire.json").read_text())
             # An engine needs only one replica of each shard, but this compares the shards of every trainer rank
@@ -509,8 +560,9 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
             await super().update_modelexpress_weights(version_uid=version_uid, step=step, on_paused=on_paused)
 
     ranks = len(plan["trainer_gpus"])
-    plan["metadata_port"] = free_port_range(2 * ranks)
-    plan["manifest_port"] = plan["metadata_port"] + ranks
+    # Each has a second range for sparse updates
+    plan["metadata_port"] = free_port_range(4 * ranks)
+    plan["manifest_port"] = plan["metadata_port"] + 2 * ranks
     start_trainer(plan, processes, env)
     router_port, urls = free_port_range(), defaultdict(list)
     for engine in engines:
@@ -601,7 +653,7 @@ def probe_matches(reference, actual) -> bool:
 def compare(plan: dict, references: dict, installed: dict, probes: dict, wire: dict, ignore: re.Pattern | None) -> dict:
     results = {}
     for step, version in enumerate(plan["steps"]):
-        if step not in installed:
+        if step not in installed or version not in references:
             continue
         current = installed[step]
         result = compare_tensors(
@@ -634,7 +686,17 @@ def failures(plan: dict, report: dict) -> list[str]:
     elif check["differ"]:
         found.append(f"Trainer W0 differs from the checkpoint: {check['differ']}")
     if not report["reference_changes"]:
-        found.append("The cold references do not have three distinguishable versions")
+        found.append("The cold references do not have distinguishable versions")
+    sparse_steps = [step for step in range(1, len(plan["steps"])) if plan["staging"]["sparse"]]
+    skipped = plan["skipped_step"]
+    if skipped is not None:
+        # The engines must refuse the changes since a version that they do not hold
+        sparse_steps = [step for step in sparse_steps if step not in (skipped, skipped + 1)]
+        if report["sparse"].get(skipped + 1) is not False:
+            found.append(f"The engines did not refuse step {skipped + 1} after they missed step {skipped}")
+    for step in sparse_steps:
+        if not report["sparse"].get(step):
+            found.append(f"Step {step} was not installed as a sparse update")
     for step in range(len(plan["steps"])):
         result = report["steps"].get(step)
         if result is None:
@@ -642,10 +704,15 @@ def failures(plan: dict, report: dict) -> list[str]:
             continue
         if not result["compared"]:
             found.append(f"Step {step} compared no tensors")
+        if step == skipped:
+            if not result["differ"]:
+                found.append(f"Step {step} was skipped, but the engines hold its weights")
+            continue
         for key in ("missing", "added", "differ", "moved_parameters"):
             if result[key]:
                 found.append(f"Step {step} {key}: {result[key]}")
-        if plan["transport"] == "modelexpress" and not (result["wire"] and result["wire"]["matches"]):
+        is_full = plan["transport"] == "modelexpress" and not report["sparse"].get(step)
+        if is_full and not (result["wire"] and result["wire"]["matches"]):
             found.append(f"Step {step} MX wire manifest differs: {result['wire']}")
         if plan["forward"]:
             if not result["forward_matches"]:
@@ -669,7 +736,10 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
     output_dir, model_dir = args.output_dir.resolve(), args.model_dir.resolve()
     model = json.loads(args.model)
     has_lora = model.get("lora") is not None
-    checkpoints = [checkpoint_dir / "w0" if has_lora else model_dir, checkpoint_dir / "w1", checkpoint_dir / "w2"]
+    steps = tuple(range(OPTIMIZER_STEPS + 1)) if args.sparse else VERSIONS
+    checkpoints = [checkpoint_dir / f"w{version}" for version in range(max(steps) + 1)]
+    if not has_lora:
+        checkpoints[0] = model_dir
     visible = os.environ.get("CUDA_VISIBLE_DEVICES")
     visible = visible.split(",") if visible else None
     trainer_hosts = args.trainer_hosts.split(",") if args.trainer_hosts else [None]
@@ -709,7 +779,8 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "model": model,
         "base_model": model_dir.as_posix() if has_lora else None,
         "export": False,
-        "steps": VERSIONS,
+        "steps": steps,
+        "skipped_step": args.skip_install,
         "first_step": 0,
         "dies_at": args.trainer_dies_at,
         "timeout": args.timeout,
@@ -723,6 +794,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "staging": {
             "staging_buffer_bytes": args.staging_buffer_bytes,
             "staging_buffers_count": args.staging_buffers_count,
+            "sparse": args.sparse,
         },
         "wire_fp32": args.wire_fp32,
         "torchrun": str(bin_dir / "torchrun"),
@@ -776,16 +848,11 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
             result["forward"] = await watched(probe_all(started, plan["served_model"]), processes, args.timeout)
         return result
 
-    references, installed, probes, wire = {}, {}, {}, {}
-    error = None
-    try:
-        if has_lora:
-            with ProcessGroup() as processes:
-                processes.wait(*start_trainer({**plan, "export": True, "dies_at": None}, processes, trainer_env))
-        else:
-            for version in (1, 2):
-                write_version(model_dir, checkpoints[version], version, args.bf16_values, args.frozen)
-        groups = [range(3)] if args.parallel_cold_loads else [[version] for version in range(3)]
+    references, installed, probes, wire, sparse = {}, {}, {}, {}, {}
+
+    def cold_loads() -> None:
+        every_version = range(len(checkpoints))
+        groups = [every_version] if args.parallel_cold_loads else [[version] for version in every_version]
         for versions in groups:
             with ProcessGroup() as processes:
                 started = [
@@ -800,6 +867,8 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
                 print(
                     f"cold W{version}: fingerprinted {len(references[version]['tensors'])} engine tensors", flush=True
                 )
+
+    def live_run() -> None:
         with ProcessGroup() as processes:
             if args.transport == "modelexpress":
                 start_modelexpress(processes, plan["modelexpress_port"], output_dir / "logs", base_env)
@@ -809,10 +878,22 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
                 await watched(wait_all_healthy(started), processes, READY_TIMEOUT_S)
                 if args.forward:
                     probes[-1] = await watched(probe_all(started, plan["served_model"]), processes, args.timeout)
-                await consume(plan, processes, started, installed, probes, wire, trainer_env)
+                await consume(plan, processes, started, installed, probes, wire, sparse, trainer_env)
 
             asyncio.run(run())
             processes.wait(*(name for name in processes.stop_events if name.startswith("trainer")))
+
+    error = None
+    try:
+        if has_lora:
+            with ProcessGroup() as processes:
+                processes.wait(*start_trainer({**plan, "export": True, "dies_at": None}, processes, trainer_env))
+        else:
+            for version in () if args.sparse else (1, 2):
+                write_version(model_dir, checkpoints[version], version, args.bf16_values, args.frozen)
+        # Optimizer steps write the checkpoints during the live run
+        for run in (live_run, cold_loads) if args.sparse else (cold_loads, live_run):
+            run()
     except (Exception, SystemExit) as exc:
         error = f"{type(exc).__name__}: {exc}"
 
@@ -836,6 +917,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "trainer_checkpoint_check": json.loads(check_path.read_text()) if check_path.exists() else None,
         "reference_changes": len(reference_digests) == len(checkpoints),
         "steps": compare(plan, references, installed, probes, wire, ignore),
+        "sparse": sparse,
     }
     if args.forward and -1 in probes:
         report["startup_forward_matches"] = probe_matches(references[0]["forward"], probes[-1])
@@ -904,6 +986,16 @@ def main() -> None:
         type=int,
         choices=range(1, len(VERSIONS)),
         help="Kill the trainer in the broadcast of this step (0 is the first) and let a new one take over",
+    )
+    parser.add_argument(
+        "--sparse",
+        action="store_true",
+        help=f"Send only what a step changed, after each of {OPTIMIZER_STEPS} real optimizer steps",
+    )
+    parser.add_argument(
+        "--skip-install",
+        type=int,
+        help="Leave out the sparse update of this step: the check must notice it, and the engines refuse the next one",
     )
     parser.add_argument("--forward", action="store_true", help="Compare deterministic generation on every DP engine")
     parser.add_argument("--timeout", type=int, default=900, help="Seconds per handshake, install or fingerprint")
