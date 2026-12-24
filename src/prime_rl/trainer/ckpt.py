@@ -884,11 +884,10 @@ class CheckpointManager:
 
         # Only steps with a complete trainer/.metadata count toward keep_last and trainer resume:
         # an orchestrator-only step_<N>/ directory (no trainer/ subdir) is NOT a trainer checkpoint.
+        # Steps past the one this run starts from are another timeline's: they must not push out its new checkpoints.
         all_steps = sorted(local_trainer_steps(self.ckpt_dir))
-        if resume is not None and resume.step is not None:
-            self.ckpt_steps = [s for s in all_steps if s <= resume.step]
-        else:
-            self.ckpt_steps = all_steps
+        start_step = None if resume is None else resume.step if resume.dir is None else resume.dir_step
+        self.ckpt_steps = all_steps if start_step is None else [s for s in all_steps if s <= start_step]
         # Past checkpoints an earlier process was still removing when it exited
         if self.world.is_master:
             for trash_path in (self.ckpt_dir / TRASH_DIR).glob("*"):

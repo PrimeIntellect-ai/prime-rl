@@ -2,7 +2,8 @@
 
 A launcher runs it once per start or restart of a run, before any component, with the files of ``dump_launch`` in
 ``<bundle>``. On the first attempt of a submission it prepares the run dir (``prepare_run``: it refuses a used run dir
-unless the run resumes or cleans it). It then allocates the attempt (``configs/attempt_<n>`` and ``logs/attempt_<n>``,
+unless the run resumes or cleans it); a restarted attempt of a run launched without ``resume`` resumes from the
+latest checkpoint. It then allocates the attempt (``configs/attempt_<n>`` and ``logs/attempt_<n>``,
 with ``latest`` pointing at them), copies the bundle to ``configs/attempt_<n>/resolved``, and prepares the run dir for
 the attempt: it drops state past the resume step and downloads the model and data. Every component then runs
 ``<command> @ <run dir>/configs/attempt_<n>/resolved/<key>.json``. With ``PRL_ATTEMPT_FILE`` set, it writes that
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from prime_rl.configs.base import EntrypointConfig, dump_launch
+from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import (
@@ -45,7 +47,10 @@ class EntrypointRun:
 
 
 def _prepare_trained_run(config: Any) -> None:
-    prepare_run(config, config.ckpt.output_dir if config.ckpt else None)
+    restarted = prepare_run(config, config.ckpt.output_dir if config.ckpt else None)
+    if restarted and config.resume is None:
+        # Go on from the last checkpoint of the attempts before (a requeued SLURM job), or from scratch without one.
+        config.resume = ResumeConfig()
 
 
 def entrypoint_run(name: str) -> EntrypointRun:
