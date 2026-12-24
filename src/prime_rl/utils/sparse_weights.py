@@ -21,9 +21,6 @@ PAGE = 1 << 16
 ITEMSIZES = {"BF16": 2, "F32": 4, "I64": 8, "I32": 4}
 """Bytes per value of the dtypes that a part can have."""
 
-PULLING = "pulling"
-"""What an engine worker answers while it reads an update, in place of the reason why it cannot apply it."""
-
 
 class Piece(NamedTuple):
     """Consecutive elements of a checkpoint tensor (flattened, row-major) that one trainer rank holds."""
@@ -103,6 +100,14 @@ class Layout:
     @cached_property
     def page_pieces(self) -> np.ndarray:
         return np.repeat(np.arange(len(self.pieces)), np.diff(self.first_pages))
+
+    @cached_property
+    def page_places(self) -> np.ndarray:
+        """Each page's first element in the copy of all weights, where the pieces follow one another, and its end."""
+        sizes = np.full(len(self.page_pieces), PAGE)
+        ends = np.array([piece.count for piece in self.pieces], np.int64)
+        sizes[self.first_pages[1:] - 1] = ends - (np.diff(self.first_pages) - 1) * PAGE
+        return np.concatenate([[0], np.cumsum(sizes)])
 
     @cached_property
     def page_starts(self) -> np.ndarray:

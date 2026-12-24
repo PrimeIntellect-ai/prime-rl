@@ -51,12 +51,14 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
 
     sparse: bool = False
     """Send only the weights that a step changed. The engines read them from the trainer's host memory while they serve,
-    and pause to apply them. An update with more changes than ``sparse_max_changed``, and one that an engine cannot
-    apply, sends all weights."""
+    and pause to apply them. An engine that does not hold the version before, such as one that just started, reads all
+    weights from there while it is paused."""
 
-    sparse_max_changed: float = Field(0.05, gt=0, le=1)
-    """Largest share of the weights that a sparse update can change. The trainer pins host memory for this many changes
-    (4 bytes each for bf16), and for one copy of the weights."""
+    sparse_buffer_fraction: float = Field(0.05, gt=0, le=1)
+    """Size of the buffers for changes to bf16 weights, as a share of the bf16 weights that a trainer rank sends. Each
+    change takes 4 bytes of page-locked host memory. If a step changes more weights than a buffer holds, the engines
+    read all weights from the trainer's copy instead. The trainer log says how much of the buffers each update needs.
+    Buffers for fp32 weights always have room for all of them."""
 
 
 def default_to_modelexpress(section: Any, validate: ValidatorFunctionWrapHandler) -> Any:

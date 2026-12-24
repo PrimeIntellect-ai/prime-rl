@@ -18,7 +18,7 @@ from prime_rl.trainer.models.fusions import get_model_packed_parameters, join_mo
 from prime_rl.trainer.models.layers.quantized_weights import master_tensor
 from prime_rl.trainer.utils import empty_pinned
 from prime_rl.utils.sparse_weights import ITEMSIZES, PAGE, Layout, PartBuffer, Piece
-from prime_rl.utils.weights import convert_state_dict_to_hf, resolve_fqn, resolve_wire_dtype
+from prime_rl.utils.weights import convert_state_dict_to_hf, drop_frozen_ngram_tables, resolve_fqn, resolve_wire_dtype
 
 WIRE_NAMES = {torch.bfloat16: "BF16", torch.float32: "F32", torch.int64: "I64", torch.int32: "I32"}
 _TL_TYPES = {
@@ -119,10 +119,10 @@ def _write_kernel(
 
 
 def trainer_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
-    """The state-dict entries that training can change, without running the model's state-dict hooks (no collectives). A
-    packed parameter (``fusions``) whose packing dimension is sharded stays packed: its checkpoint entries would be
-    gathered copies."""
-    tensors = {name: param for name, param in model.named_parameters(remove_duplicate=False) if param.requires_grad}
+    """The state-dict entries except frozen n-gram tables, without running the model's state-dict hooks (no
+    collectives). A packed parameter (``fusions``) whose packing dimension is sharded stays packed: its checkpoint
+    entries would be gathered copies."""
+    tensors = dict(model.named_parameters(remove_duplicate=False))
     for name, module in model.named_modules(remove_duplicate=False):
         for buffer_name, buffer in module.named_buffers(recurse=False):
             if buffer_name not in module._non_persistent_buffers_set:
@@ -136,7 +136,7 @@ def trainer_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
         prefix = keys[id(param)].removesuffix(spec.name)
         del tensors[keys[id(param)]]
         tensors.update(zip([prefix + name for name in spec.logical_names], spec.split_into_logical_views(param)))
-    return tensors
+    return drop_frozen_ngram_tables(model, tensors)
 
 
 def local_shard(key: str, value: torch.Tensor, is_master: bool) -> tuple[torch.Tensor, int] | None:
@@ -181,10 +181,10 @@ class SparseEncoder:
     of one trainer tensor. The last version's bits stay in pinned host memory, where the kernels compare them with the
     live weights and take over what changed."""
 
-    def __init__(self, model: nn.Module, is_master: bool, max_changed: float):
+    def __init__(self, model: nn.Module, is_master: bool, buffer_fraction: float):
         self.model, self.is_master = model, is_master
         device = torch.device("cuda", torch.cuda.current_device())
-        self.parts = [_Part(*dtypes, rows, max_changed, device) for dtypes, rows in self._pieces().items()]
+        self.parts = [_Part(*dtypes, rows, buffer_fraction, device) for dtypes, rows in self._pieces().items()]
 
     def _pieces(self) -> dict[tuple[str, torch.dtype], list[tuple[Piece, Source]]]:
         """This rank's pieces by their dtype on the wire and in the trainer."""
@@ -239,32 +239,31 @@ class SparseEncoder:
         return {key: shard[0].data_ptr() for key, shard in shards if shard is not None}
 
     @torch.no_grad()
-    def reset(self) -> None:
-        """Take the live weights as the last published version."""
+    def count(self) -> None:
+        """Count the changes since the last published version (``_Part.num_changes``)."""
         addresses = self._addresses()
         for part in self.parts:
-            part.snapshot(addresses)
-        torch.cuda.current_stream().synchronize()
+            part.count(addresses)
 
     @torch.no_grad()
-    def encode(self, version: int, base_version: int) -> bool:
-        """Write the changes since the last published version into the buffers. False if they do not fit: the weights
-        must then go out in full, and ``reset`` follows."""
+    def write(self, version: int, base_version: int) -> None:
+        """Write the counted changes into the buffers, or none of them if the version is its own base version, and take
+        the live weights as the last published version."""
         addresses = self._addresses()
-        # A list, so that every part counts its changes
-        return all([part.encode(addresses, version, base_version) for part in self.parts])
+        for part in self.parts:
+            part.write(addresses, version, base_version)
 
 
 class _Part:
-    """The pieces of one dtype: their bits in the last version, the tables of the kernels, and the buffer that engines
-    read."""
+    """The pieces of one dtype: their bits in the last version, the tables of the kernels, and the buffer with the
+    changes. Engines read the changes, or all bits."""
 
     def __init__(
         self,
         wire: str,
         source: torch.dtype,
         rows: list[tuple[Piece, Source]],
-        max_changed: float,
+        buffer_fraction: float,
         device: torch.device,
     ):
         pieces, self.sources = zip(*rows)
@@ -275,7 +274,9 @@ class _Part:
             "WIRE": _TL_TYPES[wire],
             "BITS": _TL_BITS[self.itemsize],
         }
-        capacity = max(math.ceil(self.layout.numel * max_changed), min(self.layout.numel, 4096))
+        numel = self.layout.numel
+        # An optimizer step changes nearly every fp32 value
+        capacity = numel if self.itemsize >= 4 else max(math.ceil(numel * buffer_fraction), min(numel, 4096))
         self.buffer = PartBuffer(self.layout, self.itemsize, capacity)
         self.memory = empty_pinned((self.buffer.num_bytes,), torch.uint8)
         self.buffer.attach(self.memory.numpy())
@@ -305,26 +306,36 @@ class _Part:
         live = np.array([addresses[key] for key, _ in self.sources], np.int64) + self.source_offsets
         return torch.from_numpy(live).to(self.held.device), self.held, *self.blocks
 
-    def snapshot(self, addresses: dict[str, int]) -> None:
-        _snapshot_kernel[(len(self.block_pages),)](*self._tables(addresses), **self.constants)
+    @property
+    def fill(self) -> float:
+        """How much of the buffer the counted changes need. They do not fit if it is more than 1. 0 for a buffer that
+        has room for every element."""
+        capacity = self.buffer.header.capacity
+        return self.num_changes / capacity if capacity < self.layout.numel else 0.0
 
-    def encode(self, addresses: dict[str, int], version: int, base_version: int) -> bool:
-        tables, grid, device = self._tables(addresses), (len(self.block_pages),), self.held.device
-        header, index = self.buffer.header, self.buffer.index
-        counts = torch.empty(grid, dtype=torch.int32, device=device)
-        states = torch.zeros(header.num_pieces, dtype=torch.int64, device=device)
-        _count_kernel[grid](*tables, self.starts, counts, states, **self.constants)
-        ends = counts.cumsum(0)
-        self.num_changes = int(ends[-1])
-        if self.num_changes > header.capacity:
-            return False
-        checksums = torch.zeros(header.num_pages, dtype=torch.int64, device=device)
-        _write_kernel[grid](*tables, self.block_pages, ends, checksums, self.outputs, **self.constants)
-        page_ends = ends[self.last_blocks].cpu().numpy()
-        index.first[:] = np.concatenate([[0], page_ends[:-1]])
-        index.counts[:] = page_ends - index.first
-        # Copying them waits for the kernels, whose changes are then in host memory
-        index.checksums[:] = checksums.cpu().numpy().view(np.uint64)
-        index.states[:] = states.cpu().numpy().view(np.uint64)
+    def count(self, addresses: dict[str, int]) -> None:
+        device = self.held.device
+        counts = torch.empty(len(self.block_pages), dtype=torch.int32, device=device)
+        states = torch.zeros(self.buffer.header.num_pieces, dtype=torch.int64, device=device)
+        grid = (len(counts),)
+        _count_kernel[grid](*self._tables(addresses), self.starts, counts, states, **self.constants)
+        self.ends = counts.cumsum(0)
+        self.num_changes = int(self.ends[-1])
+        self.buffer.index.states[:] = states.cpu().numpy().view(np.uint64)
+
+    def write(self, addresses: dict[str, int], version: int, base_version: int) -> None:
+        tables, grid, index = self._tables(addresses), (len(self.block_pages),), self.buffer.index
+        if base_version == version:
+            _snapshot_kernel[grid](*tables, **self.constants)
+            torch.cuda.current_stream().synchronize()
+            index.first[:] = index.counts[:] = index.checksums[:] = 0
+            self.num_changes = 0
+        else:
+            checksums = torch.zeros(self.buffer.header.num_pages, dtype=torch.int64, device=self.held.device)
+            _write_kernel[grid](*tables, self.block_pages, self.ends, checksums, self.outputs, **self.constants)
+            page_ends = self.ends[self.last_blocks].cpu().numpy()
+            index.first[:] = np.concatenate([[0], page_ends[:-1]])
+            index.counts[:] = page_ends - index.first
+            # Copying them waits for the kernel, whose changes are then in host memory
+            index.checksums[:] = checksums.cpu().numpy().view(np.uint64)
         self.buffer.seal(version, base_version, self.num_changes)
-        return True

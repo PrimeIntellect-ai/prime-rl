@@ -13,7 +13,8 @@ from tools.check_weight_update_bit_exact import (
     write_version,
 )
 
-PLAN = {"staging": {"sparse": False}, "skipped_step": None}
+PLAN = {"staging": {"sparse": False}, "engine_restarts_at": None}
+REPORT = {"full_reads": {}, "expected_full_reads": {}}
 
 
 def entry(**changes):
@@ -58,7 +59,7 @@ def test_each_install_is_checked_against_its_own_reference():
         4: references[0]["tensors"],
     }
     steps = compare(plan, references, installed, {}, {}, None)
-    report = {
+    report = REPORT | {
         "error": None,
         "trainer_checkpoint_check": {"compared": 1, "differ": []},
         "reference_changes": True,
@@ -118,7 +119,7 @@ def test_a_forward_probe_that_is_not_finite_fails_even_when_both_sides_agree():
     steps = compare(
         plan, {0: {"tensors": tensors, "forward": broken}}, {-1: tensors, 0: tensors}, {0: broken}, {}, None
     )
-    report = {
+    report = REPORT | {
         "error": None,
         "trainer_checkpoint_check": {"compared": 1, "differ": []},
         "reference_changes": True,

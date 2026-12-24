@@ -353,8 +353,7 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     assert len(messages) == 1
     assert calls == ([(0, "release"), (0, "barrier"), (1, "release"), (1, "barrier")] if outcome == "success" else [])
     if errors:
-        rank_zero_failed = "Inference weight installation failed on trainer rank zero"
-        assert errors[1] == (errors[0] if outcome == "wrong_uid" else rank_zero_failed)
+        assert errors[1] == "Inference weight installation failed on trainer rank zero"
 
 
 def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):

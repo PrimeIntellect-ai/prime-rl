@@ -20,21 +20,22 @@ from modelexpress.nixl_transfer import NixlTransferManager
 from modelexpress_rl import refit_pb2 as pb
 from modelexpress_rl import refit_pb2_grpc as rpc
 
-from prime_rl.utils.sparse_weights import ITEMSIZES, Header, Index, Layout, checksum, held_pages, runs
+from prime_rl.utils.sparse_weights import ITEMSIZES, PAGE, Header, Index, Layout, checksum, held_pages, runs
 
-READ_TIMEOUT_S = 600
-LEASE_S = 900
+READ_TIMEOUT_S = 60
+LEASE_S = 20
+"""How long the trainer waits for a reader that died."""
 
-
-class Refused(Exception):
-    """This worker cannot apply an update, and needs all weights."""
+BATCH_BYTES = 512 * 1024**2
+"""How much a worker reads at once when it reads all weights. It pins two buffers of this size then."""
 
 
 class RemotePart(NamedTuple):
-    """A part's buffer in the memory of a trainer rank."""
+    """A part in the memory of a trainer rank: the buffer with its changes, and the copy of all its weights."""
 
     agent: str
-    address: int
+    changes: int
+    weights: int
     device: int
 
 
@@ -46,28 +47,42 @@ class HostBuffer(NamedTuple):
 class TrainerMemory:
     """Finds the buffers of a version through ModelExpress, and reads ranges of them."""
 
-    def __init__(self, server_url: str, device: int):
+    def __init__(self, server_url: str, device: int, version_uid: str):
         self._service = rpc.RefitServiceStub(auth.with_auth(grpc.insecure_channel(server_url)))
+        self._trainer = self._trainer_of(version_uid)
         self._worker_id = f"sparse-{uuid.uuid4().hex}"
         self._manager = NixlTransferManager(agent_name=self._worker_id, device_id=device)
         self._manager.initialize()
         self._parts_by_digest: dict[str, list[RemotePart]] = {}
 
+    def _trainer_of(self, version_uid: str) -> tuple[str, int]:
+        version = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version
+        return version.trainer_mesh_id, version.trainer_mesh_generation
+
+    def is_from_trainer_of(self, version_uid: str) -> bool:
+        """Whether this reads from the trainer that offers a version. One that restarted has other memory."""
+        return self._trainer == self._trainer_of(version_uid)
+
     @contextmanager
     def open(self, version_uid: str) -> Iterator[list[RemotePart]]:
-        """The parts of a version, which the trainer keeps in place until the block ends."""
+        """The parts of a version. The trainer leaves them as they are until the block ends, if ``renew`` is called
+        within ``LEASE_S`` seconds."""
         model = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version.model_name
-        role = pb.WORKER_ROLE_GENERATOR
-        worker = pb.WorkerRegistration(worker_id=self._worker_id, role=role, model_name=model)
-        self._service.RegisterWorker(pb.RegisterWorkerRequest(worker=worker, ttl_seconds=LEASE_S))
+        worker = pb.WorkerRegistration(worker_id=self._worker_id, role=pb.WORKER_ROLE_GENERATOR, model_name=model)
+        self._registration = pb.RegisterWorkerRequest(worker=worker, ttl_seconds=LEASE_S)
         lease = {"version_id": version_uid, "worker_id": self._worker_id}
-        request = pb.RegisterVersionLeaseRequest(**lease, ttl_seconds=LEASE_S)
-        lease["lease_id"] = self._service.RegisterVersionLease(request).lease.lease_id
+        self._lease = pb.RegisterVersionLeaseRequest(**lease, ttl_seconds=LEASE_S)
+        lease["lease_id"] = self.renew()
         try:
             listed = self._service.ListWeightVersionShards(pb.ListWeightVersionShardsRequest(version_id=version_uid))
             yield [part for shard in listed.shards for part in self._parts(shard)]
         finally:
             self._service.DeleteVersionLease(pb.DeleteVersionLeaseRequest(**lease))
+
+    def renew(self) -> str:
+        """Hold the open version for another ``LEASE_S`` seconds."""
+        self._service.RegisterWorker(self._registration)
+        return self._service.RegisterVersionLease(self._lease).lease.lease_id
 
     def _parts(self, shard: pb.WeightVersionShard) -> list[RemotePart]:
         """The parts of one trainer rank, from the manifest that it serves itself. Stays the same between versions."""
@@ -77,39 +92,55 @@ class TrainerMemory:
                 request = pb.GetTrainerShardMetadataRequest(metadata_digest=digest)
                 metadata = rpc.RefitWorkerServiceStub(channel).GetTrainerShardMetadata(request).metadata
             if hashlib.sha256(metadata).hexdigest() != digest:
-                raise Refused("a trainer rank's manifest does not match its digest")
+                raise RuntimeError("A trainer rank's manifest does not match its digest")
             manifest = json.loads(metadata)
             agent = self._manager.add_remote_agent(base64.b64decode(manifest["agent_meta_b64"]))
-            buffers = [x["shards"][0] for x in manifest["tensors"] if x["name"].startswith("sparse.")]
-            self._parts_by_digest[digest] = [RemotePart(agent, int(x["addr"]), int(x["device_id"])) for x in buffers]
+            buffers = {x["name"]: x["shards"][0] for x in manifest["tensors"]}
+            self._parts_by_digest[digest] = [
+                RemotePart(agent, int(x["addr"]), int(buffers[f"weights.{number}"]["addr"]), int(x["device_id"]))
+                for name, x in buffers.items()
+                for kind, _, number in [name.partition(".")]
+                if kind == "sparse"
+            ]
         return self._parts_by_digest[digest]
 
-    def buffer(self, num_bytes: int, previous: HostBuffer | None = None) -> HostBuffer:
-        """Page-locked memory of at least ``num_bytes`` that reads can go to: ``previous``, if it is large enough."""
-        if previous is not None:
-            if previous.memory.numel() >= num_bytes:
-                return previous
-            self._manager.deregister_memory(previous.registration)
-        # Room for a larger update: page-locking takes long
-        memory = torch.empty(num_bytes + num_bytes // 2, dtype=torch.uint8, pin_memory=True)
+    def buffer(self, num_bytes: int) -> HostBuffer:
+        """Page-locked memory that reads can go to."""
+        memory = torch.empty(num_bytes, dtype=torch.uint8, pin_memory=True)
         return HostBuffer(memory, self._manager.register_dram_buffer(memory))
 
-    def read(self, ranges: list[tuple[RemotePart, int, torch.Tensor]]) -> None:
-        """Fill each tensor (in a ``buffer``) from the bytes that begin at an offset of a part."""
+    def larger(self, buffer: HostBuffer | None, num_bytes: int) -> HostBuffer:
+        """``buffer`` if it holds ``num_bytes``, else a new one."""
+        if buffer is not None:
+            if buffer.memory.numel() >= num_bytes:
+                return buffer
+            self._manager.deregister_memory(buffer.registration)
+        # Room for a larger update: page-locking takes long
+        return self.buffer(num_bytes + num_bytes // 2)
+
+    def post(self, ranges: list[tuple[str, int, int, torch.Tensor]]) -> list:
+        """Start to fill each tensor (in a ``buffer``) from an address of a device of an agent. Ends in ``wait``."""
         by_agent = defaultdict(list)
-        for part, offset, target in ranges:
-            entry = (part.address + offset, target.data_ptr(), target.numel(), part.device)
-            by_agent[part.agent].append(entry)
-        posted = [
+        for agent, device, address, target in ranges:
+            by_agent[agent].append((address, target.data_ptr(), target.numel(), device))
+        return [
             self._manager.post_read_batch(agent, entries, mem_type="DRAM", local_mem_type="DRAM")
             for agent, entries in by_agent.items()
         ]
+
+    def wait(self, posted: list) -> None:
         self._manager.await_read_batches(posted, timeout_seconds=READ_TIMEOUT_S)
+
+    def read(self, ranges: list[tuple[str, int, int, torch.Tensor]]) -> None:
+        self.wait(self.post(ranges))
+
+    def close(self) -> None:
+        self._manager.shutdown()
 
 
 class PageChanges(NamedTuple):
     """The changes of the pages that a worker holds and that changed, one row per page. They stay in the reader's host
-    memory until its next read."""
+    memory until its next read. When a worker reads all weights, every element of a page counts as a change."""
 
     itemsize: int
     counts: np.ndarray
@@ -134,54 +165,60 @@ class SparseReader:
         self.memory = memory
         size = Header.STRUCT.size
         with memory.open(version_uid) as remote:
-            buffer = memory.buffer(size * len(remote))
+            buffer = memory.larger(None, size * len(remote))
             views = buffer.memory[: size * len(remote)].split(size)
-            memory.read([(part, 0, view) for part, view in zip(remote, views)])
+            memory.read([(part.agent, part.device, part.changes, view) for part, view in zip(remote, views)])
             self.headers = [Header.unpack(view.numpy().tobytes()) for view in views]
             sizes = [header.layout_bytes for header in self.headers]
-            self._index_buffer, self._changes_buffer = memory.buffer(sum(sizes), buffer), None
+            self._index_buffer, self._changes_buffer = memory.larger(buffer, sum(sizes)), None
             views = self._index_buffer.memory[: sum(sizes)].split(sizes)
-            memory.read([(part, header.layout_at, view) for part, header, view in zip(remote, self.headers, views)])
+            memory.read(
+                [
+                    (part.agent, part.device, part.changes + header.layout_at, view)
+                    for part, header, view in zip(remote, self.headers, views)
+                ]
+            )
         for header, view in zip(self.headers, views):
             if checksum(view.numpy().view("<u8")) != header.layout_checksum:
-                raise Refused("a layout does not match its checksum")
+                raise RuntimeError("A layout does not match its checksum")
         self.layouts = [Layout.decode(view.numpy().tobytes()) for view in views]
         self.tensors = {piece.name: (piece.shape, layout.dtype) for layout in self.layouts for piece in layout.pieces}
         """Shape and dtype of every checkpoint tensor, in the same order for every reader."""
 
         numbers = {name: number for number, name in enumerate(self.tensors)}
         self._piece_tensors = [np.array([numbers[piece.name] for piece in x.pieces]) for x in self.layouts]
+        self._weights_buffers: list[HostBuffer] = []
 
     def hold(self, rows: dict[str, tuple[int, int]]) -> None:
         """Read only the pages with elements of these rows of the tensors from now on."""
         self._pages = [held_pages(layout, rows) for layout in self.layouts]
 
-    def read(self, version_uid: str, version: int, held_version: int | None) -> tuple[list[PageChanges], np.ndarray]:
-        """The changes of a version that leads on from the held one, and the checksum of every tensor after it."""
+    def read(self, version_uid: str, version: int, held: int | None) -> tuple[list[PageChanges] | None, np.ndarray]:
+        """The changes of a version, or None if they do not lead on from the held one, and the checksum of every
+        tensor after it. With None as the held one, the changes of a version that is its own base version lead on:
+        there are none, and the checksums say whether the engine holds it."""
         with self.memory.open(version_uid) as remote:
             sizes = [header.layout_at for header in self.headers]
-            self._index_buffer = self.memory.buffer(sum(sizes), self._index_buffer)
+            self._index_buffer = self.memory.larger(self._index_buffer, sum(sizes))
             views = self._index_buffer.memory[: sum(sizes)].split(sizes)
-            self.memory.read([(part, 0, view) for part, view in zip(remote, views, strict=True)])
-            indexes = [self._check_index(*x, version, held_version) for x in zip(self.headers, views)]
-            changes = self._read_changes(remote, indexes)
+            starts = [(part.agent, part.device, part.changes) for part in remote]
+            self.memory.read([(*start, view) for start, view in zip(starts, views, strict=True)])
+            headers, indexes = zip(*(self._check_index(*x, version) for x in zip(self.headers, views)))
+            leads_on = all(x.base_version == (version if held is None else held) for x in headers)
+            changes = self._read_changes(remote, indexes) if leads_on else None
         states = np.zeros(len(self.tensors), np.uint64)
         for tensors, index in zip(self._piece_tensors, indexes):
             np.add.at(states, tensors, index.states)
         return changes, states
 
-    def _check_index(self, known: Header, view: torch.Tensor, version: int, held_version: int | None) -> Index:
+    def _check_index(self, known: Header, view: torch.Tensor, version: int) -> tuple[Header, Index]:
         header = Header.unpack(view.numpy()[: Header.STRUCT.size].tobytes())
-        if header.layout_checksum != known.layout_checksum:
-            raise Refused("the trainer's layout changed")
-        # A version that starts from itself has no changes, and only says what the weights must be
-        if header.version != version or header.base_version not in (version, held_version):
-            offered = f"the changes from v{header.base_version} to v{header.version}"
-            raise Refused(f"it holds v{held_version} and was told to apply v{version}, but found {offered}")
+        if header.layout_checksum != known.layout_checksum or header.version != version:
+            raise RuntimeError(f"Told to read v{version}, but found v{header.version} or another layout")
         index = Index(view.numpy()[header.index_at :], header.num_pages, header.num_pieces)
         if checksum(index.words) != header.index_checksum:
-            raise Refused("an index does not match its checksum")
-        return index
+            raise RuntimeError("An index does not match its checksum")
+        return header, index
 
     def _read_changes(self, remote: list[RemotePart], indexes: list[Index]) -> list[PageChanges]:
         reads, changes, num_bytes = [], [], 0
@@ -199,9 +236,12 @@ class SparseReader:
             padded = -(-sizes // 8) * 8
             placed = num_bytes + np.cumsum(padded).reshape(sizes.shape) - padded
             num_bytes += int(padded.sum())
-            sources = np.stack([header.offsets_at + 2 * begins, header.values_at + itemsize * begins], 1)
+            addresses = np.stack([header.offsets_at + 2 * begins, header.values_at + itemsize * begins], 1)
             reads += zip(
-                [source] * sizes.size, sources.ravel().tolist(), placed.ravel().tolist(), sizes.ravel().tolist()
+                [source] * sizes.size,
+                (source.changes + addresses).ravel().tolist(),
+                placed.ravel().tolist(),
+                sizes.ravel().tolist(),
             )
             run = np.searchsorted(begins, first, side="right") - 1
             offsets = placed[run, 0] + 2 * (first - begins[run])
@@ -210,8 +250,82 @@ class SparseReader:
             starts = layout.page_starts[pages]
             changes.append(PageChanges(itemsize, counts, offsets, values, starts, numbers, index.checksums[pages]))
         self.num_bytes = num_bytes
-        self._changes_buffer = self.memory.buffer(max(num_bytes, 1), self._changes_buffer)
+        self._changes_buffer = self.memory.larger(self._changes_buffer, max(num_bytes, 1))
         memory = self._changes_buffer.memory
-        self.memory.read([(source, offset, memory[at : at + size]) for source, offset, at, size in reads])
+        self.memory.read(
+            [(part.agent, part.device, address, memory[at : at + size]) for part, address, at, size in reads]
+        )
         base = memory.data_ptr()
         return [part._replace(offsets=part.offsets + base, values=part.values + base) for part in changes]
+
+    def read_all(self, version_uid: str, offsets: int) -> Iterator[list[PageChanges]]:
+        """Every element of the pages that this worker holds, in batches. A batch stays in place until the next one is
+        taken. ``offsets`` is the address of the numbers from 0 to ``PAGE`` as u16, the offsets of all pages."""
+        while len(self._weights_buffers) < 2:
+            self._weights_buffers.append(self.memory.buffer(BATCH_BYTES))
+        with self.memory.open(version_uid) as remote:
+            batches = (
+                self._post_batch(remote, pages, self._weights_buffers[number % 2].memory, offsets)
+                for number, pages in enumerate(self._batches())
+            )
+            batch = next(batches, None)
+            while batch is not None:
+                # The next one arrives while the caller works on this one
+                following = next(batches, None)
+                posted, changes = batch
+                self.memory.wait(posted)
+                self.memory.renew()
+                yield changes
+                batch = following
+
+    def _batches(self) -> Iterator[list[tuple[int, np.ndarray]]]:
+        """The held pages of each part, in batches of up to ``BATCH_BYTES``."""
+        batch, room = [], BATCH_BYTES
+        for number, (layout, pages) in enumerate(zip(self.layouts, self._pages)):
+            page_bytes = PAGE * ITEMSIZES[layout.dtype]
+            while len(pages):
+                if room < page_bytes:
+                    yield batch
+                    batch, room = [], BATCH_BYTES
+                taken, pages = np.split(pages, [min(room // page_bytes, len(pages))])
+                batch.append((number, taken))
+                room -= len(taken) * page_bytes
+        if batch:
+            yield batch
+
+    def _post_batch(
+        self, remote: list[RemotePart], batch: list[tuple[int, np.ndarray]], memory: torch.Tensor, offsets: int
+    ) -> tuple[list, list[PageChanges]]:
+        reads, changes, at = [], [], 0
+        for number, pages in batch:
+            layout, source = self.layouts[number], remote[number]
+            itemsize = ITEMSIZES[layout.dtype]
+            first = layout.page_places[pages]
+            counts = layout.page_places[pages + 1] - first
+            ends = np.cumsum(counts)
+            placed = at + itemsize * (ends - counts)
+            at = -(-(at + itemsize * int(ends[-1])) // 8) * 8
+            begins, ends = runs(first, counts, max_gap=0)
+            targets = placed[np.searchsorted(first, begins)]
+            reads += [
+                (
+                    source.agent,
+                    source.device,
+                    source.weights + itemsize * begin,
+                    memory[to:][: itemsize * (end - begin)],
+                )
+                for begin, end, to in zip(begins.tolist(), ends.tolist(), targets.tolist())
+            ]
+            numbers = self._piece_tensors[number][layout.page_pieces[pages]]
+            changes.append(
+                PageChanges(
+                    itemsize,
+                    counts,
+                    np.full(len(pages), offsets),
+                    memory.data_ptr() + placed,
+                    layout.page_starts[pages],
+                    numbers,
+                    np.zeros(len(pages), np.uint64),
+                )
+            )
+        return self.memory.post(reads), changes

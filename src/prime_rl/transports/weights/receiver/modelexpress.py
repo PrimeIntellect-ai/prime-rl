@@ -10,9 +10,7 @@ from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
     INSTALLED_MARKER,
     RECEIVER_READY_MARKER,
-    REFUSED,
     SENDER_READY_MARKER,
-    SPARSE_KIND,
     VERSION_MARKER,
     MarkerPoll,
     modelexpress_host,
@@ -26,8 +24,12 @@ class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
         host = modelexpress_host(self.config)
         await asyncio.to_thread(wait_for_port, host, self.config.port)
-        self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
+        self._server_url = f"{host}:{self.config.port}"
+        self._control = ModelExpressControlClient.connect(server_url=self._server_url)
         atexit.register(self._control.close)
+        if self.config.sparse:
+            # Every update tells the engines where the server is
+            return
         await self.admin_plane.initialize_modelexpress(
             host,
             self.config.port,
@@ -43,19 +45,20 @@ class ModelExpressWeightReceiver(WeightReceiver):
         # A trainer restarted mid-broadcast offers the version again under a new id: serve every offer. Only a trainer
         # that outlived the transfer finishes it, so weights read from a dying one never count as installed.
         while not marker_exists(step_dir / FINISHED_MARKER):
-            offer = self._announced(step)
-            uid = None if offer is None else offer.removesuffix(SPARSE_KIND)
+            uid = self._announced(step)
             if uid is not None and uid != installed and await self._is_ready(uid):
-                applied = True
-                if offer.endswith(SPARSE_KIND):
-                    applied = await self.admin_plane.update_sparse_weights(version_uid=uid, step=step)
+                if self.config.sparse:
+                    # The version stays readable until the trainer has a new one
+                    await self.admin_plane.update_sparse_weights(
+                        server_url=self._server_url, version_uid=uid, step=step
+                    )
                 else:
                     await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-                await asyncio.to_thread(self._control.delete_weight_version, uid)
+                    await asyncio.to_thread(self._control.delete_weight_version, uid)
                 installed = uid
                 with contextlib.suppress(FileNotFoundError):
                     pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
-                    pending.write_text(uid if applied else uid + REFUSED)
+                    pending.write_text(uid)
                     pending.replace(step_dir / INSTALLED_MARKER)
                 poll.restart()
             await poll.sleep()
@@ -65,7 +68,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
             )
 
     def _announced(self, step: int) -> str | None:
-        """The version that the trainer currently offers as v{step}, acknowledging the offer first."""
+        """The id of the version that the trainer currently offers as v{step}, acknowledging the offer first."""
         step_dir = self.step_dir(step)
         # The trainer resets the directory for a new offer; the next pass sees it.
         with contextlib.suppress(FileNotFoundError):

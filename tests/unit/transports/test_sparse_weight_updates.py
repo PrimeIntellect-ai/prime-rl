@@ -1,5 +1,6 @@
 """Sparse weight updates between a trainer model and an engine model on one GPU, without ModelExpress in between."""
 
+import ctypes
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -10,9 +11,11 @@ from torch import nn
 pytestmark = pytest.mark.gpu
 pytest.importorskip("modelexpress_rl")
 
-from prime_rl.inference.sparse_reader import Refused  # noqa: E402
+from prime_rl.inference.sparse_reader import RemotePart  # noqa: E402
 
 ROWS, COLS = 300, 512
+# More fp32 values than any buffer has room for at least
+SCALES = 8192
 
 
 class Trainer(nn.Module):
@@ -23,7 +26,7 @@ class Trainer(nn.Module):
         self.weight = nn.Parameter(torch.randn(ROWS, COLS))
         self.other = nn.Parameter(torch.randn(ROWS, COLS, dtype=torch.bfloat16))
         self.norm = nn.Parameter(torch.randn(COLS))
-        self.scale = nn.Parameter(torch.randn(COLS))
+        self.scale = nn.Parameter(torch.randn(SCALES))
         self.frozen = nn.Parameter(torch.randn(4), requires_grad=False)
         self.register_buffer("bias", torch.randn(ROWS))
 
@@ -42,7 +45,8 @@ class Engine(nn.Module):
         self.sliced = nn.Parameter(torch.zeros(rows, cols[1], dtype=torch.bfloat16))
         self.packed = nn.Parameter(torch.zeros(ROWS, COLS, dtype=torch.bfloat16))
         self.norm = nn.Parameter(torch.zeros(COLS, dtype=torch.bfloat16))
-        self.scale = nn.Parameter(torch.zeros(COLS))
+        self.scale = nn.Parameter(torch.zeros(SCALES))
+        self.frozen = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
         self.bias = nn.Parameter(torch.zeros(ROWS))
 
     def load_weights(self, weights):
@@ -52,26 +56,42 @@ class Engine(nn.Module):
             elif name == "other":
                 self.packed.data[ROWS // 2 :].copy_(tensor[: ROWS // 2])
                 self.packed.data[: ROWS // 2].copy_(tensor[ROWS // 2 :])
-            elif name != "frozen":
+            else:
                 getattr(self, name).data.copy_(tensor)
 
 
 class LocalMemory:
-    """Reads the encoder's buffers in place of ``TrainerMemory``."""
+    """Reads the encoder's memory in place of ``TrainerMemory``."""
 
     def __init__(self, encoder):
         self.encoder = encoder
+        self.full_reads = 0
+        self.before_wait = lambda: None
 
     @contextmanager
     def open(self, version_uid):
-        yield [part.memory for part in self.encoder.parts]
+        yield [RemotePart("", part.memory.data_ptr(), part.previous.data_ptr(), 0) for part in self.encoder.parts]
 
-    def buffer(self, num_bytes, previous=None):
+    def renew(self):
+        pass
+
+    def buffer(self, num_bytes):
+        self.full_reads += 1
         return SimpleNamespace(memory=torch.empty(num_bytes, dtype=torch.uint8, pin_memory=True))
 
+    def larger(self, buffer, num_bytes):
+        return SimpleNamespace(memory=torch.empty(num_bytes, dtype=torch.uint8, pin_memory=True))
+
+    def post(self, ranges):
+        return ranges
+
+    def wait(self, posted):
+        self.before_wait()
+        self.read(posted)
+
     def read(self, ranges):
-        for memory, offset, target in ranges:
-            target.copy_(memory[offset : offset + target.numel()])
+        for _, _, address, target in ranges:
+            ctypes.memmove(target.data_ptr(), address, target.numel())
 
 
 def wire_weights(trainer):
@@ -83,11 +103,12 @@ def wire_weights(trainer):
 
 
 def train(trainer, share=0.03):
-    """Change about ``share`` of the elements of every tensor but the frozen one, a few of them to 0."""
+    """Change about ``share`` of the elements of every tensor but the frozen one, a few of them to 0, and all fp32
+    values that are sent."""
     with torch.no_grad():
         for name, tensor in trainer.state_dict().items():
             if name != "frozen":
-                changed = torch.rand_like(tensor, dtype=torch.float32) < share
+                changed = torch.rand_like(tensor, dtype=torch.float32) < (1 if name == "scale" and share else share)
                 tensor[changed] = torch.randn_like(tensor)[changed] * (torch.rand_like(tensor)[changed] < 0.9)
 
 
@@ -98,16 +119,20 @@ def assert_same(trainer, engine):
         assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
 
 
+def send(encoder, version, base_version):
+    encoder.count()
+    fits = all(part.fill <= 1 for part in encoder.parts)
+    encoder.write(version, base_version if fits else version)
+
+
 @pytest.fixture
 def connect(monkeypatch):
     def connect(trainer, engine):
         import prime_rl.inference.vllm.worker.sparse_weights as engine_side
         from prime_rl.transports.weights.sender.sparse_encoder import SparseEncoder
 
-        encoder = SparseEncoder(trainer, is_master=True, max_changed=0.1)
-        encoder.reset()
-        # An engine learns the layout from the first version
-        assert encoder.encode(0, 0)
+        encoder = SparseEncoder(trainer, is_master=True, buffer_fraction=0.1)
+        send(encoder, 0, 0)
         monkeypatch.setattr(engine_side, "TrainerMemory", lambda *args: LocalMemory(encoder))
         monkeypatch.setattr(engine_side, "get_tp_group", lambda: SimpleNamespace(world_size=1))
         return encoder, engine_side.SparseWeights(engine, "", torch.device("cuda", 0), "")
@@ -118,36 +143,38 @@ def connect(monkeypatch):
 
 @pytest.fixture
 def pair(connect):
+    """An engine that holds v0, and read all weights for it, as it holds only a part of a tensor."""
     trainer, engine = Trainer().cuda(), Engine().cuda()
-    engine.load_weights(wire_weights(trainer))
-    return trainer, engine, *connect(trainer, engine)
+    encoder, sparse = connect(trainer, engine)
+    sparse.pull("", 0)
+    sparse.apply()
+    assert_same(trainer, engine)
+    sparse.reader._weights_buffers.clear()
+    sparse.reader.memory.full_reads = 0
+    return trainer, engine, encoder, sparse
 
 
-@pytest.mark.parametrize("holds", ["checkpoint", "other weights", "a part"])
-def test_the_first_version_only_compares_the_weights(connect, holds):
+@pytest.mark.parametrize("holds", ["checkpoint", "other weights", "part of a tensor"])
+def test_an_engine_that_loaded_the_checkpoint_reads_no_weights(connect, holds):
+    """Unless a checksum is wrong, or cannot tell because no worker holds all of the tensor."""
     trainer = Trainer().cuda()
-    engine = (Engine() if holds == "a part" else Engine(ROWS, (0, COLS))).cuda()
+    engine = (Engine() if holds == "part of a tensor" else Engine(ROWS, (0, COLS))).cuda()
     engine.load_weights(wire_weights(trainer))
     encoder, sparse = connect(trainer, engine)
     if holds == "other weights":
         engine.sliced.data.view(torch.int16)[7, 7] ^= 1
-    assert encoder.encode(5, 5)
-    if holds == "a part":
-        # The checksum covers more than this engine holds
-        with pytest.raises(Refused, match="cannot tell"):
-            sparse.pull("", 5, None)
-        return
-    sparse.pull("", 5, None)
-    if holds == "other weights":
-        with pytest.raises(Refused, match="1 weights differ from the trainer's, such as weight"):
-            sparse.apply()
-        return
-    sparse.apply()
-    train(trainer)
-    assert encoder.encode(6, 5)
-    sparse.pull("", 6, 5)
+    send(encoder, 5, 5)
+    sparse.pull("", 5)
     sparse.apply()
     assert_same(trainer, engine)
+    assert bool(sparse.reader.memory.full_reads) == (holds != "checkpoint")
+
+
+def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):
+    engine = Engine().cuda()
+    engine.other_scale = nn.Parameter(torch.zeros(4, device="cuda"))
+    with pytest.raises(NotImplementedError, match="1 of the engine's weights: other_scale"):
+        connect(Trainer().cuda(), engine)
 
 
 def test_engine_holds_the_trainers_bits_after_every_step(pair):
@@ -155,55 +182,76 @@ def test_engine_holds_the_trainers_bits_after_every_step(pair):
     for version in range(1, 5):
         # Also a step without changes
         train(trainer, share=0 if version == 3 else 0.03)
-        assert encoder.encode(version, version - 1)
-        sparse.pull("", version, version - 1)
+        send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        assert_same(trainer, engine)
+    assert not sparse.reader.memory.full_reads
+
+
+@pytest.mark.parametrize("reason", ["missed a version", "too many changes", "damaged changes"])
+def test_an_engine_that_cannot_use_the_changes_reads_all_weights(pair, reason):
+    trainer, engine, encoder, sparse = pair
+    if reason == "missed a version":
+        train(trainer)
+        send(encoder, 1, 0)
+    train(trainer, share=0.5 if reason == "too many changes" else 0.03)
+    encoder.count()
+    assert any(part.fill > 1 for part in encoder.parts) == (reason == "too many changes")
+    encoder.write(2, {"missed a version": 1, "too many changes": 2, "damaged changes": 0}[reason])
+    if reason == "damaged changes":
+        part = max(encoder.parts, key=lambda part: part.num_changes)
+        part.memory[part.buffer.header.values_at] ^= 1
+    held = [param.clone() for param in engine.parameters()]
+    sparse.pull("", 2)
+    assert all(torch.equal(param, before) for param, before in zip(engine.parameters(), held))
+    sparse.apply()
+    assert_same(trainer, engine)
+    assert sparse.reader.memory.full_reads
+    train(trainer)
+    send(encoder, 3, 2)
+    sparse.pull("", 3)
+    sparse.apply()
+    assert_same(trainer, engine)
+
+
+@pytest.mark.parametrize("torn_reads", [1, 3])
+def test_weights_that_change_during_a_read_are_read_again_and_never_served(pair, torn_reads):
+    trainer, engine, encoder, sparse = pair
+    train(trainer, share=0.5)
+    send(encoder, 1, 1)
+    sparse.pull("", 1)
+    part = next(part for part in encoder.parts if part.layout.pieces[0].name == "other")
+    right, is_torn = part.previous.clone(), iter([True] * torn_reads + [False])
+
+    def trainer_writes():
+        part.previous.copy_(right)
+        part.previous[0] ^= next(is_torn)
+
+    sparse.reader.memory.before_wait = trainer_writes
+    if torn_reads == 3:
+        with pytest.raises(
+            RuntimeError, match="After reading all weights of v1 3 times, 1 weights differ .* such as other"
+        ):
+            sparse.apply()
+        assert sparse.held_version is None
+    else:
         sparse.apply()
         assert_same(trainer, engine)
 
 
-def test_an_engine_that_missed_a_version_refuses_the_next(pair):
-    trainer, _, encoder, sparse = pair
-    for version in (1, 2):
-        train(trainer)
-        assert encoder.encode(version, version - 1)
-    with pytest.raises(Refused, match="holds v0"):
-        sparse.pull("", 2, 0)
-
-
-@pytest.mark.parametrize("damage", ["header", "index", "offsets", "values", "cut short"])
-def test_damaged_changes_are_noticed_before_the_weights_change(pair, damage):
+@pytest.mark.parametrize("damage", ["header", "index"])
+def test_a_damaged_index_is_noticed_before_the_weights_change(pair, damage):
     trainer, engine, encoder, sparse = pair
     train(trainer)
-    assert encoder.encode(1, 0)
+    send(encoder, 1, 0)
     part = max(encoder.parts, key=lambda part: part.num_changes)
-    header, before = part.buffer.header, part.memory.clone()
-    train(trainer)
-    assert encoder.encode(2, 1)
-    if damage == "cut short":
-        # The second half of the values is still the last version's
-        half = header.values_at + part.num_changes
-        part.memory[half:] = before[half:]
-    else:
-        # In the header, a bit of the number of changes
-        start = {"header": 32, "index": header.index_at, "offsets": header.offsets_at, "values": header.values_at}
-        part.memory[start[damage]] ^= 1
+    # In the header, a bit of the number of changes
+    part.memory[{"header": 32, "index": part.buffer.header.index_at}[damage]] ^= 1
     held = [param.clone() for param in engine.parameters()]
-    with pytest.raises((Refused, ValueError), match="checksum"):
-        sparse.pull("", 2, 1)
+    with pytest.raises((RuntimeError, ValueError), match="checksum"):
+        sparse.pull("", 1)
     assert all(torch.equal(param, before) for param, before in zip(engine.parameters(), held))
-
-
-def test_more_changes_than_fit_are_reported_and_a_reset_starts_over(pair):
-    trainer, engine, encoder, sparse = pair
-    train(trainer, share=0.5)
-    assert not encoder.encode(1, 0)
-    engine.load_weights(wire_weights(trainer))
-    encoder.reset()
-    train(trainer)
-    assert encoder.encode(2, 1)
-    sparse.pull("", 2, 1)
-    sparse.apply()
-    assert_same(trainer, engine)
 
 
 @pytest.mark.parametrize("backend", ["FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_CUTEDSL", "TRITON"])
