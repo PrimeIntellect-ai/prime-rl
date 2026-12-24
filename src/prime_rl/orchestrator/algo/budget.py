@@ -47,6 +47,8 @@ class CallNode(BaseModel):
     cached_input_tokens: int = 0
     output_tokens: int = 0
     is_cancelled: bool = False
+    reaches_agent_end: bool = False
+    """True when this model call itself ran up to ``trace.timing.agent.end``."""
     tools: list[ToolEvent] = Field(default_factory=list)
 
 
@@ -62,6 +64,14 @@ class Edge(BaseModel):
     explicit_tools_only: bool = False
     """If True (parent edge overlapped by an in-trace subagent wait), take
     ``max(gap, explicit_latencies)`` and never let ``default_latency_seconds`` override."""
+    gap_to_agent_end: float = 0.0
+    """For trailing leaf edges (``dst=None``), the freeze-adjusted gap from the edge's anchor
+    (``call.time.end`` or ``launcher.time.end``) to ``trace.timing.agent.end``."""
+    suppress_if_descendant_reaches_end: bool = False
+    """If True on a root leaf's trailing edge, zero ``actual_gap_s`` in ``evaluate_budget`` when
+    a transitive descendant reaches ``agent_end`` under the active config."""
+    delegator_if_suppressed: bool = False
+    """Value of ``explicit_tools_only`` to use when ``suppress_if_descendant_reaches_end`` fires."""
 
 
 class ExecutionGraph(BaseModel):
@@ -114,7 +124,16 @@ def _checkpoint_freezes(trace: vf.Trace) -> list[tuple[float, float]]:
                 and (resume <= 0.0 or following.time.start < resume)
             ):
                 resume = following.time.start - max(0.0, following.agent_time - ckpt.agent_time)
-            end = max(end, resume)
+            elif resume <= 0.0:
+                # Scoring/finalize-only restore leaves agent.start == 0; fall back to the
+                # earliest post-restore stage start if present.
+                for stage_start in (trace.timing.finalize.start, trace.timing.scoring.start):
+                    if stage_start > start:
+                        resume = stage_start
+                        break
+            if resume > start:
+                # Never keep an async upload tail (`ckpt.time.end`) that outlasts `resume`.
+                end = max(start + ckpt.held, resume) if ckpt.held > 0.0 else resume
         if end > start:
             raw.append((start, end))
     if not raw:
@@ -264,6 +283,7 @@ def _resolve_causal_structure(
     node_to_idx: dict[int, int],
     phys_prev: list[int | None],
     intervening_nodes: list[list[int]],
+    freezes: list[tuple[float, float]],
 ) -> tuple[list[int | None], list[int | None], list[set[int]], list[set[int]], list[bool], dict[int, list[int]]]:
     """Infer agent chains, subagent spawns/returns, cross-agent edges, and cancelled contexts."""
     n = len(selected)
@@ -410,7 +430,7 @@ def _resolve_causal_structure(
                     earliest_v = k
             if latest_u is not None and earliest_v is not None:
                 is_adj = same_agent_prev[earliest_v] == latest_u
-                span = selected[earliest_v][1].time.start - selected[latest_u][1].time.end
+                span = _adjusted_gap(selected[latest_u][1].time.end, selected[earliest_v][1].time.start, freezes)
                 cand = (0 if is_adj else 1, span, latest_u, earliest_v)
                 if best is None or cand < best:
                     best = cand
@@ -626,7 +646,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
     # 2. Resolve causal structure (chains, subagent spawns/returns, forks, compaction, cancellations).
     same_agent_prev, spawn_parent, return_parents, other_cross_parents, is_cancelled, chain_by_root = (
-        _resolve_causal_structure(nodes, selected, node_to_idx, phys_prev, intervening_nodes)
+        _resolve_causal_structure(nodes, selected, node_to_idx, phys_prev, intervening_nodes, freezes)
     )
 
     # 3. Emit ONE unified Edge list covering all causal dependencies.
@@ -784,9 +804,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             chain_root_of[member] = root
 
     agent_end = trace.timing.agent.end
-    has_non_cancelled = any(not c for c in is_cancelled)
     leaf_awaits_by_call: dict[int, set[int]] = {}
-    leaf_await_reaches_agent_end = [False] * n
     for idx in range(n):
         if not has_continuation[idx] and not has_return[idx] and tools_per_call[idx]:
             is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
@@ -808,14 +826,15 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                         _adjusted_gap(launcher_end, agent_end, freezes) if agent_end > launcher_end > 0.0 else 0.0
                     )
                     bg_gap = full_bg_gap if is_root_agent else 0.0
-                    edges.append(Edge(src=launcher, dst=None, actual_gap_s=bg_gap, tool_refs=[(idx, ti)]))
-                    if agent_end > 0.0 and not (has_non_cancelled and is_cancelled[idx]):
-                        if (
-                            ev.latency_s is not None
-                            and launcher_end > 0.0
-                            and (agent_end <= launcher_end + 1e-6 or ev.latency_s >= full_bg_gap - 1e-6)
-                        ) or (ev.latency_s is None and bg_gap > 0.0):
-                            leaf_await_reaches_agent_end[idx] = True
+                    edges.append(
+                        Edge(
+                            src=launcher,
+                            dst=None,
+                            actual_gap_s=bg_gap,
+                            tool_refs=[(idx, ti)],
+                            gap_to_agent_end=full_bg_gap,
+                        )
+                    )
             if leaf_awaits:
                 leaf_awaits_by_call[idx] = leaf_awaits
 
@@ -832,58 +851,24 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             if blocking_refs:
                 leaf_blocking_refs[idx] = blocking_refs
 
-    descendant_reaches_agent_end = [False] * n
-    reaches_agent_end = [False] * n
-    if agent_end > 0.0:
-        for idx in range(n - 1, -1, -1):
-            desc_reaches = any(dst > idx and reaches_agent_end[dst] for dst in downstream_of.get(idx, ()))
-            descendant_reaches_agent_end[idx] = desc_reaches
-            if has_non_cancelled and is_cancelled[idx]:
-                reaches_agent_end[idx] = desc_reaches
-                continue
-            call_end = selected[idx][1].time.end
-            self_reaches = (call_end > 0.0 and agent_end <= call_end + 1e-6) or leaf_await_reaches_agent_end[idx]
-            if not self_reaches and idx in leaf_blocking_refs:
-                blocking_refs = leaf_blocking_refs[idx]
-                trailing_gap = _adjusted_gap(call_end, agent_end, freezes) if agent_end > call_end > 0.0 else 0.0
-                is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
-                if call_end > 0.0 and any(
-                    (lat := tools_per_call[idx][ti].latency_s) is not None and lat >= trailing_gap - 1e-6
-                    for _, ti in blocking_refs
-                ):
-                    self_reaches = True
-                elif (
-                    is_root_agent
-                    and not desc_reaches
-                    and trailing_gap > 0.0
-                    and any(tools_per_call[idx][ti].latency_s is None for _, ti in blocking_refs)
-                ):
-                    self_reaches = True
-            reaches_agent_end[idx] = desc_reaches or self_reaches
-
     for idx, blocking_refs in leaf_blocking_refs.items():
         call = selected[idx][1]
         is_root_agent = spawn_parent[chain_root_of.get(idx, idx)] is None
         is_in_trace_delegator = idx in spawned_by or idx in other_cross_sources
+        trailing_gap = _adjusted_gap(call.time.end, agent_end, freezes) if agent_end > call.time.end > 0.0 else 0.0
         if is_root_agent:
-            if descendant_reaches_agent_end[idx]:
-                # Downstream consumer(s) ran up to agent_end (or hold their own trailing tool
-                # reaching agent_end); avoid charging downstream wall-clock time as an unmodeled
-                # parent tool gap.
-                edges.append(
-                    Edge(
-                        src=idx,
-                        dst=None,
-                        actual_gap_s=0.0,
-                        tool_refs=blocking_refs,
-                        explicit_tools_only=is_in_trace_delegator,
-                    )
+            has_downstream = bool(downstream_of.get(idx))
+            edges.append(
+                Edge(
+                    src=idx,
+                    dst=None,
+                    actual_gap_s=trailing_gap,
+                    tool_refs=blocking_refs,
+                    gap_to_agent_end=trailing_gap,
+                    suppress_if_descendant_reaches_end=has_downstream,
+                    delegator_if_suppressed=has_downstream and is_in_trace_delegator,
                 )
-            else:
-                trailing_gap = (
-                    _adjusted_gap(call.time.end, agent_end, freezes) if agent_end > call.time.end > 0.0 else 0.0
-                )
-                edges.append(Edge(src=idx, dst=None, actual_gap_s=trailing_gap, tool_refs=blocking_refs))
+            )
         else:
             # Non-root background/fire-and-forget subagent ending on a tool with no return edge:
             # do not stretch unmodeled tools across later parent work to rollout-wide agent_end,
@@ -895,6 +880,7 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
                     actual_gap_s=0.0,
                     tool_refs=blocking_refs,
                     explicit_tools_only=is_in_trace_delegator,
+                    gap_to_agent_end=trailing_gap,
                 )
             )
 
@@ -906,6 +892,9 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
             cached_input_tokens=cached_in[idx],
             output_tokens=output_toks[idx],
             is_cancelled=is_cancelled[idx],
+            reaches_agent_end=(
+                agent_end > 0.0 and call.time.end > 0.0 and _adjusted_gap(call.time.end, agent_end, freezes) <= 1e-6
+            ),
             tools=tools_per_call[idx],
         )
         for idx, (_, call) in enumerate(selected)
@@ -915,10 +904,14 @@ def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
 
 def _model_call_cost(call: CallNode, pricing: ModelPricingConfig) -> float:
     return (
-        call.uncached_input_tokens * pricing.input_cost_per_million
-        + call.cached_input_tokens * pricing.cached_input_cost_per_million
-        + call.output_tokens * pricing.output_cost_per_million
-    ) / 1_000_000.0
+        pricing.overhead_cost
+        + (
+            call.uncached_input_tokens * pricing.input_cost_per_million
+            + call.cached_input_tokens * pricing.cached_input_cost_per_million
+            + call.output_tokens * pricing.output_cost_per_million
+        )
+        / 1_000_000.0
+    )
 
 
 def _model_call_time(call: CallNode, pricing: ModelPricingConfig) -> float:
@@ -940,12 +933,14 @@ def _resolve_tool_cost(event: ToolEvent, config: LengthPenaltyConfig) -> float:
     return event.count * config.tools.default_cost
 
 
-def _resolve_tool_latency(event: ToolEvent, config: LengthPenaltyConfig) -> float | None:
+def _effective_tool_latency(
+    event: ToolEvent, config: LengthPenaltyConfig, *, explicit_only: bool = False
+) -> float | None:
     if event.kind in config.tools.latencies:
         return config.tools.latencies[event.kind]
     if event.latency_s is not None:
         return event.latency_s
-    return config.tools.default_latency_seconds
+    return None if explicit_only else config.tools.default_latency_seconds
 
 
 def _clip_gap(gap_s: float, config: LengthPenaltyConfig) -> float:
@@ -953,35 +948,64 @@ def _clip_gap(gap_s: float, config: LengthPenaltyConfig) -> float:
     return min(gap_s, cap) if cap is not None else gap_s
 
 
-def _edge_weight(edge: Edge, calls: list[CallNode], config: LengthPenaltyConfig) -> float:
+def _edge_weight(
+    edge: Edge,
+    calls: list[CallNode],
+    config: LengthPenaltyConfig,
+    *,
+    actual_gap_override: float | None = None,
+    explicit_tools_only_override: bool | None = None,
+) -> float:
     """Unified hybrid weight for any causal edge in ``ExecutionGraph``."""
-    gap = 0.0 if config.tools.default_latency_seconds is not None else _clip_gap(edge.actual_gap_s, config)
+    raw_gap = edge.actual_gap_s if actual_gap_override is None else actual_gap_override
+    explicit_only = edge.explicit_tools_only if explicit_tools_only_override is None else explicit_tools_only_override
+    gap = 0.0 if config.tools.default_latency_seconds is not None else _clip_gap(raw_gap, config)
     if not edge.tool_refs:
         return gap
 
-    if edge.explicit_tools_only:
+    if explicit_only:
         best = gap
         for ci, ti in edge.tool_refs:
-            ev = calls[ci].tools[ti]
-            if ev.kind in config.tools.latencies:
-                best = max(best, config.tools.latencies[ev.kind])
-            elif ev.latency_s is not None:
-                best = max(best, ev.latency_s)
+            lat = _effective_tool_latency(calls[ci].tools[ti], config, explicit_only=True)
+            if lat is not None:
+                best = max(best, lat)
         return best
 
     resolved: list[float] = []
     has_unresolved = False
     for ci, ti in edge.tool_refs:
-        lat = _resolve_tool_latency(calls[ci].tools[ti], config)
+        lat = _effective_tool_latency(calls[ci].tools[ti], config, explicit_only=False)
         if lat is None:
             has_unresolved = True
         else:
             resolved.append(lat)
     if has_unresolved:
-        if edge.dst is None and edge.actual_gap_s == 0.0:
+        if edge.dst is None and raw_gap == 0.0:
             return max(resolved, default=gap)
         return gap
     return max(resolved, default=0.0)
+
+
+def _trailing_edge_reaches_agent_end(
+    edge: Edge,
+    calls: list[CallNode],
+    config: LengthPenaltyConfig,
+    *,
+    suppressed: bool,
+) -> bool:
+    """True iff trailing edge ``edge`` accounts for reaching ``agent_end`` under ``config``."""
+    if edge.gap_to_agent_end <= 0.0:
+        return False
+    raw_gap = 0.0 if suppressed else edge.actual_gap_s
+    explicit_only = edge.delegator_if_suppressed if suppressed else edge.explicit_tools_only
+    if not edge.tool_refs:
+        return raw_gap > 0.0 and config.tools.default_latency_seconds is None
+    lats = [
+        _effective_tool_latency(calls[ci].tools[ti], config, explicit_only=explicit_only) for ci, ti in edge.tool_refs
+    ]
+    if any(lat is not None and lat >= edge.gap_to_agent_end - 1e-6 for lat in lats):
+        return True
+    return raw_gap > 0.0 and any(lat is None for lat in lats)
 
 
 def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> TraceBudget:
@@ -1005,13 +1029,18 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
 
     # 2. Index incoming causal edges and trailing leaf tool edges.
     incoming: list[list[Edge]] = [[] for _ in range(n)]
+    downstream: list[set[int]] = [set() for _ in range(n)]
     trailing: list[Edge] = []
     for edge in graph.edges:
         if edge.dst is None:
             if 0 <= edge.src < n:
                 trailing.append(edge)
+                for owner_idx, _ in edge.tool_refs:
+                    if edge.src < owner_idx < n:
+                        downstream[edge.src].add(owner_idx)
         elif 0 <= edge.src < edge.dst < n:
             incoming[edge.dst].append(edge)
+            downstream[edge.src].add(edge.dst)
 
     # 3. Critical-path DP in topological (chronological) order.
     finish = [0.0] * n
@@ -1032,8 +1061,40 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
         cp_model[idx] = best_model + t_models[idx]
         cp_tool[idx] = best_tool
 
-    # 4. Critical-path completion (including trailing leaf tools; excluding dangling cancelled leaves).
+    # 4. Resolve config-dependent trailing-gap suppression so live/configured tool latencies
+    #    agree with whether a descendant leaf actually accounts for reaching `agent_end`.
     has_non_cancelled = any(not c.is_cancelled for c in calls)
+    trailing_by_owner: list[list[Edge]] = [[] for _ in range(n)]
+    for edge in trailing:
+        if has_non_cancelled and (
+            calls[edge.src].is_cancelled
+            or (edge.tool_refs and all(calls[owner_idx].is_cancelled for owner_idx, _ in edge.tool_refs))
+        ):
+            continue
+        owner = edge.tool_refs[0][0] if edge.tool_refs else edge.src
+        if 0 <= owner < n:
+            trailing_by_owner[owner].append(edge)
+
+    descendant_reaches_end = [False] * n
+    reaches_end = [False] * n
+    for idx in range(n - 1, -1, -1):
+        desc_reaches = any(reaches_end[dst] for dst in downstream[idx])
+        descendant_reaches_end[idx] = desc_reaches
+        if has_non_cancelled and calls[idx].is_cancelled:
+            reaches_end[idx] = desc_reaches
+            continue
+        self_reaches = calls[idx].reaches_agent_end or any(
+            _trailing_edge_reaches_agent_end(
+                edge,
+                calls,
+                config,
+                suppressed=edge.suppress_if_descendant_reaches_end and desc_reaches,
+            )
+            for edge in trailing_by_owner[idx]
+        )
+        reaches_end[idx] = desc_reaches or self_reaches
+
+    # 5. Critical-path completion (including trailing leaf tools; excluding dangling cancelled leaves).
     total_time = 0.0
     total_model_cp = 0.0
     total_tool_cp = 0.0
@@ -1050,7 +1111,16 @@ def evaluate_budget(graph: ExecutionGraph, config: LengthPenaltyConfig) -> Trace
             or (edge.tool_refs and all(calls[owner_idx].is_cancelled for owner_idx, _ in edge.tool_refs))
         ):
             continue
-        w = _edge_weight(edge, calls, config)
+        if edge.suppress_if_descendant_reaches_end and descendant_reaches_end[edge.src]:
+            w = _edge_weight(
+                edge,
+                calls,
+                config,
+                actual_gap_override=0.0,
+                explicit_tools_only_override=edge.delegator_if_suppressed,
+            )
+        else:
+            w = _edge_weight(edge, calls, config)
         end_t = finish[edge.src] + w
         if end_t >= total_time:
             total_time = end_t

@@ -1658,3 +1658,214 @@ def test_root_leaf_trailing_gap_preserved_when_descendants_finish_early():
     )
     # p0(1.0) + 0 + b0(1.0) + peer_bash(2.0) = 4.0s (NOT p0(1.0) + 49.0 = 50.0s).
     assert evaluate_budget(extract_execution_graph(b4.build()), cfg).time == pytest.approx(4.0)
+
+
+def test_model_overhead_cost_and_parallel_tool_batching():
+    """`model.overhead_cost` adds a fixed per-call cost across all turns (including off-critical-path
+    subagents and `model_overrides`), rewarding parallel tool batching even when `lambda_time == 0`."""
+    # 1 batched turn with 4 tool calls vs 4 sequential turns with 1 tool call each (same total tokens).
+    b_par = _TraceBuilder()
+    u_par = b_par.add_user(None, "parallel")
+    c_par = b_par.add_turn(
+        u_par,
+        input_tokens=1000,
+        output_tokens=400,
+        start=0.0,
+        end=4.0,
+        tool_calls=[ToolCall(id=f"p{i}", name="read_file", arguments="{}") for i in range(4)],
+    )
+    b_par.add_tool_result(c_par, "p0", "read_file")
+
+    b_seq = _TraceBuilder()
+    prev = b_seq.add_user(None, "sequential")
+    for i in range(4):
+        prev = b_seq.add_turn(
+            prev,
+            input_tokens=1000,
+            output_tokens=100,
+            start=float(i * 2),
+            end=float(i * 2 + 1),
+            tool_calls=[ToolCall(id=f"s{i}", name="read_file", arguments="{}")],
+        )
+        prev = b_seq.add_tool_result(prev, f"s{i}", "read_file")
+
+    cfg = LengthPenaltyConfig(
+        lambda_cost=1.0,
+        lambda_time=0.0,
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0,
+            cached_input_cost_per_million=0.0,
+            output_cost_per_million=0.0,
+            overhead_cost=0.02,
+        ),
+    )
+    par_budget = evaluate_budget(extract_execution_graph(b_par.build()), cfg)
+    seq_budget = evaluate_budget(extract_execution_graph(b_seq.build()), cfg)
+    assert par_budget.model_cost == pytest.approx(0.02)
+    assert seq_budget.model_cost == pytest.approx(0.08)
+
+    # Off-critical-path parallel subagent turns still incur additive `overhead_cost` via `model_overrides`,
+    # while `overhead_seconds` stays critical-path only.
+    b_sub = _TraceBuilder()
+    u_sub = b_sub.add_user(None, "root")
+    p0 = b_sub.add_turn(u_sub, input_tokens=100, output_tokens=100, start=0.0, end=1.0, model="main")
+    s_u = b_sub.add_user(None, "sub")
+    s0 = b_sub.add_turn(
+        s_u, input_tokens=100, output_tokens=100, start=1.5, end=2.0, model="fast", links=[(p0, "subagent_call")]
+    )
+    s1 = b_sub.add_turn(s0, input_tokens=200, output_tokens=100, start=2.2, end=2.8, model="fast")
+    p1 = b_sub.add_turn(p0, input_tokens=200, output_tokens=500, start=1.5, end=10.0, model="main")
+    b_sub.add_turn(
+        p1, input_tokens=700, output_tokens=100, start=10.5, end=11.5, model="main", links=[(s1, "subagent_return")]
+    )
+
+    cfg_sub = LengthPenaltyConfig(
+        lambda_cost=1.0,
+        lambda_time=1.0,
+        model=ModelPricingConfig(
+            input_cost_per_million=0.0,
+            output_cost_per_million=0.0,
+            overhead_cost=0.05,
+            overhead_seconds=1.0,
+            output_tokens_per_second=100.0,
+        ),
+        model_overrides={
+            "fast": ModelPricingConfig(
+                input_cost_per_million=0.0,
+                output_cost_per_million=0.0,
+                overhead_cost=0.01,
+                overhead_seconds=0.1,
+                output_tokens_per_second=1000.0,
+            )
+        },
+        tools=ToolPricingConfig(default_latency_seconds=0.0),
+    )
+    sub_budget = evaluate_budget(extract_execution_graph(b_sub.build()), cfg_sub)
+    # Additive across all 5 calls: 3 main * 0.05 + 2 off-critical-path fast subagent * 0.01 = 0.17
+    assert sub_budget.model_cost == pytest.approx(0.17)
+    # Critical path: p0(1.0 + 1.0) -> p1(1.0 + 5.0) -> p2(1.0 + 1.0) = 10.0s (subagent 0.4s is off critical path)
+    assert sub_budget.time == pytest.approx(10.0)
+
+    with pytest.raises(ValueError):
+        ModelPricingConfig(overhead_cost=-0.01)
+
+
+def test_checkpoint_restore_upload_tail_and_scoring_stage_fallback():
+    """1. Restored checkpoint without `held` never keeps an async upload `time.end` past `resume`.
+    2. Latest restored checkpoint falls back to `timing.scoring.start` when `agent.start == 0.0`."""
+    # 1. Checkpoint taken at t=3.0, restored at resume=103.0, async upload finishes later at t=115.0.
+    #    Turn 2 starts at 105.0 (2s active gap after resume) and turn 3 starts at 112.0 (6s active gap).
+    b = _TraceBuilder(agent_start=103.0, agent_end=120.0)
+    c0 = b.add_turn(b.add_user(None), input_tokens=100, output_tokens=10, start=1.0, end=2.0)
+    c1 = b.add_turn(c0, input_tokens=130, output_tokens=20, start=105.0, end=106.0)
+    b.add_turn(c1, input_tokens=170, output_tokens=30, start=112.0, end=113.0)
+    b.checkpoints.append(
+        Checkpoint(id="r0", snapshots={}, node=c0, time=TimeSpan(start=3.0, end=115.0), held=0.0, restored=True)
+    )
+    g = extract_execution_graph(b.build())
+    # Freeze is [3.0, 103.0] (NOT [3.0, 115.0]): gap0 = (105-2)-100 = 3s, gap1 = (112-106)-0 = 6s.
+    assert g.edges[0].actual_gap_s == pytest.approx(3.0)
+    assert g.edges[1].actual_gap_s == pytest.approx(6.0)
+
+    # 2. Scoring-stage restore leaves agent.start == 0.0 with no following checkpoint, while
+    #    timing.scoring.start marks the post-restore timestamp.
+    b2 = _TraceBuilder(agent_start=0.0, agent_end=0.0)
+    t0 = b2.add_turn(b2.add_user(None), input_tokens=100, output_tokens=10, start=1.0, end=2.0)
+    b2.add_turn(t0, input_tokens=130, output_tokens=20, start=105.0, end=106.0)
+    b2.checkpoints.append(
+        Checkpoint(id="r_last", snapshots={}, node=t0, time=TimeSpan(start=3.0), agent_time=2.0, restored=True)
+    )
+    trace2 = b2.build()
+    trace2.timing.scoring = TimeSpan(start=103.0, end=104.0)
+    g2 = extract_execution_graph(trace2)
+    assert g2.edges[0].actual_gap_s == pytest.approx(3.0)
+
+
+def test_trailing_suppression_respects_configured_and_live_tool_latencies():
+    """Root-leaf trailing-gap suppression evaluates against active `tools.latencies` in
+    `evaluate_budget`, so live/configured overrides agree with billed latency on the same graph."""
+    b = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u = b.add_user(None, "root")
+    p0 = b.add_turn(
+        u,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="sp", name="spawn_agent", arguments="{}"),
+            ToolCall(id="hung", name="web_search", arguments="{}"),
+        ],
+    )
+    cu = b.add_user(None, "child")
+    b.add_turn(
+        cu,
+        input_tokens=100,
+        output_tokens=100,
+        start=1.5,
+        end=10.0,
+        tool_calls=[ToolCall(id="cb", name="bash", arguments="{}")],
+        links=[(p0, "subagent_call")],
+    )
+    graph = extract_execution_graph(b.build())
+
+    # Short configured latency on child's bash (2s < 40s gap to agent_end): child does NOT reach
+    # agent_end, so root's unmodeled hung web_search keeps its 49s trailing gap.
+    cfg_short = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(latencies={"bash": 2.0}),
+    )
+    assert evaluate_budget(graph, cfg_short).time == pytest.approx(50.0)
+
+    # Long configured latency on child's bash (40s >= 40s gap to agent_end): child DOES reach
+    # agent_end, suppressing root's trailing gap -> p0(1.0) + spawn_gap(0.5) + c0(1.0) + bash(40.0) = 42.5s.
+    cfg_long = LengthPenaltyConfig(
+        model=ModelPricingConfig(output_tokens_per_second=100.0),
+        tools=ToolPricingConfig(latencies={"bash": 40.0}),
+    )
+    assert evaluate_budget(graph, cfg_long).time == pytest.approx(42.5)
+
+
+def test_terminal_await_with_late_launcher_does_not_suppress_ancestor_trailing_gap():
+    """A terminal background-job await with a short duration whose unrelated launcher ended at
+    `agent_end` must not mark the awaiter as reaching `agent_end` or suppress its ancestor's gap."""
+    b = _TraceBuilder(agent_start=0.0, agent_end=50.0)
+    u_root = b.add_user(None, "root")
+    p0 = b.add_turn(
+        u_root,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.0,
+        end=1.0,
+        tool_calls=[
+            ToolCall(id="sp", name="spawn_agent", arguments="{}"),
+            ToolCall(id="hung", name="bash", arguments='{"cmd":"sleep 999"}'),
+        ],
+    )
+    u_launch = b.add_user(None, "unrelated-launcher")
+    b.add_turn(
+        u_launch,
+        input_tokens=100,
+        output_tokens=100,
+        start=0.5,
+        end=50.0,
+        tool_calls=[ToolCall(id="tc_launch", name="start_bg", arguments="{}")],
+    )
+    u_wait = b.add_user(None, "early-awaiter")
+    b.add_turn(
+        u_wait,
+        input_tokens=100,
+        output_tokens=100,
+        start=1.5,
+        end=3.0,
+        tool_calls=[ToolCall(id="tc_wait", name="wait_bg", arguments="{}")],
+        links=[(p0, "subagent_call")],
+    )
+    trace = b.build()
+    trace.info[TOOL_EVENTS_INFO_KEY] = [
+        {"tool_call_id": "tc_launch", "kind": "start_bg", "job_id": "bg_late"},
+        {"tool_call_id": "tc_wait", "kind": "wait_bg", "awaits_job_id": "bg_late", "job_duration_s": 2.0},
+    ]
+    cfg = LengthPenaltyConfig(model=ModelPricingConfig(output_tokens_per_second=100.0))
+    # p0(1.0) + hung sibling bash(49.0) = 50.0s (not suppressed by early-awaiter).
+    assert evaluate_budget(extract_execution_graph(trace), cfg).time == pytest.approx(50.0)

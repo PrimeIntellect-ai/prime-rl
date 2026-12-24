@@ -33,6 +33,12 @@ class ModelPricingConfig(BaseConfig):
     """Cost per 1M output (completion) tokens. Defaults to 1.0 so that setting only
     ``lambda_cost`` emulates the legacy 1:1 ``(new_input + output)`` token cost."""
 
+    overhead_cost: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Fixed cost per model call (additive across all turns, including subagents). Captures
+    per-request inference overhead (scheduling, KV-cache slot residency, round-trip cost) that
+    token-only pricing misses and rewards batching parallel tool calls even when ``lambda_time``
+    is disabled."""
+
     overhead_seconds: float = Field(0.0, ge=0, allow_inf_nan=False)
     """Fixed latency in seconds per model call on the critical path (TTFT, network, scheduling).
     Does not cancel out across rollouts with different numbers of sequential turns."""
