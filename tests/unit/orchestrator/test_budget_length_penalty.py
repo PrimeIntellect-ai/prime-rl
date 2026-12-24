@@ -563,6 +563,41 @@ def test_checkpoint_restore_preserves_prefix_cost_and_excludes_downtime():
         assert extract_execution_graph(trace) == uninterrupted
 
 
+def test_checkpoint_freezes_held_vs_upload_and_restore_edge_cases():
+    # 1. Non-restored checkpoint prefers `held` (actual VM pause) over `time.end` (async upload).
+    b = _TraceBuilder(agent_start=1.0, agent_end=25.0)
+    c0 = b.add_turn(b.add_user(None), input_tokens=100, output_tokens=100, start=1.0, end=2.0)
+    b.add_turn(c0, input_tokens=120, output_tokens=100, start=22.0, end=23.0)
+    # VM was paused for 3s [5.0, 8.0], while async durability upload finished at 20.0.
+    b.checkpoints.append(Checkpoint(id="async-upload", snapshots={}, time=TimeSpan(start=5.0, end=20.0), held=3.0))
+    graph = extract_execution_graph(b.build())
+    assert graph.edges[0].actual_gap_s == pytest.approx(17.0)  # (22 - 2) - 3 = 17s
+
+    # 2. Scoring-stage restore leaves agent.start == 0.0; earlier restore still excludes downtime via `following`.
+    b2 = _TraceBuilder(agent_start=0.0, agent_end=0.0)
+    t0 = b2.add_turn(b2.add_user(None), input_tokens=100, output_tokens=10, start=1.0, end=2.0)
+    b2.add_turn(t0, input_tokens=130, output_tokens=20, start=105.0, end=106.0)
+    b2.checkpoints.append(
+        Checkpoint(id="r0", snapshots={}, node=t0, time=TimeSpan(start=3.0), agent_time=2.0, restored=True)
+    )
+    b2.checkpoints.append(Checkpoint(id="s1", snapshots={}, node=t0 + 1, time=TimeSpan(start=107.0), agent_time=6.0))
+    graph2 = extract_execution_graph(b2.build())
+    assert graph2.edges[0].actual_gap_s == pytest.approx(3.0)  # (105 - 2) - (103 - 3) = 3s
+
+    # 3. Missing/smaller following.agent_time never overshoots following.time.start.
+    b3 = _TraceBuilder(agent_start=207.0, agent_end=215.0)
+    n0 = b3.add_turn(b3.add_user(None), input_tokens=100, output_tokens=10, start=1.0, end=2.0)
+    n1 = b3.add_turn(n0, input_tokens=130, output_tokens=20, start=105.0, end=106.0)
+    b3.add_turn(n1, input_tokens=170, output_tokens=30, start=112.0, end=113.0)
+    b3.checkpoints.append(
+        Checkpoint(id="r0", snapshots={}, node=n0, time=TimeSpan(start=3.0), agent_time=5.0, restored=True)
+    )
+    b3.checkpoints.append(Checkpoint(id="legacy", snapshots={}, node=n1, time=TimeSpan(start=107.0), agent_time=0.0))
+    graph3 = extract_execution_graph(b3.build())
+    # Gap [106, 112] is only overlapped by [106, 107] (not past 107.0) -> 5.0s preserved.
+    assert graph3.edges[1].actual_gap_s == pytest.approx(5.0)
+
+
 def test_checkpoint_freeze_subtraction_and_trailing_timeout_tool():
     """Actual gaps subtract VM checkpoint freeze overlaps, and a hung leaf tool call counts
     its trailing duration up to timing.agent.end."""
