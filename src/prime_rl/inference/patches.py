@@ -269,16 +269,22 @@ def extend_leases(leases: dict, paused_at: float, paused_s: float) -> None:
 
 
 def freeze_leases(nixl_worker) -> None:
-    nixl_worker._prime_rl_paused_at = time.perf_counter()
+    """Note when the pause began. A retried pause keeps the time of the first one."""
+    if getattr(nixl_worker, "_prime_rl_paused_at", None) is None:
+        nixl_worker._prime_rl_paused_at = time.perf_counter()
 
 
 def thaw_leases(nixl_worker) -> None:
-    """Extend the leases this worker granted, and those it holds on a prefill engine and renews with heartbeats."""
-    paused_at = nixl_worker._prime_rl_paused_at
+    """Extend the leases this worker granted, and those it holds on a prefill engine and renews with heartbeats (none
+    on prefill: vLLM sends no heartbeats for decode's blocks). A retried resume does not extend them again."""
+    paused_at = getattr(nixl_worker, "_prime_rl_paused_at", None)
+    if paused_at is None:
+        return
     paused_s = time.perf_counter() - paused_at
     extend_leases(nixl_worker._reqs_to_send, paused_at, paused_s)
     extend_leases(nixl_worker._remote_leases, paused_at, paused_s)
     nixl_worker._prime_rl_last_pause = (paused_at, paused_s)
+    nixl_worker._prime_rl_paused_at = None
 
 
 def extend_new_remote_lease(nixl_worker, deadline: float, extension: float) -> float:
@@ -333,7 +339,8 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
     finished in the last step), and the leases it renews on a prefill engine. Decode must never believe in a longer
     lease than prefill grants, or it would read reused blocks. So prefill has to pause first and resume last, as
     ``_pause_engines`` and ``_resume_engines`` do, which makes its extension the longer one. For the same reason
-    prefill's view of leases on decode's blocks (bidirectional transfer) is not extended: those reads are declined.
+    prefill's view of leases on decode's blocks (bidirectional transfer) is not extended: they have a fixed deadline
+    that prefill reads from the request, and reads past it are declined.
 
     Outside of a ``keep`` pause, leases run on wall-clock time as they do without this patch.
     """
@@ -347,11 +354,10 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
 
         def pause_scheduler(self, mode="abort", clear_cache=True, *args, _original=original_pause, **kwargs):
             result = _original(self, mode, clear_cache, *args, **kwargs)
-            # A retried pause keeps the time of the first one
-            paused = getattr(self, "_prime_rl_paused_at", None) is not None
-            if mode == "keep" and not paused and self.vllm_config.kv_transfer_config is not None:
+            if mode == "keep" and self.vllm_config.kv_transfer_config is not None:
+                if getattr(self, "_prime_rl_paused_at", None) is None:
+                    self._prime_rl_paused_at = time.perf_counter()
                 self.collective_rpc(_freeze_nixl_leases)
-                self._prime_rl_paused_at = time.perf_counter()
             return result
 
         pause_scheduler._prime_rl_freeze_leases = True

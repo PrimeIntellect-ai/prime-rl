@@ -181,6 +181,7 @@ def test_send_lease_keeps_its_remaining_time_across_a_keep_pause(monkeypatch):
     worker._reqs_to_process.add("new")
     clock[0] = 1120.0
     thaw_leases(worker)
+    thaw_leases(worker)  # a retried resume changes nothing
     assert worker._reqs_to_send == {"held": 1124.0, "expired": 999.0, "new": 1150.0}
     assert worker._remote_leases == {("prefill", "held"): 1123.0, ("prefill", "expired"): 998.0}
 
