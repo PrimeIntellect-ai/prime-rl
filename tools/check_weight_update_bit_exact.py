@@ -263,9 +263,11 @@ def set_adapters(model, version: int) -> None:
             local.copy_(values)
 
 
-def export_version(model, model_dir: str, path: Path) -> None:
-    """Write the live weights as the filesystem transport sends them, for a cold load."""
+def export_version(model, model_dir: str, path: Path, frozen: str | None) -> None:
+    """Write the live weights as the filesystem transport sends them, for a cold load. It leaves out the tensors that
+    match ``frozen``, so they come from the checkpoint in ``model_dir``."""
     import torch.distributed as dist
+    from safetensors import safe_open
 
     from prime_rl.trainer.lora import policy_state_dict
     from prime_rl.trainer.world import get_world
@@ -275,8 +277,12 @@ def export_version(model, model_dir: str, path: Path) -> None:
         path.mkdir()
         link_config_files(Path(model_dir), path)
     dist.barrier()
-    state_dict = gather_weights_parallel(model, policy_state_dict(model))
-    save_state_dict_parallel(convert_state_dict_to_hf(model, state_dict), path)
+    state_dict = convert_state_dict_to_hf(model, gather_weights_parallel(model, policy_state_dict(model)))
+    if get_world().is_master and frozen:
+        for shard in Path(model_dir).glob("*.safetensors"):
+            with safe_open(shard, framework="pt") as source:
+                state_dict.update({name: source.get_tensor(name) for name in source.keys() if re.search(frozen, name)})
+    save_state_dict_parallel(state_dict, path)
     dist.barrier()
 
 
@@ -361,7 +367,7 @@ def train(plan: dict) -> None:
     if plan["export"]:
         for version, path in enumerate(plan["checkpoints"]):
             set_adapters(model, version)
-            export_version(model, plan["base_model"], Path(path))
+            export_version(model, plan["base_model"], Path(path), plan["frozen"])
         dist.barrier()
         dist.destroy_process_group()
         return
@@ -385,7 +391,7 @@ def train(plan: dict) -> None:
         elif is_trained and step > start:
             optimizer_step(model, optimizer, step)
             align_replicas(model)
-            export_version(model, plan["model_dir"], Path(plan["checkpoints"][step]))
+            export_version(model, plan["model_dir"], Path(plan["checkpoints"][step]), plan["frozen"])
         elif step and not is_trained:
             load_dcp_from_hf(model, configs[version], materialize=False)
         if step == plan["dies_at"]:
@@ -793,6 +799,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "transport": args.transport,
         "model": model,
         "base_model": model_dir.as_posix() if has_lora else None,
+        "frozen": args.frozen,
         "export": False,
         "steps": steps,
         "engine_restarts_at": args.engine_restarts_at,
@@ -937,9 +944,13 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         if args.sparse and args.trainer_dies_at is not None:
             # The new trainer does not know the last version, so it cannot tell what changed
             expected.append(args.trainer_dies_at)
+        versions = sorted({int(x) for x in re.findall(r"Read all weights of v(\d+)", text)})
+        if "in a narrower dtype than the trainer's" in text and 0 in versions:
+            # Rounding changed some of the values that it loaded
+            expected.insert(0, 0)
         if expected:
-            expected_full_reads[log.stem] = expected
-        if versions := sorted({int(x) for x in re.findall(r"Read all weights of v(\d+)", text)}):
+            expected_full_reads[log.stem] = sorted(set(expected))
+        if versions:
             full_reads[log.stem] = versions
     if args.engine_restarts_at is not None:
         restarted = "inference" if len(engines) == 1 else "inference_engine0"

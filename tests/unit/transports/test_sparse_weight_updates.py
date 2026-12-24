@@ -1,8 +1,11 @@
 """Sparse weight updates between a trainer model and an engine model on one GPU, without ModelExpress in between."""
 
 import ctypes
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from threading import Barrier
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -19,7 +22,7 @@ SCALES = 8192
 
 
 class Trainer(nn.Module):
-    """Trains in fp32 and sends bf16, except ``scale``."""
+    """Trains in fp32 and sends bf16, except ``scale`` and ``gain``."""
 
     def __init__(self):
         super().__init__()
@@ -27,17 +30,19 @@ class Trainer(nn.Module):
         self.other = nn.Parameter(torch.randn(ROWS, COLS, dtype=torch.bfloat16))
         self.norm = nn.Parameter(torch.randn(COLS))
         self.scale = nn.Parameter(torch.randn(SCALES))
+        self.gain = nn.Parameter(torch.ones(COLS))
         self.frozen = nn.Parameter(torch.randn(4), requires_grad=False)
         self.register_buffer("bias", torch.randn(ROWS))
+        self.register_buffer("table", torch.arange(9))
 
     @staticmethod
     def keep_in_fp32_for_weight_transfer(name):
-        return name == "scale"
+        return name in ("scale", "gain")
 
 
 class Engine(nn.Module):
     """Holds only some rows and columns of ``weight``, packs ``other`` in two halves the other way around, and keeps
-    ``bias`` in fp32."""
+    ``bias`` in fp32 and in more dimensions, but ``gain`` in bf16 and ``table`` in int32."""
 
     def __init__(self, rows=100, cols=(100, 200)):
         super().__init__()
@@ -46,8 +51,13 @@ class Engine(nn.Module):
         self.packed = nn.Parameter(torch.zeros(ROWS, COLS, dtype=torch.bfloat16))
         self.norm = nn.Parameter(torch.zeros(COLS, dtype=torch.bfloat16))
         self.scale = nn.Parameter(torch.zeros(SCALES))
-        self.frozen = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
-        self.bias = nn.Parameter(torch.zeros(ROWS))
+        self.gain = nn.Parameter(torch.zeros(COLS, dtype=torch.bfloat16))
+        self.frozen = nn.Parameter(torch.zeros(6, dtype=torch.bfloat16))
+        self.bias = nn.Parameter(torch.zeros(1, 1, ROWS, 1))
+        self.table = nn.Parameter(torch.zeros(9, dtype=torch.int32), requires_grad=False)
+
+    def process_weights_after_loading(self):
+        self.shifted_norm = self.norm + 1
 
     def load_weights(self, weights):
         for name, tensor in weights:
@@ -55,9 +65,13 @@ class Engine(nn.Module):
                 self.sliced.data.copy_(tensor[: self.rows].narrow(1, *self.cols))
             elif name == "other":
                 self.packed.data[ROWS // 2 :].copy_(tensor[: ROWS // 2])
-                self.packed.data[: ROWS // 2].copy_(tensor[ROWS // 2 :])
+                self.packed.data[: ROWS // 2] = tensor[ROWS // 2 :]
+            elif name == "frozen":
+                self.frozen.data[:4].copy_(tensor)
+                self.frozen.data[4:].fill_(0)
             else:
-                getattr(self, name).data.copy_(tensor)
+                param = getattr(self, name)
+                param.data.copy_(tensor.view_as(param))
 
 
 class LocalMemory:
@@ -97,17 +111,17 @@ class LocalMemory:
 def wire_weights(trainer):
     keep = trainer.keep_in_fp32_for_weight_transfer
     return [
-        (name, tensor.detach().to(torch.float32 if keep(name) else torch.bfloat16))
+        (name, tensor.detach().to(torch.float32 if keep(name) else torch.bfloat16) if name != "table" else tensor)
         for name, tensor in trainer.state_dict().items()
     ]
 
 
 def train(trainer, share=0.03):
-    """Change about ``share`` of the elements of every tensor but the frozen one, a few of them to 0, and all fp32
+    """Change about ``share`` of the elements of every tensor but the frozen ones, a few of them to 0, and all fp32
     values that are sent."""
     with torch.no_grad():
         for name, tensor in trainer.state_dict().items():
-            if name != "frozen":
+            if name not in ("frozen", "table"):
                 changed = torch.rand_like(tensor, dtype=torch.float32) < (1 if name == "scale" and share else share)
                 tensor[changed] = torch.randn_like(tensor)[changed] * (torch.rand_like(tensor)[changed] < 0.9)
 
@@ -115,6 +129,7 @@ def train(trainer, share=0.03):
 def assert_same(trainer, engine):
     expected = Engine(engine.rows, engine.cols).cuda()
     expected.load_weights(wire_weights(trainer))
+    assert torch.equal(engine.shifted_norm, expected.norm + 1)
     for (name, live), wanted in zip(engine.named_parameters(), expected.parameters()):
         assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
 
@@ -154,10 +169,12 @@ def pair(connect):
     return trainer, engine, encoder, sparse
 
 
-@pytest.mark.parametrize("holds", ["checkpoint", "other weights", "part of a tensor"])
+@pytest.mark.parametrize("holds", ["checkpoint", "other weights", "part of a tensor", "rounded weights"])
 def test_an_engine_that_loaded_the_checkpoint_reads_no_weights(connect, holds):
-    """Unless a checksum is wrong, or cannot tell because no worker holds all of the tensor."""
+    """Unless a checksum is wrong, or cannot tell because no worker holds all of the tensor. Then only once."""
     trainer = Trainer().cuda()
+    if holds == "rounded weights":
+        nn.init.normal_(trainer.gain)
     engine = (Engine() if holds == "part of a tensor" else Engine(ROWS, (0, COLS))).cuda()
     engine.load_weights(wire_weights(trainer))
     encoder, sparse = connect(trainer, engine)
@@ -168,6 +185,14 @@ def test_an_engine_that_loaded_the_checkpoint_reads_no_weights(connect, holds):
     sparse.apply()
     assert_same(trainer, engine)
     assert bool(sparse.reader.memory.full_reads) == (holds != "checkpoint")
+    sparse.reader._weights_buffers.clear()
+    sparse.reader.memory.full_reads = 0
+    train(trainer)
+    send(encoder, 6, 5)
+    sparse.pull("", 6)
+    sparse.apply()
+    assert_same(trainer, engine)
+    assert not sparse.reader.memory.full_reads
 
 
 def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):
@@ -175,6 +200,62 @@ def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):
     engine.other_scale = nn.Parameter(torch.zeros(4, device="cuda"))
     with pytest.raises(NotImplementedError, match="1 of the engine's weights: other_scale"):
         connect(Trainer().cuda(), engine)
+
+
+def test_a_loader_that_scales_a_weight_after_copying_it_is_refused(connect):
+    """Updates would write the unscaled values, which have the right checksums."""
+    engine = Engine().cuda()
+    load = engine.load_weights
+    engine.load_weights = lambda weights: (load(weights), engine.scale.data.mul_(2))
+    with pytest.raises(NotImplementedError, match="changes scale in place"):
+        connect(Trainer().cuda(), engine)
+
+
+def test_a_loader_that_computes_a_weight_is_refused(connect):
+    """Also if the computed tensor gets the address of a placeholder that is gone, and could pass for a copy of it."""
+    engine = Engine().cuda()
+    load, seen = engine.load_weights, set()
+
+    def load_weights(weights):
+        for name, tensor in weights:
+            if name == "gain":
+                computed = [tensor.flip(0) for _ in range(100)]
+                tensor = next((x for x in computed if x.untyped_storage()._cdata in seen), computed[0])
+            seen.add(tensor.untyped_storage()._cdata)
+            load([(name, tensor)])
+
+    engine.load_weights = load_weights
+    with pytest.raises(NotImplementedError, match="more than copy blocks of the checkpoint into gain"):
+        connect(Trainer().cuda(), engine)
+
+
+def test_a_failed_request_of_one_worker_fails_the_update_on_all(monkeypatch):
+    """No worker of a tensor-parallel group may wait for one that raised."""
+    import prime_rl.inference.vllm.worker.sparse_weights as engine_side
+    from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
+
+    barrier, sent = Barrier(2, timeout=30), []
+
+    def all_reduce(values, group):
+        sent.append(values.clone())
+        barrier.wait()
+        values.copy_(sum(sent[-2:]))
+        barrier.wait()
+
+    monkeypatch.setattr(engine_side, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_group=None))
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+    def start_pull(request):
+        sparse = SimpleNamespace(reader=SimpleNamespace(memory=SimpleNamespace(is_from_trainer_of=request)))
+        worker = SimpleNamespace(device="cpu", _sparse=sparse)
+        ModelExpressWeightUpdateWorker.start_sparse_pull(worker, "", "", 1)
+
+    with ThreadPoolExecutor(2) as threads:
+        failed = threads.submit(start_pull, Mock(side_effect=ConnectionError("no answer")))
+        other = threads.submit(start_pull, Mock(return_value=True))
+    assert isinstance(failed.exception(), ConnectionError)
+    with pytest.raises(RuntimeError, match="Another worker of the tensor-parallel group failed"):
+        other.result()
 
 
 def test_engine_holds_the_trainers_bits_after_every_step(pair):
