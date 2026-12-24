@@ -46,6 +46,9 @@ _CANCEL_MISS = msgpack.packb(CancelResponse(cancelled=False).model_dump(mode="js
 WORKER_CHECK_INTERVAL_S = 1.0
 """Seconds between two checks for workers that exited."""
 
+DRAIN_TIMEOUT_MS = 100
+"""How long an exited worker's socket must stay silent before the worker counts as drained."""
+
 BROADCAST = (b"save", b"release")
 """Requests every worker answers for its own rollouts (`merge_replies`)."""
 
@@ -189,8 +192,6 @@ class EnvWorkerPool:
         """Start a new worker in place of one that exited. Returns the error for the requests it held."""
         index = worker["index"]
         error = f"env worker {index} exited (exit code {worker['process'].exitcode})"
-        if not any(w["ready"] for w in self.workers):
-            raise RuntimeError(f"{error} while starting up, and no other worker is ready")
         self.workers.remove(worker)
         self._poller.unregister(worker["dealer"])
         worker["dealer"].close()
@@ -289,7 +290,8 @@ class EnvWorkerPool:
                                     part = request_id + b"/" + str(w["index"]).encode()
                                     await w["dealer"].send_multipart([part, method, payload])
                         else:
-                            worker = min(self.workers, key=lambda w: w["active"])
+                            live = [w for w in self.workers if w["process"].is_alive()]
+                            worker = min(live or self.workers, key=lambda w: w["active"])
                             worker["active"] += 1
                             pending[request_id] = {
                                 "client_id": client_id,
@@ -356,8 +358,17 @@ class EnvWorkerPool:
                 if time.monotonic() < next_check:
                     continue
                 next_check = time.monotonic() + WORKER_CHECK_INTERVAL_S
-                # A worker with a reply left to relay waits for the next check.
-                exited = [w for w in self.workers if w["dealer"] not in events and not w["process"].is_alive()]
+                # A worker with a reply left to relay waits for a later check.
+                exited = [
+                    w
+                    for w in self.workers
+                    if not w["process"].is_alive() and not await w["dealer"].poll(DRAIN_TIMEOUT_MS)
+                ]
+                if exited and not any(w["ready"] for w in self.workers):
+                    raise RuntimeError(
+                        f"env worker {exited[0]['index']} exited (exit code {exited[0]['process'].exitcode}) while "
+                        "starting up, and no other worker is ready"
+                    )
                 for w in exited:
                     index = w["index"]
                     error = BaseResponse(success=False, error=self._replace_exited(w)).model_dump(mode="json")
