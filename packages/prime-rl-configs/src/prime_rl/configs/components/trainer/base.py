@@ -40,11 +40,10 @@ def trainer_ports(
     if control is not None:
         ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
     if weight_broadcast is not None and weight_broadcast.type == "modelexpress":
-        # Each local rank listens on both base ports plus its device id, and for sparse updates on a second range after.
-        count = placement.gpus_per_node * (2 if weight_broadcast.sparse else 1)
+        # Each local rank listens on both base ports plus its device id.
         ports += [
-            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=count),
-            LaunchPort(name="mx-manifest", port=weight_broadcast.manifest_port, count=count),
+            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node),
+            LaunchPort(name="mx-manifest", port=weight_broadcast.manifest_port, count=placement.gpus_per_node),
         ]
     return ports
 

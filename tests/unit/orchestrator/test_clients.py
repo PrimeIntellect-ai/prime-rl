@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import json
 from pathlib import Path
@@ -154,37 +155,17 @@ def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attem
     assert len(transfers) == attempts
 
 
-@pytest.mark.parametrize(
-    ("refusing", "paths"),
-    [
-        (None, ["pull_sparse_weights", "pause", "apply_sparse_weights", "resume"]),
-        # The engines serve on until they get the step in full
-        ("pull_sparse_weights", ["pull_sparse_weights"]),
-        # Wrong weights are never served
-        ("apply_sparse_weights", ["pull_sparse_weights", "pause", "apply_sparse_weights"]),
-    ],
-)
-def test_a_sparse_update_pauses_only_to_apply_and_reports_a_refusal(refusing, paths):
+@pytest.mark.parametrize("applies", [True, False])
+def test_a_sparse_update_pauses_only_to_apply_and_never_resumes_with_wrong_weights(applies):
     admin_plane = AdminPlane(ClientConfig())
-    requests: list[httpx.Request] = []
+    requests = fake_router(admin_plane, statuses=[[200, 200], [200, 200], [200, 200 if applies else 500], [200, 200]])
 
-    def handle(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/engines":
-            return httpx.Response(200, json={"engines": ENGINES})
-        requests.append(request)
-        refused = "it holds v0" if request.url.path == f"/admin/{refusing}" else None
-        results = [
-            {"index": i, **engine, "status": 200, "elapsed_s": 0.5, "body": {"refused": refused if i else None}}
-            for i, engine in enumerate(ENGINES)
-        ]
-        return httpx.Response(200, json={"results": results})
+    with contextlib.nullcontext() if applies else pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1))
 
-    admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=httpx.MockTransport(handle))
-    applied = asyncio.run(admin_plane.update_sparse_weights(version_uid="v1", step=1))
-
-    assert applied is (refusing is None)
+    paths = ["pull_sparse_weights", "pause", "apply_sparse_weights", *["resume"] * applies]
     assert [request.url.path for request in requests] == [f"/admin/{path}" for path in paths]
-    assert json.loads(requests[0].content) == {"version_uid": "v1", "weight_version": 1}
+    assert json.loads(requests[0].content) == {"server_url": "mx:8001", "version_uid": "v1", "weight_version": 1}
 
 
 def test_wait_for_ready_checks_the_model_on_every_engine():

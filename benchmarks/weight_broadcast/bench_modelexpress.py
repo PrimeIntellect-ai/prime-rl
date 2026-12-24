@@ -186,18 +186,33 @@ def read_sparse_updates(logs: Path) -> dict:
     """Medians over the updates that send only what changed, from the logs of both sides."""
     trainer, engine = ((logs / name).read_text(errors="replace") for name in ("trainer0.log", "engine.log"))
     seconds = r"([\d.]+)s"
-    changed = re.findall(rf"v[1-9]\d* changed ([\d.]+)% of the weights, ([\d.]+) GB \(encoded in {seconds}\)", trainer)
+    share = r"([\d.]+)%"
+    changed = re.findall(
+        rf"v[1-9]\d* changed {share} of the weights, fullest buffer {share} of [\d.]+%, ([\d.]+) GB \(encoded in {seconds}\)",
+        trainer,
+    )
     pulled = re.findall(rf"Pulled the changes of v[1-9]\d*: ([\d.]+) GB in {seconds}, checked in {seconds}", engine)
-    names = "changed_percent", "written_gb", "encode_s", "worker_read_gb", "worker_read_s", "worker_check_s"
+    names = ["changed_percent", "fullest_buffer_percent", "written_gb", "encode_s"]
+    names += ["worker_read_gb", "worker_read_s", "worker_check_s"]
     return {name: statistics.median(map(float, values)) for name, values in zip(names, [*zip(*changed), *zip(*pulled)])}
 
 
 def summarize(plan: dict, engine: dict, phases: list[dict]) -> dict:
     output_dir = Path(plan["output_dir"])
     trainer = json.loads((output_dir / "trainer.json").read_text())
-    transfer = read_transfers(output_dir / "logs" / "engine.log")[-1]
     # The first update also connects the workers and plans their reads
     install = [phase["transfer"] for phase in phases[1:]]
+    if plan["weight_broadcast"].get("sparse"):
+        # Only the first one, to an engine with random weights, reads all of them
+        reads = read_sparse_updates(output_dir / "logs")
+    else:
+        transfer = read_transfers(output_dir / "logs" / "engine.log")[-1]
+        read_gb = transfer["bytes"] / 1e9
+        reads = {
+            "read_gb": read_gb,
+            "reads_per_worker": transfer["reads_per_worker"],
+            "gb_per_s": read_gb / statistics.median(install),
+        }
     vllm = engine["vllm"]
     return {
         "model": plan["trainer"]["name"],
@@ -206,16 +221,13 @@ def summarize(plan: dict, engine: dict, phases: list[dict]) -> dict:
         + (", EP" if vllm.get("enable_expert_parallel") else "")
         + (f", {vllm['quantization']}" if vllm.get("quantization") else ""),
         "model_gb": trainer["model_bytes"] / 1e9,
-        "read_gb": transfer["bytes"] / 1e9,
-        "reads_per_worker": transfer["reads_per_worker"],
+        **reads,
         "first_update_s": phases[0]["transfer"],
         "update_s": statistics.median(install),
         "update_max_s": max(install),
         "pull_s": statistics.median(phase.get("pull", 0) for phase in phases[1:]),
         "paused_s": statistics.median(sum(phase.values()) - phase.get("pull", 0) for phase in phases[1:]),
-        "sparse": read_sparse_updates(output_dir / "logs"),
         "trainer_blocked_s": statistics.median(trainer["seconds"][1:]),
-        "gb_per_s": transfer["bytes"] / 1e9 / statistics.median(install),
         "phases": phases,
     }
 
@@ -235,7 +247,7 @@ def bench(args: argparse.Namespace) -> dict:
     trainer, engine = merge(trainer, json.loads(args.trainer)), merge(engine, json.loads(args.engine))
     trainer_gpus, inference_gpus = args.trainer_gpus.split(","), args.inference_gpus.split(",")
     trainer_hosts = args.trainer_hosts.split(",") if args.trainer_hosts else [None]
-    port, metadata_port = free_port_range(), free_port_range(4 * len(trainer_gpus))
+    port, metadata_port = free_port_range(), free_port_range(2 * len(trainer_gpus))
     config = engine_config(engine, engine.get("vllm", {}).get("model") or trainer["name"], len(inference_gpus), port)
     plan = {
         "output_dir": output_dir.as_posix(),
@@ -250,7 +262,7 @@ def bench(args: argparse.Namespace) -> dict:
             "host": socket.gethostname() if args.trainer_hosts or args.inference_host else "localhost",
             "port": free_port_range(),
             "metadata_port": metadata_port,
-            "manifest_port": metadata_port + 2 * len(trainer_gpus),
+            "manifest_port": metadata_port + len(trainer_gpus),
             "inference_world_size": len(inference_gpus),
             "timeout": READY_TIMEOUT_S,
             **json.loads(args.weight_broadcast),

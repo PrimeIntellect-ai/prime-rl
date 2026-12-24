@@ -21,7 +21,6 @@ from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.inference.server import setup_model_source
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
-from prime_rl.utils.sparse_weights import PULLING
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
 
 logger = init_logger("vllm.entrypoints.launchers.api_server.entry")
@@ -90,32 +89,31 @@ async def update_weights(request: Request):
 async def update_weights_from_modelexpress(request: Request):
     data = await request.json()
     client = engine_client(request)
-    await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"], data["weight_version"]))
+    await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],))
     await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
 
 
 @admin_router.post("/pull_sparse_weights")
 async def pull_sparse_weights(request: Request):
-    """Read a sparse version into this engine's memory and check it, while it serves."""
+    """Read what a version changed into this engine's memory, while it serves."""
     data = await request.json()
     client = engine_client(request)
-    refusals = await on_every_worker(client, "start_sparse_pull", data["version_uid"], data["weight_version"])
-    while PULLING in refusals:
+    await on_every_worker(client, "start_sparse_pull", data["server_url"], data["version_uid"], data["weight_version"])
+    while not all(await on_every_worker(client, "sparse_pull_done")):
         await asyncio.sleep(0.02)
-        refusals = await on_every_worker(client, "sparse_pull_refusal")
-    return {"refused": next(filter(None, refusals), None)}
+    return {"status": "ok"}
 
 
 @admin_router.post("/apply_sparse_weights")
 async def apply_sparse_weights(request: Request):
-    """Apply the sparse version that the engine pulled. Call while it is paused."""
+    """Bring the engine to the version that it pulled last. Call while it is paused. If this fails, the weights are
+    wrong and the engine must stay paused."""
     version = (await request.json())["weight_version"]
     client = engine_client(request)
-    refused = next(filter(None, await on_every_worker(client, "apply_sparse_weights", version)), None)
-    if refused is None:
-        await client.update_weight_version(str(version))
-    return {"refused": refused}
+    await on_every_worker(client, "apply_sparse_weights")
+    await client.update_weight_version(str(version))
+    return {"status": "ok"}
 
 
 @admin_router.post("/update_draft_weights")

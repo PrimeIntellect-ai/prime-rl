@@ -263,10 +263,11 @@ def test_sparse_update_is_bit_exact_after_every_optimizer_step(name: str, tmp_pa
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse"])
 
 
-def test_a_missed_sparse_update_is_noticed_and_made_up_for(tmp_path: Path):
+@pytest.mark.skipif(torch.cuda.device_count() < 3, reason="needs one trainer GPU and two inference GPUs")
+def test_only_an_engine_that_restarted_reads_all_weights_of_a_sparse_update(tmp_path: Path):
     case = next(case for case in CASES if case.name == "qwen3_moe")
-    args = ["--sparse", "--skip-install", "2"]
-    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
+    engines = [{"gpus": "1"}, {"gpus": "2"}]
+    run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse", "--engine-restarts-at", "2"])
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
