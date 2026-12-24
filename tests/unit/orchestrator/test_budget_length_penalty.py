@@ -537,6 +537,32 @@ def test_native_async_tool_call_id_edge():
     assert evaluate_budget(graph, cfg).time == pytest.approx(17.0)
 
 
+def test_checkpoint_restore_preserves_prefix_cost_and_excludes_downtime():
+    b = _TraceBuilder(agent_start=1.0)
+    first = b.add_turn(b.add_user(None), input_tokens=100, output_tokens=10, start=1.0, end=2.0)
+    second = b.add_turn(first, input_tokens=130, output_tokens=20, start=5.0, end=6.0)
+    b.add_turn(second, input_tokens=170, output_tokens=30, start=9.0, end=10.0)
+    trace = b.build()
+    uninterrupted = extract_execution_graph(trace)
+
+    # Each restore adds 100 seconds of downtime to the remaining calls.
+    for node, start, spent in [(first, 3.0, 2.0), (second, 107.0, 6.0)]:
+        checkpoint = Checkpoint(id=str(node), snapshots={}, node=node, time=TimeSpan(start=start), agent_time=spent)
+        trace.checkpoints.append(checkpoint)
+        replies = trace.nodes[node + 1 :]
+        retries = [call.model_copy(deep=True) for call in trace.calls if call.node is not None and call.node > node]
+        trace.rewind(checkpoint)
+        checkpoint.restored = True
+        trace.timing.agent.start = start + 100.0
+        trace.nodes.extend(replies)
+        for call in retries:
+            call.time.start += 100.0
+            call.time.end += 100.0
+            trace.calls.append(call)
+
+        assert extract_execution_graph(trace) == uninterrupted
+
+
 def test_checkpoint_freeze_subtraction_and_trailing_timeout_tool():
     """Actual gaps subtract VM checkpoint freeze overlaps, and a hung leaf tool call counts
     its trailing duration up to timing.agent.end."""

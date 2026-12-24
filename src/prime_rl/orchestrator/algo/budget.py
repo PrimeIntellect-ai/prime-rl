@@ -95,11 +95,19 @@ class _RawHarnessEvent:
 
 
 def _checkpoint_freezes(trace: vf.Trace) -> list[tuple[float, float]]:
-    """Return merged ``(start, end)`` intervals during which the VM was frozen for checkpoints."""
+    """Merge checkpoint freezes and the downtime between a snapshot and its restore."""
     raw: list[tuple[float, float]] = []
-    for ckpt in trace.checkpoints:
+    for i, ckpt in enumerate(trace.checkpoints):
         start = ckpt.time.start
         end = ckpt.time.end
+        if ckpt.restored:
+            # Only the latest attempt has a recorded start. For an earlier restore, the
+            # next snapshot's cumulative agent time gives the active interval since resume.
+            resume = trace.timing.agent.start
+            following = trace.checkpoints[i + 1] if i + 1 < len(trace.checkpoints) else None
+            if following and start < following.time.start < resume:
+                resume = following.time.start - (following.agent_time - ckpt.agent_time)
+            end = max(end, resume)
         if end > start > 0.0:
             raw.append((start, end))
         elif ckpt.held > 0.0 and start > 0.0:
@@ -530,14 +538,11 @@ def _resolve_causal_structure(
 def extract_execution_graph(trace: vf.Trace) -> ExecutionGraph:
     """Extract a compact causal execution skeleton ``(calls, edges)`` from a finalized ``vf.Trace``."""
     nodes = trace.nodes
-    agent_start = trace.timing.agent.start
 
-    # Select committed active-attempt calls; if retries committed the same node, keep the last.
+    # Rewind unlinks discarded calls but keeps the sampled prefix from earlier attempts.
     latest_by_node: dict[int, tuple[int, vf.ModelCall]] = {}
     for orig_idx, call in enumerate(trace.calls):
         if call.node is None or not (0 <= call.node < len(nodes)):
-            continue
-        if agent_start > 0.0 and call.time.start > 0.0 and call.time.start < agent_start:
             continue
         latest_by_node[call.node] = (orig_idx, call)
 
