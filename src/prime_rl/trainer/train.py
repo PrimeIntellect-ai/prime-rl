@@ -396,6 +396,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size)
 
         token_count = loss_mask.sum(dtype=torch.int64)
+        host_loss_mask = micro_batch["loss_mask"]
+        if cp_enabled:
+            host_loss_mask = shard_for_cp(host_loss_mask, cp_rank=cp_rank, cp_world_size=cp_size)
+        num_labels = int(host_loss_mask.sum())
 
         # Labels without a temperature make the LM head return the summed cross-entropy directly.
         labels = target_ids.masked_fill(~loss_mask, IGNORE_INDEX)
@@ -410,6 +414,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 mm_kwargs=mm_kwargs,
                 mm_token_type_ids=mm_type_ids,
                 seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                num_labels=num_labels,
             )
             loss_sum = out["loss"]
 

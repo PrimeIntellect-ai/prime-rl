@@ -133,20 +133,24 @@ class FusedOutputLinear(_OutputLinear):
         labels: torch.Tensor | None = None,
         temperature: Tensor | None = None,
         support: TokenSupport | None = None,
+        num_labels: int | None = None,
     ) -> PrimeLmOutput:
         assert labels is not None, "FusedOutputLinear requires labels for chunked logprob computation"
-
-        b, s, h = hidden_states.shape
-        hidden_states = hidden_states.reshape(b * s, h).contiguous()
-        labels = labels.reshape(b * s).contiguous()
 
         weight = self.projection_weight()
         if temperature is None:
             assert support is None, "Sampling evidence requires per-token temperatures"
+            hidden_states, labels = scored_rows(hidden_states, labels, num_labels)
             # needs_input_grad follows requires_grad, also under no_grad: a detached weight skips the gradients there.
             weight = weight if torch.is_grad_enabled() else weight.detach()
-            loss = _ChunkedCrossEntropySumFn.apply(hidden_states, weight, labels, self.chunk_size, self.softcap)
+            loss = _ChunkedCrossEntropySumFn.apply(
+                hidden_states.contiguous(), weight, labels.contiguous(), self.chunk_size, self.softcap
+            )
             return PrimeLmOutput(loss=loss)
+
+        b, s, h = hidden_states.shape
+        hidden_states = hidden_states.reshape(b * s, h).contiguous()
+        labels = labels.reshape(b * s).contiguous()
 
         inv_t = 1.0 / temperature.reshape(b * s).contiguous()  # [N]
         support_ids = support_rows = replay = offsets = None
@@ -188,7 +192,10 @@ class VanillaOutputLinear(_OutputLinear):
         labels: torch.Tensor | None = None,
         temperature: Tensor | None = None,
         support: TokenSupport | None = None,
+        num_labels: int | None = None,
     ) -> PrimeLmOutput:
+        if labels is not None and temperature is None:
+            hidden_states, labels = scored_rows(hidden_states, labels, num_labels)
         logits = FP32OutputMatmulBF16Backward.apply(hidden_states.flatten(0, -2), self.projection_weight()).unflatten(
             0, hidden_states.shape[:-1]
         )
@@ -198,6 +205,16 @@ class VanillaOutputLinear(_OutputLinear):
             return PrimeLmOutput(loss=cross_entropy_sum(logits, labels))
         # train.py applies temperature scaling and support replay to the logits.
         return PrimeLmOutput(logits=logits)
+
+
+def scored_rows(hidden_states: Tensor, labels: Tensor, num_labels: int | None) -> tuple[Tensor, Tensor]:
+    """The rows of ``hidden_states`` ``[..., H]`` and ``labels`` whose label is scored, so that the head skips the
+    rest. ``num_labels`` is their count, known on the host; without it, or with every row scored, nothing changes."""
+    hidden_states, labels = hidden_states.flatten(0, -2), labels.flatten()
+    if num_labels is None or num_labels == labels.numel():
+        return hidden_states, labels
+    rows = torch.nonzero_static(labels != IGNORE_INDEX, size=num_labels).squeeze(1)
+    return hidden_states.index_select(0, rows), labels.index_select(0, rows)
 
 
 def cross_entropy_sum(logits: Tensor, labels: Tensor) -> Tensor:
@@ -686,6 +703,7 @@ def _patch_model_forward(model: nn.Module) -> None:
         logits_to_keep: int = 0,
         temperature: torch.Tensor | None = None,
         support: TokenSupport | None = None,
+        num_labels: int | None = None,
         **kwargs: object,
     ) -> PrimeLmOutput:
         if position_ids is None:
@@ -702,12 +720,14 @@ def _patch_model_forward(model: nn.Module) -> None:
             slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) and logits_to_keep > 0 else slice(None)
         )
 
-        # Pass through the wrapped lm_head
+        # Pass through the wrapped lm_head; optional head arguments only when set, for heads without them.
+        head_kwargs = {"num_labels": num_labels} if num_labels is not None else {}
         return self.lm_head(
             hidden_states[:, slice_indices, :],
             labels[:, slice_indices] if labels is not None else None,
             temperature=temperature[:, slice_indices] if temperature is not None else None,
             support=support,
+            **head_kwargs,
         )
 
     # Bind the new forward to the model
