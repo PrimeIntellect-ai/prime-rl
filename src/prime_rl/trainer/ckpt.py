@@ -853,6 +853,7 @@ class CheckpointManager:
         model_files: ModelFiles,
         resume: ResumeConfig | None = None,
         *,
+        start_step: int | None = None,
         remote_steps: RemoteSteps | None = None,
         adapter: CheckpointAdapter | None = None,
     ):
@@ -885,9 +886,10 @@ class CheckpointManager:
         # Only steps with a complete trainer/.metadata count toward keep_last and trainer resume:
         # an orchestrator-only step_<N>/ directory (no trainer/ subdir) is NOT a trainer checkpoint.
         # Steps past the one this run starts from are another timeline's: they must not push out its new checkpoints.
+        if start_step is None and resume is not None:
+            start_step = resume.step
         all_steps = sorted(local_trainer_steps(self.ckpt_dir))
-        start_step = None if resume is None else resume.step if resume.dir is None else resume.dir_step
-        self.ckpt_steps = all_steps if start_step is None else [s for s in all_steps if s <= start_step]
+        self.ckpt_steps = [step for step in all_steps if start_step is None or step <= start_step]
         # Past checkpoints an earlier process was still removing when it exited
         if self.world.is_master:
             for trash_path in (self.ckpt_dir / TRASH_DIR).glob("*"):
@@ -922,13 +924,14 @@ class CheckpointManager:
                     f"({max(rs.trainer_all)} is the latest). Pass --resume (or --resume.step N) to resume from it, "
                     "or use another 'ckpt.remote.dir'."
                 )
-            max_step = resume.step if resume is not None and resume.step is not None else None
-            self.remote_steps = sorted(step for step in rs.trainer_committed if max_step is None or step <= max_step)
-            self.stale_remote_steps = {step for step in rs.trainer_all if max_step is not None and step > max_step}
+            self.remote_steps = sorted(
+                step for step in rs.trainer_committed if start_step is None or step <= start_step
+            )
+            self.stale_remote_steps = {step for step in rs.trainer_all if start_step is not None and step > start_step}
             self.stale_orchestrator_versions = {
                 step: version
                 for step, version in rs.orchestrator_versions.items()
-                if max_step is not None and step > max_step
+                if start_step is not None and step > start_step
             }
             if self.world.local_rank == 0:
                 self.sync = self._start_sync()
@@ -1895,16 +1898,19 @@ def setup_ckpt_manager(
     model_files: ModelFiles,
     resume: ResumeConfig | None = None,
     *,
+    start_step: int | None = None,
     remote_steps: RemoteSteps | None = None,
     adapter: CheckpointAdapter | None = None,
 ) -> CheckpointManager:
     """The checkpoint manager always exists: ``resume`` decides whether it loads,
-    ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing)."""
+    ``ckpt`` whether it saves (a resume without ``ckpt`` loads but saves nothing). ``start_step`` is the step
+    ``resume`` resolved to, 0 from scratch."""
     return CheckpointManager(
         ckpt_output_dir(output_dir, ckpt_config),
         ckpt_config or TrainerCheckpointConfig(),
         model_files,
         resume,
+        start_step=start_step,
         remote_steps=remote_steps,
         adapter=adapter,
     )
