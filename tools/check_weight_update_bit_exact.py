@@ -309,6 +309,29 @@ def optimizer_step(model, optimizer, step: int) -> None:
     optimizer.zero_grad()
 
 
+def align_replicas(model) -> None:
+    """Copy the weights of the first HSDP replica to the others, and print which ones differed.
+
+    Muon runs on every replica and can round differently. A checkpoint takes its layers from all replicas and an update
+    comes from the first one, so without this they could differ although the update is right."""
+    import torch.distributed as dist
+    from torch.distributed.tensor import DTensor
+
+    from prime_rl.trainer.models.layers.quantized_weights import master_tensor
+
+    for name, param in model.named_parameters():
+        for dim, placement in enumerate(param.placements if isinstance(param, DTensor) else ()):
+            if not placement.is_replicate():
+                continue
+            group, local = param.device_mesh.get_group(dim), master_tensor(param).detach()
+            first = local.clone()
+            dist.broadcast(first, dist.get_global_rank(group, 0), group=group)
+            if count := int((first != local).sum()):
+                rank = dist.get_rank()
+                print(f"Replicas drifted: {name} on rank {rank}, {count} of {local.numel()} values", flush=True)
+            local.copy_(first)
+
+
 def train(plan: dict) -> None:
     """One trainer rank under torchrun. Load each version into the same sharded model, or train it."""
     import torch.distributed as dist
@@ -359,6 +382,7 @@ def train(plan: dict) -> None:
             set_adapters(model, version)
         elif step and is_trained:
             optimizer_step(model, optimizer, step)
+            align_replicas(model)
             export_version(model, plan["model_dir"], Path(plan["checkpoints"][step]))
         elif step:
             load_dcp_from_hf(model, configs[version], materialize=False)
