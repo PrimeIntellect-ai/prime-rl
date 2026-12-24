@@ -28,6 +28,7 @@ def apply_shared_vllm_patches():
     _patch_fi1s_cutedsl()
     _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()
+    monkey_patch_lora_on_latent_moe_projections()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
     monkey_patch_aux_output_deferred_head_rows()
@@ -1116,6 +1117,33 @@ def _patch_lora_key_prefix():
 
     _validate_lora_modules._prime_rl_bare_expert_names = True
     LoRAModel._validate_lora_modules = classmethod(_validate_lora_modules)
+
+
+def monkey_patch_lora_on_latent_moe_projections():
+    """Apply LoRA on the projections into and out of a latent MoE (Nemotron-H's ``fc1_latent_proj``/``fc2_latent_proj``).
+
+    The MoE runner calls these projections through its own ``routed_input_transform``/``routed_output_transform``. vLLM
+    0.35 wraps the runner for LoRA first and then points those names at the wrapped projections on the runner's wrapper,
+    not on the runner, whose forward keeps calling the plain projections: an adapter loads, but has no effect on them.
+    """
+    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+    from vllm.lora.model_manager import LoRAModelManager
+
+    original = LoRAModelManager._create_lora_modules
+    if getattr(original, "_prime_rl_latent_projections", False):
+        return
+
+    def _create_lora_modules(self):
+        original(self)
+        for module in self.model.modules():
+            if not isinstance(module, FusedMoEWithLoRA):
+                continue
+            for name in ("routed_input_transform", "routed_output_transform"):
+                if (projection := module._modules.get(name)) is not None:
+                    setattr(module.base_layer, name, projection)
+
+    _create_lora_modules._prime_rl_latent_projections = True
+    LoRAModelManager._create_lora_modules = _create_lora_modules
 
 
 def monkey_patch_minimax_m2_for_lora():
