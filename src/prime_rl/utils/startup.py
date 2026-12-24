@@ -18,7 +18,7 @@ from pathlib import Path
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig
 from prime_rl.utils.admin_token import admin_token_digest, digest_var
 from prime_rl.utils.pathing import component_log_path, config_attempt, launcher_attempt_env
-from prime_rl.utils.process import set_proc_title
+from prime_rl.utils.process import DEVICE_OFFSET_ENV, NODE_GPUS_ENV, set_proc_title
 from prime_rl.utils.rdma import infiniband_hcas
 from prime_rl.utils.wiring import COMPONENT_VAR, Wiring
 
@@ -54,8 +54,12 @@ def host_env() -> dict[str, str]:
 
 
 def trainer_env() -> dict[str, str]:
+    """Intel XPU's caching allocator also reads ``PYTORCH_CUDA_ALLOC_CONF``, and oneCCL collectives segfault on
+    expandable-segment memory, so an XPU trainer keeps the default allocator."""
+    from prime_rl.utils.device import DEVICE_TYPE
+
     return {
-        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "PYTORCH_CUDA_ALLOC_CONF": f"expandable_segments:{DEVICE_TYPE != 'xpu'}",
         # NCCL flight recorder: on a collective timeout every rank dumps its last 2000 collectives
         # to /tmp/nccl_trace_<uid>_rank_<rank> (read with `torchfrtrace`), showing which rank hung where.
         "TORCH_FR_BUFFER_SIZE": "2000",
@@ -94,10 +98,44 @@ def start_component(
     _launcher_keys = frozenset(os.environ)
     os.environ.update(unset_defaults({**common_env(), **host_env(), **(defaults or {})}, config))
     os.environ.update(config.env_vars)
+    share_node_gpus(config)
     scope_admin_token(config.admin_token_use())
     pin_attempt(argv)
     write_own_log()
     raise_limits()
+
+
+def share_node_gpus(config: ComponentConfig, environ: MutableMapping[str, str] = os.environ) -> None:
+    """On Intel XPU, let a process of the NCCL weight broadcast see every GPU of its node, not only its own.
+
+    oneCCL can only connect processes that see every GPU of the communicator, so the trainer and the engines it
+    broadcasts to see all of ``NODE_GPUS_ENV`` and find their own GPUs at ``DEVICE_OFFSET_ENV``. Level Zero numbers
+    devices in physical order whatever the mask's order, so the node's GPUs must be plain indices in ascending order.
+    vLLM uses the first GPUs it sees, so an engine's GPUs must come first.
+    """
+    broadcast = getattr(config, "weight_broadcast", None)
+    if broadcast is None or broadcast.type != "nccl" or NODE_GPUS_ENV not in environ:
+        return
+    from prime_rl.utils.device import DEVICE_TYPE, VISIBLE_DEVICES_ENV
+
+    own, node = environ[VISIBLE_DEVICES_ENV].split(","), environ[NODE_GPUS_ENV].split(",")
+    if DEVICE_TYPE != "xpu" or own == node:
+        return
+    offset = node.index(own[0]) if own[0] in node else -1
+    indices = [int(gpu) if gpu.isdigit() else None for gpu in node]
+    if (
+        None in indices
+        or indices != sorted(set(indices))
+        or node[offset : offset + len(own)] != own
+        or (config.role == "engine" and offset != 0)
+    ):
+        raise ValueError(
+            f"The NCCL weight broadcast on Intel XPU needs this node's GPUs ({','.join(node)}) as plain device indices "
+            f"in ascending order with the engine's first, but {config.role} got GPU(s) {','.join(own)}. Reorder "
+            "ZE_AFFINITY_MASK or set weight_broadcast.type = 'filesystem'."
+        )
+    environ[VISIBLE_DEVICES_ENV] = ",".join(node)
+    environ[DEVICE_OFFSET_ENV] = str(offset)
 
 
 def unset_defaults(values: Mapping[str, str], config: ComponentConfig) -> dict[str, str]:

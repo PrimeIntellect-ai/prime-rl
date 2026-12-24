@@ -24,6 +24,8 @@ from prime_rl.entrypoints.attempt import start_attempt, write_bundle
 from prime_rl.entrypoints.node_agent import STOP_FILE, NodeAgent, local_agent, node_map
 from prime_rl.utils.admin_token import admin_token_digest
 from prime_rl.utils.config import find_package_resource
+from prime_rl.utils.device import VISIBLE_DEVICES_ENV
+from prime_rl.utils.process import NODE_GPUS_ENV
 from prime_rl.utils.startup import (
     ADMIN_TOKEN_DIGEST_VAR,
     ADMIN_TOKEN_VAR,
@@ -144,9 +146,11 @@ def test_each_process_gets_only_the_contract_env_and_its_gpus(tmp_path, monkeypa
             time.sleep(0.1)
     env = {key: json.loads((config_dir / f"{key}.env").read_text()) for key in components}
 
-    assert env["engine"]["CUDA_VISIBLE_DEVICES"] == "4"
-    assert env["trainer"]["CUDA_VISIBLE_DEVICES"] == "5,6"
-    assert "CUDA_VISIBLE_DEVICES" not in env["router"]
+    assert env["engine"][VISIBLE_DEVICES_ENV] == "4"
+    assert env["trainer"][VISIBLE_DEVICES_ENV] == "5,6"
+    assert VISIBLE_DEVICES_ENV not in env["router"]
+    assert env["engine"][NODE_GPUS_ENV] == env["trainer"][NODE_GPUS_ENV] == "4,5,6"
+    assert NODE_GPUS_ENV not in env["router"]
     for key, values in env.items():
         # The token vars of the launcher's env reach no process; each gets the token only as far as it uses it.
         assert "TOKEN" not in values and "TOKEN_SHA256" not in values

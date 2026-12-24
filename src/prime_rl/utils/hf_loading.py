@@ -34,6 +34,7 @@ from prime_rl.trainer.models.conversion_ops import (
     apply_hf_to_prime,
     apply_prime_to_hf,
 )
+from prime_rl.utils.device import DEVICE_TYPE, device_module
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.weights import group_by_layer, safetensors_paths
 
@@ -84,14 +85,16 @@ def load_converted_state_dict(
         get_logger().warning(
             f"{len(fallbacks)} layers read some units whole for lack of a partial read plan, e.g. {fallbacks[0]}"
         )
-    cuda_device = next((_local(tensor).device for tensor in state_dict.values() if _local(tensor).is_cuda), None)
-    pin = cuda_device is not None
-    initializer = (lambda: torch.cuda.set_device(cuda_device)) if cuda_device is not None else None
+    device = next(
+        (_local(tensor).device for tensor in state_dict.values() if _local(tensor).device.type == DEVICE_TYPE), None
+    )
+    pin = device is not None
+    initializer = (lambda: device_module.set_device(device)) if device is not None else None
     with ThreadPoolExecutor(max_workers=PREFETCH_GROUPS, initializer=initializer) as pool:
         for loaded in _prefetch(pool, plans, lambda plan: _read_group(plan, index, convert, pin)):
             _copy_group(loaded, state_dict, pin)
     if pin:
-        torch.cuda.synchronize(cuda_device)
+        device_module.synchronize(device)
         torch.accelerator.memory.empty_host_cache()
 
 

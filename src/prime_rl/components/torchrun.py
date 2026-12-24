@@ -66,13 +66,15 @@ def main() -> None:
     module, config_args = sys.argv[1], sys.argv[2:]
     config_class = next(cls for cls in TRAINERS if cls.command[-1] == module)
     config = cli(config_class, args=config_args)
+    # One rank per GPU of the trainer's own, counted before startup may widen what it sees (``share_node_gpus``)
+    gpus = len(get_physical_gpu_ids())
     start_component("TrainerLauncher", config, trainer_env())
     command = torchrun_command(
         module,
         config_args,
         config.log.ranks_filter,
         Wiring.from_env(),
-        len(get_physical_gpu_ids()),
+        gpus,
         config.stop_grace_s(),
     )
     os.execvp(command[0], command)
