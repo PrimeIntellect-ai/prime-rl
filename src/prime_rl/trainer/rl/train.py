@@ -893,6 +893,19 @@ def train(config: TrainerConfig):
         progress.total_tokens += num_tokens
         progress.total_samples += batch_size
 
+        if is_moe_model:
+            moe_stats, step_tokens_per_expert = get_global_moe_stats(model, routing_stats, ep_group, dp_cp_group)
+            for name, values in moe_stats.items():
+                tensor_stats.add(name, values)
+
+        # Synchronize the tensor metrics across all steps and ranks before checkpointing so
+        # progress.mismatch_baseline includes the current step.
+        tensor_metrics = tensor_stats.compute_stats()
+        if is_moe_model:
+            tensor_metrics.update(get_expert_load_stats(step_tokens_per_expert, dp_cp_group))
+        tensor_metrics.update(mismatch_baseline.update(progress.step, tensor_metrics))
+        progress.mismatch_baseline = mismatch_baseline.to_json()
+
         # Checkpoint the step we just finished (model = policy v{progress.step}).
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         # The last step is written once after the loop (final ckpt), so skip it here.
@@ -919,16 +932,6 @@ def train(config: TrainerConfig):
         # Optionally, dump memory snapshot
         if memory_profiler is not None:
             memory_profiler.step()
-
-        if is_moe_model:
-            moe_stats, step_tokens_per_expert = get_global_moe_stats(model, routing_stats, ep_group, dp_cp_group)
-            for name, values in moe_stats.items():
-                tensor_stats.add(name, values)
-
-        # Synchronize the tensor metrics across all steps and ranks
-        tensor_metrics = tensor_stats.compute_stats()
-        if is_moe_model:
-            tensor_metrics.update(get_expert_load_stats(step_tokens_per_expert, dp_cp_group))
 
         throughput = perf_counter.get_step_tokens_per_second(num_tokens, forward_backward_time)
         mfu = perf_counter.get_step_mfu(num_flops, forward_backward_time)
@@ -991,8 +994,6 @@ def train(config: TrainerConfig):
         mismatch_kl_mean = tensor_metrics.get("mismatch_kl/all/mean")
         if mismatch_kl_mean is not None and entropy_mean > 0:
             tensor_metrics["kl_ent_ratio/mean"] = mismatch_kl_mean / entropy_mean
-        tensor_metrics.update(mismatch_baseline.update(progress.step, tensor_metrics))
-        progress.mismatch_baseline = mismatch_baseline.to_json()
 
         tensor_metrics["step"] = progress.step
         asyncio.run(monitors.log(filter_rl_trainer_tensor_stats_for_wandb(tensor_metrics), step=progress.step))

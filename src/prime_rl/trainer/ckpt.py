@@ -1962,16 +1962,15 @@ def _load_app_state(
             "model, not a checkpoint step"
         )
     frozen_params = not (lora and base_loaded)
-    saved_keys = None if model_only else checkpoint_keys
-    if saved_keys is not None:
-        _check_param_group_count(saved_keys, optimizers)
+    if not model_only:
+        _check_param_group_count(checkpoint_keys, optimizers)
     app_state = AppState(
         model,
         optimizers,
         progress,
         optimizer_state=not model_only,
-        masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
-        saved_keys=saved_keys,
+        masters_in_optimizer_state=not model_only and _saved_masters_in_optimizer_state(checkpoint_keys, optimizers),
+        saved_keys=checkpoint_keys,
         frozen_params=frozen_params,
         moe_balancer=moe_balancer,
     )
