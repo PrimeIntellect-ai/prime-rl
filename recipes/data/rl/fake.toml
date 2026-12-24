@@ -32,3 +32,8 @@ type = "scratch"
 batch_size = 1
 generate_samples = true
 doc_len = 262144
+
+# Score centering needs the inference engine's top-k sampler support.
+[trainer.loss]
+type = "icepop"
+score_centering = false

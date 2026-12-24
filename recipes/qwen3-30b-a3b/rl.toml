@@ -15,7 +15,6 @@ name = "Qwen/Qwen3-30B-A3B"
 type = "muon"
 lr = 2e-6
 
-# Matches the verified general-agent runs (for trainer-only fake.toml fits, override --trainer.loss.score-centering false).
 [trainer.loss]
 type = "icepop"
 score_centering = true
