@@ -178,8 +178,8 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
 
-    loss_aggregation: Literal["token", "prompt"] = "token"
-    """How the rl loss weights tokens across prompt groups. ``token``: every loss token in the batch weighs the same, so groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), and the trainer divides the rl loss by the summed weights, i.e. the number of groups. All rl envs of a run must use the same value."""
+    loss_aggregation: Literal["token", "prompt", "sequence"] = "token"
+    """How the rl loss weights tokens across prompt groups and rollouts. ``token``: every loss token in the batch weighs the same, so longer rollouts and groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), equalizing weight across groups while longer rollouts still weigh more within a group. ``sequence``: within-group sequence-mean — each trainable token of rollout ``i`` in group ``q`` gets rl weight ``1 / (G_q * L_{q,i})`` (``G_q`` = trainable traces in the group, ``L_{q,i}`` = trace ``i``'s trainable tokens), equalizing weight across both rollouts within a group and prompt groups. In both ``prompt`` and ``sequence``, each group's weights sum to 1 and the trainer divides the rl loss by the number of groups. All rl envs of a run must use the same value."""
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):
