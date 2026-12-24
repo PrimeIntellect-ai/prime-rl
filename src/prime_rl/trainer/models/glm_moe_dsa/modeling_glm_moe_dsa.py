@@ -111,6 +111,7 @@ class GlmMoeDsaDecoderLayer(nn.Module):
 
 class GlmMoeDsaPreTrainedModel(PreTrainedModelPrimeRL):
     config: GlmMoeDsaConfig
+    adapter_key_renames = {r"\.shared_expert\.": ".shared_experts."}
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
