@@ -827,7 +827,7 @@ class RLConfig(EntrypointConfig):
         if self.inference is not None:
             validate_frozen_engram_tables(
                 self.trainer.model,
-                self.inference.vllm.model,
+                self.inference.vllm,
                 "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
                 "the HF model that its run started from.",
             )

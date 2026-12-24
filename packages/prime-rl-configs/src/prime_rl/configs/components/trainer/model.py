@@ -6,6 +6,7 @@ from pydantic import Field, field_validator, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
+from prime_rl.configs.components.engine.vllm import VllmConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
     MegaMoeMoEDispatchConfig,
@@ -218,17 +219,29 @@ FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
 )
 
 
-def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
+def validate_frozen_engram_tables(model: "TrainerModelConfig", vllm: VllmConfig, step_dir_fix: str) -> None:
     """The trainer leaves frozen n-gram tables out of every update, so inference must load them from HF weights."""
-    if not model.freeze_engram_tables:
-        return
     # Same rule as the inference server's, on the paths this host sees
-    if is_remote_url(inference_model) or (Path(inference_model) / "trainer").is_dir():
-        raise ValueError(
-            f"model.freeze_engram_tables needs inference to start from HF weights, but its model {inference_model} is a "
-            "checkpoint step directory: the server would start with random n-gram tables, and the trainer leaves "
-            f"frozen tables out of every weight update. {fix}"
-        )
+    is_step_dir = is_remote_url(vllm.model) or (Path(vllm.model) / "trainer").is_dir()
+    # LoRA freezes every base weight, the n-gram tables of a model that has them included
+    config_file = Path(vllm.model) / "config.json"
+    lora_freezes_tables = (
+        model.lora is not None and config_file.is_file() and "ngram_vocab_size_base" in config_file.read_text()
+    )
+    if not (model.freeze_engram_tables or lora_freezes_tables):
+        return
+    if is_step_dir:
+        reason, fix = f"its model {vllm.model} is a checkpoint step directory", step_dir_fix
+    elif model.init.type == "scratch":
+        reason, fix = 'the trainer uses model.init.type = "scratch"', "Train from HF weights."
+    elif vllm.load_format == "dummy":
+        reason, fix = 'vllm.load_format is "dummy"', "Remove it."
+    else:
+        return
+    raise ValueError(
+        f"Frozen n-gram tables need inference to start from HF weights, but {reason}: the server would start with "
+        f"random tables, and the trainer leaves frozen tables out of every weight update. {fix}"
+    )
 
 
 class TrainerModelConfig(BaseModelConfig):

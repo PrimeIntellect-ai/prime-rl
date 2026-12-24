@@ -350,7 +350,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.inference is not None:
             validate_frozen_engram_tables(
                 self.model,
-                self.inference.vllm.model,
+                self.inference.vllm,
                 "Export the step with tools/convert_dcp_to_bf16.py and set model.name to the export.",
             )
             reject_derived_endpoints(
