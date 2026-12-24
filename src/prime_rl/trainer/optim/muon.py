@@ -1,7 +1,10 @@
-"""Muon (https://kellerjordan.github.io/posts/muon/) for FSDP2 and expert-parallel models.
+"""Muon (https://kellerjordan.github.io/posts/muon/) and Dimuon (https://github.com/anpaure/dimuon) for FSDP2 and
+expert-parallel models.
 
-A Muon parameter is updated with its orthogonalized Nesterov momentum, scaled to an RMS of ``update_rms``;
-every other parameter gets AdamW. Orthogonalization needs whole matrices:
+Matrix parameters use either Muon (orthogonalized momentum scaled to an RMS of ``update_rms``) or Dimuon (EMA
+momentum with diagonal row/column conditioners from the previous momentum around Newton-Schulz, normalized to an
+RMS of ``update_rms``); Sinkhorn groups (embeddings) use Sinkhorn-balanced momentum; every other parameter gets
+AdamW. Orthogonalization needs whole matrices:
 
 - A parameter whose matrix dims are not sharded (an expert stack sharded only along the expert dim, a
   replicated or a single-device parameter) is orthogonalized where it lives, as one batch of matrices.
@@ -9,9 +12,10 @@ every other parameter gets AdamW. Orthogonalization needs whole matrices:
   and scattered back, with uneven all-to-alls and no padding. Ranks own matrices by Newton-Schulz FLOPs, and
   the matrices move in buckets: bucket k+1 gathers while bucket k is orthogonalized.
 
-Matrices packed into one parameter (runtime fusions, per-head partitions) are orthogonalized each on its own,
-and every Newton-Schulz runs batched over all matrices of one shape. The state ("momentum", plus "variance"
-for AdamW) and the param group keys are those Muon checkpoints have used so far, so older checkpoints resume.
+Matrices packed into one parameter (runtime fusions, per-head partitions, grouped linears) are orthogonalized
+each on its own, and every Newton-Schulz runs batched over all matrices of one shape. The state ("momentum", plus
+"variance" for AdamW) and the param group keys are those Muon checkpoints have used so far, so older checkpoints
+resume.
 """
 
 import functools
@@ -30,7 +34,9 @@ from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor, Shard
 from torch.distributed.tensor.placement_types import _StridedShard
 from torch.optim import Optimizer
+from torch.optim.adamw import adamw
 
+from prime_rl.trainer.models.layers.quantized_weights import master_tensor
 from prime_rl.utils.logger import get_logger
 
 # Whole matrices each rank receives per bucket. Bounds the step's transient memory to a few buckets.
@@ -49,6 +55,19 @@ class NewtonSchulz:
     dtype: torch.dtype = torch.bfloat16
 
 
+# Default 5-step per-step quintic coefficients
+DEFAULT_QUINTIC = (
+    (4.0848, -6.8946, 2.9270),
+    (3.9505, -6.3029, 2.6377),
+    (3.7418, -5.5913, 2.3037),
+    (2.8769, -3.1427, 1.2046),
+    (2.8366, -3.0525, 1.2012),
+)
+# Standard fast-converging quintic step (DeepSeek-V4.1 uses 8) and cubic refinement step that pins singular
+# values at 1 (DeepSeek-V4.1 appends 2)
+QUINTIC_STEP = (3.4445, -4.7750, 2.0315)
+REFINE_STEP = (2.0, -1.5, 0.5)
+
 # Polar Express (arXiv 2505.16932), divided by the safety factor except for the last polynomial, which repeats
 POLAR_EXPRESS = tuple(
     (a / 1.01, b / 1.01**3, c / 1.01**5)
@@ -63,23 +82,44 @@ POLAR_EXPRESS = tuple(
     )
 ) + ((1.875, -1.25, 0.375),)
 
-NEWTON_SCHULZ = {
-    # Per-step quintic coefficients
-    "default": NewtonSchulz(
-        (
-            (4.0848, -6.8946, 2.9270),
-            (3.9505, -6.3029, 2.6377),
-            (3.7418, -5.5913, 2.3037),
-            (2.8769, -3.1427, 1.2046),
-            (2.8366, -3.0525, 1.2012),
-        )
-    ),
-    # DeepSeek-V4: 8 fast-converging steps, then 2 that pin the singular values at 1
-    "deepseek_v4": NewtonSchulz(((3.4445, -4.7750, 2.0315),) * 8 + ((2.0, -1.5, 0.5),) * 2),
-    "polar_express": NewtonSchulz(POLAR_EXPRESS[:5], safety=1.01),
-    # Step 3.5 Flash: 6 Polar Express steps in fp16 (bf16 spiked)
-    "step3p5": NewtonSchulz(POLAR_EXPRESS[:6], safety=1.01, dtype=torch.float16),
-}
+_NS_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16}
+
+
+def build_newton_schulz(
+    method: str = "default",
+    steps: int = 5,
+    refine_steps: int = 0,
+    dtype: str = "bf16",
+) -> NewtonSchulz:
+    """Build a Newton-Schulz schedule from its polynomial family, step counts and iteration dtype.
+
+    Common recipes:
+    - Muon default: ``method="default", steps=5, refine_steps=0, dtype="bf16"``
+    - DeepSeek-V4.1: ``method="quintic", steps=8, refine_steps=2, dtype="bf16"``
+    - Polar Express: ``method="polar_express", steps=5, refine_steps=0, dtype="bf16"``
+    - Step 3.5 Flash: ``method="polar_express", steps=6, refine_steps=0, dtype="fp16"``
+    - Dimuon (Tinker): ``method="polar_express", steps=5, refine_steps=0, dtype="fp16"``
+    """
+    if steps < 1:
+        raise ValueError(f"steps must be >= 1, got {steps}")
+    if refine_steps < 0:
+        raise ValueError(f"refine_steps must be >= 0, got {refine_steps}")
+    if dtype not in _NS_DTYPES:
+        raise ValueError(f"Unknown Newton-Schulz dtype {dtype!r}; expected one of {tuple(_NS_DTYPES)}")
+    if method == "default":
+        if steps > len(DEFAULT_QUINTIC):
+            raise ValueError(f"method='default' defines at most {len(DEFAULT_QUINTIC)} steps, got {steps}")
+        coeffs, safety = DEFAULT_QUINTIC[:steps], 1.0
+    elif method == "quintic":
+        coeffs, safety = (QUINTIC_STEP,) * steps, 1.0
+    elif method == "polar_express":
+        coeffs = tuple(POLAR_EXPRESS[min(i, len(POLAR_EXPRESS) - 1)] for i in range(steps))
+        safety = 1.01
+    else:
+        raise ValueError(f"Unknown Newton-Schulz method {method!r}; expected 'default', 'quintic', or 'polar_express'")
+    if refine_steps:
+        coeffs = coeffs + (REFINE_STEP,) * refine_steps
+    return NewtonSchulz(coeffs, safety=safety, dtype=_NS_DTYPES[dtype])
 
 
 @functools.cache
@@ -99,7 +139,12 @@ def _normalize(X: Tensor, safety: float, epsilon: float) -> Tensor:
     return X / (X.norm(dim=-1, keepdim=True) * safety + epsilon)
 
 
-def newton_schulz(G: Tensor, schedule: NewtonSchulz, epsilon: float) -> Tensor:
+# Numerical floor for Newton-Schulz Frobenius normalization and Sinkhorn row/column L2 normalization, kept
+# independent of AdamW's ``epsilon`` so raising AdamW eps (e.g. to damp RL softmax residuals) does not affect them.
+_NORM_EPS = 1e-8
+
+
+def newton_schulz(G: Tensor, schedule: NewtonSchulz, epsilon: float = _NORM_EPS) -> Tensor:
     """Orthogonalize every matrix of the batch ``G`` [B, m, n]. Returns [B, m, n] in ``schedule.dtype``.
 
     The Gram matrix A is the smaller of XXᵀ and XᵀX. For tall matrices this iterates X <- aX + X(bA + cA²) on
@@ -134,33 +179,61 @@ def _batch(stacks: list[Tensor]) -> Tensor:
     return first.as_strided(size, (first[0].numel(), first.size(-1), 1))
 
 
+@functools.cache
+def _segments(partitions: tuple[int, ...]) -> tuple[tuple[int, tuple[int, ...], int], ...]:
+    """Cut row partitions into runs of a repeated pattern: (first row, pattern, repeats). Each position of a
+    pattern is then one strided batch of matrices, e.g. the heads of queries and keys before a whole value
+    projection, or MLA's [W_UK; W_UV] per head."""
+    segments, i, row = [], 0, 0
+    while i < len(partitions):
+        period, repeats = 1, 1
+        for p in range(1, (len(partitions) - i) // 2 + 1):
+            pattern, r = partitions[i : i + p], 1
+            while partitions[i + r * p : i + (r + 1) * p] == pattern:
+                r += 1
+            if r > 1 and p * r > period * repeats:
+                period, repeats = p, r
+        pattern = partitions[i : i + period]
+        segments.append((row, pattern, repeats))
+        i += period * repeats
+        row += sum(pattern) * repeats
+    return tuple(segments)
+
+
 def orthogonalize(
     matrices: Sequence[Tensor],
     partitions: Sequence[tuple[int, ...]],
     schedule: NewtonSchulz,
-    epsilons: Sequence[float],
+    epsilon: float = _NORM_EPS,
 ) -> list[Tensor]:
     """Orthogonalize tensors [..., M, n] whose dim -2 packs matrices of the given row counts, one Newton-Schulz
     per matrix shape over all of them. Leading dims are batches of matrices."""
     outputs: list[Tensor | None] = [None] * len(matrices)
     classes = defaultdict(list)
-    for i, (x, parts, epsilon) in enumerate(zip(matrices, partitions, epsilons)):
+    for i, (x, parts) in enumerate(zip(matrices, partitions)):
         x = x.reshape(-1, *x.shape[-2:])
+        n = x.size(-1)
         if len(set(parts)) == 1:
             # Equal partitions are a reshape: [B, P·r, n] -> [B·P, r, n]
-            classes[parts[0], x.size(-1), epsilon].append((i, None, x.reshape(-1, parts[0], x.size(-1))))
-        else:
-            for start, rows, part in zip(_offsets(parts), parts, x.split(parts, dim=-2)):
-                classes[rows, x.size(-1), epsilon].append((i, (start, rows), part))
-    for (_, _, epsilon), members in classes.items():
+            classes[parts[0], n].append((i, None, x.reshape(-1, parts[0], n)))
+            continue
+        outputs[i] = torch.empty(matrices[i].shape, dtype=schedule.dtype, device=x.device)
+        output = outputs[i].view(x.shape)
+        for start, pattern, repeats in _segments(tuple(parts)):
+            # [B, repeats, sum(pattern), n]: each position of the pattern is one batch [B·repeats, rows, n]
+            source, target = (
+                t.narrow(-2, start, sum(pattern) * repeats).unflatten(-2, (repeats, sum(pattern))) for t in (x, output)
+            )
+            for offset, rows in zip(_offsets(pattern), pattern):
+                part = source.narrow(-2, offset, rows).reshape(-1, rows, n)
+                classes[rows, n].append((i, target.narrow(-2, offset, rows), part))
+    for members in classes.values():
         Y = newton_schulz(_batch([x for _, _, x in members]), schedule, epsilon)
-        for (i, rows, x), y in zip(members, Y.split([x.size(0) for _, _, x in members])):
-            if rows is None:
+        for (i, target, x), y in zip(members, Y.split([x.size(0) for _, _, x in members])):
+            if target is None:
                 outputs[i] = y.reshape(matrices[i].shape)
-                continue
-            if outputs[i] is None:
-                outputs[i] = torch.empty(matrices[i].shape, dtype=y.dtype, device=y.device)
-            outputs[i].view(-1, *matrices[i].shape[-2:]).narrow(-2, *rows).copy_(y)
+            else:
+                target.copy_(y.view(target.shape))
     return outputs
 
 
@@ -210,8 +283,8 @@ def _offsets(sizes: Sequence[int]) -> list[int]:
 
 
 def _local(tensor: Tensor) -> Tensor:
-    # The attribute, not to_local(): that is an autograd function, and the step reads thousands of local tensors
-    return tensor._local_tensor if isinstance(tensor, DTensor) else tensor
+    # The plain master of a quantized all-gather weight: the compiled updates then see one tensor type
+    return master_tensor(tensor)
 
 
 def _shape_class(matrix: "_Matrix") -> tuple:
@@ -298,9 +371,102 @@ def _matrix_sharding(param: Tensor) -> _Sharding | None:
     return _Sharding(placement.dim, group, rank, sizes)
 
 
+def _shard_groups(param: Tensor, dim: int) -> tuple[ProcessGroup, ...]:
+    """Muon's communicators over the mesh dims that shard ``dim`` of ``param``."""
+    if not isinstance(param, DTensor):
+        return ()
+    mesh = param.device_mesh
+    return tuple(
+        _muon_group(mesh, mesh_dim)
+        for mesh_dim, placement in enumerate(param.placements)
+        if isinstance(placement, (Shard, _StridedShard)) and placement.dim == dim and mesh.size(mesh_dim) > 1
+    )
+
+
+def _all_reduce(tensor: Tensor, groups: Sequence[ProcessGroup], op: dist.ReduceOp = dist.ReduceOp.SUM) -> Tensor:
+    for group in groups:
+        dist.all_reduce(tensor, op=op, group=group)
+    return tensor
+
+
+def _norms(U: Tensor, dim: int, groups: Sequence[ProcessGroup]) -> Tensor:
+    """L2 norms of the local shard ``U`` along ``dim``, summed over the communicators that shard that dim."""
+    return _all_reduce(U.square().sum(dim=dim), groups).sqrt()
+
+
+def _segment_reduce(values: Tensor, sizes: list[int], reduce: str) -> Tensor:
+    """Sum or max of ``values`` [B, rows, ...] over consecutive row segments of ``sizes``: [B, len(sizes), ...].
+    Splits instead of index_add/scatter_reduce, whose CUDA kernels are not deterministic. The max assumes values
+    are nonnegative, so an empty segment is 0."""
+    chunks = values.split(sizes, dim=1)
+    if reduce == "sum":
+        return torch.stack([chunk.sum(1) for chunk in chunks], 1)
+    pad = values.new_zeros(values.shape[0], 1, *values.shape[2:])
+    return torch.stack([torch.cat([chunk, pad], 1).amax(1) for chunk in chunks], 1)
+
+
+def _conditioner(energy: Tensor, peak: Tensor, damping: float) -> Tensor:
+    """Dimuon's (energy / peak + damping)^-1/4, the identity where the peak (the previous momentum) is zero."""
+    cond = (energy / peak.clamp_min(torch.finfo(energy.dtype).tiny) + damping) ** -0.25
+    return torch.where(peak > 0, cond, torch.ones_like(cond))
+
+
+class _DimuonShard:
+    """Dimuon's diagonal conditioning on the local shard of a [..., m, n] parameter, with matrices packed along its
+    rows (``partitions``). Leading dims are batches of matrices (experts). Row, column and Frobenius norms
+    all-reduce over the mesh dims that shard the matrix rows (``row_groups``) or columns (``col_groups``)."""
+
+    def __init__(self, param: Tensor, partitions: tuple[int, ...]):
+        self.n = param.shape[-1]
+        self.row_groups = _shard_groups(param, param.ndim - 2)
+        self.col_groups = _shard_groups(param, param.ndim - 1)
+        segments = torch.repeat_interleave(torch.arange(len(partitions)), torch.tensor(partitions))
+        for group in self.row_groups:  # torch.chunk layout
+            world_size, rank = dist.get_world_size(group), dist.get_rank(group)
+            chunk = -(-len(segments) // world_size)
+            segments = segments[rank * chunk : (rank + 1) * chunk]
+        device = _local(param).device
+        self.segments = segments.to(device)
+        self.local_sizes = torch.bincount(segments, minlength=len(partitions)).tolist()
+        rows = torch.tensor(partitions, dtype=torch.float32, device=device)
+        # Precomputed sqrt(m_k * n) per local row: [m_local, 1]
+        self.target_rms = (rows[self.segments] * self.n).sqrt().unsqueeze(-1)
+
+    def conditioners(self, M: Tensor, damping: float) -> tuple[Tensor, Tensor]:
+        """Row conditioner [B, m_local, 1] and per-partition column conditioner [B, K, n_local]."""
+        energy = M.square()
+        rows = _all_reduce(energy.sum(-1), self.col_groups)
+        row_peak = _all_reduce(_segment_reduce(rows, self.local_sizes, "max"), self.row_groups, dist.ReduceOp.MAX)
+        cols = _all_reduce(_segment_reduce(energy, self.local_sizes, "sum"), self.row_groups)
+        col_max = cols.amax(-1, keepdim=True) if cols.size(-1) else cols.new_zeros(*cols.shape[:-1], 1)
+        col_peak = _all_reduce(col_max, self.col_groups, dist.ReduceOp.MAX)
+        L = _conditioner(rows, row_peak[:, self.segments], damping).unsqueeze(-1)
+        col_cond = _conditioner(cols, col_peak, damping)
+        return L, col_cond
+
+    def scale(self, X: Tensor, L: Tensor, col_cond: Tensor) -> Tensor:
+        """Apply row conditioner L [B, m_local, 1] and column conditioner col_cond [B, K, n_local] to X."""
+        C = col_cond if col_cond.size(1) == 1 else col_cond[:, self.segments]
+        return L * X.reshape(L.shape[0], L.shape[1], col_cond.shape[-1]).float() * C
+
+    def norms(self, D: Tensor) -> Tensor:
+        """Frobenius norm of each matrix's update, per local row [B, m_local, 1]."""
+        squares = _segment_reduce(D.square().sum(-1), self.local_sizes, "sum")
+        return _all_reduce(squares, self.row_groups + self.col_groups).sqrt()[:, self.segments].unsqueeze(-1)
+
+
+@dataclass(frozen=True)
+class _Sinkhorn:
+    """A Sinkhorn parameter [m, n] and the communicators that shard its rows and its columns."""
+
+    param: Tensor
+    row_shards: tuple[ProcessGroup, ...]
+    column_shards: tuple[ProcessGroup, ...]
+
+
 @dataclass(frozen=True)
 class _Matrix:
-    """A Muon parameter: its matrix partitions along dim -2, sharding and update scale."""
+    """A Muon or Dimuon parameter: its matrix partitions along dim -2, sharding and update scale."""
 
     param: Tensor
     partitions: tuple[int, ...]
@@ -335,11 +501,12 @@ class _Bucket:
 @dataclass(frozen=True)
 class _Plan:
     """The work of one step, in units that update together: buckets of sharded matrices, chunks of local
-    matrices orthogonalized as one batch, and AdamW groups, each one compiled update."""
+    matrices orthogonalized as one batch, AdamW groups (each one fused update), and Sinkhorn parameters."""
 
     buckets: list[_Bucket]
     local: list[list[_Matrix]]
     adamw: list[list[Tensor]]  # params per AdamW group
+    sinkhorn: list[_Sinkhorn]
 
     @property
     def units(self) -> list[list[Tensor]]:
@@ -347,6 +514,7 @@ class _Plan:
             [[m.param for m in bucket.sent] for bucket in self.buckets]
             + [[m.param for m in chunk] for chunk in self.local]
             + self.adamw
+            + [[s.param] for s in self.sinkhorn]
         )
 
     def restrict(self, params: Iterable[Tensor]) -> "_Plan":
@@ -356,6 +524,7 @@ class _Plan:
             buckets=[bucket for bucket in self.buckets if id(bucket.sent[0].param) in selected],
             local=[chunk for chunk in self.local if id(chunk[0].param) in selected],
             adamw=[params for params in self.adamw if id(params[0]) in selected],
+            sinkhorn=[s for s in self.sinkhorn if id(s.param) in selected],
         )
 
 
@@ -381,50 +550,22 @@ class _Step:
 # have no graph breaks, but are not fullgraph: past dynamo's recompile limit they run eagerly instead of raising.
 @torch.compile(dynamic=True)
 def _momentum_(M: Tensor, G: Tensor, U: Tensor, mu: Tensor, nesterov: bool) -> None:
-    """M <- μM + G and U <- μM + G (Nesterov) or M."""
-    G = G.to(M.dtype)
-    M.mul_(mu).add_(G)
-    U.copy_(M * mu + G if nesterov else M)
+    """M <- μM + G and U <- μM + G (Nesterov) or M. Accumulates in FP32 when M is stored in BF16."""
+    if M.dtype == torch.bfloat16:
+        G_f = G.float()
+        M_new = M.float() * mu + G_f
+        M.copy_(M_new)
+        U.copy_(M_new * mu + G_f if nesterov else M_new)
+    else:
+        G = G.to(M.dtype)
+        M.mul_(mu).add_(G)
+        U.copy_(M * mu + G if nesterov else M)
 
 
 @torch.compile(dynamic=True)
 def _muon_update_(X: Tensor, U: Tensor, lr: Tensor, adjusted_lr: Tensor, weight_decay: Tensor) -> None:
     X.mul_(1 - lr * weight_decay)
     X.sub_(U * adjusted_lr)
-
-
-@torch.compile(dynamic=True)
-def _adamw_(
-    X: list[Tensor],
-    G: list[Tensor],
-    M: list[Tensor],
-    V: list[Tensor],
-    lr: Tensor,
-    beta1: Tensor,
-    beta2: Tensor,
-    weight_decay: Tensor,
-    step: Tensor,
-    epsilon: Tensor,
-) -> None:
-    """AdamW: X <- (1 - lr·λ)X - lr/(1 - β1ᵗ) · M / (√V / √(1 - β2ᵗ) + ε)."""
-    G = [g.to(M[0].dtype) for g in G]
-    torch._foreach_lerp_(M, G, [1 - beta1] * len(X))
-    torch._foreach_lerp_(V, [g.to(V[0].dtype) for g in torch._foreach_mul(G, G)], [1 - beta2] * len(X))
-    denom = torch._foreach_sqrt(V)
-    torch._foreach_div_(denom, (1 - beta2**step).sqrt())
-    torch._foreach_add_(denom, [epsilon] * len(X))
-    torch._foreach_mul_(X, 1 - lr * weight_decay)
-    update = torch._foreach_div(M, denom)
-    torch._foreach_mul_(update, lr / (1 - beta1**step))
-    torch._foreach_sub_(X, update)
-
-
-def _hyperparameters(group: dict) -> dict:
-    # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr. Newton-Schulz
-    # takes its epsilon as a float, which keys its batches.
-    keys = ("lr", "mu", "beta1", "beta2", "weight_decay", "epsilon", "step")
-    tensors = {key: torch.tensor(group[key]) for key in keys}
-    return tensors | {"nesterov": group["nesterov"], "ns_epsilon": group["epsilon"]}
 
 
 def _warmup_all_to_all(group: ProcessGroup) -> None:
@@ -444,13 +585,20 @@ def _warmup_all_to_all(group: ProcessGroup) -> None:
 
 
 class Muon(Optimizer):
-    """Muon for the param groups with ``algorithm="muon"`` (matrices, ndim >= 2) and AdamW for those with
-    ``algorithm="adamw"``.
+    """Muon / Dimuon for matrix param groups (``algorithm="muon"`` or ``"dimuon"``, ndim >= 2), Sinkhorn for
+    embedding groups (``algorithm="sinkhorn"``, 2-D matrices), and AdamW for ``algorithm="adamw"``.
 
-    Muon: M <- μM + G, U <- orthogonalize(μM + G) (Nesterov) or orthogonalize(M), and
-    X <- (1 - lr·λ)X - lr·update_rms·√max(m, n)·U for every matrix m x n. ``matrix_partitions`` maps a
-    parameter to the row counts of the matrices packed along its dim -2, each orthogonalized and scaled as its
-    own matrix.
+    - Muon: M <- μM + G, U <- orthogonalize(μM + G) (Nesterov) or orthogonalize(M), and
+      X <- (1 - lr·λ)X - lr·update_rms·√max(m, n)·U for every matrix m x n.
+    - Dimuon (github.com/anpaure/dimuon): diagonal conditioners L, C from the previous momentum's row/column
+      energies, EMA momentum M <- μM + (1 - μ)G, pre-conditioned Newton-Schulz O <- orthogonalize(L·U·C),
+      post-conditioned D = L·O·C normalized to Frobenius norm lr·update_rms·√(m·n), and decoupled weight decay.
+    - Sinkhorn (DeepSeek-V4.1, Algorithm 1): M <- μM + (1 - μ)G, U = μM + (1 - μ)G (or M without Nesterov),
+      rows with norm <= τ·mean_row_norm zeroed, ``iters`` alternating row/column L2 normalizations, and
+      X <- X - lr·lr_scale·update_rms·√n·U without weight decay.
+
+    ``matrix_partitions`` maps a parameter to the row counts of the matrices packed along its dim -2, each
+    orthogonalized and scaled as its own matrix.
 
     ``step()`` runs ``begin_subset_step()`` and updates all of its units, so an offloaded step that updates
     one chunk of units at a time (``SupportsSubsetStep``) is bitwise the same step. Units are identical on
@@ -467,8 +615,10 @@ class Muon(Optimizer):
         weight_decay: float = 0.01,
         epsilon: float = 1e-8,
         nesterov: bool = True,
-        update_rms: float = 0.2,
-        newton_schulz: str = "default",
+        update_rms: float = 0.18,
+        newton_schulz: NewtonSchulz | None = None,
+        damping: float = 1e-4,
+        bf16_momentum: bool = False,
         matrix_partitions: Mapping[Tensor, Sequence[int]] | None = None,
         bucket_bytes: int = BUCKET_BYTES,
     ):
@@ -488,20 +638,34 @@ class Muon(Optimizer):
         )
         super().__init__(params, defaults)
         self.update_rms = update_rms
-        self.schedule = NEWTON_SCHULZ[newton_schulz]
+        self.schedule = newton_schulz if newton_schulz is not None else build_newton_schulz()
+        self.damping = damping
+        self.bf16_momentum = bf16_momentum
         self.bucket_bytes = bucket_bytes
         self._plans: dict[tuple[int, ...], _Plan] = {}
+        self._adamw_steps: dict[tuple[int, ...], tuple[Tensor, list[Tensor]]] = {}
 
         partitions = {param: tuple(sizes) for param, sizes in (matrix_partitions or {}).items()}
         self._matrices: dict[Tensor, _Matrix] = {}
+        self._dimuon: dict[Tensor, _DimuonShard] = {}
+        self._sinkhorn: dict[Tensor, _Sinkhorn] = {}
         for group in self.param_groups:
-            if group["algorithm"] not in ("muon", "adamw"):
-                raise ValueError(f"Unknown algorithm {group['algorithm']}")
-            if group["algorithm"] == "muon":
+            algorithm = group["algorithm"]
+            if algorithm not in ("muon", "dimuon", "adamw", "sinkhorn"):
+                raise ValueError(f"Unknown algorithm {algorithm}")
+            if algorithm in ("muon", "dimuon"):
                 for param in group["params"]:
-                    self._matrices[param] = self._matrix(param, partitions.pop(param, (param.size(-2),)))
+                    matrix = self._matrix(param, partitions.pop(param, (param.size(-2),)))
+                    self._matrices[param] = matrix
+                    if algorithm == "dimuon" and matrix is not None:
+                        self._dimuon[param] = _DimuonShard(param, matrix.partitions)
+            elif algorithm == "sinkhorn":
+                for param in group["params"]:
+                    if param.ndim != 2:
+                        raise ValueError(f"Sinkhorn parameters must be matrices, got shape {tuple(param.shape)}")
+                    self._sinkhorn[param] = _Sinkhorn(param, _shard_groups(param, 0), _shard_groups(param, 1))
         if partitions:
-            raise ValueError("matrix_partitions has parameters that are not Muon parameters of this optimizer")
+            raise ValueError("matrix_partitions has parameters that are not Muon/Dimuon parameters of this optimizer")
 
     def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> _Matrix:
         if param.ndim < 2:
@@ -518,6 +682,25 @@ class Muon(Optimizer):
                 rows = rows.narrow(0, sharding.offsets[sharding.rank], sharding.sizes[sharding.rank])
             lr_ratio = rows.unsqueeze(-1).to(_local(param).device)
         return _Matrix(param, partitions, sharding, lr_ratio)
+
+    def _hyperparameters(self, group: dict) -> dict:
+        algorithm = group["algorithm"]
+        if algorithm == "adamw":
+            return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
+        bf16_momentum = group.get("bf16_momentum", self.bf16_momentum)
+        if algorithm == "sinkhorn":
+            return {key: group[key] for key in ("lr", "mu", "nesterov", "tau", "iters")} | {
+                "lr_scale": group.get("lr_scale", 1.0),
+                "bf16_momentum": bf16_momentum,
+            }
+        if algorithm == "dimuon":
+            return {key: group[key] for key in ("lr", "mu", "weight_decay", "nesterov")} | {
+                "damping": group.get("damping", self.damping),
+                "bf16_momentum": bf16_momentum,
+            }
+        # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr.
+        tensors = {key: torch.tensor(group[key]) for key in ("lr", "mu", "weight_decay")}
+        return tensors | {"nesterov": group["nesterov"], "bf16_momentum": bf16_momentum}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -541,7 +724,7 @@ class Muon(Optimizer):
         # By parameter, not by group index: an offloaded step presents one param group at a time
         hyperparameters = {}
         for group in self.param_groups:
-            hyperparameters |= dict.fromkeys(group["params"], _hyperparameters(group))
+            hyperparameters |= dict.fromkeys(group["params"], self._hyperparameters(group))
         return _Step(self, self._plans[key], hyperparameters, {param: _local(param.grad) for param in params})
 
     def _plan(self, params: list[Tensor]) -> _Plan:
@@ -583,7 +766,8 @@ class Muon(Optimizer):
             for group in self.param_groups
             if group["algorithm"] == "adamw"
         ]
-        return _Plan(buckets, local, [params for params in adamw if params])
+        sinkhorn = [self._sinkhorn[param] for param in params if param in self._sinkhorn]
+        return _Plan(buckets, local, [params for params in adamw if params], sinkhorn)
 
     @torch.no_grad()
     def _run(self, plan: _Plan, hyperparameters: dict[Tensor, dict], grads: dict[Tensor, Tensor]) -> None:
@@ -593,15 +777,15 @@ class Muon(Optimizer):
         gathering = self._gather(plan.buckets[0], hyperparameters, grads) if plan.buckets else None
         scattering = None
         for i, bucket in enumerate(plan.buckets):
-            gathered = gathering
+            work, recv, send, conditioners = gathering
             if i + 1 < len(plan.buckets):
                 gathering = self._gather(plan.buckets[i + 1], hyperparameters, grads)
             for chunk in local[i]:
                 self._update_local(chunk, hyperparameters, grads)
-            orthogonalized = self._orthogonalize_and_scatter(bucket, *gathered, hyperparameters)
+            orthogonalized = self._orthogonalize_and_scatter(bucket, work, recv, send)
             if scattering is not None:
                 self._apply(*scattering, hyperparameters)
-            scattering = (bucket, *orthogonalized)
+            scattering = (bucket, *orthogonalized, conditioners)
         for chunk in local[-1]:
             self._update_local(chunk, hyperparameters, grads)
         if scattering is not None:
@@ -609,34 +793,76 @@ class Muon(Optimizer):
 
         for params in plan.adamw:
             self._adamw(params, hyperparameters[params[0]], grads)
+        for sinkhorn in plan.sinkhorn:
+            self._sinkhorn_update(sinkhorn, hyperparameters[sinkhorn.param], grads)
 
-    def _state(self, param: Tensor, *keys: str) -> list[Tensor]:
+    def _state(self, param: Tensor, *keys: str, dtype: torch.dtype | None = None) -> list[Tensor]:
         """State tensors, read at every use: an offloaded step swaps them for GPU copies between updates."""
         state = self.state[param]
         for key in keys:
             if key not in state:
-                state[key] = torch.zeros_like(param)
+                state[key] = torch.zeros_like(param, dtype=dtype)
+            elif dtype is not None and state[key].dtype != dtype:
+                # Optimizer.load_state_dict casts loaded state tensors to the parameter's dtype
+                state[key] = state[key].to(dtype)
         return [_local(state[key]) for key in keys]
 
-    def _momentum(
+    def _momentum_dtype(self, h: dict) -> torch.dtype | None:
+        return torch.bfloat16 if h["bf16_momentum"] else None
+
+    def _prepare_updates(
         self,
         matrices: list[_Matrix],
         updates: list[Tensor],
         hyperparameters: dict[Tensor, dict],
         grads: dict[Tensor, Tensor],
-    ) -> None:
-        """M <- μM + G, and the input of the orthogonalization into ``updates``."""
+    ) -> list[tuple[Tensor, Tensor] | None]:
+        """Update momentum and write the Newton-Schulz inputs into ``updates``. Returns per-matrix Dimuon
+        conditioners ``(L, col_cond)``, or None for Muon matrices."""
+        conditioners: list[tuple[Tensor, Tensor] | None] = []
         for matrix, U in zip(matrices, updates):
-            # Also for an empty shard: every rank needs the entry for the checkpoint's state dict
-            (M,) = self._state(matrix.param, "momentum")
-            if U.numel():
-                h = hyperparameters[matrix.param]
-                _momentum_(M.view(-1), grads[matrix.param].reshape(-1), U.view(-1), h["mu"], h["nesterov"])
+            h = hyperparameters[matrix.param]
+            shard = self._dimuon.get(matrix.param)
+            if shard is not None:
+                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(h))
+                G = grads[matrix.param].reshape(math.prod(M.shape[:-2]), *M.shape[-2:]).float()
+                M_old = M.reshape(G.shape).float()
+                L, col_cond = shard.conditioners(M_old, h["damping"])
+                if U.numel():
+                    M_new = M_old.lerp(G, 1 - h["mu"])
+                    M.copy_(M_new.reshape(M.shape))
+                    step_input = G.lerp(M_new, h["mu"]) if h["nesterov"] else M_new
+                    U.copy_(shard.scale(step_input, L, col_cond).reshape_as(U))
+                conditioners.append((L, col_cond))
+            else:
+                # Also for an empty shard: every rank needs the entry for the checkpoint's state dict
+                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(h))
+                if U.numel():
+                    _momentum_(M.view(-1), grads[matrix.param].reshape(-1), U.view(-1), h["mu"], h["nesterov"])
+                conditioners.append(None)
+        return conditioners
 
-    def _update(self, matrices: list[_Matrix], updates: list[Tensor], hyperparameters: dict[Tensor, dict]) -> None:
-        for matrix, U in zip(matrices, updates):
-            if U.numel():
-                X, h = _local(matrix.param), hyperparameters[matrix.param]
+    def _update(
+        self,
+        matrices: list[_Matrix],
+        updates: list[Tensor],
+        conditioners: list[tuple[Tensor, Tensor] | None],
+        hyperparameters: dict[Tensor, dict],
+    ) -> None:
+        for matrix, U, cond in zip(matrices, updates, conditioners):
+            h = hyperparameters[matrix.param]
+            if cond is not None:
+                shard = self._dimuon[matrix.param]
+                D = shard.scale(U, *cond)
+                norm = shard.norms(D)
+                if U.numel():
+                    scale = (h["lr"] * self.update_rms * shard.target_rms) / norm.clamp_min(torch.finfo(D.dtype).tiny)
+                    update = torch.where(norm > 0, D * scale, torch.zeros_like(D))
+                    X = _local(matrix.param)
+                    X.mul_(1 - h["lr"] * h["weight_decay"])
+                    X.sub_(update.reshape_as(X).to(X.dtype))
+            elif U.numel():
+                X = _local(matrix.param)
                 if isinstance(matrix.lr_ratio, Tensor):  # per row
                     _muon_update_(X, U, h["lr"], matrix.lr_ratio * h["lr"], h["weight_decay"])
                 else:
@@ -649,33 +875,32 @@ class Muon(Optimizer):
         share one buffer in which matrices of one shape lie back to back, so each batch is a view of it."""
         for matrix in chunk:
             # Empty shards are left out below, but every rank needs their state for the checkpoint's state dict
-            self._state(matrix.param, "momentum")
+            self._state(matrix.param, "momentum", dtype=self._momentum_dtype(hyperparameters[matrix.param]))
         matrices = sorted((m for m in chunk if _local(m.param).numel()), key=_shape_class)
         if not matrices:
             return
         device = _local(matrices[0].param).device
         buffer = torch.empty(sum(_local(m.param).numel() for m in matrices), dtype=torch.bfloat16, device=device)
         updates = self._shard_views(buffer, matrices)
-        self._momentum(matrices, updates, hyperparameters, grads)
-        epsilons = [hyperparameters[m.param]["ns_epsilon"] for m in matrices]
-        updates = orthogonalize(updates, [m.partitions for m in matrices], self.schedule, epsilons)
-        self._update(matrices, updates, hyperparameters)
+        conditioners = self._prepare_updates(matrices, updates, hyperparameters, grads)
+        updates = orthogonalize(updates, [m.partitions for m in matrices], self.schedule)
+        self._update(matrices, updates, conditioners, hyperparameters)
 
     def _gather(
         self, bucket: _Bucket, hyperparameters: dict[Tensor, dict], grads: dict[Tensor, Tensor]
-    ) -> tuple[dist.Work, Tensor, Tensor]:
+    ) -> tuple[dist.Work, Tensor, Tensor, list[tuple[Tensor, Tensor] | None]]:
         """Momentum into this rank's shards, sent to their owners."""
         device = _local(bucket.sent[0].param).device
         send = torch.empty(sum(bucket.send_splits), dtype=torch.bfloat16, device=device)
-        self._momentum(bucket.sent, self._shard_views(send, bucket.sent), hyperparameters, grads)
+        conditioners = self._prepare_updates(bucket.sent, self._shard_views(send, bucket.sent), hyperparameters, grads)
         recv = send.new_empty(sum(bucket.recv_splits))
         work = dist.all_to_all_single(
             recv, send, bucket.recv_splits, bucket.send_splits, group=bucket.group, async_op=True
         )
-        return work, recv, send
+        return work, recv, send, conditioners
 
     def _orthogonalize_and_scatter(
-        self, bucket: _Bucket, work: dist.Work, recv: Tensor, send: Tensor, hyperparameters: dict[Tensor, dict]
+        self, bucket: _Bucket, work: dist.Work, recv: Tensor, send: Tensor
     ) -> tuple[dist.Work, Tensor, Tensor]:
         """Orthogonalize the matrices this rank owns and send each rank its shards back."""
         work.wait()
@@ -688,14 +913,13 @@ class Muon(Optimizer):
         matrices = [piece.view(shape) for piece, shape in zip(buffer.split([math.prod(s) for s in shapes]), shapes)]
         for j, (m, matrix) in enumerate(zip(bucket.owned, matrices)):
             torch.cat([shards[q][j].view(m.local_shape(q)) for q in range(world_size)], dim=m.sharding.dim, out=matrix)
-        epsilons = [hyperparameters[m.param]["ns_epsilon"] for m in bucket.owned]
-        outputs = orthogonalize(matrices, [m.partitions for m in bucket.owned], self.schedule, epsilons)
+        outputs = orthogonalize(matrices, [m.partitions for m in bucket.owned], self.schedule)
         scattered = [
             output.narrow(m.sharding.dim, m.sharding.offsets[q], m.sharding.sizes[q]).reshape(-1)
             for q in range(world_size)
             for output, m in zip(outputs, bucket.owned)
         ]
-        send = torch.cat(scattered).to(torch.bfloat16) if scattered else recv.new_empty(0)
+        send = torch.cat(scattered) if scattered else recv.new_empty(0, dtype=self.schedule.dtype)
         recv = send.new_empty(sum(bucket.send_splits))
         work = dist.all_to_all_single(
             recv, send, bucket.send_splits, bucket.recv_splits, group=bucket.group, async_op=True
@@ -703,10 +927,16 @@ class Muon(Optimizer):
         return work, recv, send
 
     def _apply(
-        self, bucket: _Bucket, work: dist.Work, recv: Tensor, send: Tensor, hyperparameters: dict[Tensor, dict]
+        self,
+        bucket: _Bucket,
+        work: dist.Work,
+        recv: Tensor,
+        send: Tensor,
+        conditioners: list[tuple[Tensor, Tensor] | None],
+        hyperparameters: dict[Tensor, dict],
     ) -> None:
         work.wait()
-        self._update(bucket.sent, self._shard_views(recv, bucket.sent), hyperparameters)
+        self._update(bucket.sent, self._shard_views(recv, bucket.sent), conditioners, hyperparameters)
 
     @staticmethod
     def _shard_views(buffer: Tensor, matrices: list[_Matrix]) -> list[Tensor]:
@@ -714,7 +944,52 @@ class Muon(Optimizer):
         return [piece.view(shape) for piece, shape in zip(buffer.split([math.prod(s) for s in shapes]), shapes)]
 
     def _adamw(self, params: list[Tensor], h: dict, grads: dict[Tensor, Tensor]) -> None:
-        """One AdamW over the whole group: the compiled update rounds differently for other lists."""
+        """torch's fused AdamW over the whole group."""
         M, V = zip(*(self._state(param, "momentum", "variance") for param in params))
         X, G = [_local(param) for param in params], [grads[param] for param in params]
-        _adamw_(X, G, list(M), list(V), h["lr"], h["beta1"], h["beta2"], h["weight_decay"], h["step"], h["epsilon"])
+        adamw(
+            X,
+            G,
+            list(M),
+            list(V),
+            [],
+            self._adamw_step_counts(params, h["step"]),
+            fused=True,
+            amsgrad=False,
+            beta1=h["beta1"],
+            beta2=h["beta2"],
+            lr=h["lr"],
+            weight_decay=h["weight_decay"],
+            eps=h["epsilon"],
+            maximize=False,
+        )
+
+    def _adamw_step_counts(self, params: list[Tensor], step: int) -> list[Tensor]:
+        """Fused AdamW's per-parameter step counts: views of one device buffer, set to ``step - 1`` for AdamW to
+        increment."""
+        key = tuple(map(id, params))
+        if key not in self._adamw_steps:
+            buffer = torch.empty(len(params), dtype=torch.float32, device=_local(params[0]).device)
+            self._adamw_steps[key] = (buffer, list(buffer.unbind()))
+        buffer, steps = self._adamw_steps[key]
+        buffer.fill_(step - 1)
+        return steps
+
+    def _sinkhorn_update(self, sinkhorn: _Sinkhorn, h: dict, grads: dict[Tensor, Tensor]) -> None:
+        """Sinkhorn on the local shard: row norms all-reduce over the shards of the columns, column norms and the
+        mean row norm over the shards of the rows."""
+        param, rows, columns = sinkhorn.param, sinkhorn.row_shards, sinkhorn.column_shards
+        X, (M,) = _local(param), self._state(param, "momentum", dtype=self._momentum_dtype(h))
+        G = grads[param].float()
+        M_new = M.float().lerp(G, 1 - h["mu"])
+        M.copy_(M_new)
+        U = G.lerp(M_new, h["mu"]) if h["nesterov"] else M_new
+        row_norms = _norms(U, 1, columns)
+        mean_row_norm = _all_reduce(row_norms.sum(), rows) / param.shape[0]
+        U = U * (row_norms > h["tau"] * mean_row_norm).unsqueeze(1)
+        for k in range(h["iters"]):
+            if k % 2 == 0:
+                U = U / (_norms(U, 1, columns) + _NORM_EPS).unsqueeze(1)
+            else:
+                U = U / (_norms(U, 0, rows) + _NORM_EPS).unsqueeze(0)
+        X.sub_(U.to(X.dtype), alpha=h["lr"] * h["lr_scale"] * self.update_rms * math.sqrt(param.shape[1]))

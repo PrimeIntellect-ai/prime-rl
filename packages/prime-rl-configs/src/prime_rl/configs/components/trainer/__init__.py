@@ -2,16 +2,16 @@ from pathlib import Path
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig
+from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig, trainer_ports
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
-from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 
 
@@ -60,10 +60,26 @@ class TrainerSection(BaseTrainerConfig):
             )
         return self
 
+    @model_validator(mode="after")
+    def validate_moe_balance_unsupported_in_rl(self):
+        if self.model.moe_balance is not None:
+            raise ValueError("model.moe_balance is only supported in supervised training (sft / pretrain).")
+        return self
+
 
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the
     run-level settings of ``rl`` and the wiring to the other components."""
+
+    role = "trainer"
+    command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return trainer_ports(self.control, self.weight_broadcast, placement)
 
     ckpt: TrainerCheckpointConfig | None = None
     """Checkpointing. If None, the run saves no checkpoints."""
@@ -85,11 +101,26 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
-        if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
+        lora, broadcast = self.model.lora, self.weight_broadcast
+        if lora is None:
+            return self
+        if not lora.merge_for_inference and broadcast.type in ("nccl", "modelexpress"):
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
-                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from."
+                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
+                "Set model.lora.merge_for_inference = true to send merged weights instead."
             )
+        if lora.merge_for_inference and broadcast.type == "modelexpress" and broadcast.staging_mode == "IN_PLACE":
+            raise ValueError(
+                "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+                "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def validate_frozen_engram_tables_broadcast(self):
+        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
+            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
         return self
 
     @model_validator(mode="after")

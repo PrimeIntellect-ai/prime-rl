@@ -4,13 +4,17 @@ from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig
+from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig, LaunchPort, Placement
+from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
 from prime_rl.configs.components.engine.kv_cache import (
+    MOONCAKE_CLIENT_PORT,
+    MOONCAKE_MAX_CLIENTS,
     HiSparseConfig,
     KVCacheOffloadConfig,
+    MooncakeKVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
 from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
@@ -57,6 +61,20 @@ class EngineSection(BaseConfig):
     sampling_support_capacity: int = Field(16 * 2**20, ge=1)
     """Entries (8 bytes each) in the per-step device buffer that holds captured sampling supports: the kept ids of every replayed request in one sampling step, plus sampler rows. Requests whose supports do not fit fail with an explicit error instead of being truncated; the server logs the maximum per-step total every minute."""
 
+    routed_experts_in_kv_cache: bool = False
+    """When routed experts are returned (``vllm.enable_return_routed_experts``, which ``trainer.enable_router_replay`` turns on), keep them in a GPU table indexed by KV-cache slot, written by the MoE layers inside the CUDA graphs, and gather each request's rows once when it finishes, instead of vLLM's per-step capture, host copy and block store. This removes most of the per-step host cost of returning routed experts. Requests with stop strings stream their rows, one step behind their tokens. The table takes ``num_moe_layers * experts_per_token`` bytes per KV-cache token (258 B for DeepSeek-V4-Flash, about 6% of its KV cache). With vLLM's extensible KV cache it comes out of ``gpu_memory_utilization`` (raise it by as much to keep the KV cache size); otherwise it is allocated on top of it. The engine logs the table's size at startup. Under P/D, prefill and decode each return the rows of the tokens they compute; with a KV connector, prefix-cache and loaded hits stop at the request's ``routed_experts_prompt_start``. Requires at most 256 experts and no pipeline or context parallelism or micro-batching, and refuses models whose prefix-cache hits can end inside a KV-cache block (Mamba 'align' hybrids)."""
+    engine_dp_sync_shared_memory: bool = False
+    """Run the EngineCore busy loop's data-parallel state sync (whether any rank has unfinished requests or all ranks want to pause, a gloo all-reduce every ``dp_sync_interval`` steps that blocks every rank until the slowest arrives) through node-local shared memory. A rank with unfinished requests and no pending pause already knows the result and does not wait; the others wait for every rank's flags. Every rank gets exactly the gloo all-reduce's result. Only takes effect when every DP rank runs on the same host, on x86, and without ``vllm.enable_fault_tolerance``; otherwise the engine logs why and keeps gloo."""
+
+    frontend_block_hashes: bool = False
+    """Hash each request's prompt blocks (for prefix caching and KV connectors) in the API server process and send them with the request, instead of in the EngineCore's input thread, where they compete with the engine's busy loop for the GIL. vLLM hashes at the GCD of the KV cache groups' block sizes (4 tokens for DeepSeek-V4), about 60 ms of Python per 75k-token prompt. The API server builds the engine's own request with the engine's reported prefix hash config and block hasher, so the hashes are bitwise the engine's. Only when every engine the API server talks to reports the same config (one engine per API server, as with an external DP load balancer); requests with multimodal inputs or prompt embeddings are still hashed by the engine."""
+
+    fast_prefix_cache_lookup: bool = False
+    """Look up a new request's locally cached prefix blocks in the EngineCore scheduler with fewer Python calls per block: ``BlockPool.get_cached_block`` reads the block hash map inline, and the full-attention and sliding-window searches over the prompt's block hashes look them up a chunk at a time with C-level ``map`` calls (the full-attention one stops at the first chunk with a miss). With a 4-token hash block a 75k-token prompt is about 19k hashes per KV cache group, which makes this lookup a multi-millisecond spike in ``schedule()`` for every new request. Same blocks and hit length as vLLM's lookup; applies only to the stock block pool and the vLLM source it was written against, otherwise the engine logs why and keeps the original."""
+
+    fast_block_ids: bool = False
+    """Build per-request KV block-id lists in the EngineCore scheduler with fewer Python steps per block: a leading run of the shared null block (the out-of-window prefix of sliding-window KV cache groups, ~30k blocks of an 80k-token DeepSeek-V4 request) becomes one repeated id, the rest is converted with C-level ``map`` calls, and NIXL's ``update_state_after_alloc`` counts prefix-hit blocks without that null run. Used when a request is scheduled after its KV load and when it finishes. Same block ids and NIXL state as vLLM; applies only to the vLLM source it was written against, otherwise the engine logs why and keeps the original."""
+
     enable_fp32_lm_head: bool = True
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented natively by vLLM's LogitsProcessor, which reads ``head_dtype`` off the HF config, so this flag injects ``hf_overrides = {"head_dtype": "float32"}``."""
 
@@ -74,6 +92,15 @@ class EngineSection(BaseConfig):
             if self.vllm.enable_prefix_caching is None:
                 self.vllm.enable_prefix_caching = True
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_swa_bounded_replay(self):
+        if (self.vllm.model_extra or {}).get("swa_bounded_replay"):
+            raise ValueError(
+                "vllm.swa_bounded_replay is not supported: it gives the first tokens of each request's last sliding "
+                "window approximate states the trainer never computes."
+            )
         return self
 
     @model_validator(mode="after")
@@ -95,17 +122,6 @@ class EngineSection(BaseConfig):
         set_engine_layout(self.vllm, engine_layout(self.vllm, gpus_per_node, nodes, pin_local))
 
     @property
-    def expert_parallel_default(self) -> bool:
-        """Whether ``vllm.enable_expert_parallel = None`` turns expert parallelism on."""
-        return False
-
-    @model_validator(mode="after")
-    def auto_setup_expert_parallel(self):
-        if self.vllm.enable_expert_parallel is None:
-            self.vllm.enable_expert_parallel = self.expert_parallel_default
-        return self
-
-    @property
     def kv_cache_offload_by_role(self) -> dict[str, KVCacheOffloadConfig | None]:
         """KV cache offload per P/D role (``prefill``/``decode``), or ``all`` when the config has no roles."""
         return {"all": self.kv_cache_offload}
@@ -116,8 +132,48 @@ class EngineSection(BaseConfig):
         return [self.vllm.speculative_config] if self.vllm.speculative_config else []
 
 
+NIXL_SIDE_CHANNEL_BASE_PORT = 5600
+"""NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
+``k``."""
+
+
 class EngineConfig(EngineSection, ComponentConfig):
     """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
+
+    role = "engine"
+    command = ["engine"]
+    kind = "service"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        # A standalone server checks only a token that its operator supplies: a token the launcher made would lock
+        # out every client. A server that requires one fails to start without it.
+        return AdminTokenUse(checks=self.server.admin_token_var, optional=True)
+
+    @property
+    def group_spans_nodes(self) -> bool:
+        """Whether the engine's servers form one expert parallel group over several nodes."""
+        vllm = self.vllm
+        return (
+            self.server_per_rank
+            and vllm.enable_expert_parallel
+            and vllm.data_parallel_size > vllm.data_parallel_size_local
+        )
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
+        if self.pd_sidecar is not None:
+            port = self.server.port + self.pd_sidecar.port_offset
+            ports.append(LaunchPort(name="pd-sidecar", port=port, count=servers))
+        if self.pd_kv_transfer is not None:
+            ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
+        if self.group_spans_nodes:
+            # The first node of the group runs its coordinator.
+            ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
+        if isinstance(self.kv_cache_offload, MooncakeKVCacheOffloadConfig):
+            # The node starts one client per NUMA node of its RDMA NICs, which only the node knows: list the most.
+            ports.append(LaunchPort(name="mooncake-client", port=MOONCAKE_CLIENT_PORT, count=MOONCAKE_MAX_CLIENTS))
+        return ports
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Transport the engine receives updated weights over. It selects the vLLM worker extension."""
@@ -129,12 +185,29 @@ class EngineConfig(EngineSection, ComponentConfig):
     pd_sidecar: PDSidecarConfig | None = None
     """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
     disaggregated deployment behind llm-d."""
+    server_per_rank: bool = False
+    """Run one API server process per local data parallel rank, each on its own ``tensor_parallel_size`` GPUs and
+    on ``server.port + k``, behind the router. The process of each node starts its node's servers and finds the
+    other nodes of the engine in ``PRL_HOSTS``. False runs one API server process for all of the node's ranks."""
+
+    def endpoints(self, component: str, role: Literal["prefill", "decode"] | None = None) -> EngineEndpoints:
+        """The API servers that the engine ``component`` runs on each of its nodes."""
+        servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        return EngineEndpoints(
+            component=component, role=role, port=self.server.port, servers_per_node=servers, host=self.server.host
+        )
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
         """The launchers size each engine's data parallelism; an engine config written by hand runs the sizes it
         gives."""
         set_engine_layout(self.vllm, engine_layout(self.vllm))
+        return self
+
+    @model_validator(mode="after")
+    def validate_server_per_rank(self):
+        if self.server_per_rank and self.vllm.data_parallel_size_local is None:
+            raise ValueError("server_per_rank needs vllm.data_parallel_size_local: the ranks, and servers, per node.")
         return self
 
     @model_validator(mode="after")
@@ -228,7 +301,7 @@ class EngineConfig(EngineSection, ComponentConfig):
             "speculative_config",
             "quantization_config",
             "moe_backend",
-            "data_parallel_start_rank",
+            "data_parallel_rank",
             "data_parallel_address",
         }
     )
@@ -250,6 +323,13 @@ class EngineConfig(EngineSection, ComponentConfig):
                 continue
             setattr(namespace, key, value)
 
+        # INTELLECT-4 uses its own turn format even though vLLM detects DeepSeek V4 from the architecture.
+        if self.vllm.tool_call_parser == "intellect4":
+            if "tokenizer_mode" not in extra_fields:
+                namespace.tokenizer_mode = "intellect4"
+            if "tool_parser_plugin" not in extra_fields:
+                namespace.tool_parser_plugin = "prime_rl.inference.vllm.intellect4"
+
         # Auto tool choice is gated on a tool-call parser being resolved, unless
         # explicitly overridden.
         if "enable_auto_tool_choice" not in extra_fields:
@@ -263,6 +343,11 @@ class EngineConfig(EngineSection, ComponentConfig):
         # cache-discount billing counters parse them off /inference/v1/generate.
         if "enable_prompt_tokens_details" not in extra_fields:
             namespace.enable_prompt_tokens_details = True
+
+        # vLLM's SWA bounded replay (DeepSeek-V4.1) prefills later layers on each request's last
+        # window only, so the first tokens of that window get approximate states the trainer
+        # never computes. Always compute every window exactly.
+        namespace.swa_bounded_replay = False
 
         # The orchestrator generates through /inference/v1/generate, a scale-out
         # endpoint that vLLM registers only with `--enable-scale-out`.
@@ -286,10 +371,12 @@ class EngineConfig(EngineSection, ComponentConfig):
         if self.enable_return_sampling_mask:
             namespace.return_sampling_mask = True
 
+        # With the Hub offline, vLLM would name the model by its cache path, which ModelExpress rejects.
         # The LoRA adapter is registered under the model name clients send, and vLLM rejects
         # an adapter named like a served base model, so serve the base under another name.
-        if self.vllm.enable_lora and "served_model_name" not in extra_fields:
-            namespace.served_model_name = [f"{self.vllm.model}-base"]
+        if "served_model_name" not in extra_fields:
+            model = self.vllm.model
+            namespace.served_model_name = [f"{model}-base" if self.vllm.enable_lora else model]
 
         kv_transfer_config = self.build_kv_transfer_config()
         if kv_transfer_config is not None:

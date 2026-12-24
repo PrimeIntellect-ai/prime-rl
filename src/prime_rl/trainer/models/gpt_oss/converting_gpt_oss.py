@@ -7,6 +7,8 @@ from prime_rl.trainer.models.conversion_ops import ConvOp, Rename
 
 
 class GptOssExperts(ConvOp):
+    preserves_rows = True
+
     def __init__(self, prefix: str) -> None:
         self.prefix = prefix
 

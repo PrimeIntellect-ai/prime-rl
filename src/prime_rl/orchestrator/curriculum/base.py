@@ -22,26 +22,32 @@ class Curriculum:
 
     def __init__(
         self,
-        config: CurriculumConfig | None,
+        config: CurriculumConfig,
         tasks: Sequence[vf.Task] | Iterator[vf.Task],
+        *,
+        pool_by_default: bool = True,
     ) -> None:
+        """``pool_by_default``: whether a config without a sampler uses the difficulty pool on
+        a finite taskset; algorithms that train on every group (``debug``, distillation) cycle."""
         from prime_rl.configs.components.orchestrator.curriculum import (
             AdvRangeGateConfig,
-            CurriculumConfig,
             DifficultyPoolSamplerConfig,
             StandardSamplerConfig,
         )
         from prime_rl.orchestrator.curriculum.gates import AdvRangeGate
         from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler, StandardSampler
 
-        config = CurriculumConfig() if config is None else config
-        self.sampler_type = config.sampler.type
-        if isinstance(config.sampler, StandardSamplerConfig):
+        sampler_config = config.sampler
+        if sampler_config is None:
+            use_pool = pool_by_default and isinstance(tasks, Sequence)
+            sampler_config = DifficultyPoolSamplerConfig() if use_pool else StandardSamplerConfig()
+        self.sampler_type = sampler_config.type
+        if isinstance(sampler_config, StandardSamplerConfig):
             self.sampler: TaskSampler = StandardSampler(tasks)
-        elif isinstance(config.sampler, DifficultyPoolSamplerConfig):
-            self.sampler = DifficultyPoolSampler(config.sampler, tasks)
+        elif isinstance(sampler_config, DifficultyPoolSamplerConfig):
+            self.sampler = DifficultyPoolSampler(sampler_config, tasks)
         else:
-            raise TypeError(f"Unsupported task sampler config: {type(config.sampler).__name__}")
+            raise TypeError(f"Unsupported task sampler config: {type(sampler_config).__name__}")
 
         self.gates: dict[str, AdmissionGate] = {}
         for name, gate_config in config.gates.items():
@@ -50,6 +56,14 @@ class Curriculum:
             else:
                 raise TypeError(f"Unsupported admission gate config: {type(gate_config).__name__}")
             self.gates[name] = gate
+        self.reconfigure(config)
+
+    def reconfigure(self, config: CurriculumConfig) -> None:
+        """Apply the live pass-rate window to future draws."""
+        from prime_rl.orchestrator.curriculum.samplers import DifficultyPoolSampler
+
+        if isinstance(self.sampler, DifficultyPoolSampler):
+            self.sampler.pass_rate_window = (config.min_pass_rate, config.max_pass_rate)
 
     def on_result(self, group: list[EpisodeHead]) -> bool:
         """Observe every result and admit trainable groups that pass every gate."""
@@ -80,7 +94,8 @@ class Curriculum:
         """Restore the sampler unless its type changed, and each gate by name. A new
         gate or a sampler of a new type starts fresh; state of a removed gate is dropped."""
         sampler_state = state_dict["sampler"]
-        # Checkpoints from before the sampler type was recorded only knew two samplers.
+        # TODO(0.14.0): read `state_dict["sampler_type"]`, and drop the legacy-checkpoint tests in
+        # test_curriculum.py. Checkpoints from before the sampler type was recorded only knew two samplers.
         saved_type = state_dict.get("sampler_type", "standard" if "cursor" in sampler_state else "difficulty_pool")
         if saved_type == self.sampler_type:
             self.sampler.load_state_dict(sampler_state)

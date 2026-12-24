@@ -4,7 +4,7 @@ from typing import Callable
 import pytest
 
 from tests.conftest import ProcessResult
-from tests.utils import check_no_error
+from tests.utils import check_no_error, shared_gpu_args
 
 pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 
@@ -38,8 +38,6 @@ def rl_process(
         "@",
         "tests/integration/configs/reverse-text-moe/start.toml",
         "--clean",
-        "--trainer.model.conversion-dir",
-        (output_dir / RUN_NAME / "model-conversion").as_posix(),
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",
@@ -48,6 +46,7 @@ def rl_process(
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 

@@ -24,7 +24,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Model Initialization](#model-initialization)
   - [Pausing or Checkpointing a Live Run](#pausing-or-checkpointing-a-live-run)
   - [Updating the Config Live](#updating-the-config-live)
-  - [Serving Checkpoints](#serving-checkpoints)
+  - [Exporting Checkpoints](#exporting-checkpoints)
 - [Observability](#observability)
   - [Config Files](#config-files)
   - [Log Files](#log-files)
@@ -85,11 +85,10 @@ Orchestrator
 
 An external orchestrator, such as Kubernetes, can run a run's pools itself instead of the
 launcher. `config.components()` (in `prime-rl-configs`) gives the `EnvWorkerPoolConfig` of each
-pool the run would start, keyed `envs/<split>/<source name>`, without writing files. Run `env-worker-pool @ <config>` for each with `PRL_ENV_BIND_ADDRESS` set to
-where it should listen (e.g. `tcp://0.0.0.0:5000`), and give the orchestrator
-`PRL_ENV_ADDRESSES`, a JSON object of the same keys to the addresses peers reach them at. A
-source's own `serve.address` still wins, and a source with neither waits on its address file
-as under the launcher. One address per source: replicas are the launcher's.
+pool the run would start, keyed `envs/<split>/<source name>`, and `config.placement()` its
+replicas. Run `env-worker-pool @ <config>` for each replica with the wiring env of the
+[configs package](../packages/prime-rl-configs/README.md). Each pool listens on its config's
+`port`, and the orchestrator connects to that port on every host of the pool.
 
 The orchestrator selects the least-loaded replica; its broker dispatches to the least-busy
 worker. Each worker loads its own Verifiers env and can execute multiple episodes concurrently.
@@ -107,9 +106,8 @@ the replica. `[serve.scoring]` bounds those calls in flight per replica (`max_co
 and how often each is tried before its rollout fails (`attempts`).
 
 `[serve]` configures the pool's address, static/elastic worker count and per-worker episode
-concurrency. Each broker publishes its bound address under
-`configs/attempt_N/resolved/envs/<split>/<name>.address` (or `<name>.<replica>.address` for
-multiple replicas). Broker and worker logs share the source's log file.
+concurrency. Each pool listens on a fixed port of its config (`env_worker_pool_port`, 7400, for
+the first pool, then counting up). Set another `env_worker_pool_port` to run two runs on one host. Broker and worker logs share the source's log file.
 
 ## RL Trainer
 
@@ -132,11 +130,11 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `orchestrator.batch_size` | Tasks per trainer step. |
 | `orchestrator.constant_trainer_batch_size` | Keep trainer batches constant when samples have no training signal, such as zero advantage on all tokens. Enabled by default. Disable it for faster collection with variable trainer batch sizes. |
 | `orchestrator.train.group_size` | Rollouts generated per task. |
-| `orchestrator.max_staleness` | Maximum token staleness (default 8): the version a batch trains on minus the policy version that sampled the token, queue time included. Staler tokens are masked out of the loss; the rest of the sample still trains. Tokens without a policy label (Dynamo engines) take their rollout's dispatch version. A sample is dropped only when nothing is left to train, and rollouts are never cancelled for staleness unless `strict_staleness` is set. The main staleness dial on long agentic rollouts — bump for throughput, lower for tighter on-policyness. Watch `staleness/token/masked`, `staleness/rollout/*` and `mismatch_kl/all/mean` when tuning. |
-| `orchestrator.strict_staleness` | Bound the staleness of every KV a trained token attends to (default `false`). A rollout counts as old as its dispatch version, since its earliest KVs come from that version. The orchestrator drops whole rollouts past `max_staleness`, and cancels in-flight groups past it before each weight update. Set it when attention to stale KVs destabilizes training; it trades throughput for strict on-policyness. Watch `staleness/rollout/dropped` and `dispatcher/cancelled/train`. |
+| `orchestrator.max_staleness` | Maximum token staleness (default 16): the version a batch trains on minus the policy version that sampled the token, queue time included. Staler tokens are masked out of the loss; the rest of the sample still trains. Tokens without a policy label (Dynamo engines) take their rollout's dispatch version. A sample is dropped only when nothing is left to train, and rollouts are cancelled for staleness only when `strict_staleness` is set (the default). The main staleness dial on long agentic rollouts — bump for throughput, lower for tighter on-policyness. Watch `staleness/token/masked`, `staleness/rollout/*` and `mismatch_kl/all/mean` when tuning. |
+| `orchestrator.strict_staleness` | Bound the staleness of every KV a trained token attends to (default `true`). A rollout counts as old as its dispatch version, since its earliest KVs come from that version. The orchestrator drops whole rollouts past `max_staleness`, and cancels in-flight groups past it before each weight update. Set it when attention to stale KVs destabilizes training; it trades throughput for strict on-policyness. Watch `staleness/rollout/dropped` and `dispatcher/cancelled/train`. |
 | `[orchestrator.train.algo]` | Training algorithm — its `type` names it (`grpo` default, `max_rl`, `rae`, `hierarchical_grpo`, `opd`, `opsd`, `sft`, `echo`). See [Algorithms](#algorithms). |
 | `trainer.model.freeze_moe_router` | Freeze MoE router gates (default `true` for RL, `false` for SFT). Router updates in RL shift the trainer's expert choices away from the ones inference sampled, amplifying the train-inference mismatch, so RL keeps the pretrained router. Set `false` to train it. |
-| `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Training sources](configuration.md#training-sources-orchestratortrainsource). |
+| `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Environments](configuration.md#environments). |
 | `[[orchestrator.eval.source]]` + `orchestrator.eval.interval` | Eval environments and cadence (default every 100 steps). |
 
 **Monitoring:**
@@ -155,7 +153,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `--run.name <name>` | Run name, also the run directory name under `<output_dir>` (override the directory separately via `--run.dir`). Auto-generated as `<envs>--<model>--<short-id>` when unset, so every launch gets a fresh, readable run directory. Set an explicit name for a predictable path — required to resume the run later. |
 | `--clean` | Wipe the run directory before starting. Useful when re-running a named run during iteration. |
 | `--max-steps N` | Stop after `N` trainer steps. Overrides the config value. |
-| `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. The fastest way to debug a misbehaving config. |
+| `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. With `[slurm]`, they go to `<run_dir>/launcher/bundles/<run id>/resolved/`, since the job creates its attempt when it starts. The fastest way to debug a misbehaving config. |
 
 ### Algorithms
 
@@ -255,6 +253,8 @@ columns.messages = "conversation"
 - **Resume.** The data state is the count of draws of every source. With the same sources, weights, GPUs, model-parallel layout and `num_workers`, a resume continues the draws exactly; `batch_size` may change, since the draws do not depend on it. The sources, their weights, the number of GPUs, the model-parallel layout (e.g. `model.cp`) and `num_workers` may change too. Sources match by name, as in pretraining: a kept source continues its draws, an added one (also a renamed one) starts at its first, and a removed one stops. From a change of the mixture on, the sources take turns by their draws since the change, so the new shares hold at once. Any of these changes starts every dataloader worker of every rank at the furthest draw that any saved worker had reached: a worker that was behind skips its draws up to there (at most the gap between the workers), every worker drops its sample drawn but not yet packed, and the rows of kept sources among them come back in the next pass. A checkpoint from before the mixture was recorded always starts that way and resumes with the configured weights. A resume stops with an error if a kept source's number of rows changed, or if such an older checkpoint has other sources than the configured ones.
 - **Validation.** `[val.data]` takes sources in the same shape. Every validation reads one epoch: without weights, every row of every source once.
 
+For shuffled SFT, each worker builds the same seeded NumPy permutation as Hugging Face Datasets at the start of a source pass. Allow temporary space for one native integer per row. With a single source, each worker keeps only the indices it will draw. With a mixture, each worker keeps an index per row of each active source. Indices use four bytes up to 2^32 rows per source and eight bytes above that.
+
 ### Dataset Format
 
 Two accepted layouts:
@@ -305,9 +305,9 @@ clear_thinking = true
 
 The same config selects the renderer for RL under `[orchestrator.renderer]`. The [`renderers` README](https://github.com/PrimeIntellect-ai/renderers#custom-renderers) shows the class behind this example.
 
-**Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8.
+**Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, Qwen4, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8/Qwen4.
 
-**VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, and Qwen3.8 Flash Next (`qwen4_exp`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
+**VLM training requires a custom PrimeRL implementation.** Training a model with `[model.vlm]` set (SFT or RL) only works for models with a registered PrimeRL VLM class: Qwen3.5 dense and MoE, Qwen3.8 Flash Next (`qwen4_exp`), and Qwen4 MoE (`qwen4_moe`, text and images). See [`dev/examples/color-codeword/`](../dev/examples/color-codeword) for SFT and multi-node image RL configurations.
 
 See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectories) for the full picture.
 
@@ -321,7 +321,7 @@ uv run sft @ dev/examples/reverse-text/sft.toml --monitors.wandb
 
 Multi-GPU and multi-node use torchrun under the hood (the `sft` entrypoint manages this for you — see [Scaling § SFT and Torchrun](scaling.md#sft-and-torchrun) for non-default layouts; multi-node SFT goes through [SLURM](scaling.md#slurm)).
 
-The run streams to the Prime Intellect platform by default — see [Prime](#prime).
+Add `--monitors.prime` to stream the run to the Prime Intellect platform — see [Prime](#prime).
 
 ### Online Evals
 
@@ -347,7 +347,7 @@ num_train_gpus = 1  # trainer
 num_infer_gpus = 1  # inference
 ```
 
-The launcher starts the inference server, one env worker pool per eval source, and an online-eval process next to the trainer (it logs to `logs/attempt_<n>/eval.log`). NCCL is the default weight transport; set `[weight_broadcast] type = "modelexpress"` to send the weights through [ModelExpress](model-express.md) instead. The trainer broadcasts weights at startup (fail-fast) and at every step an eval env is due, Every broadcast runs the same four-stage handshake in `broadcasts/step_{n}`: the trainer offers the version (`.sender_ready`) and blocks, the online-eval process acknowledges (`.receiver_ready`), then the trainer transfers (`.started`) and commits (`.finished`). It runs the due envs sequentially per broadcast, so every epoch measures exactly one policy version. Set `[weight_broadcast] type = "filesystem"` to reload weights from disk instead. LoRA and externally managed inference use filesystem broadcast automatically. The base model is evaluated before the first step (disable with `eval.skip_first_step`), and the final broadcast always fires every env. In-flight eval episodes are cancelled by default when the next checkpoint is ready, so stale evals do not delay a weight update. Set `eval.cancel_on_new_checkpoint = false` to drain every triggered epoch instead. The trainer can idle while it waits for slow evals. They are sized by the same adaptive concurrency controller as the orchestrator; bound it with `[eval.concurrency]` (`min_inflight` / `max_inflight`; set them equal for fixed concurrency).
+`deployment.num_infer_gpus` defaults to 0 for SFT, since only online evals use inference, so a run with an `[inference]` block sets it. The launcher starts the inference server, one env worker pool per eval source, and an online-eval process next to the trainer (it logs to `logs/attempt_<n>/online-eval.log`). NCCL is the default weight transport; set `[weight_broadcast] type = "modelexpress"` to send the weights through [ModelExpress](model-express.md) instead. The trainer broadcasts weights at startup (fail-fast) and at every step an eval env is due, Every broadcast runs the same four-stage handshake in `broadcasts/step_{n}`: the trainer offers the version (`.sender_ready`) and blocks, the online-eval process acknowledges (`.receiver_ready`), then the trainer transfers (`.started`) and commits (`.finished`). It runs the due envs sequentially per broadcast, so every epoch measures exactly one policy version. Set `[weight_broadcast] type = "filesystem"` to reload weights from disk instead. Externally managed inference, and LoRA without `model.lora.merge_for_inference`, use filesystem broadcast automatically. The base model is evaluated before the first step (disable with `eval.skip_first_step`), and the final broadcast always fires every env. In-flight eval episodes are cancelled by default when the next checkpoint is ready, so stale evals do not delay a weight update. Set `eval.cancel_on_new_checkpoint = false` to drain every triggered epoch instead. The trainer can idle while it waits for slow evals. They are sized by the same adaptive concurrency controller as the orchestrator; bound it with `[eval.concurrency]` (`min_inflight` / `max_inflight`; set them equal for fixed concurrency).
 
 #### Multi-Node Trainer and Inference Pool
 
@@ -365,6 +365,8 @@ tensor_parallel_size = 8
 [slurm]
 job_name = "my-run"
 ```
+
+As in `rl`, `[inference.deployment]` sets the nodes of one inference replica, and `deployment.num_infer_nodes` the total. With `inference.vllm.enable_expert_parallel`, the engine of a replica spans its nodes ([Wide-EP](inference.md#wide-ep)).
 
 The shared script passes the trainer rank-0 hostname directly to the online-eval process for NCCL weight broadcasts. With ModelExpress, it starts the server on the trainer head node and points the trainer and the online-eval process at it. Each transfer is synchronous, but eval rollout execution overlaps with later training steps. The allocation remains active while the final eval finishes. Without `max_steps`, online-eval never sees a final broadcast, so the job remains active until walltime. Trainer and online-eval log to one shared W&B run. The trainer creates it, and online-eval finalizes it.
 
@@ -509,9 +511,21 @@ uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-last 3  # rolling window of 3
 uv run rl @ rl.toml --ckpt.interval 25 --ckpt.keep-interval 100  # …plus permanent every 100
 ```
 
+The master rank deletes past checkpoints in a background thread, so training steps do not wait for the deletion. If the deletions fall behind the saves, the trainer logs a warning and waits for them, and the end of training waits for any deletions still running.
+
+A LoRA run's checkpoint step also holds `step_<N>/adapter/manifest.json`, which describes the adapter in the trainer checkpoint. The trainer writes it before `trainer/.metadata`, so every complete step has it. To get the adapter in the PEFT format, export it with `tools/convert_dcp_to_bf16.py` (see [Exporting Checkpoints](#exporting-checkpoints)). The manifest records:
+
+- the base model: its name, plus its Hub commit when the trainer loaded it from the Hub cache, or the SHA-256 of each safetensors file when `model.name` is a local directory;
+- the adapter's rank, alpha, target modules and dtype (a list if its parameters mix dtypes);
+- its layout: `peft`, or `prime-moe-experts` for grouped expert adapters that only prime-rl's vLLM patch reads;
+- whether the trainer checkpoint holds the base (`adapter_only`);
+- the prime-rl version and git commit, `$PRL_RUN_ID` and the step.
+
+With `ckpt.adapter_only` (`--trainer.ckpt.adapter-only` in `rl`, `--ckpt.adapter-only` in `sft`), the trainer checkpoint leaves out the frozen base and holds only the adapter, its optimizer state and the progress, so its size follows the adapter instead of the base. A LoRA run on an HF model loads the base from `model.name` when it resumes, so it can resume from either kind of step. It first checks that `model.name` is the base recorded in the step's manifest and stops if it is not; it then reads only the adapter, optimizer state and progress from the step, even one that holds the base. A step saved before the manifest existed loads the base it holds. An adapter-only run needs a `model.name` that is an HF model, not a checkpoint step directory. Steps saved without `adapter_only` keep the base, so older checkpoints resume unchanged.
+
 ### Asynchronous Checkpoints
 
-By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues:
+By default a trainer step waits until its checkpoint is written to storage. With `async_save` (`--trainer.ckpt.async-save` in `rl`, `--ckpt.async-save` in `sft`), a save only copies each rank's model and optimizer state into pinned host memory. A background thread then writes the copy to storage while training continues, along with the model and tokenizer files, a LoRA run's `adapter/`, the dataloader state and `mapping.json`:
 
 ```bash
 uv run rl @ rl.toml --ckpt.interval 2 --trainer.ckpt.async-save
@@ -526,27 +540,29 @@ The checkpoint holds the same state that a synchronous save at that step would w
 Some things to know:
 
 - **Host memory.** Each rank keeps pinned host buffers about the size of its checkpoint shard (model plus optimizer state), and reuses them for every save. On a node, this adds up to the node's share of the full checkpoint. With optimizer offload, this comes on top of the offloaded state itself.
+- **Planning once.** DCP plans the first save of a trainer process: rank 0 gathers every rank's plan, then builds and checks the global plan. Later saves, synchronous ones too, reuse that plan while every rank's checkpointed tensors keep their names, shapes, shards and dtypes and the state dict keeps its nesting; a rank whose plan changed in any of these sends it, and rank 0 plans again. At scale the planning takes seconds, which the writer thread would otherwise spend on every save while training runs.
 - **One save at a time.** A save first waits for the previous write to finish. If the checkpoint interval is shorter than a write takes, the trainer waits for the write.
 - **Completeness.** DCP writes `trainer/.metadata` after every rank has written its shards. A resume skips any step whose trainer checkpoint has no `.metadata`, for example one that was still being written when the job died. `keep_last` and `keep_interval` only count checkpoints that finished writing, so cleanup never deletes the newest finished checkpoint to make room for one that is still in flight.
 - **Failures.** If a background write fails, the trainer raises its error at the next optimizer step, the next save or the end of training, and stops. The final checkpoint, and any checkpoint requested through the control API, is written before the trainer exits or reports it as saved.
+- **Exiting during a write.** If the trainer fails while a write is in flight, it waits up to 10 minutes for the write to finish before it exits, so the step is kept on local disk. Ctrl-C, SIGTERM and SIGKILL end the trainer without waiting, and a resume skips the step that was being written.
 
 #### Remote Checkpoints
 
-`[ckpt.remote]` (`[trainer.ckpt.remote]` in `rl`) mirrors trainer checkpoints to an S3-compatible object store, with a retention policy of its own:
+`[ckpt.remote]` mirrors checkpoints to an S3-compatible object store, with a retention policy of its own:
 
 ```toml
 [ckpt]
 keep_last = 2              # disk
 
-[ckpt.remote]              # [trainer.ckpt.remote] in rl
+[ckpt.remote]
 dir = "s3://bucket/run/checkpoints"
 keep_last = 10             # remote; both None keeps every step
 keep_interval = 500
 ```
 
-Credentials and the endpoint come from the `AWS_*` environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for R2). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk. Node 0's sync process also uploads the step's model files (`config.json`, tokenizer), and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
+Credentials and the endpoint come from the object store's standard environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL` for S3/R2; `GOOGLE_*` / `AZURE_*` for `gs://` / `az://`). No trainer rank moves checkpoint data: the local rank 0 of each node starts a sync process, which uploads the shards its node's ranks wrote once a step is on disk and pulls remote steps (including external `--resume.dir` forks). Node 0's sync process also uploads the step's model files (`config.json`, tokenizer) and a LoRA run's `adapter/`, and `.metadata` after every node's shards are in, so a remote step is complete exactly when its `.metadata` is. The trainer applies both policies as it does without a remote (not after a pause save, and ignoring steps past `--resume.step`), and queues the deletions on node 0's sync process after the uploads, so a step never leaves the disk before it is uploaded. A run without `--resume` refuses a remote that already has steps.
 
-On resume, the latest complete step on disk or in the remote is picked. A step that is only in the remote is pulled while the trainer builds its model, each node fetching a share of its files, and the trainer waits for the pull only when it loads the checkpoint. The checkpoint directory must be shared by every node, as for any multi-node checkpoint. The trainer waits for the final upload before it exits, and raises if a sync process failed. Only the trainer checkpoint is mirrored, so `rl` still resumes from the run directory, which needs the orchestrator checkpoint: `rl --resume` fails fast when the remote has a later step than the run directory.
+On resume, the latest complete step on disk or in the remote is picked. A step that is only in the remote is pulled by each node's sync process while the trainer builds its model, each node fetching a share of its files, and the trainer waits for the pull only when it loads the checkpoint. The checkpoint directory must be shared by every node, as for any multi-node checkpoint. The trainer waits for the final upload before it exits, and raises if a sync process failed. In `rl`, the orchestrator also mirrors `step_<N>/orchestrator/` (including its snapshot ledger when enabled) to the same `[ckpt.remote]` store via a non-blocking background worker, committing `orchestrator/progress.pt` last, and `rl --resume` picks the latest step whose trainer and orchestrator checkpoints are both complete (failing fast if the remote holds newer trainer-only steps). You can also fork from an external remote step by passing `--resume.dir s3://bucket/parent/checkpoints/step_<N>` (or `s3a://`, `gs://`, `az://`, `azure://`, `abfs://`, `abfss://`, `file://`), which prefetches the parent step into an isolated local cache and deletes the cached copy immediately after loading.
 
 ### Resuming a Run
 
@@ -644,13 +660,13 @@ A resume can add, remove or change train and eval sources.
 | `model.init.type` | Weights | Architecture and tokenizer | Default for |
 |---|---|---|---|
 | `scratch` | The model's own random init, seeded with `model.init.seed` | `model.name` | `uv run pretrain` |
-| `pretrained` | The weights stored at `model.name`: an HF model (Hub id or local directory), or the trainer checkpoint in a step directory (`.../step_<N>`) of another run | `model.name`; for a step directory, its `config.json` and tokenizer files | `uv run sft`, `uv run rl` |
+| `pretrained` | The weights stored at `model.name`: an HF model (Hub id or local directory), or the trainer checkpoint in a step directory (`.../step_<N>` or remote URL `s3://bucket/.../step_<N>`) of another run | `model.name`; for a step directory, its `config.json` and tokenizer files | `uv run sft`, `uv run rl` |
 
-Both types work with every entrypoint, and a `[model.init]` table without `type` keeps the entrypoint's default. In RL, set `name` and `init` in the shared `[model]`. The trainer recognizes a step directory by its `trainer/` directory when it loads the weights. A step directory supplies only the weights: the run starts at step 0 with a fresh optimizer, scheduler and data. To continue a run with its optimizer state, step and data position, use `[resume]` instead, or `--resume.dir` to fork another run of the same kind (see [Resuming a Run](#resuming-a-run)). A model without a from-scratch init fails at startup with `scratch`, naming the parameters its init does not reach. The renderer cannot be picked from a step directory, so a run from one sets it explicitly; inference's `"auto"` tool-call and reasoning parsers try `tokenizer.name` first, so setting it to the HF model name keeps them. A resumed trainer and the export read the `config.json` and tokenizer from the run's own checkpoint, which holds copies; the RL orchestrator and the inference servers still read `model.name`, so to resume once the source step directory is gone, set `model.name` to one of the run's own step directories.
+Both types work with every entrypoint, and a `[model.init]` table without `type` keeps the entrypoint's default. In RL, set `name` and `init` in the shared `[model]`. The trainer recognizes a local step directory by its `trainer/` directory when it loads the weights, and an object-store step URL (e.g. `s3://bucket/.../step_<N>`) by its `step_<N>` suffix. For a remote step URL, every component (trainer, orchestrator, inference) needs credentials for that store; each node caches only the small model files (`config.json`, tokenizer) under `~/.cache/prime-rl/remote_checkpoints/` while weights stream directly from object storage. A step directory supplies only the weights: the run starts at step 0 with a fresh optimizer, scheduler and data. To continue a run with its optimizer state, step and data position, use `[resume]` instead, or `--resume.dir` to fork another run of the same kind (see [Resuming a Run](#resuming-a-run)). A model without a from-scratch init fails at startup with `scratch`, naming the parameters its init does not reach. The renderer cannot be picked from a step directory, so a run from one sets it explicitly; inference's `"auto"` tool-call and reasoning parsers try `tokenizer.name` first, so setting it to the HF model name keeps them. A resumed trainer and the export read the `config.json` and tokenizer from the run's own checkpoint, which holds copies; the RL orchestrator and the inference servers still read `model.name`, so to resume once the source step directory is gone, set `model.name` to one of the run's own step directories.
 
 The trainer sends its weights to inference (RL, SFT online evals) at startup. When those weights are not HF weights stored at `model.name` (`scratch`, or a checkpoint step directory as `model.name`, which the inference server recognizes when it starts), the inference server starts with placeholder weights (`inference.vllm.load_format = "dummy"`) instead of loading them from disk.
 
-- LoRA sends only the adapter, so inference loads the base weights itself, and LoRA needs HF weights at `model.name`.
+- LoRA needs HF weights at `model.name`. Without `model.lora.merge_for_inference`, the trainer sends only the adapter, so inference loads the base weights itself.
 - A speculative draft with its own `model` still loads from disk. A `draft_model` draft (vLLM loads it with the target's load format) and a draft that reads its weights from `model.name` (MTP, DSpark without a `model`) are rejected.
 - Setting `inference.vllm.load_format` explicitly overrides this.
 
@@ -686,28 +702,50 @@ With `orchestrator.ckpt.rollouts`, the orchestrator saves N with its rollouts wh
 A `checkpoint` action takes the same two calls and saves step N without stopping the run. Since the trainer keeps going, the orchestrator has to receive its request before the trainer finishes N and requests N + 1; a later request gets a 409 because the orchestrator no longer has the state of N:
 
 ```bash
-curl -X POST localhost:8040/v1/actions -H 'content-type: application/json' -d '{"type": "checkpoint"}'
-curl -X POST localhost:8041/v1/actions -H 'content-type: application/json' -d '{"type": "checkpoint", "step": 12}'
+curl -X POST localhost:8040/v1/actions -H "$AUTH" -H 'content-type: application/json' -d '{"type": "checkpoint"}'
+curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/json' -d '{"type": "checkpoint", "step": 12}'
 ```
 
 The trainer also lists the checkpoints in its checkpoint dir, ascending by step. A step is `complete` once the trainer finished saving it; an incomplete one is still being written (or was interrupted):
 
 ```bash
-curl localhost:8040/v1/checkpoints
+curl localhost:8040/v1/checkpoints -H "$AUTH"
 # {"checkpoints": [{"step": 10, "complete": true}, {"step": 12, "complete": false}]}
 ```
 
-### Updating the Config Live
+For remote checkpoints, `complete` requires committed trainer metadata in the object store.
+A failed upload remains trainer-owned until every node has finished its writes. The trainer then
+reports `phase: failed` and relinquishes the step to recovery. A missing transfer or a disconnected
+stream never signals a handoff. Later steps can still upload. Flush and shutdown report an error
+if the latest upload failed.
 
-With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action:
+### Live progress
+
+`GET /v1/progress` streams server-sent events named `progress` with JSON snapshots from each control server.
+Each connection starts with the latest snapshot. Phase and step changes wake readers immediately.
+Within a phase, the orchestrator samples batch and evaluation counts at most every 250 ms.
+Transfer counters update as files and ranges finish. Slow readers receive the latest snapshot.
+FastAPI sends keepalive comments on idle connections. Reconnecting returns the current snapshot.
 
 ```bash
-curl localhost:8041/v1/config > current.json
+curl -NfsS localhost:8040/v1/progress -H "$AUTH"  # trainer and checkpoint transfer
+curl -NfsS localhost:8041/v1/progress -H "$AUTH"  # batch, evaluation and in-flight counts
+```
+
+Report a phase with `controller.progress.report("training", step=progress.step)`.
+Each call replaces the component snapshot in memory. Keep credentials, prompts and configuration out of reports.
+
+### Updating the Config Live
+
+With `--orchestrator.control`, you can also resubmit the full orchestrator config while the run is going. Read the current config, edit it, and submit it back as an `update_config` action. `$AUTH` is the admin token header from [Pausing or Checkpointing a Live Run](#pausing-or-checkpointing-a-live-run):
+
+```bash
+curl localhost:8041/v1/config -H "$AUTH" > current.json
 # {"revision": 0, "step": 41, "config": {...}}
 jq '{type: "update_config", config: (.config | .max_staleness = 4 | .train.source[0].sampling.temperature = 0.8)}' current.json > update.json
-curl -X POST localhost:8041/v1/actions -H 'content-type: application/json' -d @update.json
+curl -X POST localhost:8041/v1/actions -H "$AUTH" -H 'content-type: application/json' -d @update.json
 # {"id": "7b0e...", "type": "update_config", "state": "pending", "step": null, "changes": [{"path": "train.source[0].sampling.temperature", "old": 1.0, "new": 0.8}, {"path": "max_staleness", "old": 8, "new": 4}]}
-curl localhost:8041/v1/actions/7b0e...
+curl localhost:8041/v1/actions/7b0e... -H "$AUTH"
 # {"id": "7b0e...", "type": "update_config", "state": "applied", "step": 43, "changes": [...]}
 ```
 
@@ -722,14 +760,15 @@ Only these fields are live; every other field is frozen:
 | `train.source[*].ratio` | Changes the env mix weights. |
 | `train.source[*].group_size` | Changes how many rollouts each new group of the source gets. Groups that already started keep the size they started with. `batch_size` must stay divisible by every source's group size, and `concurrency.max_inflight` must stay at least the largest. Set it per source: the group-level `train.group_size` is only a default for the sources and is frozen. |
 | `train.source[*].sampling` | Changes a source's `temperature`, `max_completion_tokens` and `extra_body`. `top_p`, `top_k` and `logprobs` are frozen: they decide sampling replay and top-logprob streams at launch. Set sampling per source: the group-level `train.sampling` is only a default for the sources and is frozen. |
+| `train.source[*].curriculum.min_pass_rate`, `train.source[*].curriculum.max_pass_rate` | Moves a source's pass-rate window. Groups finalized from then on train only inside the new window, and the difficulty-pool sampler applies it from the next draw. Set it per source: the group-level `train.curriculum` is only a default for the sources and is frozen. |
 | `eval.source[*].interval` | Changes eval cadence from the next policy update. |
 | `train.source[*].algo.length_penalty` | Changes a GRPO source's length penalty: its weights, its type, or turning it on (a config) or off (`null`). It applies to every group scored from the next step on, including groups already running, since a group is scored when its last rollout finishes. Set it per source: the group-level `train.algo` is only a default for the sources and is frozen. |
 
-Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula, eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.utils.diff`); every other field is frozen.
+Frozen fields include the model, tokenizer, renderer, transports, monitors, logging, checkpointing, output directory, padding and the trainer topology, which are fixed at launch. `seq_len` and `max_steps` are frozen because the trainer depends on them. Eval group sizes, algorithms (except the length penalty), curricula (except the pass-rate window), eval sampling and task selection are frozen, as are adding, removing, renaming or reordering sources and turning eval on or off. In the config, a live field is annotated with `Annotated[T, Live()]` (from `prime_rl.utils.diff`); every other field is frozen.
 
 ### Exporting Checkpoints
 
-Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). It exports full fine-tunes only — LoRA checkpoints are rejected.
+Trainer checkpoints are DCP-sharded; export them to HF-format safetensors with `tools/convert_dcp_to_bf16.py`. The script reads the model config from the run's resolved config and writes sharded safetensors plus config/tokenizer assets to `<ckpt_dir>/weights` (or a second positional arg). For a LoRA run, it exports the adapter instead: `adapter_model.safetensors` and `adapter_config.json` in the PEFT format, as a filesystem weight broadcast writes them. This works for steps saved with or without `ckpt.adapter_only`.
 
 ```bash
 # stream one decoder layer at a time on CPU
@@ -738,6 +777,8 @@ uv run python tools/convert_dcp_to_bf16.py outputs/my-run/checkpoints/step_10
 # load and write up to four decoder layers concurrently on CPU
 uv run python tools/convert_dcp_to_bf16.py outputs/my-run/checkpoints/step_10 --workers 4
 ```
+
+The export tools run a model's or tokenizer's custom code (`auto_map` in its config) only with `--trust-remote-code`: exporting a run whose config sets `trust_remote_code` without the flag fails and asks for it, so an export runs no code from the checkpoint unless asked.
 
 N-gram tables are read one stored DCP chunk at a time (one per training rank) and written as their HF table shards. `--workers` bounds how many decoder layers or tables are in flight; peak host memory is each in-flight decoder layer with its conversion buffers, plus, for each in-flight table, about twice its largest DCP storage chunk in the stored dtype (PyTorch holds the raw bytes while decoding a chunk).
 
@@ -756,20 +797,23 @@ Each launch writes its command, input TOML, and resolved JSON files to
 
 ### Log Files
 
-The launcher tees every process's stdout/stderr into `<run_dir>/logs/attempt_<n>/` — every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. The full layout (single-node runs skip the `node_*.log` and `router.log` files — there the router logs into `inference.log`):
+Each process copies its stdout and stderr into `<run_dir>/logs/attempt_<n>/<key>.log`, where `<key>` is its component key. Every launch (fresh or resumed) gets its own numbered attempt directory, and `logs/latest` symlinks to the current one. A component that runs on several nodes logs to `<key>/node_<rank>.log`, and `<key>.log` links to its node 0. Output that a process writes to stderr before its log opens (e.g. a config error) goes to the terminal or the SLURM job log. The full layout:
 
 ```
 <run_dir>/logs/latest/     # symlink -> attempt_<n>, one per launch
 ├── trainer.log                  # rank 0 only; symlink → trainer/node_0.log on multi-node
 ├── orchestrator.log             # single instance, single file
-├── eval.log                     # `uv run eval` process, or the SFT online-eval process
-├── inference.log                # symlink → inference/node_0.log on multi-node
+├── eval.log                     # `uv run eval` process
+├── online-eval.log              # the SFT online-eval process
+├── engine.log                   # symlink → engine/node_0.log on multi-node
+├── engine-{prefill,decode}.log  # per-role engines of a disaggregated deployment
+├── router.log                   # the router in front of the engines
+├── modelexpress-server.log      # the run's ModelExpress server, if it starts one
+├── mooncake.log                 # the run's Mooncake master, if it starts one
 ├── trainer/
 │   ├── node_*.log               # per-node trainer stdout (multi-node only)
 │   └── torchrun/<rdzv>/attempt_0/<rank>/{stdout,stderr}.log   # per-rank
-├── inference/
-│   ├── node_*.log               # per-node inference stdout (multi-node only)
-│   └── router.log               # the single global router (multi-node only)
+├── engine/node_*.log             # per-node engine stdout (multi-node only)
 └── envs/{train,eval}/<env_name>.log # source's worker pool (broker + worker processes)
 ```
 
@@ -778,9 +822,8 @@ Env logs are the first place to look for env-side errors (most user code lives t
 Live tailing from a single point (works on the head node for multi-node runs over a shared filesystem):
 
 ```bash
-tail -F <run_dir>/logs/latest/{trainer,orchestrator,eval,inference}.log
+tail -F <run_dir>/logs/latest/{trainer,orchestrator,online-eval,engine,router}.log
 tail -F <run_dir>/logs/latest/trainer/node_*.log   # multi-node only
-tail -F <run_dir>/logs/latest/inference/router.log # multi-node only
 ```
 
 ### Dashboard
@@ -828,9 +871,9 @@ Or turn it on with a `[monitors.prime]` table, which can also name the Prime run
 name = "my-experiment"
 ```
 
-The process that supervises the launch registers the run before the components start, and every component logs to it. That is the `rl` or `sft` launcher, also inside a single-node SLURM job, or the run owner that wraps a multi-node SLURM job's step. The run's id is also the run identity (`PRL_RUN_ID`) and the W&B run id. On `rl` the orchestrator uploads the episodes and its metrics, and the trainer uploads its per-step metrics. A trainer started without the `rl` launcher has no Prime run to log to, so it fails with the monitor on. On `sft` the run carries the dataset-batched training fields (`max_steps`, `batch_size`, `seq_len`) and the trainer's per-step metrics and validation losses. Online evals log to the same run, like an `rl` run's: the online-eval process uploads its eval metrics and every eval episode. The components only flush their uploads; the process that registered the run finishes it once every component exited. A launch that fails marks the run failed, and so does a SLURM job that SLURM cancels or stops at its time limit.
+The process that supervises the launch registers the run before the components start, and every component logs to it. That is the local `rl` or `sft` launcher, or the run owner that wraps the node agents of a SLURM job. The run's id is also the run identity (`PRL_RUN_ID`) and the W&B run id. On `rl` the orchestrator uploads the episodes and its metrics, and the trainer uploads its per-step metrics. A trainer started without the `rl` launcher has no Prime run to log to, so it fails with the monitor on. On `sft` the run carries the dataset-batched training fields (`max_steps`, `batch_size`, `seq_len`) and the trainer's per-step metrics and validation losses. Online evals log to the same run, like an `rl` run's: the online-eval process uploads its eval metrics and every eval episode. The components only flush their uploads; the process that registered the run finishes it once every component exited. A launch that fails marks the run failed, and so does a SLURM job that SLURM cancels or stops at its time limit.
 
-The platform run needs `PRIME_API_KEY` (`prime login` or the env var) and a team (`PRIME_TEAM_ID`, or the team selected with `prime login`) enabled for external runs. Like the W&B monitor, an enabled monitor without a key, or one whose registration fails (no team, a team outside the allowlist), fails the launch: authenticate, select a team with `prime switch`, or leave the monitor off. `PRIME_RUNS_MODE=disabled` keeps the monitor configured but opens no platform run; `RUN_ID=<id>` attaches to an external run a launcher already created instead of registering a new one. Hosted runs log to their platform run without `--monitors.prime`: `RUN_ID`, or `PRIME_RUNS_EVAL_ID` for a hosted eval, turns the monitor on. `PRIME_RUNS_MODE=disabled` turns that off too. Currently internal-only.
+The platform run needs `PRIME_API_KEY` (`prime login` or the env var) and a team (`PRIME_TEAM_ID`, or the team selected with `prime login`) enabled for external runs. Like the W&B monitor, an enabled monitor without a key, or one whose registration fails (no team, a team outside the allowlist), fails the launch: authenticate, select a team with `prime switch`, or leave the monitor off. `PRIME_RUNS_MODE=disabled` keeps the monitor configured but opens no platform run. `monitors.prime.run_id` attaches to a run that a platform already created instead of registering a new one: the launcher makes it `PRL_RUN_ID` and leaves the run's status to the platform. A platform that launches the components itself sets `monitors.prime` (with `run_id`) in the config it builds and `PRL_RUN_ID` to the same id. A hosted eval logs to its evaluation without `--monitors.prime`: `PRIME_RUNS_EVAL_ID` turns the monitor on, and `PRIME_RUNS_MODE=disabled` turns that off too. Currently internal-only.
 
 ## Rules of Thumb
 

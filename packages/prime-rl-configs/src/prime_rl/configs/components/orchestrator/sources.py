@@ -105,9 +105,9 @@ class TrainSourceConfig(EnvConfig):
     Setting only some params keeps the group's algorithm; a different ``type`` is
     this env's own algorithm. Frozen except its live fields (the GRPO ``length_penalty``)."""
 
-    curriculum: CurriculumConfig | None = None
-    """User-authored task sampler and admission gates. None cycles
-    through the taskset and admits every finalized group."""
+    curriculum: CurriculumConfig = CurriculumConfig()
+    """Task sampler, admission gates and pass-rate window for this env. Setting only some
+    fields keeps the group's curriculum for the rest."""
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -216,6 +216,9 @@ class TrainConfig(SourceGroupConfig):
     group_size: int = Field(1, ge=1)
     """Rollouts generated per example that every training source inherits unless it
     sets its own. ``batch_size`` must be divisible by every source's group size."""
+
+    curriculum: Annotated[CurriculumConfig, Frozen()] = CurriculumConfig()
+    """Curriculum that every training source inherits, field by field."""
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""

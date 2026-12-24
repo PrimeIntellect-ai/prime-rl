@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import iter_trainable_traces
+from prime_rl.orchestrator.algo.base import has_uniform_reward, iter_trainable_traces, pass_rate, pass_rate_skip_reason
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -31,6 +31,7 @@ from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Prog
 from prime_rl.orchestrator.utils import (
     episode_env_name,
     episode_group_id,
+    group_passed,
     min_fresh_version,
     train_work,
 )
@@ -153,6 +154,31 @@ def write_token_advantages(traces: Iterable[TraceHead]) -> list[TraceHead]:
     return lost
 
 
+SKIP_REASONS = ("uniform reward", "below min_pass_rate", "above max_pass_rate")
+"""Why a finalized group with trainable traces is skipped: the uniform-reward skip of
+group-relative algorithms, then the source's pass-rate window."""
+
+
+def skip_reason(
+    survivors: list[TraceHead],
+    *,
+    skip_uniform_reward: bool,
+    min_pass_rate: float,
+    max_pass_rate: float,
+    env_name: str,
+) -> str | None:
+    """Why a group with trainable traces ``survivors`` is skipped, or None if it trains. The
+    window ``[min_pass_rate, max_pass_rate]`` is inclusive on both ends and counts the rollouts
+    that passed (``shaping_passed``); groups the uniform-reward skip drops count under that skip,
+    not the window."""
+    if skip_uniform_reward and has_uniform_reward(survivors):
+        return "uniform reward"
+    if min_pass_rate <= 0.0 and max_pass_rate >= 1.0:
+        return None
+    rate = pass_rate(survivors, env_name)
+    return pass_rate_skip_reason(rate, min_pass_rate, max_pass_rate, skip_solved_all=False)
+
+
 class TrainSink(Reconfigurable):
     """Score native episodes, admit groups, then compile trainer payloads."""
 
@@ -160,7 +186,6 @@ class TrainSink(Reconfigurable):
         self,
         config: OrchestratorConfig,
         *,
-        tokenizer,
         train_envs: TrainEnvs,
         progress: Progress,
         batch_size: int,
@@ -173,7 +198,6 @@ class TrainSink(Reconfigurable):
         ``group_size`` returns the size a group was drawn with, or None if unknown; an
         unknown group takes its env's current group size."""
         self.config = config
-        self.tokenizer = tokenizer
         self.train_envs = train_envs
         self.progress = progress
         self.batch_size = batch_size
@@ -415,13 +439,34 @@ class TrainSink(Reconfigurable):
             return
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
+        skipped_outcome: str | None = None
         if survivors:
+            skipped_outcome = skip_reason(
+                survivors,
+                skip_uniform_reward=env.algorithm.skip_uniform_reward,
+                min_pass_rate=env.config.curriculum.min_pass_rate,
+                max_pass_rate=env.config.curriculum.max_pass_rate,
+                env_name=env_name,
+            )
+            # Groups the length penalty, window and pool judge by reward >= 1 (see shaping_passed).
+            no_verdict = group_passed([t.passed for t in survivors], [t.reward for t in survivors]) is None
+            for prefix in ("train/agg", f"train/{env_name}"):
+                for reason in SKIP_REASONS:
+                    key = f"{prefix}/all/skipped_groups/{reason.replace(' ', '_')}"
+                    self.rollout_window.metrics.count(key, float(reason == skipped_outcome))
+                self.rollout_window.metrics.count(f"{prefix}/all/groups_without_verdict", float(no_verdict))
+        if survivors and skipped_outcome is None:
             await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False
-        if not survivors or not admitted:
+        if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])
-            self._record_group(group, failures, cancellation, env_name, admitted=admitted)
-            reason = "no trainable survivors" if not survivors else "rejected by curriculum"
+            self._record_group(group, failures, cancellation, env_name, admitted=admitted and skipped_outcome is None)
+            if not survivors:
+                reason = "no trainable survivors"
+            elif skipped_outcome is not None:
+                reason = skipped_outcome
+            else:
+                reason = "rejected by curriculum"
             self._record_zero_output(group, survivors, n_owed, reason=reason)
             get_logger().debug(
                 f"Dropped group | env={env_name} task_idx={task_idx} | "

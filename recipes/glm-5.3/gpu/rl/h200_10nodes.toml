@@ -7,16 +7,12 @@
 # (908 tok/s and 3.2 turns/s at 32). ScaleSWE RL: steps of 1-1.6 h, the trainer waits over 90% of each step (more
 # inference replicas would help), mismatch KL 0.0032-0.0035 with router replay (see rl.toml), 85 GiB peak allocated.
 #
-# On nodes with ~1.5 TB of host RAM this needs #4831: without it, the trainer's HF-to-PrimeRL conversion loads the
-# whole 1.5 TB checkpoint on one node. Until it lands, convert once from that branch (layer by layer, ~37 GiB of host
-# RAM); it writes <model dir>/prime, which the trainer on main loads without converting.
-#
 #   uv run rl @ recipes/glm-5.3/rl.toml @ recipes/glm-5.3/gpu/rl/h200_10nodes.toml @ recipes/data/rl/swe.toml
 
 [deployment]
 type = "multi_node"
 num_train_nodes = 6
-num_infer_replicas = 1
+num_infer_nodes = 4  # prefill + decode nodes of [inference.deployment]
 # Trainer nodes hold up to 1.14 TB of FP32 masters and gradients in host RAM; keep the orchestrator off them.
 orchestrator_on_inference = true
 

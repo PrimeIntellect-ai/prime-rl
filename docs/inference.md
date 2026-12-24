@@ -62,7 +62,7 @@ The single-node deployment is the default deployment shape. It runs the inferenc
 type = "single_node"
 ```
 
-The launcher starts a `vllm-router` on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL; admin operations (weight updates, health checks) bypass the router and hit the engine port directly — the RL entrypoint wires `orchestrator.model.client.admin_base_url` accordingly.
+The launcher starts a `vllm-router` on `inference.server.port` (default `8000`) fronting the vLLM engine on `inference.backend_port` (default `server.port + 100`, i.e. `8100`). Clients connect to the router URL; admin operations (weight updates, health checks) bypass the router and hit the engine port directly. The orchestrator derives both URLs at start from the run's hosts (`PRL_HOSTS`). A run with `[inference]` rejects a hand-set `orchestrator.model.client.base_url`, `admin_base_url` or `inference_metrics_roles`; set them only for a server that the run does not start.
 
 This deployment shape runs the inference server on a single node, if configured with NVLink enabled, it allows you more freedom in terms of parallelism configurations.
 
@@ -124,7 +124,19 @@ tensor_parallel_size = 2
 data_parallel_size = 8
 ```
 
-This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`.
+This configuration will run 2 vLLM processes, each with `data_parallel_size_local = 4` and `tensor_parallel_size = 2` and expert parallelism spanning 2 nodes. The requests are again routed to these processes via the `vllm-router`. In multi-node `rl`, `sft` and `pretrain` runs, `[inference.deployment]` sets the per-replica node count (default `1` if omitted), while `[deployment]` `num_infer_nodes` sets the total inference nodes — so multi-node EP in these runs requires setting `[inference.deployment]` with `type = "multi_node"` and `num_nodes = 2` (and `deployment.num_infer_nodes` to a multiple of `2`).
+
+A standalone `inference` job runs `deployment.num_replicas` replicas of `deployment.num_nodes` nodes. For example, two EP-8 engines on two nodes behind one router:
+
+```toml
+[deployment]
+type = "multi_node"
+num_nodes = 1     # nodes of one engine
+num_replicas = 2  # the job runs on num_nodes * num_replicas nodes
+
+[vllm]
+enable_expert_parallel = true
+```
 
 ## P/D Disaggregation
 
@@ -139,6 +151,8 @@ prefill_nodes_per_replica = 2
 decode_nodes_per_replica = 2
 ```
 
+Each node runs one vLLM server per data parallel rank, and the router balances them. For a MoE model, set `inference.vllm.enable_expert_parallel = true` to put the ranks of each prefill or decode replica in one expert parallel group (wide-EP). Without it, each rank runs as an independent engine, which is the only option for a dense model.
+
 Sometimes, you may want to run multiple independent vLLM instances within the prefill and decode stages. You can do this by setting `inference.deployment.num_prefill_replicas` and `inference.deployment.num_decode_replicas` to the number of role replicas you want to run.
 
 ```toml
@@ -152,17 +166,16 @@ num_decode_replicas = 1
 
 Now each prefill replica spans 2 nodes and each decode replica spans 2 nodes. With 2 prefill replicas and 1 decode replica, one inference island spans 6 nodes.
 
-For RL runs, the top-level deployment can multiply that whole inference island by setting `deployment.num_infer_replicas`. `deployment.num_infer_nodes` is inferred from the nested inference deployment when you omit it.
+For RL runs, set `deployment.num_infer_nodes` to the total number of inference nodes (a multiple of the 6-node inference island). If you omit it, `deployment.num_infer_nodes` is inferred from the nested inference deployment (one island).
 
 ```toml
 [deployment] # this is a top-level RL deployment, not inference.deployment!!
 type = "multi_node"
 num_train_nodes = 4
-
-num_infer_replicas = 3
+num_infer_nodes = 18
 ```
 
-This will run 3 inference islands, each running on 6 nodes. The total inference deployment will span 18 nodes, fronted by the single global router.
+This will run 3 inference islands, each running on 6 nodes (18 inference nodes total), fronted by the single global router.
 
 
 ## Router
@@ -255,7 +268,7 @@ Maximizing KV-Cache space is crucial to support high-concurrency workloads. You 
 The `type` field selects the backend:
 
 - `native` — vLLM's built-in offloading. CPU-only uses `OffloadingConnector`; CPU+disk uses `TieringOffloadingSpec` (a CPU primary tier with a filesystem secondary tier). Fully self-contained — no extra processes.
-- `mooncake` — a [Mooncake](https://github.com/kvcache-ai/Mooncake) **shared distributed store** (SLURM only). One `mooncake_master` + metadata server runs on the head inference node; every inference node runs a `mooncake_client` that contributes its DRAM (and, with `disk`, SSD) segment to that *single* pool. Because blocks are keyed by model + parallel rank + content hash (no instance id), a prefix cached by one node/replica is reusable by all of them over RDMA — pooling every node's CPU RAM into one KV cache. Use `native` for local/single-process runs.
+- `mooncake` — a [Mooncake](https://github.com/kvcache-ai/Mooncake) **shared distributed store** (SLURM and Kubernetes). The run's `mooncake` component (`mooncake @ mooncake.json`) runs one `mooncake_master` + metadata server on the first engine node. Each `engine` process finds it in `PRL_HOSTS` (or `MOONCAKE_MASTER_HOST`) and runs its node's `mooncake_client`, contributing its DRAM (and, with `disk`, SSD) segment to that *single* pool when `cpu.num_bytes > 0`. Because blocks are keyed by model + parallel rank + content hash (no instance id), a prefix cached by one node/replica is reusable by all of them over RDMA — pooling every node's CPU RAM into one KV cache. Local runs start the store too, on this machine. An `engine` started on its own needs `MOONCAKE_MASTER_HOST` or `MOONCAKE_CONFIG_PATH`.
 
 ```toml
 # Native CPU offload (reserves 128GB of CPU KV cache for this instance)
@@ -332,7 +345,7 @@ The engine admin routes are `POST /update_draft_weights` with `{"weight_dir": "/
 
 ### Optimized P/D disaggregation deployment
 
-For optimal P/D disaggregation deployment, we automatically set the decode `all2all_backend` to `deepep_low_latency` and the prefill `all2all_backend` to `deepep_high_throughput`. We currently don't support customizing all2all backends for P/D disaggragation out of the box. You can do this by overriding the slurm template only.
+For optimal P/D disaggregation deployment, we automatically set the decode `all2all_backend` to `deepep_low_latency` and the prefill `all2all_backend` to `deepep_high_throughput`. To use another backend for a role, set `all2all_backend` in `inference.deployment.prefill_vllm_overrides` or `inference.deployment.decode_vllm_overrides`.
 
 For KV cache transfer, we utilize the NIXL connector. This is the default and only currently supported connector.
 

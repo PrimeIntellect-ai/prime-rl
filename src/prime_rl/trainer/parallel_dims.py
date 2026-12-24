@@ -142,10 +142,10 @@ class ParallelDims:
             dp_cp_mesh_dim_names.append("cp")
             ep_mesh_dim_names.append("cp")
 
-        self._submeshes["dp"] = mesh[tuple(dp_mesh_dim_names)]._flatten(mesh_dim_name="dp")
+        self._submeshes["dp"] = _flatten_or_slice(mesh, dp_mesh_dim_names, "dp")
         self._submeshes["dp_shard_cp"] = mesh[tuple(dp_shard_cp_mesh_dim_names)]._flatten(mesh_dim_name="dp_shard_cp")
         self._submeshes["dp_cp"] = mesh[tuple(dp_cp_mesh_dim_names)]._flatten(mesh_dim_name="dp_cp")
-        self._submeshes["ep"] = mesh[tuple(ep_mesh_dim_names)]._flatten(mesh_dim_name="ep")
+        self._submeshes["ep"] = _flatten_or_slice(mesh, ep_mesh_dim_names, "ep")
 
         if self.dp_replicate_enabled:
             parent = mesh[tuple(["dp_replicate"] + dp_shard_cp_mesh_dim_names)]
@@ -194,11 +194,9 @@ class ParallelDims:
             dp_cp_mesh_dim_names.append("cp")
 
         if dp_mesh_dim_names != []:
-            self._submeshes["dp"] = mesh[tuple(dp_mesh_dim_names)]._flatten(mesh_dim_name="dp")
+            self._submeshes["dp"] = _flatten_or_slice(mesh, dp_mesh_dim_names, "dp")
         if dp_shard_cp_mesh_dim_names != []:
-            self._submeshes["dp_shard_cp"] = mesh[tuple(dp_shard_cp_mesh_dim_names)]._flatten(
-                mesh_dim_name="dp_shard_cp"
-            )
+            self._submeshes["dp_shard_cp"] = _flatten_or_slice(mesh, dp_shard_cp_mesh_dim_names, "dp_shard_cp")
         if dp_cp_mesh_dim_names != []:
             self._submeshes["dp_cp"] = mesh[tuple(dp_cp_mesh_dim_names)]._flatten(mesh_dim_name="dp_cp")
 
@@ -226,6 +224,14 @@ class ParallelDims:
         if name in self._submeshes:
             return self._submeshes[name]
         return mesh[name]
+
+    def dense_fsdp_shards(self) -> int:
+        """The FSDP ranks a dense weight is sharded over."""
+        return self.get_mesh("dp_shard_cp").size()
+
+    def expert_fsdp_shards(self) -> int:
+        """The FSDP ranks a routed-expert weight is sharded over."""
+        return self.get_mesh("dp_shard_mod_ep" if self.ep_enabled else "dp_shard_cp").size()
 
     @property
     def data_parallel(self) -> tuple[int, int]:
@@ -265,6 +271,13 @@ class ParallelDims:
     @cached_property
     def logger(self):
         return get_logger()
+
+
+def _flatten_or_slice(mesh: DeviceMesh, dim_names: list[str], name: str) -> DeviceMesh:
+    """The 1-D mesh over ``dim_names``, sliced for one dimension so it reuses that dimension's communicator."""
+    if len(dim_names) == 1:
+        return mesh[dim_names[0]]
+    return mesh[tuple(dim_names)]._flatten(mesh_dim_name=name)
 
 
 def _num_experts(config: TrainerModelConfig) -> int | None:

@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
@@ -6,9 +5,13 @@ from pydantic import Field, field_validator, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
+    DeepGemmFP8MoEComputeConfig,
+    MegaMoeMoEDispatchConfig,
+    MoEBalanceConfig,
     MoERuntimeConfig,
     MXFP8MoEComputeConfig,
     MXFP8Recipe,
+    NVFP4MoEComputeConfig,
     TorchMoEDispatchConfig,
 )
 
@@ -103,6 +106,15 @@ class LoRAConfig(BaseConfig):
     ]
     """Module names or regex patterns to apply LoRA to. Simple names (e.g. ``q_proj``) match any component in the module path; regex patterns match anywhere in the name. Names unknown to the current model are silently ignored, so defaults cover multiple architectures. NemotronH note: ``experts`` matches the ReLU² grouped experts; ``fc1_latent_proj``/``fc2_latent_proj`` adapt the latent projections. Add ``in_proj``/``out_proj`` to also LoRA Mamba."""
 
+    init_from: str | None = None
+    """A checkpoint step of another LoRA run, local or remote (``s3://.../step_<N>``), to start the adapter from. The
+    base still loads from ``model.name`` and must be the one the step was trained on, with the same ``rank``,
+    ``alpha`` and adapted modules; the optimizer, progress and data start fresh. Ignored on resume, which loads the
+    run's own adapter."""
+
+    merge_for_inference: bool = False
+    """Merge the adapter into the base weights on the trainer and send full weights, so inference serves a plain model without LoRA and every weight broadcast type works. Otherwise only the adapter is sent, which requires ``weight_broadcast.type = 'filesystem'``."""
+
 
 class DebugModelConfig(BaseConfig):
     """Debugging knobs for the model and distributed training."""
@@ -131,7 +143,23 @@ _DEFAULT_FP8_IGNORE_PATTERNS: list[str] = [
 ]
 
 
-class FP8Config(BaseConfig):
+class QuantizedLinearConfig(BaseConfig):
+    """Settings shared by the quantized dense linear formats."""
+
+    quantized_all_gather: bool = False
+    """FSDP all-gathers the quantized linears' weights as the GEMM's quantized casts instead of in bf16: fewer
+    all-gather bytes, and the GEMMs one all-gather serves (forward, activation-checkpoint recompute, backward) share its
+    cast, from the bf16 rounding of the master weight, as the GEMM casts a bf16 weight. Applies to the linears whose
+    rows split into whole quantization blocks over the FSDP ranks; the others keep the bf16 all-gather. Checkpoints hold
+    plain tensors either way."""
+
+    all_gather_ignore_patterns: list[str] = [r"kv_b_proj$"]
+    """Linear module names that keep the bf16 all-gather under ``quantized_all_gather`` (their GEMMs stay quantized):
+    modules whose weight the model reads directly instead of calling the module, such as GLM's absorbed MLA
+    ``kv_b_proj``."""
+
+
+class FP8Config(QuantizedLinearConfig):
     """Replace dense linear modules with DeepGEMM FP8 linears."""
 
     type: Literal["fp8"] = "fp8"
@@ -142,7 +170,7 @@ class FP8Config(BaseConfig):
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
 
-class MXFP8Config(BaseConfig):
+class MXFP8Config(QuantizedLinearConfig):
     """Replace dense linear modules with torchao MXFP8 linears."""
 
     type: Literal["mxfp8"] = "mxfp8"
@@ -181,14 +209,18 @@ class PretrainedInit(BaseConfig):
 InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
 
 
+FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
+    "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
+    "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
+    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
+)
+
+
 class TrainerModelConfig(BaseModelConfig):
     """The model to train, its parallelism, precision and kernels."""
 
     vlm: VLMConfig | None = None
     """VLM configuration. Setting this enables vision-language model support."""
-
-    conversion_dir: Path | None = None
-    """Directory for the auto-converted weights (written to a `prime`/`hf` subdirectory). If not set, we write into the model snapshot directory."""
 
     init: InitConfig = PretrainedInit()
     """Where the weights start. A resumed run loads its own checkpoint instead, whatever the type."""
@@ -212,7 +244,13 @@ class TrainerModelConfig(BaseModelConfig):
     """Activation offloading configuration. If None, activation offloading is disabled."""
 
     offload: OffloadMode = "optimizer"
-    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW and SignSGD only, disables gradient clipping, and rounds each gradient to BF16 once before the FP32 CPU update. ``none`` keeps everything on GPU."""
+    """CPU offloading. ``optimizer`` keeps optimizer states (momentum, variance) in CPU RAM and weights on GPU. ``full`` keeps FP32 masters, optimizer states, and accumulated gradients in CPU RAM and runs each optimizer chunk on CPU as soon as its last gradient arrives, overlapped with backward; it supports AdamW, SignSGD and Muon, and rounds each gradient to BF16 once before the FP32 CPU update. AdamW and SignSGD disable gradient clipping; Muon keeps it, orthogonalizing on the GPU during the final backward. ``none`` keeps everything on GPU."""
+
+    cache_quantized_casts: bool = False
+    """Cast each weight that FSDP all-gathers quantized (``quantization.quantized_all_gather``,
+    ``moe.compute.quantized_all_gather``) once per optimizer step instead of on every all-gather: every micro step's
+    forward, recompute and backward reuse the step's first cast. Holds one quantized copy of each local shard until the
+    optimizer step."""
 
     reshard_after_forward: bool = True
     """Reshard the model after each forward pass."""
@@ -226,6 +264,10 @@ class TrainerModelConfig(BaseModelConfig):
     moe: MoERuntimeConfig = MoERuntimeConfig()
     """Routed-expert compute and token-dispatch runtime."""
 
+    moe_balance: MoEBalanceConfig | None = None
+    """MoE router load balancing (aux-loss-free, SMEBU, or quantile balancing) for supervised training (SFT / pretrain).
+    If None, router selection biases are not updated."""
+
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
 
@@ -235,6 +277,9 @@ class TrainerModelConfig(BaseModelConfig):
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for gradient/parameter reductions."""
 
+    bf16_grad_transport: bool = False
+    """Send BF16 gradients as BF16 in the FSDP reduce-scatters whose ranks are all on different nodes (e.g. the experts' with EP equal to the GPUs per node): an all-to-all of each rank's gradient chunks, summed in FP32 on the rank that owns them, instead of casting to FP32 before NCCL's reduce-scatter. The same values are added in the same precision, in a different order, with half the bytes on the network. Needs ``reduce_dtype = "float32"`` and a reduce-scatter every micro step: gradients that FSDP accumulates without syncing (``set_requires_gradient_sync(False)``) are FP32 sums, which the BF16 cast would round."""
+
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
 
@@ -242,16 +287,19 @@ class TrainerModelConfig(BaseModelConfig):
     """Low-precision replacement of dense linear modules. If None, no dense linear is quantized."""
 
     dsa_backend: DSABackend = "cudnn_flashmla"
-    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5) and ``deepseek_v4``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
+    """Kernels for the sparse attention of ``glm_moe_dsa`` (DSA sparse MLA, e.g. GLM-5), ``deepseek_v4`` and ``deepseek_v41``. ``cudnn_flashmla`` runs the FlashMLA sparse prefill forward with the cuDNN frontend CuTe-DSL backward; it needs an SM90, SM100 or SM103 GPU, vLLM's bundled FlashMLA (installed with the ``gpu`` extra), 64 or 128 attention heads and head_dim 512, and setup fails otherwise. ``tilelang`` runs the TileLang forward and backward."""
 
-    dsv4_kv_precision: Literal["bf16", "fp8"] = "fp8"
-    """Precision DeepSeek V4 attention reads keys and values at. ``fp8`` rounds them as vLLM's ``fp8_ds_mla`` KV cache stores them, with a straight-through gradient."""
+    kv_precision: Literal["auto", "bf16", "fp8"] = "auto"
+    """Precision the sparse attention of ``deepseek_v4``, ``deepseek_v41``, ``glm_moe_dsa`` and ``glm5_next`` reads keys and values at, to match vLLM's KV cache. ``fp8`` rounds them as an FP8 cache stores them, with a straight-through gradient: DeepSeek V4 and V4.1 as ``fp8_ds_mla``, and GLM-5 and GLM-5.3 Flash to unscaled e4m3, with the queries as vLLM's FP8 attention reads them. ``auto`` follows vLLM's default cache: ``fp8`` for DeepSeek V4 and V4.1, and for GLM-5 and GLM-5.3 Flash on SM10x GPUs (B200, B300); ``bf16`` otherwise. An RL run resolves ``auto`` to ``bf16`` when every engine sets ``kv_cache_dtype = "bfloat16"``. ``fp8`` fails on other models, which read keys and values in bf16."""
 
     dsv4_compressor_backend: Literal["cudnn", "torch"] = "cudnn"
     """Backend of the DeepSeek V4 compressors' softmax-gated pooling. ``cudnn`` runs the cuDNN frontend's fused CSA/HCA compressor where its kernels apply: an SM100 or newer GPU, bf16 activations, and a compress rate of 2 or 4, or 128 with head_dim 128 or 512. Elsewhere it silently runs the torch ops, so on SM90 GPUs such as the H100 and H200 ``cudnn`` runs torch. ``cudnn`` scans each entry's document list, so it wins on rows of few long documents and loses to the flat torch ops on rows of many short documents. ``torch`` always runs the torch ops."""
 
     freeze_moe_router: bool | Literal["auto"] = "auto"
     """Freeze MoE router gate parameters. ``auto``: ``True`` for RL, ``False`` for SFT; a no-op on non-MoE models. Frozen routers get no optimizer state, so resuming a checkpoint saved with a frozen router with ``freeze_moe_router=false`` fails on missing DCP keys."""
+
+    freeze_engram_tables: bool = False
+    """Freeze the hashed n-gram tables (DeepSeek-V4.1's engram tables, ~98B parameters each), so they carry no gradient or optimizer state, stay out of FSDP and are stored in bf16. The layers reading them still train. Required by DeepSeek-V4.1, which fails at setup without it; a no-op on models without n-gram tables."""
 
     lora: LoRAConfig | None = None
     """LoRA configuration. If None, LoRA is disabled."""
@@ -266,6 +314,12 @@ class TrainerModelConfig(BaseModelConfig):
     def validate_scratch_lora(self):
         if self.init.type == "scratch" and self.lora is not None:
             raise ValueError('model.lora adapts pretrained weights, which model.init.type = "scratch" does not load')
+        return self
+
+    @model_validator(mode="after")
+    def bf16_grad_transport_requires_fp32_reduce(self):
+        if self.bf16_grad_transport and self.reduce_dtype != "float32":
+            raise ValueError('model.bf16_grad_transport sums in FP32, so it needs model.reduce_dtype = "float32"')
         return self
 
     @model_validator(mode="after")
@@ -301,6 +355,52 @@ class TrainerModelConfig(BaseModelConfig):
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.transport == "mxfp8":
             if not isinstance(compute, MXFP8MoEComputeConfig):
                 raise ValueError("MXFP8 transport requires model.moe.compute.type='mxfp8'.")
+        return self
+
+    @model_validator(mode="after")
+    def validate_quantized_all_gather(self):
+        compute = self.moe.compute
+        flags = []
+        if (
+            isinstance(compute, (DeepGemmFP8MoEComputeConfig, MXFP8MoEComputeConfig, NVFP4MoEComputeConfig))
+            and compute.quantized_all_gather
+        ):
+            if isinstance(self.moe.dispatch, MegaMoeMoEDispatchConfig):
+                raise ValueError(
+                    "model.moe.compute.quantized_all_gather does not apply to Mega MoE layers, whose kernels compute "
+                    "the experts."
+                )
+            if self.fusions.shard_fused_on_dim1:
+                raise ValueError(
+                    "model.moe.compute.quantized_all_gather casts each FSDP shard of whole experts, but "
+                    "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+                )
+            flags.append("model.moe.compute.quantized_all_gather")
+        if isinstance(self.moe.dispatch, MegaMoeMoEDispatchConfig) and self.moe.dispatch.quantized_all_gather:
+            if self.fusions.shard_fused_on_dim1:
+                raise ValueError(
+                    "model.moe.dispatch.quantized_all_gather casts each FSDP shard of whole experts, but "
+                    "model.fusions.shard_fused_on_dim1 shards the packed expert weights on dim 1."
+                )
+            flags.append("model.moe.dispatch.quantized_all_gather")
+        if isinstance(self.quantization, QuantizedLinearConfig) and self.quantization.quantized_all_gather:
+            flags.append("model.quantization.quantized_all_gather")
+        for flag in flags:
+            if self.lora is not None:
+                raise ValueError(
+                    f"{flag} does not support LoRA: LoRA modules hold their adapters, not the base weights, as their "
+                    "parameters."
+                )
+            # Full offload recasts the GPU parameters to their compute dtype after fully_shard, which drops the masters
+            if self.offload == "full":
+                raise ValueError(f'{flag} does not support model.offload = "full".')
+        if self.cache_quantized_casts and not flags:
+            raise ValueError("model.cache_quantized_casts needs a quantized all-gather flag.")
+        if "model.quantization.quantized_all_gather" in flags and self.fusions.shard_fused_on_dim1:
+            raise ValueError(
+                "model.quantization.quantized_all_gather casts whole blocks of rows of each FSDP shard, which "
+                "model.fusions.shard_fused_on_dim1 does not give."
+            )
         return self
 
 

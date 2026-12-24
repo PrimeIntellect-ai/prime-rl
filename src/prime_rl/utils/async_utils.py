@@ -18,8 +18,11 @@ async def safe_cancel(task: asyncio.Task) -> None:
 
 
 async def safe_cancel_all(tasks: list[asyncio.Task]) -> None:
-    """Safely cancels and awaits all asyncio.Tasks."""
-    await asyncio.gather(*[safe_cancel(task) for task in tasks])
+    """Cancel the tasks before yielding, then wait for all their cleanup."""
+    for task in tasks:
+        task.cancel()
+    # The dispatcher inspects individual outcomes after the whole batch settles.
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class EventLoopLagMonitor:
