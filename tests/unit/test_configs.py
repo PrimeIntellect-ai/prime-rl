@@ -1142,6 +1142,31 @@ def test_policy_sources_accept_different_top_p_values():
     assert OrchestratorConfig.model_validate_json(mixed.model_dump_json()) == mixed
 
 
+@pytest.mark.parametrize(
+    "algo",
+    [{"type": "opd", "teacher": {"name": "teacher", "base_url": "http://teacher:9000/v1"}}, {"type": "opsd"}],
+    ids=["opd", "opsd"],
+)
+def test_reference_kl_sources_require_temperature_one(algo):
+    def mixed_run(sampling):
+        """The group's 0.7 applies to the grpo source, and to the distillation source unless it sets its own."""
+        env = {"taskset": {"id": "reverse-text"}}
+        sources = [{"name": "rl", "env": env}, {"name": "distill", "env": env, "algo": algo, "sampling": sampling}]
+        return OrchestratorConfig.model_validate(
+            {
+                "renderer": {"name": "qwen3"},
+                "train": {"sampling": {"temperature": 0.7}, "source": sources},
+                "eval": {"sampling": {"temperature": 0.7}, "source": [{"env": env}]},
+            }
+        )
+
+    config = mixed_run({"temperature": 1.0})
+    assert [source.sampling.temperature for source in config.train.source] == [0.7, 1.0]
+    for sampling in ({}, {"temperature": 0.0}, {"temperature": 1.3}):
+        with pytest.raises(ValidationError, match="'distill' uses .* requires sampling.temperature = 1"):
+            mixed_run(sampling)
+
+
 @pytest.mark.parametrize("frozen", [False, True])
 @pytest.mark.parametrize(
     "sampling,agent_sampling,rejected",
