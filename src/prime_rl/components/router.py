@@ -92,6 +92,8 @@ def router_command(config: RouterConfig) -> list[str]:
         cmd.extend(["--pd-turn-retries", str(config.router.pd_turn_retries)])
         if config.pd_bidirectional_ttl_s is not None:
             cmd.extend(["--pd-bidirectional-kv", "--pd-bidirectional-ttl-secs", str(config.pd_bidirectional_ttl_s)])
+            if config.pd_bidirectional_image_token_id is not None:
+                cmd.extend(["--pd-bidirectional-image-token-id", str(config.pd_bidirectional_image_token_id)])
     else:
         cmd.extend(
             ["--intra-node-data-parallel-size", str(config.intra_node_data_parallel_size), "--worker-urls"]

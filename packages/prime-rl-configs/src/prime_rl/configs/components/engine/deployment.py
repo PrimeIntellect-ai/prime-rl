@@ -19,6 +19,10 @@ class BidirectionalKVTransferConfig(BaseConfig):
     """How long decode keeps a finished turn's blocks for the next turn (``decoder_kv_blocks_ttl``). Retained blocks
     occupy decode's KV cache until read or expired, so a long TTL with many idle sessions costs decode capacity."""
 
+    image_token_id: int | None = Field(None, ge=0, le=2**32 - 1)
+    """Opt into reverse KV reuse for inline images. Set to the model's single unexpanded image pad token ID.
+    Requires a router with --pd-bidirectional-image-token-id and identical image processing on every engine."""
+
     router_ttl_s: int | None = Field(None, ge=1)
     """How long the router keeps a session's decode handle. Must be shorter than ``decode_blocks_ttl_s`` so the router
     never hands out blocks decode has already released. Defaults to ``decode_blocks_ttl_s`` minus 30 s, or to

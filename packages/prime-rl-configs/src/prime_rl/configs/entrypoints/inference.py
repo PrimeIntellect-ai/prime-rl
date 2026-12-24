@@ -301,6 +301,7 @@ class InferenceSection(ServingSection):
         if isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
             if deployment.bidirectional_kv_transfer:
                 wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+                wired["pd_bidirectional_image_token_id"] = deployment.bidirectional_kv_transfer.image_token_id
             if isinstance(self.router, LlmdRouterConfig):
                 wired["decode_port"] = deployment.decode_port
         return super().router_config(engines, **wired)
