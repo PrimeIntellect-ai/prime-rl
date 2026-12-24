@@ -372,7 +372,17 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing data loader ({config.data})")
     t0 = time.perf_counter()
     if config.data.fake:
-        dataloader = FakeDataLoader(config.data.fake, config.model.seq_len, parallel_dims.get_mesh("dp").size())
+        vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
+        score_centering_topk = (
+            config.loss.score_centering_topk if config.loss.type == "icepop" and config.loss.score_centering else None
+        )
+        dataloader = FakeDataLoader(
+            config.data.fake,
+            config.model.seq_len,
+            parallel_dims.get_mesh("dp").size(),
+            score_centering_topk=score_centering_topk,
+            vocab_size=vocab_size,
+        )
     else:
         dataloader = DataLoader(
             config.output_dir,
