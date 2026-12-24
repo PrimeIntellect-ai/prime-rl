@@ -419,6 +419,9 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
         engine.vllm.load_format = "dummy"
     if engine.vllm.load_format != "dummy":
         return
+    # These settings are for reading a checkpoint; vLLM rejects them with placeholder weights
+    if "model_loader_extra_config" in (engine.vllm.model_extra or {}):
+        engine.vllm.model_loader_extra_config = None
     for draft in engine.speculative_configs:
         draft_keys = {key.replace("-", "_") for key in draft}
         # vLLM treats a draft with a model but no method as a draft_model draft
