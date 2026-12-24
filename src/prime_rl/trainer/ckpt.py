@@ -468,25 +468,74 @@ def _loaded_state_entries(loaded_group: dict) -> dict:
 SAVED_PARAM_GROUPS = "app.optimizers.param_groups"
 
 
+def _saved_param_group_count(saved_keys: set[str]) -> int:
+    return sum(key.startswith(f"{SAVED_PARAM_GROUPS}.") and key.endswith(".params") for key in saved_keys)
+
+
+def _has_split_no_decay_group(live_groups: list[dict]) -> bool:
+    """Whether the trailing live param group is a zero-decay AdamW group split off from an earlier AdamW group."""
+    return (
+        len(live_groups) >= 2
+        and live_groups[-1].get("algorithm") == "adamw"
+        and any(group.get("algorithm") == "adamw" for group in live_groups[:-1])
+    )
+
+
 def _saved_param_group_entries(optimizer_state_dict: dict[str, Any], saved_keys: set[str]) -> dict[str, Any]:
     """``optimizer_state_dict`` with only the param group entries that the checkpoint holds (``saved_keys``): DCP fails
     on an entry the checkpoint lacks, and this run's value fills it after the load."""
+    saved = _saved_param_group_count(saved_keys)
     groups = [
         {key: value for key, value in group.items() if f"{SAVED_PARAM_GROUPS}.{index}.{key}" in saved_keys}
-        for index, group in enumerate(optimizer_state_dict["param_groups"])
+        for index, group in enumerate(optimizer_state_dict["param_groups"][:saved])
     ]
+    if (
+        saved == len(optimizer_state_dict["param_groups"]) + 1
+        and f"{SAVED_PARAM_GROUPS}.{len(groups)}.algorithm" in saved_keys
+    ):
+        # Load the trailing saved group's algorithm so load_state_dict can verify it was an AdamW no_decay split.
+        groups.append({"algorithm": ""})
     return {**optimizer_state_dict, "param_groups": groups}
 
 
 def _check_param_group_count(saved_keys: set[str], optimizers: list[OptimizerLike]) -> None:
-    """Raise unless the checkpoint holds as many param groups as this run's optimizers."""
-    saved = sum(key.startswith(f"{SAVED_PARAM_GROUPS}.") and key.endswith(".params") for key in saved_keys)
-    live = sum(len(optimizer.param_groups) for optimizer in optimizers)
-    if saved != live:
+    """Raise unless the checkpoint holds as many param groups as this run's optimizers, allowing a trailing
+    ``no_decay`` AdamW group to be split out of or merged back into the AdamW group."""
+    saved = _saved_param_group_count(saved_keys)
+    live_groups = [group for optimizer in optimizers for group in optimizer.param_groups]
+    live = len(live_groups)
+    if saved == live:
+        return
+    if saved == live - 1 and _has_split_no_decay_group(live_groups):
+        return
+    if (
+        saved == live + 1
+        and any(group.get("algorithm") == "adamw" for group in live_groups)
+        and f"{SAVED_PARAM_GROUPS}.{live}.algorithm" in saved_keys
+        and f"{SAVED_PARAM_GROUPS}.{live}.tau" not in saved_keys
+    ):
+        return
+    raise ValueError(
+        f"The optimizer has {live} param groups and the checkpoint {saved}, so its optimizer state does not apply: "
+        "resume with ckpt.skip_optimizer"
+    )
+
+
+def _align_loaded_param_groups(loaded_groups: list[dict], live_groups: list[dict]) -> list[dict]:
+    """Align ``loaded_groups`` with ``live_groups`` when a trailing AdamW ``no_decay`` group was split out of or
+    merged back into the AdamW group."""
+    if len(loaded_groups) == len(live_groups) - 1 and _has_split_no_decay_group(live_groups):
+        adamw = next((group for group in loaded_groups if group.get("algorithm") == "adamw"), None)
+        if adamw is not None:
+            return [*loaded_groups, dict(adamw)]
+    if len(loaded_groups) == len(live_groups) + 1:
+        if loaded_groups[-1].get("algorithm") == "adamw":
+            return loaded_groups[:-1]
         raise ValueError(
-            f"The optimizer has {live} param groups and the checkpoint {saved}, so its optimizer state does not apply: "
-            "resume with ckpt.skip_optimizer"
+            f"The optimizer has {len(live_groups)} param groups and the checkpoint {len(loaded_groups)}, "
+            "so its optimizer state does not apply: resume with ckpt.skip_optimizer"
         )
+    return loaded_groups
 
 
 def _check_param_group_algorithms(loaded_groups: list[dict], live_groups: list[dict]) -> None:
@@ -663,7 +712,7 @@ class AppState(Stateful):
             # The in-place load reaches tensors only: restore the param groups' state too (Muon keeps its step
             # count there), in the live groups, since full offload's checkpoint optimizer holds copies.
             live_groups = [group for optimizer in self.optimizers for group in optimizer.param_groups]
-            loaded_groups = optimizer_state_dict["param_groups"]
+            loaded_groups = _align_loaded_param_groups(optimizer_state_dict["param_groups"], live_groups)
             _check_param_group_algorithms(loaded_groups, live_groups)
             _warn_changed_param_groups(loaded_groups, live_groups)
             for group, loaded in zip(live_groups, loaded_groups, strict=True):
@@ -675,10 +724,12 @@ class AppState(Stateful):
             # The runtime state dict read back here keys the fused parameters' state by their
             # physical names; the loaded logical entries are packed into it.
             _, runtime_optimizer_state_dict = get_state_dict(self.model, checkpoint_optimizers)
-            loaded_groups = optimizer_state_dict.get("param_groups", [])
             live_groups = runtime_optimizer_state_dict.get("param_groups", [])
+            loaded_groups = _align_loaded_param_groups(optimizer_state_dict.get("param_groups", []), live_groups)
             _check_param_group_algorithms(loaded_groups, live_groups)
             _warn_changed_param_groups(loaded_groups, live_groups)
+            if optimizer_state_dict:
+                optimizer_state_dict = {**optimizer_state_dict, "param_groups": loaded_groups}
             optimizer_state_dict = join_loaded_optimizer_state_for_runtime(
                 self.model, optimizer_state_dict, runtime_optimizer_state_dict
             )
