@@ -64,9 +64,12 @@ class MoEBalancer:
             )
 
         self._smebu_momentum: list[torch.Tensor] = []
+        self.loss_token_share = torch.ones((), device=next(model.parameters()).device)
+        """The share of the current micro-batch's tokens that carry loss. Every router holds this tensor."""
         for _, _, router in self.entries:
             assert router.selection_bias is not None
             device = router.selection_bias.device
+            router.register_buffer("loss_token_share", self.loss_token_share, persistent=False)
             router.balancing = True
             router.fast_kernels = config.fast_router_kernels
             router.seq_rows = seq_rows
@@ -120,6 +123,11 @@ class MoEBalancer:
                 detail += f", lei_coeff={config.lei_coeff}"
             skip_msg = f" (skipped {skipped} layer(s) without selection_bias)" if skipped else ""
             logger.info(f"Configured MoEBalancer ({detail}) on {len(self.entries)} MoE layer(s){skip_msg}")
+
+    def set_loss_mask(self, loss_mask: torch.Tensor) -> None:
+        """Scale the auxiliary losses of the next micro-batch to its loss tokens. ``loss_mask`` is on the CPU and
+        covers the whole micro-batch, before context parallelism splits it."""
+        self.loss_token_share.fill_(loss_mask.float().mean().item())
 
     def _all_reduce_sum(self, tensor: torch.Tensor) -> None:
         if self.dp_cp_group is not None:
