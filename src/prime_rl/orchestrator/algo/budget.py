@@ -99,19 +99,24 @@ def _checkpoint_freezes(trace: vf.Trace) -> list[tuple[float, float]]:
     raw: list[tuple[float, float]] = []
     for i, ckpt in enumerate(trace.checkpoints):
         start = ckpt.time.start
-        end = ckpt.time.end
+        if start <= 0.0:
+            continue
+        # `ckpt.held` is the actual VM pause; `ckpt.time.end` includes async durability upload.
+        end = start + ckpt.held if ckpt.held > 0.0 else ckpt.time.end
         if ckpt.restored:
             # Only the latest attempt has a recorded start. For an earlier restore, the
             # next snapshot's cumulative agent time gives the active interval since resume.
             resume = trace.timing.agent.start
             following = trace.checkpoints[i + 1] if i + 1 < len(trace.checkpoints) else None
-            if following and start < following.time.start < resume:
-                resume = following.time.start - (following.agent_time - ckpt.agent_time)
+            if (
+                following is not None
+                and start < following.time.start
+                and (resume <= 0.0 or following.time.start < resume)
+            ):
+                resume = following.time.start - max(0.0, following.agent_time - ckpt.agent_time)
             end = max(end, resume)
-        if end > start > 0.0:
+        if end > start:
             raw.append((start, end))
-        elif ckpt.held > 0.0 and start > 0.0:
-            raw.append((start, start + ckpt.held))
     if not raw:
         return []
     raw.sort()
