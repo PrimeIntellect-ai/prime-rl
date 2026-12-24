@@ -13,6 +13,8 @@ from tools.check_weight_update_bit_exact import (
     write_version,
 )
 
+PLAN = {"staging": {"sparse": False}, "skipped_step": None}
+
 
 def entry(**changes):
     return {
@@ -45,7 +47,7 @@ def test_comparison_detects_metadata_and_state_with_identical_bytes():
 
 
 def test_each_install_is_checked_against_its_own_reference():
-    plan = {"steps": [0, 1, 0, 2, 0], "transport": "filesystem", "forward": False}
+    plan = PLAN | {"steps": [0, 1, 0, 2, 0], "transport": "filesystem", "forward": False}
     references = {i: {"tensors": {"weight": entry(sha256=f"w{i}")}} for i in range(3)}
     installed = {
         -1: references[0]["tensors"],
@@ -110,7 +112,7 @@ def test_checkpoint_versions_keep_tied_embeddings_equal(tmp_path, tied):
 
 
 def test_a_forward_probe_that_is_not_finite_fails_even_when_both_sides_agree():
-    plan = {"steps": [0], "transport": "filesystem", "forward": True}
+    plan = PLAN | {"steps": [0], "transport": "filesystem", "forward": True}
     tensors = {"weight": entry()}
     broken = [{"token_ids": [1], "logprobs": {"content": [{"logprob": -9999.0}]}}]
     steps = compare(
