@@ -758,6 +758,17 @@ def train(config: TrainerConfig):
             controller.progress.report("warming_up", step=progress.step)
             with maybe_record_function("warmup"):
                 warmup_time = warmup(model, optimizer, config, forward_backward)
+                if annotation_writer is not None and annotation_writer.participates and world.world_size > 1:
+                    start = time.perf_counter()
+                    free_before, _ = torch.cuda.mem_get_info()
+                    annotation_writer.warmup()
+                    torch.cuda.synchronize()
+                    warmup_time += time.perf_counter() - start
+                    free, _ = torch.cuda.mem_get_info()
+                    logger.info(
+                        f"Trainer annotation warmup complete on rank {world.rank} "
+                        f"(free GiB before={free_before / 2**30:.2f}, after={free / 2**30:.2f})"
+                    )
             asyncio.run(monitors.log({"time/warmup": warmup_time, "step": progress.step}, step=progress.step))
 
         # Wait for the batch to be available
