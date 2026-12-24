@@ -313,6 +313,8 @@ class AdminPlane:
                 "/update_weights",
                 json={"weight_dir": weight_dir_posix, "weight_version": step},
                 timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+                # The trainer sends an NCCL update once, so a retry would wait for weights that never come
+                retry_errors=transport != "nccl",
             )
             if self.after_transfer is not None:
                 await self.after_transfer()
