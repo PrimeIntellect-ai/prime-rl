@@ -47,7 +47,7 @@ class ActivationCheckpointConfig(BaseConfig):
         return targets
 
     token_chunk_size: int | None = Field(None, ge=3)
-    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``. ``None`` checkpoints every block whole."""
+    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``, and ``model.moe_balance`` without ``seq_aux_coeff`` or ``lei_coeff``. ``None`` checkpoints every block whole."""
 
 
 class ActivationOffloadingConfig(BaseConfig):
@@ -343,6 +343,20 @@ class TrainerModelConfig(BaseModelConfig):
         """Activation offloading requires activation checkpointing, so ``ac = None`` disables both."""
         if self.ac is None:
             self.ac_offloading = None
+        return self
+
+    @model_validator(mode="after")
+    def validate_token_chunk_size_with_moe_balance(self):
+        if (
+            self.ac is not None
+            and self.ac.token_chunk_size is not None
+            and self.moe_balance is not None
+            and (self.moe_balance.seq_aux_coeff > 0 or self.moe_balance.lei_coeff > 0)
+        ):
+            raise ValueError(
+                "model.ac.token_chunk_size does not support model.moe_balance.seq_aux_coeff or lei_coeff: "
+                "those losses couple tokens across the micro-batch, while token chunking runs each MoE layer per chunk."
+            )
         return self
 
     @model_validator(mode="after")

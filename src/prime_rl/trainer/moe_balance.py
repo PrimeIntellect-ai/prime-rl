@@ -20,6 +20,7 @@ from prime_rl.configs.components.trainer.moe import (
     QuantileBalanceConfig,
     SMEBUBalanceConfig,
 )
+from prime_rl.trainer.activation_checkpointing import TokenChunkedCheckpointWrapper
 from prime_rl.trainer.model import iter_moe_blocks
 from prime_rl.trainer.models.layers.moe import MoE, TokenChoiceTopKRouter
 from prime_rl.trainer.models.layers.moe_balancing import (
@@ -29,6 +30,7 @@ from prime_rl.trainer.models.layers.moe_balancing import (
     histogram_quantile_biases,
     smebu_bias_update,
 )
+from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.logger import get_logger
 
 
@@ -62,6 +64,18 @@ class MoEBalancer:
                 "model.moe_balance requires MoE routers with a selection_bias buffer, but none of this model's "
                 f"{len(all_moes)} MoE layers have one."
             )
+
+        if config.seq_aux_coeff > 0 or config.lei_coeff > 0:
+            balanced_moes = {moe for _, moe, _ in self.entries}
+            if any(
+                isinstance(layer, TokenChunkedCheckpointWrapper) and getattr(layer, "mlp", None) in balanced_moes
+                for layer in get_language_model(model).layers
+            ):
+                raise ValueError(
+                    "model.ac.token_chunk_size does not support model.moe_balance.seq_aux_coeff or lei_coeff: "
+                    "those losses couple tokens across the micro-batch, while token chunking runs each MoE layer per "
+                    "chunk."
+                )
 
         self._smebu_momentum: list[torch.Tensor] = []
         self.loss_token_share = torch.ones((), device=next(model.parameters()).device)
