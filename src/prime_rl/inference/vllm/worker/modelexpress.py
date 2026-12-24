@@ -131,10 +131,11 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         with together(self.device):
             is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(version_uid)
         if anywhere(not is_current, self.device):
-            if self._sparse is not None:
-                self._sparse.close()
-                self._sparse = None
-            model = cast(nn.Module, self.model_runner.get_model())
+            with together(self.device):
+                if self._sparse is not None:
+                    self._sparse.close()
+                    self._sparse = None
+                model = cast(nn.Module, self.model_runner.get_model())
             self._sparse = SparseWeights(model, server_url, self.device, version_uid)
         self._sparse.start_pull(version_uid, policy_version)
 
