@@ -147,7 +147,9 @@ def record_routing(model: torch.nn.Module) -> Callable[[], torch.Tensor | None]:
 
     for name, module in model.named_modules():
         if isinstance(module, TokenChoiceTopKRouter):
-            module.register_forward_hook(record(int(re.search(r"layers\.(\d+)\.", name).group(1))))
+            match = re.search(r"layers\.(\d+)\.", name)
+            assert match is not None
+            module.register_forward_hook(record(int(match.group(1))))
 
     def routing() -> torch.Tensor | None:
         calls.clear()
@@ -173,7 +175,8 @@ def run_reference(config: TrainerModelConfig, rows: list[dict]) -> dict:
     model = get_model(config, dtype=torch.float32)
     if config.fusions.enabled:
         apply_model_fusions(model, config.fusions.enabled)
-    inject_prime_lm_head(model, chunk_size=config.fused_lm_head_token_chunk_size)
+    chunk_size = config.fused_lm_head_token_chunk_size
+    inject_prime_lm_head(model, chunk_size=None if chunk_size == "disabled" else chunk_size)
     if config.freeze_engram_tables:
         freeze_engram_tables(model)
     # Moving off the meta device unties the embeddings, which FSDP keeps tied in the trainer
@@ -263,7 +266,7 @@ def relative_errors(result: dict, reference: dict) -> dict:
         for name, ref in reference["grads"].items()
         if name in result["grads"]
     }
-    worst = max(grad_errors, key=grad_errors.get)
+    worst = max(grad_errors, key=lambda name: grad_errors[name])
     return {
         "loss": abs(result["loss"] / reference["loss"] - 1),
         "grad_norm": abs(result["grad_norm"] / reference["grad_norm"] - 1),

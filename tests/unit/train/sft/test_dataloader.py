@@ -21,6 +21,7 @@ def fake_config(length: str = "fixed", input_ids: str = "increasing", **kwargs) 
 
 
 def setup_fake_dataloader(config: SFTDataConfig, dp_rank: int = 0, dp_size: int = 1):
+    assert config.fake is not None
     fake = FakeSource(vocab_size=32, seq_len=config.seq_len, length=config.fake.length, input_ids=config.fake.input_ids)
     dataset = SFTDataset([fake], dp_rank=dp_rank, dp_size=dp_size)
     return dataset, setup_dataloader(dataset, config, cp=1)
@@ -264,7 +265,9 @@ def test_resume_starts_every_worker_at_the_same_draw(
             seq_len=16,
             num_workers=num_workers,
         )
-        sources = [HFSource(rows[name], lambda _: dummy_renderer, name=name, seq_len=16) for name in weights]
+        sources: list[HFSource | FakeSource] = [
+            HFSource(rows[name], lambda _: dummy_renderer, name=name, seq_len=16) for name in weights
+        ]
         dataset = SFTDataset(sources, weights=list(weights.values()), dp_rank=dp_rank, dp_size=dp_size)
         return dataset, setup_dataloader(dataset, config, cp=1)
 
@@ -276,7 +279,7 @@ def test_resume_starts_every_worker_at_the_same_draw(
                 contents.append("".join(chr(token - 2) for token in targets.tolist() if token > 1))
         return [content for content in contents if content]
 
-    weights_before = {"a": 1, "b": 1, "d": 1}
+    weights_before: dict[str, float] = {"a": 1.0, "b": 1.0, "d": 1.0}
     before = [loader(weights_before, rank, gpus_before, 2) for rank in range(gpus_before)]
     # Every GPU gets further than the one before, as packing samples of other lengths lets a GPU do.
     contents = [content for rank, (_, dl) in enumerate(before) for content in read(iter(dl), 8 + 4 * rank)]

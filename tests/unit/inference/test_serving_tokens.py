@@ -76,7 +76,7 @@ def _response_body(response) -> bytes:
     if isinstance(response, RenderedGenerateResponse):
         return b"".join(response.parts)
     assert isinstance(response, GenerateTokensResponse)
-    return JSONResponse(content=response.model_dump()).body
+    return bytes(JSONResponse(content=response.model_dump()).body)
 
 
 async def _empty_request_outputs():
@@ -86,7 +86,7 @@ async def _empty_request_outputs():
 
 def test_subclass_overrides_serve_tokens_full_generator():
     upstream = PrimeRlServingTokens.__mro__[1]
-    assert PrimeRlServingTokens.serve_tokens_full_generator is not upstream.serve_tokens_full_generator
+    assert PrimeRlServingTokens.serve_tokens_full_generator is not getattr(upstream, "serve_tokens_full_generator")
 
 
 def test_serialize_routed_experts_keeps_the_capture_dtype():
@@ -197,12 +197,15 @@ async def test_gpu_capture_matches_native_evidence_and_metadata(flat, replay, ro
     probabilities = {1: 0.6, 2: 0.2, 3: 0.2, 4: 0.0} if replay else {1: 0.6, 2: 0.25, 3: 0.1, 4: 0.04, 7: 0.01}
     with np.errstate(divide="ignore"):
         logq = {i: float(np.float32(np.log(q))) for i, q in probabilities.items()}
-    logprobs = FlatLogprobs() if flat else []
-    for sampled in sampled_ids:
-        ids = [sampled, 1, 2, 3, 4]
-        if flat:
+    if flat:
+        logprobs = FlatLogprobs()
+        for sampled in sampled_ids:
+            ids = [sampled, 1, 2, 3, 4]
             logprobs.append_fast(ids, [logq[i] for i in ids], iter(range(len(ids))), [None] * len(ids))
-        else:
+    else:
+        logprobs = []
+        for sampled in sampled_ids:
+            ids = [sampled, 1, 2, 3, 4]
             logprobs.append({i: Logprob(logq[i]) for i in ids})
     support = (
         PackedSamplingMask(ids=np.array([1, 2, 3, 1, 2, 3], dtype=np.int32), counts=np.array([3, 3], dtype=np.int32))
@@ -288,7 +291,11 @@ async def test_gpu_capture_matches_native_evidence_and_metadata(flat, replay, ro
                 choice.pop(key)
         payload.pop("created")
         responses.append(payload)
-    evidence = [(np.round(logprobs, 6).tolist(), *_rows_by_id(ids, values)) for logprobs, ids, values in evidence]
+    normalized = []
+    for logprobs, ids, values in evidence:
+        assert ids is not None and values is not None
+        normalized.append((np.round(logprobs, 6).tolist(), *_rows_by_id(ids, values)))
+    evidence = normalized
     assert all(item[0] == evidence[0][0] and item[1] == evidence[0][1] for item in evidence)
     np.testing.assert_allclose(np.array(evidence[-1][2]), np.array(evidence[0][2]), atol=1e-6)
     assert evidence[0][1] == ([[1, 2, 3]] * 2 if replay else [[1, 2]] * 2)

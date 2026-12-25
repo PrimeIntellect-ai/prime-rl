@@ -6,6 +6,7 @@ the same ones in the episode stream, the live traces and the orchestrator's anno
 
 import asyncio
 import threading
+from typing import Literal
 
 import msgspec
 import pytest
@@ -29,8 +30,9 @@ def episode(group: str) -> EpisodeHead:
     return recorded_head(whole_episode([trace()], group=group))
 
 
-def _log(monitor: FileMonitor, episodes: list[EpisodeHead], kind: str = "train") -> None:
-    records = [(head, head.take_record()) for head in episodes]
+def _log(monitor: FileMonitor, episodes: list[EpisodeHead], kind: Literal["train", "eval"] = "train") -> None:
+    records = [(head, record) for head in episodes if (record := head.take_record()) is not None]
+    assert len(records) == len(episodes)
     asyncio.run(monitor.log_records(records, step=1, kind=kind))
 
 

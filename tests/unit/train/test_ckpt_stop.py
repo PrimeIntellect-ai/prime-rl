@@ -1,6 +1,7 @@
 import signal
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any, cast
 
 import pytest
 
@@ -19,7 +20,7 @@ def manager_writing(step: int, seconds: float) -> tuple[CheckpointManager, list[
     manager.deleter = None
     manager._reply_thread = None
     registered: list[int] = []
-    manager._register = registered.append
+    manager._register = lambda step: registered.append(step)
     write = ThreadPoolExecutor(1).submit(time.sleep, seconds)
     manager.pending = PendingSave(step=step, staging=None, write=write, start_time=time.perf_counter())
     return manager, registered
@@ -74,7 +75,8 @@ class Sync:
 @pytest.mark.parametrize("code", [0, 1], ids=["uploaded", "upload-failed"])
 def test_sigterm_finishes_the_uploads_of_the_checkpoint_before_the_trainer_exits(code: int):
     manager, registered = manager_writing(7, 0.1)
-    manager.sync = sync = Sync(code)
+    sync = Sync(code)
+    manager.sync = cast(Any, sync)
     with pytest.raises(SystemExit) as exc:
         manager._on_stop_signal(signal.SIGTERM, None)
     assert exc.value.code == 128 + signal.SIGTERM

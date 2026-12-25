@@ -4,7 +4,7 @@ from unittest.mock import patch
 import obstore
 import pytest
 import torch
-from obstore.exceptions import GenericError, NotFoundError
+from obstore.exceptions import GenericError
 from obstore.store import LocalStore
 from torch.distributed.checkpoint import FileSystemWriter
 from torch.distributed.checkpoint.api import CheckpointException
@@ -188,7 +188,7 @@ def test_streaming_reader_retries_transient_range_errors_and_fails_fast_on_not_f
     async def missing_get_range(store, key, *, start, end):
         nonlocal not_found_calls
         not_found_calls += 1
-        raise NotFoundError("missing shard")
+        raise FileNotFoundError("missing shard")
 
     reader2 = StreamingObjectStoreReader(LocalStore(ckpt_root), "step_1/trainer", max_retries=4, retry_base_seconds=0.0)
     with (
@@ -219,7 +219,7 @@ def test_streaming_reader_cancels_slow_siblings_on_failure_and_consumer_error(tm
         call_idx += 1
         if idx == 0:
             await asyncio.sleep(30.0)
-        raise NotFoundError("boom")
+        raise FileNotFoundError("boom")
 
     reader = StreamingObjectStoreReader(
         LocalStore(ckpt_root),

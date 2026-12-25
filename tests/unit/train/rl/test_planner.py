@@ -1,5 +1,6 @@
 import itertools
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import msgspec
 import numpy as np
@@ -39,14 +40,13 @@ SAMPLE_DTYPES = {
 }
 
 
-def _sample(**fields) -> TrainingSample:
+def _sample(**fields: Any) -> TrainingSample:
     """A sample with typed per-token streams, as `trace_to_samples` builds it."""
-    return TrainingSample(
-        **{
-            name: np.asarray(value, SAMPLE_DTYPES[name]) if name in SAMPLE_DTYPES and value is not None else value
-            for name, value in fields.items()
-        }
-    )
+    typed_fields: dict[str, Any] = {
+        name: np.asarray(value, SAMPLE_DTYPES[name]) if name in SAMPLE_DTYPES and value is not None else value
+        for name, value in fields.items()
+    }
+    return TrainingSample(**typed_fields)
 
 
 @pytest.mark.parametrize("corruption", [None, "missing", "duplicate", "vocab", "mass", "support_mass", "sampled"])
@@ -578,6 +578,7 @@ def test_prepare_sample_truncates_mm_at_image_boundary():
     # seq_len=5 falls inside img1 (one of its two placeholders survives) -> drop img1 entirely.
     [[mb]] = prepare_batch([sample], seq_len=5, num_data_ranks=1, bin_cost=sum)
     assert len(mb.input_ids) == 4  # cut back to img1's first placeholder (index 4)
+    assert mb.mm_token_type_ids is not None
     assert len(mb.mm_token_type_ids) == len(mb.input_ids)
     n_placeholders = sum(1 for t in mb.mm_token_type_ids if t)
     assert n_placeholders == 2  # only img0's two placeholders remain

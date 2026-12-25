@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,7 +16,7 @@ from prime_rl.utils.utils import default_dtype
 
 pytestmark = [pytest.mark.gpu]
 
-_BASE = dict(
+_BASE: dict[str, Any] = dict(
     attn_implementation="flash_attention_2",
     vocab_size=256,
     hidden_size=256,
@@ -188,8 +189,9 @@ def test_nemotron_h_omni_text_forward_matches_standalone():
 
 
 def test_nemotron_h_context_parallel_setup_finds_wrapped_mamba_layer():
+    cfg: dict[str, Any] = {**_BASE, "n_groups": 2}
     config = NemotronHConfig(
-        **(_BASE | {"n_groups": 2}),
+        **cfg,
         hybrid_override_pattern="ME*E",
     )
     with torch.device("meta"):
@@ -224,8 +226,9 @@ def test_nemotron_h_mamba_parameters_follow_default_dtype():
 
 def test_nemotron_h_no_latent_projection():
     """Verify model works without latent projections (moe_latent_size=None)."""
+    cfg: dict[str, Any] = {**_BASE, "moe_latent_size": None}
     prime_config = NemotronHConfig(
-        **{**_BASE, "moe_latent_size": None},
+        **cfg,
         hybrid_override_pattern="ME*E",
     )
     with torch.device("cuda"), default_dtype(torch.bfloat16):

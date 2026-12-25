@@ -1,5 +1,6 @@
 import re
 from collections import Counter
+from typing import Any
 
 import numpy as np
 import pytest
@@ -17,7 +18,7 @@ from prime_rl.trainer.models.deepseek_v41.engram import DeepseekV41NGramHasher
 from prime_rl.trainer.models.layers.ngram import NGramEmbeddings
 
 # The published `deepseek-ai/DeepSeek-V4.1-Flash` config.json, vision tower abridged.
-PUBLISHED_CONFIG = {
+PUBLISHED_CONFIG: dict[str, Any] = {
     "architectures": ["DeepseekV41ForCausalLM"],
     "model_type": "deepseek_v41",
     "dtype": "bfloat16",
@@ -103,7 +104,7 @@ PUBLISHED_CONFIG = {
 }
 
 # Small enough to enumerate every n-gram by hand: two engram layers, 2- and 3-grams, two heads each.
-HASH_CONFIG = dict(
+HASH_CONFIG: dict[str, Any] = dict(
     num_hidden_layers=6,
     compress_ratios=[0, 2, 2, 1, 1, 1],
     kv_source_layer_ids=[1, 3],
@@ -153,10 +154,12 @@ def test_deepseek_v41_shared_sources_follow_the_schedule():
 
 
 def test_deepseek_v41_config_rejects_an_unsourced_compressed_layer():
+    bad_kv: dict[str, Any] = {**HASH_CONFIG, "kv_source_layer_ids": [3]}
     with pytest.raises(StrictDataclassClassValidationError, match="no KV source layer"):
-        DeepseekV41TextConfig(**{**HASH_CONFIG, "kv_source_layer_ids": [3]})
+        DeepseekV41TextConfig(**bad_kv)
+    bad_index: dict[str, Any] = {**HASH_CONFIG, "index_source_layer_ids": [0, 1, 3]}
     with pytest.raises(StrictDataclassClassValidationError, match="does not compress"):
-        DeepseekV41TextConfig(**{**HASH_CONFIG, "index_source_layer_ids": [0, 1, 3]})
+        DeepseekV41TextConfig(**bad_index)
 
 
 def _published_keys(text: DeepseekV41TextConfig) -> list[str]:
@@ -189,9 +192,11 @@ def _published_keys(text: DeepseekV41TextConfig) -> list[str]:
 
 def test_deepseek_v41_conversion_round_trips_the_published_names():
     """Every published key a layer carries gets a prime-rl name; only the untrained parts are dropped."""
-    config = DeepseekV41Config(
-        **{**PUBLISHED_CONFIG, "text_config": {**PUBLISHED_CONFIG["text_config"], "n_routed_experts": 4}}
-    )
+    small_cfg: dict[str, Any] = {
+        **PUBLISHED_CONFIG,
+        "text_config": {**PUBLISHED_CONFIG["text_config"], "n_routed_experts": 4},
+    }
+    config = DeepseekV41Config(**small_cfg)
     text = config.text_config
     hf = {key: torch.zeros(1) for key in _published_keys(text)}
     # The chain stacks the routed experts, which needs real shapes.
@@ -282,6 +287,7 @@ def test_engram_hasher_matches_a_per_token_reference_and_stops_at_documents():
     doc_lens = [5, 7]
     cu_seqlens = torch.tensor([0, 5, 12], dtype=torch.int32)
     hash_ids = ngram.hash(tokens, cu_seqlens)
+    assert hash_ids is not None
 
     assert hash_ids.shape == (12, 2, 4)
     assert torch.equal(hash_ids, ngram.hash(tokens, cu_seqlens))
@@ -290,6 +296,7 @@ def test_engram_hasher_matches_a_per_token_reference_and_stops_at_documents():
         assert int(hash_ids[:, layer].max()) < rows
     # A document's first token hashes as if the sequence started there, whatever precedes it.
     alone = ngram.hash(tokens[:, 5:], torch.tensor([0, 7], dtype=torch.int32))
+    assert alone is not None
     assert torch.equal(hash_ids[5:], alone)
 
 

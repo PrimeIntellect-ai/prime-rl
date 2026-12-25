@@ -3,6 +3,7 @@
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
+from typing import Any
 
 import torch
 from renderers import AutoRendererConfig
@@ -46,7 +47,7 @@ TOKENIZER = "Qwen/Qwen3-0.6B"
 NUM_ROWS = 4
 ROW_LEN = 512
 
-TINY_DIMS = dict(
+TINY_DIMS: dict[str, Any] = dict(
     # Every model reads the same rows, tokenized with TOKENIZER
     vocab_size=151936,
     hidden_size=256,
@@ -56,7 +57,7 @@ TINY_DIMS = dict(
     head_dim=64,
     max_position_embeddings=4096,
 )
-MOE_DIMS = dict(moe_intermediate_size=128, num_experts_per_tok=2, tie_word_embeddings=False)
+MOE_DIMS: dict[str, Any] = dict(moe_intermediate_size=128, num_experts_per_tok=2, tie_word_embeddings=False)
 TINY_MODELS: dict[str, PretrainedConfig] = {
     "qwen3": Qwen3Config(**TINY_DIMS, intermediate_size=512, tie_word_embeddings=True),
     "llama": LlamaConfig(**TINY_DIMS, intermediate_size=512, tie_word_embeddings=False),
@@ -76,7 +77,7 @@ QWEN_MROPE = {
     "rope_theta": 10000000,
     "partial_rotary_factor": 0.25,
 }
-QWEN_NEXT_DIMS = dict(
+QWEN_NEXT_DIMS: dict[str, Any] = dict(
     vocab_size=151936,
     hidden_size=256,
     num_hidden_layers=2,
@@ -408,7 +409,9 @@ def save_tiny_model(name: str, models_dir: Path) -> dict:
             config.save_pretrained(models_dir / name)
     if get_world().is_master:
         # Beside the weights, as in a published checkpoint: DeepSeek-V4.1's engram hash reads it from there
-        AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(models_dir / name)
+        tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+        assert tokenizer is not None
+        tokenizer.save_pretrained(models_dir / name)
     return {}
 
 

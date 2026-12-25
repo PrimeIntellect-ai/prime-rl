@@ -1,3 +1,5 @@
+from typing import Literal
+
 import pytest
 import torch
 from pydantic import ValidationError
@@ -43,7 +45,7 @@ class TinyMoEModel(nn.Module):
         dim: int = 16,
         num_experts: int = 8,
         top_k: int = 2,
-        score_func: str = "sigmoid",
+        score_func: Literal["softmax", "sigmoid", "topk_softmax", "sqrtsoftplus"] = "sigmoid",
         selection_bias_per_layer: list[bool] | None = None,
     ):
         super().__init__()
@@ -76,7 +78,9 @@ class TinyMoEModel(nn.Module):
         return x
 
 
-def _make_skewed_model(seed: int = 0, score_func: str = "sigmoid") -> TinyMoEModel:
+def _make_skewed_model(
+    seed: int = 0, score_func: Literal["softmax", "sigmoid", "topk_softmax", "sqrtsoftplus"] = "sigmoid"
+) -> TinyMoEModel:
     torch.manual_seed(seed)
     model = TinyMoEModel(num_layers=2, dim=16, num_experts=8, top_k=2, score_func=score_func)
     with torch.no_grad():
@@ -238,7 +242,7 @@ def test_exact_quantile_biases_matches_bf16_order_statistic():
 
 
 @pytest.mark.parametrize("estimator", ["histogram", "exact"])
-def test_quantile_split_batch_invariance(estimator: str):
+def test_quantile_split_batch_invariance(estimator: Literal["histogram", "exact"]):
     model_whole = _make_skewed_model(seed=4)
     model_split = _make_skewed_model(seed=4)
     cfg = QuantileBalanceConfig(quantile_estimator=estimator, quantile_bins=512, seq_aux_coeff=0.0)
@@ -258,7 +262,7 @@ def test_quantile_split_batch_invariance(estimator: str):
 
 
 @pytest.mark.parametrize("estimator", ["histogram", "exact"])
-def test_quantile_balances_skewed_router_in_one_step(estimator: str):
+def test_quantile_balances_skewed_router_in_one_step(estimator: Literal["histogram", "exact"]):
     torch.manual_seed(5)
     model = _make_skewed_model(seed=5)
     cfg = QuantileBalanceConfig(quantile_estimator=estimator, quantile_bins=1024)

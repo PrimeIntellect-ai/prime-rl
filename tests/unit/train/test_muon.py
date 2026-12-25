@@ -443,7 +443,7 @@ def test_muon_matrix_and_head_partitions():
             index_n_heads=2,
             index_head_dim=8,
             index_topk=4,
-            dsa_backend="triton",
+            dsa_backend="tilelang",
         )
     )
     dsa_params = {p for p in dsa.parameters() if p.ndim >= 2}

@@ -6,6 +6,7 @@ import base64
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Any, cast
 
 import msgspec
 import numpy as np
@@ -102,10 +103,10 @@ def _plans(refs: list[SampleRef], **kwargs) -> list[list[wire.MicroBatchPlan]]:
 
 def _rows(counts: bytes, *columns: bytes | None) -> list[tuple]:
     """Per token, its row of each column (ids, logprobs) as Python values."""
-    counts = np.frombuffer(counts, np.int32)
-    ends = np.cumsum(counts)
+    count_arr = np.frombuffer(counts, np.int32)
+    ends = np.cumsum(count_arr)
     out = []
-    for start, end in zip(ends - counts, ends):
+    for start, end in zip(ends - count_arr, ends):
         out.append(
             tuple(
                 None if c is None else tuple(np.frombuffer(c, np.int32 if i == 0 else np.float32)[start:end].tolist())
@@ -162,15 +163,18 @@ def test_fetched_micro_batches_hold_each_branchs_arrays(monkeypatch):
                         assert mb.routed_experts is None
                     else:
                         rows = b"".join(
-                            routed.data[: n * len(routed.data) // routed.shape[0]] for (_, routed, _), n in want
+                            routed.data[: n * len(routed.data) // routed.shape[0]]
+                            for (_, routed, _), n in want
+                            if routed is not None
                         )
                         rows += materialize._tile(rows, padding * len(rows) // len(tokens))
-                        assert mb.routed_experts.data == rows
+                        assert mb.routed_experts is not None and mb.routed_experts.data == rows
                     got = mb.sampler_support
                     supports = [support for (_, _, support), _ in want]
                     if all(support is None for support in supports):
                         assert got is None
                     else:
+                        assert got is not None
                         got_rows = _rows(got.counts, got.ids, got.logprobs)
                         want_rows = []
                         want_replayed = b""
@@ -240,12 +244,14 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
         materialized = materialize_micro_batches([plan], pool)
         [truncated] = materialized.micro_batches
         assert materialized.failed == []
+        assert truncated.sampler_support is not None
         np.testing.assert_array_equal(np.frombuffer(truncated.sampler_support.counts, np.int32), [0, 0, 2])
         np.testing.assert_array_equal(np.frombuffer(truncated.sampler_support.ids, np.int32), [3, 7])
         [[plan]] = _plans([sample("replayed", replayed, seq_len=3)], seq_len=3, num_data_ranks=1, bin_cost=sum)
         materialized = materialize_micro_batches([plan], pool)
         [truncated] = materialized.micro_batches
         assert materialized.failed == []
+        assert truncated.sampler_support is not None
         np.testing.assert_array_equal(np.frombuffer(truncated.sampler_support.ids, np.int32), [5])
         np.testing.assert_array_equal(np.frombuffer(truncated.sampler_support.logprobs, np.float32), [0.0])
         assert truncated.sampler_support.replayed == np.array([False, False, True]).tobytes()
@@ -257,9 +263,15 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
         materialized = materialize_micro_batches([plan], pool)
         [packed] = materialized.micro_batches
         assert materialized.failed == []
-    assert len(packed.sampler_support.ids) == 7 * 4
-    tensor = DataLoader._micro_batch_to_tensor(None, packed)
-    offsets, ids, values = tensor["support_offsets"], tensor["support_ids"], tensor["support_logprobs"]
+    assert packed.sampler_support is not None and len(packed.sampler_support.ids) == 7 * 4
+    tensor = DataLoader._micro_batch_to_tensor(cast(Any, None), packed)
+    offsets, ids, values, support_replayed = (
+        tensor["support_offsets"],
+        tensor["support_ids"],
+        tensor["support_logprobs"],
+        tensor["support_replayed"],
+    )
+    assert offsets is not None and ids is not None and values is not None and support_replayed is not None
     assert ids.shape == values.shape
     assert offsets.shape[0] == sum(packed.sequence_lengths) + 1
     rows = {
@@ -273,7 +285,7 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
         np.testing.assert_allclose(rows[key], value, rtol=1e-6)
     replayed_rows = {
         tuple(ids[start:end].tolist())
-        for start, end, row_replayed in zip(offsets[:-1].tolist(), offsets[1:].tolist(), tensor["support_replayed"])
+        for start, end, row_replayed in zip(offsets[:-1].tolist(), offsets[1:].tolist(), support_replayed)
         if row_replayed
     }
     assert replayed_rows == {(5,), (6, 8), (9,)}
@@ -293,6 +305,7 @@ def test_unfetchable_micro_batches_are_reported():
     assert len(micro_batch.input_ids) == 16 and not micro_batch.loss_mask.any()
     # Still replayable: the model's routing shape, every top-k slot a different expert.
     routed = micro_batch.routed_experts
+    assert routed is not None
     assert routed.shape == [16, 3, 2]
     rows = np.frombuffer(routed.data, dtype=routed.dtype).reshape(routed.shape)
     assert (rows[..., 0] != rows[..., 1]).all()
@@ -322,7 +335,7 @@ def test_keep_frees_what_it_kept_when_it_fails(monkeypatch):
     _failing_second_encode(monkeypatch, "encode_sample", MemoryError())
     with pytest.raises(MemoryError):
         hook.keep(episode, "rl")
-    assert not hook.server.blobs
+    assert isinstance(hook.server, PayloadServer) and not hook.server.blobs
 
 
 def test_keep_keeps_routing_when_the_sampler_evidence_does_not_encode(monkeypatch):
@@ -419,7 +432,7 @@ def test_a_retaining_trainer_leaves_the_arrays_of_a_checkpoint_alone(tmp_path):
     resumed.mkdir(parents=True)
     loader = DataLoader.__new__(DataLoader)
     loader.retain, loader.stores, loader.step = True, set(), 3
-    loader.receiver = SimpleNamespace(committed=2)
+    loader.receiver = cast(Any, SimpleNamespace(committed=2))
     loader.payload_urls = [f"{store.url}/a", (resumed / "b").as_uri()]
     loader.release_payloads()
     wait_for_deletes()
@@ -436,6 +449,7 @@ def test_discard_frees_what_keep_kept():
     hook = PayloadHook()
     episode = _episode(np.random.default_rng(2), 6, 8)
     hook.keep(episode, "rl")
+    assert isinstance(hook.server, PayloadServer)
     assert hook.server.blobs
     hook.discard(episode)
     assert not hook.server.blobs
@@ -476,6 +490,7 @@ def test_an_unfetchable_multimodal_sample_borrows_a_fetched_image():
         materialized = materialize_micro_batches([plan], pool)
         [micro_batch] = materialized.micro_batches
         assert materialized.failed == [0] and materialized.unbuildable == []
+        assert micro_batch.mm_refs is not None
         assert [image.offset for image in micro_batch.mm_refs.images] == [1, 5]
 
         # No image fits a one-token sample, but the micro batch keeps the fetched one's.

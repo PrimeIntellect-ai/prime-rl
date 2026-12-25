@@ -16,6 +16,11 @@ from jinja2 import Environment, FileSystemLoader
 
 from prime_rl.components.torchrun import torchrun_command
 from prime_rl.configs.base import DEFAULT_STOP_GRACE_S, LAUNCH_FILE, AdminTokenUse, Launch, LaunchComponent, dump_launch
+from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.router import RouterConfig
+from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
@@ -172,7 +177,7 @@ def test_a_run_reaches_the_components_it_does_not_start_at_the_hosts_its_launche
 def test_a_run_whose_processes_check_the_token_gets_a_fresh_one(tmp_path):
     components = {"trainer": python("pass", admin_token={"checks": "TOKEN"}), "router": python("pass")}
     agent = NodeAgent(launch(tmp_path, components) / LAUNCH_FILE, 0, ["n0"], {})
-    assert len(agent.token) > 20
+    assert agent.token is not None and len(agent.token) > 20
     assert ADMIN_TOKEN_DIGEST_VAR in agent.env("trainer", 0, None)
     assert NodeAgent(launch(tmp_path / "none", {"router": python("pass")}) / LAUNCH_FILE, 0, ["n0"], {}).token is None
 
@@ -188,7 +193,7 @@ def test_a_run_whose_processes_only_check_the_token_takes_the_launchers_digest(t
     # A process that sends the token needs the token itself.
     sender = {**engine, "orchestrator": python("pass", admin_token={"sends": "TOKEN"})}
     agent = NodeAgent(launch(tmp_path / "rl", sender) / LAUNCH_FILE, 0, ["n0"], {"TOKEN_SHA256": "digest"})
-    assert agent.digest == admin_token_digest(agent.token)
+    assert agent.token is not None and agent.digest == admin_token_digest(agent.token)
 
 
 @pytest.mark.parametrize(
@@ -204,7 +209,9 @@ def test_a_run_whose_processes_only_check_the_token_takes_the_launchers_digest(t
     ],
 )
 def test_a_batch_script_makes_a_token_only_when_the_supplied_one_does_not_do(sent, supplied, token, digest):
-    environment = Environment(loader=FileSystemLoader(find_package_resource("templates")), keep_trailing_newline=True)
+    templates = find_package_resource("templates")
+    assert templates is not None
+    environment = Environment(loader=FileSystemLoader(templates), keep_trailing_newline=True)
     script = environment.get_template("_admin_token.sh.j2").render(admin_token_var="TOKEN", admin_token_sent=sent)
     script += 'echo "$PRL_ADMIN_TOKEN,${PRL_ADMIN_TOKEN_SHA256:-}"'
     env = {"PATH": os.environ["PATH"], **supplied}
@@ -562,12 +569,17 @@ def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_
     engine_hosts = {*hosts["engine-prefill"], *hosts["engine-decode"]}
 
     def host_of(url: str) -> str:
-        return urlsplit(url).hostname
+        hostname = urlsplit(url).hostname
+        assert hostname is not None
+        return hostname
 
-    router = wire_router(components["router"], Wiring(hosts, "router", 0))
+    router_comp = components["router"]
+    assert isinstance(router_comp, RouterConfig)
+    router = wire_router(router_comp, Wiring(hosts, "router", 0))
     assert {host_of(url) for url in router.prefill_urls + router.decode_urls} == engine_hosts
 
     orchestrator = components["orchestrator"]
+    assert isinstance(orchestrator, OrchestratorConfig)
     client, _ = wire_inference_client(
         orchestrator.model.client,
         orchestrator.inference_metrics_roles,
@@ -575,7 +587,7 @@ def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_
         Wiring(hosts, "orchestrator", 0),
     )
     assert host_of(client.base_url) == hosts["router"][0]
-    assert {host_of(url) for url in client.admin_base_url} == engine_hosts
+    assert client.admin_base_url is not None and {host_of(url) for url in client.admin_base_url} == engine_hosts
 
     addresses = env_worker_pool_addresses(
         orchestrator.env_addresses, orchestrator.env_worker_pool_ports, Wiring(hosts, "orchestrator", 0)
@@ -617,13 +629,19 @@ def test_rl_components_carry_their_launch_settings():
     # The pools run the environments, which the orchestrator's env vars configure.
     assert components["envs/train/reverse-text"].env_vars["ORCH"] == "1"
     assert all(component.env_vars["RUN"] == "1" for component in components.values())
-    assert components["orchestrator"].monitors.wandb.shared.label == "orchestrator"
-    assert components["trainer"].monitors.wandb.shared.primary == "orchestrator"
+    orch_comp, trainer_comp = components["orchestrator"], components["trainer"]
+    assert isinstance(orch_comp, OrchestratorConfig) and isinstance(trainer_comp, TrainerConfig)
+    assert orch_comp.monitors.wandb is not None and orch_comp.monitors.wandb.shared is not None
+    assert trainer_comp.monitors.wandb is not None and trainer_comp.monitors.wandb.shared is not None
+    assert orch_comp.monitors.wandb.shared.label == "orchestrator"
+    assert trainer_comp.monitors.wandb.shared.primary == "orchestrator"
 
 
 def test_sft_shares_one_wandb_run_only_with_its_online_evals():
     alone = SFTConfig.model_validate({"monitors": {"wandb": {}}}).components()
-    assert alone["trainer"].monitors.wandb.shared is None
+    alone_trainer = alone["trainer"]
+    assert isinstance(alone_trainer, SFTTrainerConfig) and alone_trainer.monitors.wandb is not None
+    assert alone_trainer.monitors.wandb.shared is None
     with_evals = SFTConfig.model_validate(
         {
             "eval": {"source": [{"name": "rt", "env": {"taskset": REVERSE_TEXT}}]},
@@ -632,8 +650,12 @@ def test_sft_shares_one_wandb_run_only_with_its_online_evals():
             "monitors": {"wandb": {}},
         }
     ).components()
-    assert with_evals["trainer"].monitors.wandb.shared.finisher == "online-eval"
-    assert with_evals["online-eval"].monitors.wandb.shared.label == "online-eval"
+    eval_trainer, online_eval = with_evals["trainer"], with_evals["online-eval"]
+    assert isinstance(eval_trainer, SFTTrainerConfig) and isinstance(online_eval, SFTOnlineEvalConfig)
+    assert eval_trainer.monitors.wandb is not None and eval_trainer.monitors.wandb.shared is not None
+    assert online_eval.monitors.wandb is not None and online_eval.monitors.wandb.shared is not None
+    assert eval_trainer.monitors.wandb.shared.finisher == "online-eval"
+    assert online_eval.monitors.wandb.shared.label == "online-eval"
 
 
 def test_a_process_keeps_only_what_it_uses_of_the_admin_token():

@@ -8,7 +8,7 @@ import yaml
 
 from prime_rl.components import router as router_module
 from prime_rl.components.router import llmd_commands, router_command, run_llmd, wire_router
-from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig
+from prime_rl.configs.components.router import LlmdRouterConfig, RouterConfig, VllmRouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.utils.config import cli
@@ -55,7 +55,9 @@ def test_llmd_pd_router_sends_decode_requests_to_the_sidecar(tmp_path):
     inference = InferenceConfig(
         router={"type": "llm-d", "decode_sidecar_port": 8300}, deployment={"type": "disaggregated"}, slurm={}
     )
-    config = inference.components()["router"].model_copy(
+    router_comp = inference.components()["router"]
+    assert isinstance(router_comp, RouterConfig)
+    config = router_comp.model_copy(
         update={"prefill_urls": ["http://127.0.0.1:8100"], "decode_urls": ["http://127.0.0.1:8201"]}
     )
     llmd_commands(config, tmp_path)
@@ -83,6 +85,7 @@ def test_pd_router_retries_turns_on_connection_errors():
     pd = RouterConfig(prefill_urls=["http://p:1"], decode_urls=["http://d:1"])
     command = router_command(pd)
     assert command[command.index("--pd-turn-retries") + 1] == "2"
+    assert isinstance(pd.router, VllmRouterConfig)
     pd.router.pd_turn_retries = 0
     command = router_command(pd)
     assert command[command.index("--pd-turn-retries") + 1] == "0"

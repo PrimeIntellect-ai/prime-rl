@@ -8,6 +8,7 @@ finalize through the registered ``PrimeMonitor`` like the RL orchestrator does.
 import asyncio
 import os
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -62,18 +63,21 @@ def _sft_config(overrides: dict | None = None) -> SFTConfig:
 def test_sft_prime_monitor_name_inherits_run_name():
     config = _sft_config({"monitors": {"prime": {}}})
 
+    assert config.monitors.prime is not None
     assert config.monitors.prime.name == config.run.name
 
 
 def test_sft_prime_monitor_keeps_explicit_name():
     config = _sft_config({"monitors": {"prime": {"name": "my-experiment"}}})
 
+    assert config.monitors.prime is not None
     assert config.monitors.prime.name == "my-experiment"
 
 
 def test_sft_registers_dataset_training_fields(prime_init, tmp_path):
     config = _sft_config({"monitors": {"prime": {}}})
 
+    assert config.monitors.prime is not None
     asyncio.run(PrimeMonitor(config.monitors.prime).init(config=config, output_dir=tmp_path))
 
     (call,) = prime_init
@@ -99,6 +103,7 @@ def test_sft_registers_wandb_project(prime_init, tmp_path):
         }
     )
 
+    assert config.monitors.prime is not None
     asyncio.run(PrimeMonitor(config.monitors.prime).init(config=config, output_dir=tmp_path))
 
     assert prime_init[0]["training"].wandb_project == "sft-tests"
@@ -160,9 +165,12 @@ def test_online_evals_share_the_launchers_run(sdk_runs, tmp_path):
         }
     )
     eval_config = config.online_eval_config()
+    assert eval_config is not None
     # Same run dir: dashboard visibility for the eval artifacts.
     assert eval_config.output_dir == config.run_dir
 
+    assert config.monitors.prime is not None
+    assert eval_config.monitors.prime is not None
     trainer, online_eval = PrimeMonitor(config.monitors.prime), PrimeMonitor(eval_config.monitors.prime)
     with launch_run(config, config.monitors.prime):
         launched = sdk_runs[0]
@@ -170,13 +178,15 @@ def test_online_evals_share_the_launchers_run(sdk_runs, tmp_path):
         assert os.environ["PRL_RUN_ID"] == launched.id and "RUN_ID" not in os.environ
         asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
         asyncio.run(online_eval.init(config=eval_config, output_dir=tmp_path, producer="online-eval"))
-        assert trainer.run.attached and online_eval.run.attached
-        assert trainer.run.id == online_eval.run.id == launched.id
+        trainer_run = cast(Any, trainer.run)
+        eval_run = cast(Any, online_eval.run)
+        assert trainer_run.attached and eval_run.attached
+        assert trainer_run.id == eval_run.id == launched.id
 
         asyncio.run(trainer.finalize())
         asyncio.run(online_eval.finalize())
-        assert trainer.run.flushed and online_eval.run.flushed
-        assert not (trainer.run.finished or online_eval.run.finished or launched.finished)
+        assert trainer_run.flushed and eval_run.flushed
+        assert not (trainer_run.finished or eval_run.finished or launched.finished)
     assert launched.finished and launched.failed is None
 
 
@@ -223,6 +233,7 @@ def test_a_launch_attaches_to_the_run_a_platform_created_and_registers_none(sdk_
     from prime_rl.monitors.prime import launch_run
 
     config = _sft_config({"monitors": {"prime": {"run_id": "hosted-1"}}})
+    assert config.monitors.prime is not None
     trainer = PrimeMonitor(config.monitors.prime)
     with launch_run(config, config.monitors.prime):
         assert os.environ["PRL_RUN_ID"] == "hosted-1"
@@ -246,8 +257,10 @@ def test_a_component_attaches_through_prl_run_id_only(sdk_runs, tmp_path, monkey
     monkeypatch.setenv("PRL_RUN_ID", "hosted-1")
     monkeypatch.setenv("RUN_ID", "other")
     config = _sft_config()
+    assert config.monitors.prime is not None
     trainer = PrimeMonitor(config.monitors.prime)
     asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
+    assert trainer.run is not None
     assert trainer.run.attached and trainer.run.id == "hosted-1"
 
 
@@ -255,9 +268,11 @@ def test_a_component_off_the_platform_does_not_attach_to_the_launchs_local_id(sd
     """Every launch sets ``$PRL_RUN_ID``; off the platform it names no Prime run, so a component does not attach."""
     monkeypatch.setenv("PRIME_RUNS_MODE", "offline")
     config = _sft_config()
+    assert config.monitors.prime is not None
     trainer = PrimeMonitor(config.monitors.prime)
     asyncio.run(trainer.init(config=config, output_dir=tmp_path, producer="trainer"))
-    assert not trainer.run.attached and "id" not in trainer.run.kwargs
+    trainer_run = cast(Any, trainer.run)
+    assert not trainer_run.attached and "id" not in trainer_run.kwargs
 
 
 def test_a_run_id_in_the_env_does_not_turn_the_monitor_on(sdk_runs, tmp_path, monkeypatch, clear_monitors):
@@ -301,6 +316,7 @@ def test_platform_record_lock_keeps_a_stable_inode(tmp_path):
     update_record(path, lambda record: {**record, "evaluations": {"rev": {"step": 5, "id": "ev-1"}}})
 
     record = read_record(path)
+    assert record is not None
     assert record["kind"] == "train"
     assert record["id"] == "run-1"
     assert record["evaluations"]["rev"]["id"] == "ev-1"
@@ -325,6 +341,7 @@ def test_record_persistence_runs_off_the_event_loop(prime_init, tmp_path, monkey
     monkeypatch.setattr(prime_module, "update_record", spy)
 
     config = _sft_config({"monitors": {"prime": {}}})
+    assert config.monitors.prime is not None
     asyncio.run(PrimeMonitor(config.monitors.prime).init(config=config, output_dir=tmp_path))
 
     assert seen_threads, "the record merge never ran"
@@ -343,6 +360,7 @@ def test_record_persistence_runs_off_the_event_loop(prime_init, tmp_path, monkey
     from prime_rl.utils.record import read_record
 
     record = read_record(get_platform_run_path(tmp_path))
+    assert record is not None
     assert record["kind"] == "train"
     assert record["id"] == "run-123"
 

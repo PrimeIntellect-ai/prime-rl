@@ -69,6 +69,7 @@ def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatc
     monkeypatch.setattr(engine_module, "interface_of", lambda ip: "bond0")
     monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "mlx5_0:1,mlx5_1:1")
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-decode"]
+    assert isinstance(config, EngineConfig)
     env = engine_module.node_env(config, Wiring({"engine-decode": ["node-a"]}, "engine-decode", 0), tmp_path)
     assert env["GLOO_SOCKET_IFNAME"] == "bond0"
     assert env["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
@@ -77,7 +78,9 @@ def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatc
         deployment = {"type": "multi_node", "num_nodes": nodes, "num_replicas": replicas}
         config = InferenceConfig(deployment=deployment, vllm={"enable_expert_parallel": True}, slurm={})
         wiring = Wiring({"engine": ["node-a", "node-b"]}, "engine", 1)
-        env = engine_module.node_env(config.components()["engine"], wiring, tmp_path)
+        engine = config.components()["engine"]
+        assert isinstance(engine, EngineConfig)
+        env = engine_module.node_env(engine, wiring, tmp_path)
         assert env.get("GLOO_SOCKET_IFNAME") == gloo
         assert "UCX_NET_DEVICES" not in env
 
@@ -188,6 +191,7 @@ def test_a_rank_server_takes_its_nearest_nic_unless_its_launcher_or_config_sets_
             return 0
 
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-prefill"]
+    assert isinstance(config, EngineConfig)
     config = config.model_copy(update={"env_vars": env_vars})
     monkeypatch.setattr(startup, "_launcher_keys", frozenset(launcher_keys))
     monkeypatch.setenv("UCX_NET_DEVICES", "set")

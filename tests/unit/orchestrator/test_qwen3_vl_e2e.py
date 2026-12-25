@@ -7,7 +7,7 @@ import base64
 import json
 from io import BytesIO
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -45,6 +45,7 @@ class _FakeOpenAI:
 
     async def post(self, path, *, cast_to=dict, body=None, options=None):
         self.calls.append({"path": path, "body": body, "options": options})
+        assert body is not None
         # Reply with two sampled tokens + <|im_end|>. The renderer's
         # parse_response slices the content tokens.
         prompt_ids = list(body["token_ids"])
@@ -102,9 +103,9 @@ def test_generate_qwen3_vl_sends_raw_content_and_uses_expanded_prompt_ids():
 
     result = asyncio.run(
         generate(
-            client=fake,
+            client=cast(Any, fake),
             renderer=renderer,
-            messages=messages,
+            messages=cast(Any, messages),
             model=_MODEL,
             sampling_params={"max_tokens": 16},
             # Explicit cap so generate() skips the /v1/models discovery round-trip.

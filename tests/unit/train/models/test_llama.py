@@ -22,7 +22,7 @@ def get_model_pairs():
         num_hidden_layers=3,
         vocab_size=32000,
         rms_norm_eps=1e-5,
-        rope_theta=10000.0,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
         attention_bias=False,
         mlp_bias=False,
     )
