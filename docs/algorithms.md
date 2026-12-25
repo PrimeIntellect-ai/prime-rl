@@ -14,6 +14,7 @@ This page covers the math and the configurable algorithmic components: the algor
 - [Loss](#loss)
   - [Loss Components](#loss-components)
   - [IPO Loss](#ipo-loss)
+  - [NPO Loss](#npo-loss)
   - [Custom Loss](#custom-loss)
 - [Advantage](#advantage)
   - [Default Advantage](#default-advantage)
@@ -196,7 +197,7 @@ $$
 \mathcal{L} = \frac{\sum \mathcal{L}_{rl}}{N_{rl}} + \frac{\sum \mathcal{L}_{ce}}{N_{ce}} + \frac{\sum \mathcal{L}_{ref\_kl}}{N_{ref\_kl}}
 $$
 
-- `rl` — the configured RL loss (`[trainer.loss]`): IPO by default, or optionally [IcePop](#icepop-loss) or a [custom loss](#custom-loss). Fed by the advantage-assigning algorithms (`grpo`, `max_rl`, `rae`, `hierarchical_grpo`, and `echo`'s action tokens).
+- `rl` — the configured RL loss (`[trainer.loss]`): IPO by default, or optionally [IcePop](#icepop-loss), [NPO](#npo-loss) or a [custom loss](#custom-loss). Fed by the advantage-assigning algorithms (`grpo`, `max_rl`, `rae`, `hierarchical_grpo`, and `echo`'s action tokens).
 - `ce` — masked NLL. Used for frozen-model tokens (`sft`) and env-observation tokens (`echo`).
 - `ref_kl` — the per-token reverse KL to a reference model ($\log \pi_{\text{ref}} - \log \pi$) as the policy-gradient signal, importance-ratio corrected with a one-sided trust region (`opd`, `opsd`). Requires `ref_logprobs` from a [reference scoring](#reference-scoring); the scoring model must be a vLLM server (it's the only one that exposes `prompt_logprobs`).
 
@@ -299,6 +300,47 @@ replayed support; the rest use the head and modeled tail), captured sampler
 `score_centering/head_mass`, modeled `score_centering/tail_scale`, and
 `score_centering/logit_correction_l1` (the baseline's logit-gradient L1 norm before advantage
 scaling).
+
+### NPO Loss
+
+[Nesterov Policy Optimization](https://arxiv.org/abs/2612.41057) takes a policy mirror descent step toward an
+anchor policy $\pi_\phi$ and fits it with no importance ratio, so stale and mismatched rollouts do not destabilize it.
+The step's optimum makes $\log \frac{\pi}{\pi_\phi} - A$ constant over tokens; NPO minimizes its variance under the
+sampler $\mu$. With $h(v) = \log \frac{\pi(v)}{\pi_\phi(v)} - \mathbb{E}_{u\sim\mu}\left[\log \frac{\pi(u)}{\pi_\phi(u)}\right]$:
+
+$$
+\mathcal{L}(\theta) = \frac{1}{N}\sum_t \left(-\hat{A}_t\, h(y_t) + \frac{1}{2}\,\mathbb{E}_{v\sim\mu}\left[h(v)^2\right]\right).
+$$
+
+The expectations run over the sampler's top `topk` tokens and one tail bucket (exactly over a replayed support), as for
+score centering. When the policy equals the anchor, the gradient is score centering's. The anchor is a Nesterov
+moving average of the weights, updated after every optimizer step:
+
+$$
+m \leftarrow \beta m + (1-\beta)\,\theta, \qquad \phi \leftarrow \alpha\,\theta + (1-\alpha)\, m.
+$$
+
+$\beta$ sets the slow average's memory (about $1/(1-\beta)$ steps) and $\alpha$ how close the anchor stays to the current
+weights. The trainer holds the anchor's weights and an FP32 $m$, sharded like the model's, saves $m$ in its checkpoints,
+and runs a forward pass of the anchor on every micro batch. The paper uses the default advantage (the group
+mean-centered reward).
+
+```toml
+[trainer.loss]
+type = "npo"
+beta = 0.99
+alpha = 0.9
+topk = 128
+```
+
+| Knob | Default | What it does |
+|---|---|---|
+| `beta` | 0.99 | Memory decay of the slow average. |
+| `alpha` | 0.9 | Lookahead weight of the anchor toward the current weights. |
+| `topk` | 128 | Sampler logprobs captured per token, the head of the partition. |
+
+Metrics report `npo/variance` (the trust-region term $\mathbb{E}_\mu[h^2]$ per token) and `npo/centered_log_ratio`
+($h$ of the sampled token).
 
 ### Custom Loss
 

@@ -50,6 +50,29 @@ class IcePopLossConfig(BaseConfig):
         return self
 
 
+class NPOLossConfig(BaseConfig):
+    """Nesterov Policy Optimization (https://arxiv.org/abs/2612.41057): a policy mirror descent step toward an anchor
+    policy, fit by the residual variance of its optimality condition under the sampler, so it needs no importance
+    ratio. Per token, ``-A * h(a) + Var_v~mu(h(v)) / 2``, where ``h`` is the log ratio of the policy to the anchor,
+    centered under the sampler over its top ``topk`` tokens and one tail. The anchor is a Nesterov moving average of
+    the weights, updated after every optimizer step: ``m = beta * m + (1 - beta) * theta``,
+    ``anchor = alpha * theta + (1 - alpha) * m``. The trainer holds the anchor's weights and an FP32 ``m``, sharded
+    like the model's, and runs a forward pass of the anchor on every micro batch."""
+
+    type: Literal["npo"] = "npo"
+
+    beta: float = Field(0.99, ge=0, lt=1)
+    """Memory decay of the slow average ``m``: it averages about ``1 / (1 - beta)`` steps."""
+
+    alpha: float = Field(0.9, ge=0, lt=1)
+    """Lookahead weight: how far the anchor sits from the slow average toward the current weights. Larger values
+    weaken the pull toward older weights."""
+
+    topk: int = Field(128, ge=1)
+    """Sampler logprobs captured per token, the head of the partition the centering and the variance run over; the
+    rest of the vocabulary is one tail. With sampling replay, the complete recorded support is captured instead."""
+
+
 class CustomLossConfig(BaseConfig):
     """Custom loss: the function at ``import_path``, called as ``fn(inputs, **kwargs)``."""
 
@@ -63,6 +86,15 @@ class CustomLossConfig(BaseConfig):
 
 
 LossConfig: TypeAlias = Annotated[
-    IPOLossConfig | IcePopLossConfig | CustomLossConfig,
+    IPOLossConfig | IcePopLossConfig | NPOLossConfig | CustomLossConfig,
     Field(discriminator="type"),
 ]
+
+
+def sampler_head_size(loss: LossConfig) -> int | None:
+    """The sampler top logprobs per token that ``loss`` reads (score centering, NPO), or None."""
+    if isinstance(loss, NPOLossConfig):
+        return loss.topk
+    if isinstance(loss, IcePopLossConfig) and loss.score_centering:
+        return loss.score_centering_topk
+    return None

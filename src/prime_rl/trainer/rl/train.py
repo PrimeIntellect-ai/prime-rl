@@ -17,6 +17,7 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch import Tensor, nn
 from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import (
     Progress,
@@ -28,6 +29,7 @@ from prime_rl.trainer.ckpt import (
 from prime_rl.trainer.optim import setup_optimizer
 from prime_rl.trainer.scheduler import setup_scheduler
 from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.loss import NPOLossConfig, sampler_head_size
 from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.trainer.rl.data import (
     DataLoader,
@@ -61,6 +63,7 @@ from prime_rl.trainer.rl.loss import (
 )
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.trainer.rl.annotations import AnnotationWriter
+from prime_rl.trainer.rl.npo import NesterovAnchor
 from prime_rl.trainer.rl.warmup import warmup
 from prime_rl.trainer.model import (
     forward,
@@ -319,6 +322,16 @@ def train(config: TrainerConfig):
     if parallel_dims.cp_enabled:
         setup_context_parallel(model, config.model, parallel_dims)
 
+    npo_anchor = None
+    if isinstance(config.loss, NPOLossConfig):
+        logger.info("Initializing the NPO anchor")
+        # A second copy of the model, sharded like it, whose weights `NesterovAnchor` sets
+        anchor_model = setup_model(config.model, parallel_dims, loading_from_checkpoint_later=True)
+        if parallel_dims.cp_enabled:
+            setup_context_parallel(anchor_model, config.model, parallel_dims)
+        npo_anchor = NesterovAnchor(model, anchor_model, config.loss.beta, config.loss.alpha)
+    extra_state = {"npo_anchor": npo_anchor} if npo_anchor is not None else None
+
     is_moe_model = is_tt_moe_model(model)
     staleness_bin_edges = torch.tensor(STALENESS_BIN_EDGES, dtype=torch.int16, device="cuda")
     ep_group = parallel_dims.get_mesh("ep").get_group() if parallel_dims.ep_enabled else None
@@ -338,6 +351,7 @@ def train(config: TrainerConfig):
             [optimizer],
             progress,
             path=external_local_path,
+            extra_state=extra_state,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
@@ -351,6 +365,10 @@ def train(config: TrainerConfig):
         ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
         logger.info("Starting from scratch")
+    if npo_anchor is not None and not npo_anchor.loaded:
+        if checkpoint_step is not None:
+            logger.warning("The checkpoint has no NPO anchor: the anchor starts at the resumed weights")
+        npo_anchor.reset()
 
     # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
     # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
@@ -466,7 +484,8 @@ def train(config: TrainerConfig):
         micro_batches_without_routing = 0
         step_local_num_tokens = 0
         step_local_flops = 0
-        score_centering = config.loss.type == "icepop" and config.loss.score_centering
+        # Score centering and NPO read the sampler top logprobs
+        sampler_heads = sampler_head_size(config.loss) is not None
         score_centering_errors = []
         for micro_step, micro_batch in enumerate(micro_batch_workers(prepare, micro_batches)):
             step_local_num_tokens += micro_batch["input_ids"].shape[1]
@@ -504,7 +523,7 @@ def train(config: TrainerConfig):
 
             support = label_support = None
             if micro_batch["support_offsets"] is not None and (
-                score_centering or bool(micro_batch["support_replayed"].any())
+                sampler_heads or bool(micro_batch["support_replayed"].any())
             ):
                 support = TokenSupport(
                     ids=micro_batch["support_ids"],
@@ -514,7 +533,7 @@ def train(config: TrainerConfig):
                     sparse_backward=micro_batch["sparse_head_backward"],
                 ).to("cuda", non_blocking=True)
                 label_support = support.shift_left()
-            if score_centering:
+            if sampler_heads:
                 vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
                 if support is None or support.logprobs is None:
                     # Raises unless the micro batch has no RL tokens
@@ -581,56 +600,70 @@ def train(config: TrainerConfig):
                     f"support rows {label_support.num_rows} are not aligned with labels shape {tuple(labels.shape)}"
                 )
 
-            # Forward pass with per-token temperatures
-            with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, model):
-                out = forward(
-                    model,
-                    input_ids,
-                    position_ids,
-                    labels=labels,
-                    temperature=temperatures,
-                    mm_kwargs=mm_kwargs,
-                    mm_token_type_ids=mm_token_type_ids,
-                    seq_lens=seq_lens,
-                    seq_lens_are_pre_shard=seq_lens_are_pre_shard,
-                    routed_experts=routed_experts,
-                    support=label_support,
-                )
-
-            if out.get("logprobs") is None:
-                # VanillaOutputLinear was used - need to compute logprobs externally with per-token temps
-                assert out.get("logits") is not None, "Logits must be provided to compute logprobs"
-                logits = out["logits"]
-                # Per-token temperature scaling: temperatures is [batch, seq], logits is [batch, seq, vocab]
-                scaled_logits = logits / temperatures.unsqueeze(-1)
-                if label_support is not None:
-                    out["logprobs"], out["support_logprobs"] = selective_log_softmax_with_support(
-                        scaled_logits, labels, label_support
+            def logprobs_of(m: nn.Module) -> dict[str, Tensor]:
+                """``m``'s logprobs of the labels, their entropy and, with a support, its entries' logprobs."""
+                # Forward pass with per-token temperatures
+                with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, m):
+                    out = forward(
+                        m,
+                        input_ids,
+                        position_ids,
+                        labels=labels,
+                        temperature=temperatures,
+                        mm_kwargs=mm_kwargs,
+                        mm_token_type_ids=mm_token_type_ids,
+                        seq_lens=seq_lens,
+                        seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                        routed_experts=routed_experts,
+                        support=label_support,
                     )
-                else:
-                    out["logprobs"] = selective_log_softmax(scaled_logits, labels)
-                out["entropy"] = compute_entropy(scaled_logits)
-            # else: FusedOutputLinear was used - logprobs already computed with per-token temperatures
 
-            if cp_enabled:
-                out["logprobs"] = gather_for_cp(out["logprobs"], cp_group)
-                out["entropy"] = gather_for_cp_wo_grad(out["entropy"], cp_size, cp_group)
-                if score_centering and label_support is not None:
-                    out["support_logprobs"] = gather_ragged_for_cp(out["support_logprobs"], cp_shard_entries, cp_group)
+                if out.get("logprobs") is None:
+                    # VanillaOutputLinear was used - need to compute logprobs externally with per-token temps
+                    assert out.get("logits") is not None, "Logits must be provided to compute logprobs"
+                    logits = out["logits"]
+                    # Per-token temperature scaling: temperatures is [batch, seq], logits is [batch, seq, vocab]
+                    scaled_logits = logits / temperatures.unsqueeze(-1)
+                    if label_support is not None:
+                        out["logprobs"], out["support_logprobs"] = selective_log_softmax_with_support(
+                            scaled_logits, labels, label_support
+                        )
+                    else:
+                        out["logprobs"] = selective_log_softmax(scaled_logits, labels)
+                    out["entropy"] = compute_entropy(scaled_logits)
+                # else: FusedOutputLinear was used - logprobs already computed with per-token temperatures
 
-            vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
-            # This is not really necessary as the first token should be masked out, but we do it anyway to be sure
-            out["logprobs"] = shift_tensor_right(
-                out["logprobs"], pad_value=torch.log(torch.tensor(1.0 / vocab_size)).item()
-            )
-            out["entropy"] = shift_tensor_right(
-                out["entropy"], pad_value=torch.log(torch.tensor(float(vocab_size))).item()
-            )
+                if cp_enabled:
+                    out["logprobs"] = gather_for_cp(out["logprobs"], cp_group)
+                    out["entropy"] = gather_for_cp_wo_grad(out["entropy"], cp_size, cp_group)
+                    if sampler_heads and label_support is not None:
+                        out["support_logprobs"] = gather_ragged_for_cp(
+                            out["support_logprobs"], cp_shard_entries, cp_group
+                        )
 
-            trainer_support = None
-            if score_centering and support is not None and support.logprobs is not None:
-                first_row = int(support.offsets[1])
-                trainer_support = torch.cat([out["support_logprobs"].new_zeros(first_row), out["support_logprobs"]])
+                vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
+                # This is not really necessary as the first token should be masked out, but we do it anyway to be sure
+                out["logprobs"] = shift_tensor_right(
+                    out["logprobs"], pad_value=torch.log(torch.tensor(1.0 / vocab_size)).item()
+                )
+                out["entropy"] = shift_tensor_right(
+                    out["entropy"], pad_value=torch.log(torch.tensor(float(vocab_size))).item()
+                )
+                if has_sampler_heads:
+                    # The first token's support has no label: it predicts no entry
+                    first_row = int(support.offsets[1])
+                    out["support_logprobs"] = torch.cat(
+                        [out["support_logprobs"].new_zeros(first_row), out["support_logprobs"]]
+                    )
+                return out
+
+            has_sampler_heads = sampler_heads and support is not None and support.logprobs is not None
+            anchor_out = None
+            if npo_anchor is not None:
+                with torch.no_grad():
+                    anchor_out = logprobs_of(npo_anchor.anchor)
+            out = logprobs_of(model)
+            trainer_support = out["support_logprobs"] if has_sampler_heads else None
 
             # Compute loss
             sequence_lengths = micro_batch["sequence_lengths"]
@@ -649,6 +682,8 @@ def train(config: TrainerConfig):
                 ref_kl_scale=ref_kl_scale,
                 support=support,
                 trainer_support_logprobs=trainer_support,
+                anchor_logprobs=anchor_out["logprobs"].squeeze().split(sequence_lengths) if anchor_out else None,
+                anchor_support_logprobs=anchor_out["support_logprobs"] if anchor_out and has_sampler_heads else None,
             )
 
             # Backward pass
@@ -851,6 +886,8 @@ def train(config: TrainerConfig):
         # Update the model parameters
         optimizer.step()
         optimizer.zero_grad()
+        if npo_anchor is not None:
+            npo_anchor.step()
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -894,7 +931,7 @@ def train(config: TrainerConfig):
             controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
-            ckpt_manager.save(progress.step, model, [optimizer], progress)
+            ckpt_manager.save(progress.step, model, [optimizer], progress, extra_state=extra_state)
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
@@ -1027,7 +1064,7 @@ def train(config: TrainerConfig):
     if config.ckpt is not None or step_action is not None:
         controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress)
+        ckpt_manager.save(progress.step, model, [optimizer], progress, extra_state=extra_state)
         ckpt_manager.wait()
         dataloader.commit(progress.step, release=is_data_master)
         if not paused:

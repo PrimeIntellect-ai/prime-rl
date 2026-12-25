@@ -2749,7 +2749,7 @@ def test_a_component_error_names_the_component():
 
 def test_rl_checks_settings_that_must_agree_on_the_built_configs():
     """A setting that reaches an engine through a P/D role override is checked like one set on [inference]."""
-    with pytest.raises(ValidationError, match="Score centering requires stochastic sampling"):
+    with pytest.raises(ValidationError, match="Score centering and NPO require stochastic sampling"):
         rl_config(trainer=SCORE_CENTERING, orchestrator={"train": {"sampling": {"temperature": 0.0}}})
 
     draft = {"speculative_config": {"method": "eagle3", "model": "drafts/eagle3"}}

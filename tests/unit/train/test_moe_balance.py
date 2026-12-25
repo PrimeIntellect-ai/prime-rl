@@ -499,7 +499,7 @@ def test_smebu_state_dict_and_dcp_checkpoint_roundtrip(tmp_path):
 
     # Save DCP checkpoint after step 2
     ckpt_dir = tmp_path / "step_2"
-    app_save = AppState(model_ref, [opt_ref], Progress(step=2), moe_balancer=balancer_ref)
+    app_save = AppState(model_ref, [opt_ref], Progress(step=2), extra_state={"moe_balancer": balancer_ref})
     dcp.save({"app": app_save}, checkpoint_id=str(ckpt_dir), no_dist=True)
 
     # Continue uninterrupted reference for step 3
@@ -517,7 +517,7 @@ def test_smebu_state_dict_and_dcp_checkpoint_roundtrip(tmp_path):
         [opt_resumed],
         progress_resumed,
         saved_keys=saved_keys,
-        moe_balancer=balancer_resumed,
+        extra_state={"moe_balancer": balancer_resumed},
     )
     dcp.load({"app": app_load}, storage_reader=reader, planner=SafeLoadPlanner(), no_dist=True)
 
@@ -553,7 +553,7 @@ def test_smebu_resume_from_checkpoint_without_balancer_state(tmp_path):
         [opt_new],
         progress_new,
         saved_keys=saved_keys,
-        moe_balancer=balancer_new,
+        extra_state={"moe_balancer": balancer_new},
     )
     dcp.load({"app": app_load}, storage_reader=reader, planner=SafeLoadPlanner(), no_dist=True)
 

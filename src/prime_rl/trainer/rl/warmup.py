@@ -5,6 +5,7 @@ import torch
 from torch import Tensor, nn
 
 from prime_rl.configs.components.trainer import TrainerConfig
+from prime_rl.configs.components.trainer.loss import sampler_head_size
 from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.trainer.model import iter_moe_blocks
 from prime_rl.trainer.optim import OptimizerLike
@@ -90,8 +91,7 @@ def synthetic_micro_batch(
         ref_kl_weights=None,
         staleness=None,
     )
-    if config.loss.type == "icepop" and config.loss.score_centering:
-        k = config.loss.score_centering_topk
+    if (k := sampler_head_size(config.loss)) is not None:
         first = torch.randint(0, vocab_size, (num_tokens, 1), generator=generator, dtype=torch.int32)
         micro_batch["support_ids"] = ((first + torch.arange(k, dtype=torch.int32)) % vocab_size).flatten()
         micro_batch["support_logprobs"] = -torch.rand(num_tokens * k, generator=generator)
