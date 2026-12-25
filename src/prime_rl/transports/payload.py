@@ -1,27 +1,39 @@
-"""Per-token training arrays passed by reference.
+"""Training samples passed by reference.
 
-Training arrays (routing rows, sampling masks, top-k heads) never leave an env worker
-inline. When a train episode finishes, each env worker (`PayloadHook`) encodes every
-trainable branch's arrays, keeps the blob and serves it over HTTP; the trace carries only
-references in `trace.info[PAYLOAD_INFO_KEY]`. The orchestrator packs one `PayloadSlice` per
-sample, and each trainer rank fetches its micro batches' blobs before the step and assembles
-them into the micro batch's array fields.
+A training sample never leaves the env worker that ran it inline. When a train episode finishes,
+each env worker (`payload_hook.PayloadHook`) builds every trainable branch's sample: its per-token columns
+(tokens, masks, logprobs, policy versions, loss weights, reference logprobs, multimodal ids)
+and training arrays (routing rows, sampling masks, top-k heads). It keeps the encoded
+`SampleBody` and serves it over HTTP; the trace carries only a reference and a small summary per
+branch in `trace.info[PAYLOAD_INFO_KEY]`. The orchestrator decides about samples from the
+summaries and ships the step's `SampleRef`s; each trainer rank plans the step's micro batches
+from them, fetches its own micro batches' bodies and builds them (`materialize_micro_batches`).
+An algorithm that credits tokens unevenly has the orchestrator write those advantages into the
+kept body (`write_advantages`) before the sample can ship.
 
-Every kept blob is deleted exactly once, by whoever holds it last: the trainer deletes a
-step's blobs once every rank fetched them; the orchestrator deletes the blobs of samples
-and traces it drops without shipping; the env worker deletes the blobs of episodes it
+Every kept body is deleted exactly once, by whoever holds it last: the trainer deletes a
+step's bodies once every rank fetched them; the orchestrator deletes the bodies of samples
+and traces it drops without shipping; the env worker deletes the bodies of episodes it
 kept but did not deliver (`PayloadHook.discard`).
 
-With `rollout_transport.retain`, a pool's workers write their blobs as files into the
+With `rollout_transport.retain`, a pool's workers write their bodies as files into the
 directory of one `RolloutStore`, which serves them for the whole pool. The trainer then
-marks a step's blobs as trained instead of deleting them, and the store deletes them once
+marks a step's bodies as trained instead of deleting them, and the store deletes them once
 a trainer checkpoint covers the step, so a restarted trainer fetches them again.
 
-Nothing here imports torch: every env worker imports this module.
+A rollout checkpoint keeps the blobs of finished but unshipped episodes: the orchestrator
+has each env worker write them to the checkpoint (`persist_payloads`), and a resumed run
+references them by `file://` URL. Those files belong to the checkpoint: a DELETE of a
+`file://` URL does nothing.
+
+Nothing here imports torch: every env worker imports this module. Nor does it import the
+orchestrator's algorithms, which only the write side in `payload_hook` needs.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import queue
 import shutil
 import socket
@@ -29,8 +41,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterable, Sequence
+import uuid
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -40,157 +55,41 @@ import msgspec
 import numpy as np
 import verifiers.v1 as vf
 
+from prime_rl.transports.batch.materialize import (
+    assert_token_arrays_aligned,
+    fill_routing,
+    make_dummy_batch,
+    materialize_bin,
+    mm_cut,
+    pad_micro_batch,
+    prepare_sample,
+    slice_routed_experts,
+    slice_sampler_support,
+    truncate_mm_refs,
+)
 from prime_rl.transports.batch.types import (
     PAYLOAD_INFO_KEY,
-    BranchArrays,
+    UNLABELED,
+    UNVERSIONED,
     MicroBatch,
-    PayloadSlice,
-    RoutedExperts,
-    SamplerSupport,
+    MicroBatchPlan,
+    SampleBody,
+    SampleRef,
     TrainingSample,
 )
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.pathing import confined, is_file_name
+from prime_rl.utils.worker_pool import bounded_map, drain
 
 _encoder = msgspec.msgpack.Encoder()
-_decoder = msgspec.msgpack.Decoder(BranchArrays)
+_decoder = msgspec.msgpack.Decoder(SampleBody)
 
+ARRAYS_DIR = "arrays"
+"""The only directory name `PayloadServer.persist` writes into: a checkpoint's training
+arrays, so persisted blobs never replace the checkpoint's other files."""
 
-def _tile(data: bytes, size: int) -> bytes:
-    """`data` repeated end to end and cut to `size` bytes."""
-    return (data * (size // len(data) + 1))[:size]
-
-
-def _encode_routed_experts(arr: np.ndarray | None, num_tokens: int) -> RoutedExperts | None:
-    """The branch's router-replay array (`[tokens, layers, top_k]`) -> the transport
-    `RoutedExperts` the trainer replays. Defensively realigns the token axis to `num_tokens`
-    (the trainer asserts `routed_experts.shape[0] == len(token_ids)`): truncate if longer,
-    zero-pad the tail if shorter. `Branch.routed_experts` already guarantees alignment, so this
-    is a backstop."""
-    if arr is None:
-        return None
-    arr = np.ascontiguousarray(arr)
-    if arr.shape[0] > num_tokens:
-        arr = arr[:num_tokens]
-    elif arr.shape[0] < num_tokens:
-        pad = np.zeros((num_tokens - arr.shape[0], *arr.shape[1:]), dtype=arr.dtype)
-        arr = np.concatenate([arr, pad], axis=0)
-    return RoutedExperts(data=arr.tobytes(), shape=list(arr.shape), dtype=str(arr.dtype))
-
-
-def _encode_sampler_support(support: vf.SamplerSupport | None, num_tokens: int) -> SamplerSupport | None:
-    """Encode a branch's sampler support for a fixed token count: rows past ``num_tokens`` are cut
-    with their entries, missing rows are empty."""
-    if support is None:
-        return None
-    ids, counts, replayed, logprobs = support.ids, support.counts, support.replayed, support.logprobs
-    if len(counts) > num_tokens:
-        counts, replayed = counts[:num_tokens], replayed[:num_tokens]
-        size = int(counts.sum())
-        ids, logprobs = ids[:size], logprobs[:size] if logprobs is not None else None
-    elif len(counts) < num_tokens:
-        missing = num_tokens - len(counts)
-        counts = np.concatenate([counts, np.zeros(missing, dtype=np.int32)])
-        replayed = np.concatenate([replayed, np.zeros(missing, dtype=np.bool_)])
-    if int(counts.sum()) != len(ids) or (logprobs is not None and len(logprobs) != len(ids)):
-        raise ValueError("Sampler support is not aligned to branch tokens")
-    return SamplerSupport(
-        ids=np.ascontiguousarray(ids, dtype=np.int32).tobytes(),
-        counts=np.ascontiguousarray(counts, dtype=np.int32).tobytes(),
-        replayed=np.ascontiguousarray(replayed, dtype=np.bool_).tobytes(),
-        logprobs=np.ascontiguousarray(logprobs, dtype=np.float32).tobytes() if logprobs is not None else None,
-    )
-
-
-def encode_branch_arrays(branch: vf.Branch, num_tokens: int) -> BranchArrays:
-    """The branch's routing rows and sampler support as the trainer replays them."""
-    return BranchArrays(
-        routed_experts=_encode_routed_experts(branch.routed_experts, num_tokens),
-        sampler_support=_encode_sampler_support(branch.sampler_support, num_tokens),
-    )
-
-
-def _routed_experts_row_size(routed_experts: RoutedExperts) -> int:
-    return routed_experts.shape[1] * routed_experts.shape[2] * np.dtype(routed_experts.dtype).itemsize
-
-
-def _slice_routed_experts(routed_experts: RoutedExperts, seq_len: int) -> RoutedExperts:
-    row_size = _routed_experts_row_size(routed_experts)
-    return RoutedExperts(
-        data=routed_experts.data[: seq_len * row_size],
-        shape=[seq_len, routed_experts.shape[1], routed_experts.shape[2]],
-        dtype=routed_experts.dtype,
-    )
-
-
-def _pad_routed_experts(micro_batch: MicroBatch, padding_size: int) -> None:
-    routed_experts = micro_batch.routed_experts
-    assert routed_experts is not None
-    row_size = _routed_experts_row_size(routed_experts)
-    routed_experts.data += _tile(routed_experts.data, padding_size * row_size)
-    routed_experts.shape[0] += padding_size
-
-
-def _empty_sampler_support(num_tokens: int) -> SamplerSupport:
-    return SamplerSupport(ids=b"", counts=bytes(num_tokens * 4), replayed=bytes(num_tokens))
-
-
-def _slice_sampler_support(support: SamplerSupport, seq_len: int) -> SamplerSupport:
-    counts = np.frombuffer(support.counts, dtype=np.int32)[:seq_len]
-    size = int(counts.sum()) * 4
-    return SamplerSupport(
-        ids=support.ids[:size],
-        counts=counts.tobytes(),
-        replayed=support.replayed[:seq_len],
-        logprobs=support.logprobs[:size] if support.logprobs is not None else None,
-    )
-
-
-def pack_token_arrays(parts: Sequence[tuple[int, BranchArrays]]) -> BranchArrays:
-    """Concatenate samples' routing rows and sampler supports in packing order.
-    Each part is a sample's token count and arrays. Routing must be on every part or none;
-    the support is per-token optional, so parts without one get empty rows."""
-    routed = [arrays.routed_experts for _, arrays in parts if arrays.routed_experts is not None]
-    routed_experts = None
-    if routed:
-        assert len(routed) == len(parts), "routing must be on every part or none"
-        assert all(r.dtype == routed[0].dtype and r.shape[1:] == routed[0].shape[1:] for r in routed)
-        routed_experts = RoutedExperts(
-            data=b"".join(r.data for r in routed),
-            shape=[sum(r.shape[0] for r in routed), *routed[0].shape[1:]],
-            dtype=routed[0].dtype,
-        )
-    sampler_support = None
-    if any(arrays.sampler_support is not None for _, arrays in parts):
-        supports = [
-            arrays.sampler_support if arrays.sampler_support is not None else _empty_sampler_support(num_tokens)
-            for num_tokens, arrays in parts
-        ]
-        logprobs = None
-        if any(support.logprobs is not None for support in supports):
-            # NaN marks entries that carry no sampler logprobs.
-            logprobs = b"".join(
-                support.logprobs
-                if support.logprobs is not None
-                else np.full(len(support.ids) // 4, np.nan, np.float32).tobytes()
-                for support in supports
-            )
-        sampler_support = SamplerSupport(
-            ids=b"".join(support.ids for support in supports),
-            counts=b"".join(support.counts for support in supports),
-            replayed=b"".join(support.replayed for support in supports),
-            logprobs=logprobs,
-        )
-    return BranchArrays(routed_experts=routed_experts, sampler_support=sampler_support)
-
-
-def pad_token_arrays(micro_batch: MicroBatch, padding_size: int) -> None:
-    """Extend the micro batch's routing rows and sampler support over ``padding_size`` trailing
-    padding tokens, which have no support."""
-    if micro_batch.routed_experts is not None:
-        _pad_routed_experts(micro_batch, padding_size)
-    if micro_batch.sampler_support is not None:
-        micro_batch.sampler_support.counts += bytes(padding_size * 4)
-        micro_batch.sampler_support.replayed += bytes(padding_size)
+# Each response can contain a full trajectory's routing rows.
+PAYLOAD_WORKERS = 8
 
 
 def payload_host(bind_address: str | None) -> tuple[str, str]:
@@ -223,12 +122,41 @@ class _HTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
 
+def link_or_copy(source: Path, target: Path) -> bool:
+    """Make `target` the same file as `source`, without copying where the filesystem can
+    link; False if there is no `source`."""
+    if source == target:
+        return source.exists()
+    try:
+        os.link(source, target)
+    except FileExistsError:
+        pass
+    except FileNotFoundError:
+        return False
+    except OSError:
+        tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            shutil.copyfile(source, tmp)
+            tmp.replace(target)
+        except FileNotFoundError:
+            tmp.unlink(missing_ok=True)
+            return False
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    return True
+
+
 class PayloadServer:
-    """One env worker's arrays, served at `GET <url>/<id>` and freed by
-    `DELETE <url>/<id>`."""
+    """A pool replica's samples, kept by `PUT <url>/<id>`, served at `GET <url>/<id>`,
+    credited per token by `PATCH <url>/<id>` and freed by `DELETE <url>/<id>`. `POST
+    <url>/persist` with `{"dir", "ids"}` writes those samples to `<dir>/<id>` and answers
+    `{"persisted": [ids]}`."""
 
     def __init__(self, bind_host: str, url_host: str | None = None):
         self.blobs: dict[str, bytes] = {}
+        self.persisted: dict[str, Path] = {}
+        """Where each blob was last persisted, so the next checkpoint links that file."""
         self.lock = threading.Lock()
         server = self
 
@@ -241,15 +169,41 @@ class PayloadServer:
                 if blob is not None:
                     self.wfile.write(blob)
 
+            def do_PUT(self) -> None:
+                server.put(self.path.lstrip("/"), self.rfile.read(int(self.headers["Content-Length"])))
+                self.send_response(204)
+                self.end_headers()
+
+            def do_PATCH(self) -> None:
+                values = self.rfile.read(int(self.headers["Content-Length"]))
+                try:
+                    kept = server.set_advantages(self.path.lstrip("/"), values)
+                except ValueError as error:
+                    self.send_error(400, str(error))
+                    return
+                self.send_response(204 if kept else 404)
+                self.end_headers()
+
             def do_DELETE(self) -> None:
                 server.delete(self.path.lstrip("/"))
                 self.send_response(204)
                 self.end_headers()
 
             def do_POST(self) -> None:
-                trained = _trained_decoder.decode(self.rfile.read(int(self.headers["Content-Length"])))
-                self.send_response(204 if server.trained(trained) else 501)
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path != "/persist":
+                    self.send_response(204 if server.trained(_trained_decoder.decode(data)) else 501)
+                    self.end_headers()
+                    return
+                try:
+                    request = json.loads(data)
+                    status, body = 200, json.dumps({"persisted": server.persist(request["dir"], request["ids"])})
+                except (KeyError, TypeError, ValueError) as error:
+                    status, body = 400, str(error)
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(body.encode())))
                 self.end_headers()
+                self.wfile.write(body.encode())
 
             def log_message(self, *args: Any) -> None:
                 pass
@@ -262,9 +216,51 @@ class PayloadServer:
         with self.lock:
             self.blobs[key] = blob
 
+    def replace(self, key: str, blob: bytes) -> bool:
+        """Rewrite a kept blob; one freed meanwhile stays freed. Whether it was still kept."""
+        with self.lock:
+            if key not in self.blobs:
+                return False
+            self.blobs[key] = blob
+            return True
+
+    def set_advantages(self, key: str, values: bytes) -> bool:
+        """Credit a kept sample per token (`credited_body`). Whether it was still kept."""
+        blob = self.get(key)
+        return blob is not None and self.replace(key, credited_body(blob, values, key))
+
     def delete(self, key: str) -> None:
         with self.lock:
             self.blobs.pop(key, None)
+            self.persisted.pop(key, None)
+
+    def persist(self, directory: str, keys: list[str]) -> list[str]:
+        """Write the blobs `keys` name to `<directory>/<key>` and return the keys
+        written. A blob an earlier call persisted is linked from that file while it
+        exists. `directory` lies in the run directory (`confined`), is named `ARRAYS_DIR`,
+        and only plain file names are written, so nothing lands outside it."""
+        target = confined(directory)
+        if target.name != ARRAYS_DIR:
+            raise ValueError(f"{directory!r} is not an {ARRAYS_DIR!r} directory")
+        target.mkdir(parents=True, exist_ok=True)
+        return [
+            key for key in keys if isinstance(key, str) and is_file_name(key) and self.persist_blob(key, target / key)
+        ]
+
+    def persist_blob(self, key: str, path: Path) -> bool:
+        """Make `path` hold the blob `key`; False if this server does not hold it."""
+        with self.lock:
+            blob, previous = self.blobs.get(key), self.persisted.get(key)
+        if blob is None:
+            return False
+        if previous is None or not link_or_copy(previous, path):
+            tmp = path.with_name(f".{key}.{uuid.uuid4().hex}.tmp")
+            tmp.write_bytes(blob)
+            tmp.replace(path)
+        with self.lock:
+            if key in self.blobs:
+                self.persisted[key] = path
+        return True
 
     def get(self, key: str) -> bytes | None:
         with self.lock:
@@ -288,11 +284,11 @@ _trained_decoder = msgspec.msgpack.Decoder(Trained)
 
 
 class RolloutStore(PayloadServer):
-    """One env worker pool's arrays as files, kept until a trainer checkpoint covers them.
+    """A pool replica's samples as files, kept until a trainer checkpoint covers them.
 
-    The pool's workers write each blob to `live/<id>` (`StoreWriter`). A blob the trainer
-    trained on moves to `step_<N>/<id>` and stays fetchable; the step directories up to the
-    trainer's committed step are deleted."""
+    The replica's env workers write each blob to `live/<id>` (`StoreWriter`). A blob the
+    trainer trained on moves to `step_<N>/<id>` and stays fetchable; the step directories up
+    to the trainer's committed step are deleted."""
 
     def __init__(self, directory: Path, bind_host: str, url_host: str | None = None):
         self.directory = directory
@@ -315,11 +311,30 @@ class RolloutStore(PayloadServer):
         except FileNotFoundError:
             return None
 
+    def put(self, key: str, blob: bytes) -> None:
+        path = self.path(key)
+        tmp = path.with_name(f".{key}.tmp")
+        tmp.write_bytes(blob)
+        tmp.rename(path)
+
+    def replace(self, key: str, blob: bytes) -> bool:
+        # In place, never created: a blob unlinked after the open takes the write with it.
+        try:
+            fd = os.open(self.path(key), os.O_WRONLY | os.O_TRUNC)
+        except FileNotFoundError:
+            return False
+        with os.fdopen(fd, "wb") as f:
+            f.write(blob)
+        return True
+
     def delete(self, key: str) -> None:
         """Free a blob that will never ship. A trained blob stays until its step is committed."""
         path = self.path(key)
         if path.parent == self.live:
             path.unlink(missing_ok=True)
+
+    def persist_blob(self, key: str, path: Path) -> bool:
+        return link_or_copy(self.path(key), path)
 
     def trained(self, trained: Trained) -> bool:
         if trained.ids:
@@ -345,8 +360,22 @@ class RolloutStore(PayloadServer):
         return True
 
 
+class StoreClient:
+    """An env worker's side of its replica's in-memory `PayloadServer`, over local HTTP."""
+
+    def __init__(self, url: str):
+        self.url = url
+
+    def put(self, key: str, blob: bytes) -> None:
+        _opener.open(urllib.request.Request(f"{self.url}/{key}", data=blob, method="PUT"), timeout=60).close()
+
+    def delete(self, key: str) -> None:
+        """Without waiting: an env worker frees samples on its event loop."""
+        delete_payloads([f"{self.url}/{key}"])
+
+
 class StoreWriter:
-    """An env worker's side of its pool's `RolloutStore`: blobs go straight to the store's
+    """An env worker's side of its replica's `RolloutStore`: blobs go straight to the store's
     directory, and the store serves them at `url`."""
 
     def __init__(self, directory: Path, url: str):
@@ -362,105 +391,58 @@ class StoreWriter:
         (self.live / key).unlink(missing_ok=True)
 
 
-def _fields(arrays: BranchArrays) -> set[str]:
-    fields = {name for name in BranchArrays.__struct_fields__ if getattr(arrays, name) is not None}
-    if arrays.sampler_support is not None:
-        if np.frombuffer(arrays.sampler_support.replayed, dtype=np.bool_).any():
-            fields.add("sampler_support_replayed")
-        if arrays.sampler_support.logprobs is not None:
-            fields.add("sampler_support_logprobs")
-    return fields
-
-
-class PayloadHook:
-    """`prime_rl.env.set_episode_hook` hook: keep a finished train episode's arrays."""
-
-    def __init__(self, bind_address: str | None = None, store: StoreWriter | None = None):
-        self._hosts = payload_host(bind_address)
-        self._server: PayloadServer | StoreWriter | None = store
-        self._lock = threading.Lock()
-
-    @property
-    def server(self) -> PayloadServer | StoreWriter:
-        """The pool's rollout store if it has one, else this worker's own server, started on
-        first use: a pool broker installs the hook too but never keeps arrays."""
-        with self._lock:
-            if self._server is None:
-                self._server = PayloadServer(*self._hosts)
-            return self._server
-
-    def keep(self, episode: vf.Episode, sampling: vf.SamplingConfig) -> None:
-        stored: list[str] = []
-        try:
-            for trace in episode.traces:
-                references: dict[str, dict[str, Any]] = {}
-                for branch in trace.branches:
-                    if not branch.trainable:
-                        continue
-                    try:
-                        arrays = encode_branch_arrays(branch, len(branch.token_ids))
-                    except ValueError as error:
-                        # Keep the episode and its routing rows: eval never needs the sampler
-                        # evidence, and a train run that needs it stops at the train sink.
-                        get_logger().warning(
-                            f"Not keeping the sampling mask and top-k head of trace {trace.id} "
-                            f"branch {branch.index}: {error}"
-                        )
-                        arrays = BranchArrays(
-                            routed_experts=_encode_routed_experts(branch.routed_experts, len(branch.token_ids))
-                        )
-                    fields = _fields(arrays)
-                    if not fields:
-                        continue
-                    key = f"{trace.id}-{branch.index}"
-                    self.server.put(key, _encoder.encode(arrays))
-                    stored.append(key)
-                    references[str(branch.index)] = {"id": key, "fields": sorted(fields)}
-                    if arrays.routed_experts is not None:
-                        references[str(branch.index)] |= {
-                            "routed_shape": arrays.routed_experts.shape[1:],
-                            "routed_dtype": arrays.routed_experts.dtype,
-                        }
-                if references:
-                    trace.info[PAYLOAD_INFO_KEY] = {"url": self.server.url, "branches": references}
-                for node in trace.nodes:
-                    node.routed_experts = node.sampler_support = None
-        except BaseException:
-            # `discard` finds only references already in `trace.info`; free the rest here.
-            for key in stored:
-                self.server.delete(key)
-            raise
-
-    def discard(self, episode: vf.Episode) -> None:
-        if self._server is None:
-            return
-        for trace in episode.traces:
-            for reference in (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {}).values():
-                self.server.delete(reference["id"])
+def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
+    """Have the blobs `keys` at `url` written to `directory`, and return the keys
+    written: by the env worker that keeps them, or for a `file://` URL (blobs a
+    checkpoint already holds) by linking its files."""
+    if url.startswith("file://"):
+        source = Path(urllib.request.url2pathname(urlparse(url).path))
+        directory.mkdir(parents=True, exist_ok=True)
+        return [key for key in keys if is_file_name(key) and link_or_copy(source / key, directory / key)]
+    request = urllib.request.Request(
+        f"{url}/persist",
+        data=json.dumps({"dir": str(directory), "ids": keys}).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with _opener.open(request, timeout=600) as response:
+            return json.loads(response.read())["persisted"]
+    except Exception as error:  # noqa: BLE001 - a checkpoint without these arrays still resumes
+        get_logger().warning(f"Env worker {url} did not persist its training arrays: {error!r}")
+        return []
 
 
 def trace_payload_urls(trace: vf.Trace) -> list[str]:
-    """URLs of every blob an env worker kept for the trace."""
+    """URLs of every sample an env worker kept for the trace."""
     payload = trace.info.get(PAYLOAD_INFO_KEY)
     return [f"{payload['url']}/{reference['id']}" for reference in payload["branches"].values()] if payload else []
 
 
-def sample_payload_urls(samples: Iterable[TrainingSample]) -> list[str]:
-    return [f"{s.payload.url}/{s.payload.id}" for s in samples if s.payload is not None]
+def sample_url(ref: SampleRef) -> str:
+    return f"{ref.url}/{ref.id}"
+
+
+def sample_payload_urls(refs: Iterable[SampleRef]) -> list[str]:
+    return [sample_url(ref) for ref in refs]
 
 
 # Payload URLs are node-local addresses: never route them through an `HTTP_PROXY`.
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
-def _fetch(url: str, attempts: int = 3) -> BranchArrays | None:
-    """The blob at `url`, or None if it is gone (404) or every attempt failed."""
+def _fetch(url: str, attempts: int = 3) -> SampleBody | None:
+    """The body at `url`, or None if it is gone (404) or every attempt failed."""
     for attempt in range(attempts):
         try:
             with _opener.open(url, timeout=60) as response:
                 return _decoder.decode(response.read())
         except urllib.error.HTTPError as error:
             if error.code == 404:
+                return None
+        except urllib.error.URLError as error:
+            # A `file://` blob that its checkpoint does not hold.
+            if isinstance(error.reason, FileNotFoundError):
                 return None
         except Exception:
             pass
@@ -502,10 +484,50 @@ class _Releaser:
 _releaser = _Releaser()
 
 
+def credited_body(blob: bytes, values: bytes, key: str) -> bytes:
+    """A sample's body credited per token: ``values`` (float32) for its trainable tokens in
+    order, kept as its ``advantages`` column (0.0 on the other tokens)."""
+    body = _decoder.decode(blob)
+    mask = np.frombuffer(body.mask, np.bool_)
+    credit = np.frombuffer(values, np.float32)
+    if len(credit) != np.count_nonzero(mask):
+        raise ValueError(f"sample {key} has {np.count_nonzero(mask)} trainable tokens, got {len(credit)} advantages")
+    advantages = np.zeros(len(mask), np.float32)
+    advantages[mask] = credit
+    return _encoder.encode(msgspec.structs.replace(body, advantages=advantages.tobytes()))
+
+
+def write_advantages(url: str, values: np.ndarray) -> bool:
+    """Credit the sample at ``url`` per token, with one advantage for each of its trainable
+    tokens. Whether its store still kept it. A sample a checkpoint holds (``file://``) gets a
+    new file, since its file may be a link to the checkpoint's."""
+    data = np.ascontiguousarray(values, np.float32).tobytes()
+    if url.startswith("file://"):
+        path = Path(urllib.request.url2pathname(urlparse(url).path))
+        try:
+            blob = path.read_bytes()
+        except FileNotFoundError:
+            return False
+        tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        tmp.write_bytes(credited_body(blob, data, path.name))
+        tmp.replace(path)
+        return True
+    request = urllib.request.Request(url, data=data, method="PATCH")
+    try:
+        _opener.open(request, timeout=60).close()
+    except urllib.error.HTTPError as error:
+        if error.code == 404:
+            return False
+        raise
+    except urllib.error.URLError:
+        return False  # its env worker is gone, and the sample with it
+    return True
+
+
 def delete_payloads(urls: Iterable[str]) -> None:
     """Free kept arrays on their env workers, without waiting. Call only once nothing will
-    read them again."""
-    _releaser.submit(urllib.request.Request(url, method="DELETE") for url in urls)
+    read them again. Arrays a checkpoint holds (`file://`) stay."""
+    _releaser.submit(urllib.request.Request(url, method="DELETE") for url in urls if not url.startswith("file://"))
 
 
 def mark_trained(stores: Iterable[str], urls: Iterable[str], step: int, committed: int) -> None:
@@ -540,99 +562,206 @@ def wait_for_deletes() -> None:
     _releaser.queue.join()
 
 
-def resolve_payloads(micro_batches: list[MicroBatch], pool: ThreadPoolExecutor) -> tuple[list[int], list[str]]:
-    """Fetch the micro batches' arrays into their array fields: each sample's arrays cut
-    to its slice, concatenated in packing order, and extended over the padding tail.
+def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> TrainingSample:
+    """The first ``ref.num_tokens`` of a kept sample, with the orchestrator's decisions applied:
+    the trace's advantage spread over the sampled tokens (or the sample's own per-token
+    advantages) and its rl weight over the trainable ones, zero-advantage tokens out of the rl
+    component, and tokens of a policy older than the step's ``min_version`` out of every
+    component."""
+    n = ref.num_tokens
+    mask = np.frombuffer(body.mask, np.bool_)[:n].copy()
+    sampled = np.frombuffer(body.sampled, np.bool_)[:n]
+    versions = np.frombuffer(body.versions, np.int32)[:n]
 
-    Returns the indices of micro batches whose arrays could not be fetched (they get
-    arrays of the right shapes, and the caller must keep them out of the loss) and the
-    fetched URLs, for `delete_payloads`."""
-    urls = {f"{s.url}/{s.id}" for mb in micro_batches for s in mb.payloads or [] if s is not None}
-    fetched = dict(zip(urls, pool.map(_fetch, urls)))
-    failed = []
-    for index, mb in enumerate(micro_batches):
-        if mb.payloads is None:
+    def stream(values: bytes | None) -> np.ndarray | None:
+        return None if values is None else np.frombuffer(values, np.float32)[:n].copy()
+
+    rl_weights, ce_weights, ref_kl_weights = (
+        stream(body.rl_weights),
+        stream(body.ce_weights),
+        stream(body.ref_kl_weights),
+    )
+    if ref.rl_weight is not None:
+        rl_weights = np.where(mask, np.float32(ref.rl_weight), np.float32(0.0))
+    advantages = None
+    if ref.advantage is not None:
+        advantages = np.where(sampled, np.float32(ref.advantage), np.float32(0.0))
+    elif body.advantages is not None:
+        advantages = stream(body.advantages)
+    if advantages is not None:
+        pruned = mask & (advantages == 0.0)
+        if rl_weights is not None:
+            pruned &= rl_weights != 0.0
+        if pruned.any():
+            rl_weights = mask.astype(np.float32) if rl_weights is None else rl_weights
+            rl_weights[pruned] = 0.0
+    staleness = None
+    if ref.policy_start is not None:
+        versioned = versions != UNVERSIONED
+        effective = np.where(versions == UNLABELED, ref.policy_start, versions)
+        stale = versioned & (effective < plan.min_version)
+        if stale.any():
+            mask[stale] = False
+            for weights in (rl_weights, ce_weights, ref_kl_weights):
+                if weights is not None:
+                    weights[stale] = 0.0
+        staleness = np.where(versioned, np.maximum(0, plan.trained_version - effective), -1).astype(np.int16)
+    return TrainingSample(
+        token_ids=np.frombuffer(body.token_ids, np.int32)[:n],
+        mask=mask,
+        logprobs=np.frombuffer(body.logprobs, np.float32)[:n],
+        temperatures=np.full(n, ref.temperature, dtype=np.float32),
+        env_name=ref.env_name,
+        ref_logprobs=None if body.ref_logprobs is None else np.frombuffer(body.ref_logprobs, np.float32)[:n],
+        mm_refs=truncate_mm_refs(body.mm_refs, n),
+        mm_token_type_ids=None
+        if body.mm_token_type_ids is None
+        else np.frombuffer(body.mm_token_type_ids, np.int32)[:n],
+        rl_weights=rl_weights,
+        ce_weights=ce_weights,
+        ref_kl_weights=ref_kl_weights,
+        advantages=advantages,
+        trace_id=ref.trace_id,
+        branch_index=ref.branch_index,
+        staleness=staleness,
+        routed_experts=None if body.routed_experts is None else slice_routed_experts(body.routed_experts, n),
+        sampler_support=None if body.sampler_support is None else slice_sampler_support(body.sampler_support, n),
+    )
+
+
+def _placeholder(ref: SampleRef, token_ids: np.ndarray) -> TrainingSample:
+    """A sample whose body could not be fetched, to keep its micro batch's shapes: tokens
+    borrowed from the micro batch's other samples (identical tokens would route to the same
+    MoE experts), nothing to train."""
+    n = ref.num_tokens
+    return TrainingSample(
+        token_ids=np.resize(token_ids if len(token_ids) else np.zeros(1, np.int32), n).astype(np.int32),
+        mask=np.zeros(n, dtype=np.bool_),
+        logprobs=np.zeros(n, dtype=np.float32),
+        temperatures=np.ones(n, dtype=np.float32),
+        env_name=ref.env_name,
+        trace_id=ref.trace_id,
+        branch_index=ref.branch_index,
+    )
+
+
+def _multimodal_placeholder(ref: SampleRef, donors: list[TrainingSample]) -> TrainingSample | None:
+    """A placeholder for a multimodal sample whose body could not be fetched: another fetched
+    multimodal sample of this rank's step, cut to the missing sample's length without splitting an
+    image, so the micro batch still runs the vision encoder the other data ranks run at this
+    step. None if no fetched sample keeps an image within that length."""
+    n = ref.num_tokens
+    for donor in donors:
+        images = [[image.offset, image.length] for image in donor.mm_refs.images]
+        cut = mm_cut(images, len(donor.token_ids), n)
+        mm_refs = truncate_mm_refs(donor.mm_refs, cut)
+        if mm_refs is None:
             continue
-        if not _assemble(mb, fetched):
-            failed.append(index)
-        mb.payloads = None
-    if failed:
-        get_logger().warning(f"Could not fetch the payloads of {len(failed)} micro batches")
-    return failed, sorted(urls)
-
-
-def _assemble(mb: MicroBatch, fetched: dict[str, BranchArrays | None]) -> bool:
-    """Set the micro batch's arrays from its fetched blobs; False if one is missing.
-    A missing blob's routing rows repeat the micro batch's other rows, so a micro batch
-    kept out of the loss still routes like real data; its masks and heads are empty."""
-    lengths = list(mb.sequence_lengths)
-    lengths[-1] -= mb.padding
-    ok = True
-    parts: list[tuple[int, BranchArrays]] = []
-    for s, num_tokens in zip(mb.payloads, lengths, strict=True):
-        if s is None:
-            parts.append((num_tokens, BranchArrays()))
-            continue
-        assert s.num_tokens == num_tokens, f"reference holds {s.num_tokens} tokens, its sequence {num_tokens}"
-        part = fetched[f"{s.url}/{s.id}"]
-        arrays = _cut(part, s, num_tokens) if part is not None else None
-        if arrays is None:
-            ok = False
-        parts.append((num_tokens, arrays or BranchArrays()))
-    routed = next((s for s in mb.payloads if s is not None and "routed_experts" in s.fields), None)
-    if routed is not None and not ok:
-        _fill_routing(parts, routed)
-    arrays = pack_token_arrays(parts)
-    mb.routed_experts, mb.sampler_support = arrays.routed_experts, arrays.sampler_support
-    pad_token_arrays(mb, mb.padding)
-    _assert_aligned(mb, sum(mb.sequence_lengths))
-    return ok
-
-
-def _assert_aligned(mb: MicroBatch, num_tokens: int) -> None:
-    """The assembled arrays must stay position-aligned with the micro batch's tokens; a
-    misaligned array would corrupt training silently."""
-    if mb.routed_experts is not None:
-        assert mb.routed_experts.shape[0] == num_tokens, f"routed_experts: {mb.routed_experts.shape} for {num_tokens}"
-        assert len(mb.routed_experts.data) == num_tokens * _routed_experts_row_size(mb.routed_experts), (
-            f"routed_experts: {len(mb.routed_experts.data)} bytes for {mb.routed_experts.shape}"
+        padding = np.zeros(n - cut, dtype=np.int32)
+        return TrainingSample(
+            token_ids=np.concatenate([donor.token_ids[:cut], padding]),
+            mask=np.zeros(n, dtype=np.bool_),
+            logprobs=np.zeros(n, dtype=np.float32),
+            temperatures=np.ones(n, dtype=np.float32),
+            env_name=ref.env_name,
+            mm_refs=mm_refs,
+            mm_token_type_ids=np.concatenate([donor.mm_token_type_ids[:cut], padding]),
+            trace_id=ref.trace_id,
+            branch_index=ref.branch_index,
         )
-    support = mb.sampler_support
-    if support is not None:
-        counts = np.frombuffer(support.counts, dtype=np.int32)
-        assert len(counts) == num_tokens, f"sampler_support counts: {len(counts)} for {num_tokens}"
-        assert len(support.replayed) == num_tokens, f"sampler_support replayed: {len(support.replayed)}"
-        assert (counts >= 0).all() and len(support.ids) == int(counts.sum()) * 4
-        assert support.logprobs is None or len(support.logprobs) == len(support.ids)
+    return None
 
 
-def _cut(part: BranchArrays, s: PayloadSlice, num_tokens: int) -> BranchArrays | None:
-    """The arrays the slice lists, cut to its first `num_tokens`; None if one is missing."""
-    cut = {
-        "routed_experts": _slice_routed_experts,
-        "sampler_support": _slice_sampler_support,
-    }
-    arrays = {}
-    for name in BranchArrays.__struct_fields__:
-        if name not in s.fields:
-            continue
-        value = getattr(part, name)
-        if value is None:
-            return None
-        arrays[name] = cut[name](value, num_tokens)
-    return BranchArrays(**arrays)
+def _fill_missing_routing(samples: list[TrainingSample], refs: list[SampleRef]) -> None:
+    """Routing rows for the placeholders of a micro batch that replays routing: the other
+    samples' rows repeated, so a micro batch kept out of the loss still routes like real data."""
+    routed = next((ref for ref in refs if "routed_experts" in ref.fields), None)
+    if routed is None:
+        return
+    rows = b"".join(sample.routed_experts.data for sample in samples if sample.routed_experts is not None)
+    for sample in samples:
+        if sample.routed_experts is None:
+            sample.routed_experts = fill_routing(len(sample.token_ids), routed.routed_shape, routed.routed_dtype, rows)
 
 
-def _fill_routing(parts: list[tuple[int, BranchArrays]], routed: PayloadSlice) -> None:
-    shape, dtype = routed.routed_shape, np.dtype(routed.routed_dtype)
-    rows = b"".join(arrays.routed_experts.data for _, arrays in parts if arrays.routed_experts is not None)
-    if not rows:
-        # Distinct expert ids per token: every top-k slot routes to a different expert.
-        rows = np.broadcast_to(np.arange(shape[-1], dtype=dtype), (1, *shape)).tobytes()
-    row_size = int(np.prod(shape)) * dtype.itemsize
-    for index, (num_tokens, arrays) in enumerate(parts):
-        if arrays.routed_experts is None:
-            routed_experts = RoutedExperts(
-                data=_tile(rows, num_tokens * row_size), shape=[num_tokens, *shape], dtype=dtype.name
-            )
-            parts[index] = (num_tokens, BranchArrays(routed_experts, arrays.sampler_support))
+@dataclass
+class Materialized[T]:
+    """A rank's micro batches of one step, built from its plans."""
+
+    micro_batches: list[T]
+    failed: list[int]
+    """Micro batches with a sample that could not be fetched: it holds a placeholder of the right
+    shape, and the caller must keep the micro batch out of the loss."""
+    unbuildable: list[int]
+    """Failed multimodal micro batches left without an image: they cannot run the vision encoder
+    the other data ranks run at this step, so the step cannot train."""
+    urls: list[str]
+    """The fetched samples, for `delete_payloads`."""
+
+
+def _fetch_samples(
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, remaining: Counter[str]
+) -> Iterator[list[TrainingSample | None]]:
+    """Build in plan order while later fetches run. Only repeated references need to keep their bodies."""
+    # Counter preserves first-use order. A repeated URL (e.g. a dummy batch) consumes no further fetch.
+    bodies = bounded_map(pool, _fetch, remaining, 2 * PAYLOAD_WORKERS)
+    reused: dict[str, SampleBody | None] = {}
+    for plan in plans:
+        samples = []
+        for ref in plan.samples:
+            url = sample_url(ref)
+            body = reused.pop(url) if url in reused else next(bodies)
+            remaining[url] -= 1
+            if remaining[url]:
+                reused[url] = body
+            samples.append(build_sample(body, ref, plan) if body is not None else None)
+            del body
+        yield samples
+
+
+def materialize_micro_batches(plans: list[MicroBatchPlan], pool: ThreadPoolExecutor) -> Materialized[MicroBatch]:
+    return map_micro_batches(plans, pool, lambda batch: batch)
+
+
+def map_micro_batches[T](
+    plans: list[MicroBatchPlan], pool: ThreadPoolExecutor, convert: Callable[[MicroBatch], T]
+) -> Materialized[T]:
+    """Fetch the plans' sample bodies and build their micro batches. Never raises for a sample
+    that could not be fetched: every data rank must reach the step's next collective.
+    Convert each batch as soon as it is packed so only the converted form needs to stay resident."""
+    remaining = Counter(sample_url(ref) for plan in plans for ref in plan.samples)
+    result = Materialized(micro_batches=[], failed=[], unbuildable=[], urls=sorted(remaining))
+    batches = _fetch_samples(plans, pool, remaining)
+    donors = []
+    if any(ref.images for plan in plans for ref in plan.samples):
+        # A missing image can borrow from a later micro batch on this rank.
+        built = list(batches)
+        if any(
+            ref.images and sample is None
+            for plan, samples in zip(plans, built, strict=True)
+            for ref, sample in zip(plan.samples, samples, strict=True)
+        ):
+            donors = [sample for samples in built for sample in samples if sample is not None and sample.mm_refs]
+        batches = drain(built)
+    for index, (plan, samples) in enumerate(zip(plans, batches, strict=True)):
+        if any(sample is None for sample in samples):
+            result.failed.append(index)
+            token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])
+            for position, ref in enumerate(plan.samples):
+                if samples[position] is None:
+                    placeholder = _multimodal_placeholder(ref, donors) if ref.images else None
+                    samples[position] = placeholder or _placeholder(ref, token_ids)
+            _fill_missing_routing(samples, plan.samples)
+        micro_batch = pad_micro_batch(materialize_bin([prepare_sample(sample) for sample in samples]), plan.padding)
+        if any(ref.images for ref in plan.samples) and micro_batch.mm_refs is None:
+            result.unbuildable.append(index)
+        if plan.dummy:
+            micro_batch = make_dummy_batch(micro_batch)
+        assert_token_arrays_aligned(micro_batch)
+        # The fetch generator also holds this list across its yield.
+        samples.clear()
+        result.micro_batches.append(convert(micro_batch))
+        del micro_batch
+    if result.failed:
+        get_logger().warning(f"Could not fetch the samples of {len(result.failed)} micro batches")
+    return result

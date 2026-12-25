@@ -4,7 +4,7 @@ from typing import Callable
 import pytest
 
 from tests.conftest import ProcessResult
-from tests.utils import check_no_error, check_reward_goes_up, check_reward_in_range, strip_escape_codes
+from tests.utils import check_no_error, check_reward_goes_up, check_reward_in_range, shared_gpu_args, strip_escape_codes
 
 pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 
@@ -37,17 +37,17 @@ def rl_process(
         "run",
         "rl",
         "@",
-        "configs/ci/integration/reverse-text-lora/start.toml",
+        "tests/integration/configs/reverse-text-lora/start.toml",
         "--clean",
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",
         wandb_name,
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, env={"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"}, timeout=TIMEOUT)
 
@@ -68,16 +68,16 @@ def rl_resume_process(
         "run",
         "rl",
         "@",
-        "configs/ci/integration/reverse-text-lora/resume.toml",
+        "tests/integration/configs/reverse-text-lora/resume.toml",
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",
         wandb_name,
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
     ]
 
     return run_process(cmd, env={"VLLM_ALLOW_RUNTIME_LORA_UPDATING": "True"}, timeout=TIMEOUT)

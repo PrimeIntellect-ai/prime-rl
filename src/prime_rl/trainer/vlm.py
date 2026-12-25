@@ -2,13 +2,23 @@
 and the decoder at ``model.model.language_model``; text models keep the decoder at ``model.model``."""
 
 import base64
+import contextlib
+from collections.abc import Callable, Mapping
 from io import BytesIO
+from typing import Any
+from urllib.request import urlopen
 
+import torch
 import torch.nn as nn
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
+from torch import Tensor
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.transports.batch import MMRefs
 from prime_rl.utils.logger import get_logger
+
+ProcessImages = Callable[[list[Image.Image]], tuple[dict[str, Tensor], list[int]]]
+"""Turns images into vision forward kwargs and the number of placeholder tokens of each image."""
 
 
 def get_vision_encoder(model: nn.Module) -> nn.Module | None:
@@ -24,15 +34,68 @@ def get_layer_prefix(model: nn.Module) -> str:
     return "model.language_model.layers." if hasattr(model.model, "language_model") else "model.layers."
 
 
+def to_rgb(image: Image.Image) -> Image.Image:
+    """Convert an image like vLLM, so training sees the picture that inference saw: apply the EXIF rotation and put
+    transparent pixels on white."""
+    with contextlib.suppress(Exception):  # damaged EXIF data
+        if image.getexif().get(ExifTags.Base.Orientation, 1) != 1:
+            image = ImageOps.exif_transpose(image)
+    if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+        image = image.convert("RGBA")
+        opaque = Image.new("RGB", image.size, "white")
+        opaque.paste(image, mask=image.getchannel("A"))
+        return opaque
+    return image.convert("RGB")
+
+
 def load_image(data_url: str) -> Image.Image:
     header, separator, payload = data_url.partition(",")
     if not separator or not header.startswith("data:image/") or ";base64" not in header:
         raise ValueError("Multimodal training requires base64 data image URLs")
     with Image.open(BytesIO(base64.b64decode(payload, validate=True))) as image:
-        return image.convert("RGB")
+        return to_rgb(image)
 
 
-def setup_processor(config: ModelConfig):
+def load_image_part(part: Mapping[str, Any]) -> Image.Image:
+    """Load the image of a message's content part: a PIL image, bytes, a path, or a ``data:``, ``file:`` or
+    ``http(s):`` URL."""
+    keys = ("image", "image_url", "input_image", "url", "path")
+    source = next((part[key] for key in keys if part.get(key) is not None), None)
+    if isinstance(source, Mapping):
+        source = source.get("url")
+    if source is None:
+        raise ValueError(f"Image without a source: {dict(part)}")
+    if isinstance(source, Image.Image):
+        return to_rgb(source)
+    if isinstance(source, str) and source.startswith(("data:", "file:", "http:", "https:")):
+        with urlopen(source) as response:
+            source = response.read()
+    with Image.open(BytesIO(source) if isinstance(source, bytes) else source) as image:
+        return to_rgb(image)
+
+
+def process_qwen_vl_images(images: list[Image.Image], processor: Any) -> tuple[dict[str, Tensor], list[int]]:
+    """``ProcessImages`` of the Qwen-VL models."""
+    image_processor = getattr(processor, "image_processor", None)
+    if image_processor is None:
+        raise ValueError("Multimodal samples require a model image processor")
+    processed = image_processor(images=images, return_tensors="pt")
+    kwargs = {key: torch.as_tensor(processed[key]).contiguous() for key in ("pixel_values", "image_grid_thw")}
+    merge_size = int(image_processor.merge_size)
+    lengths = [int(grid.prod()) // (merge_size * merge_size) for grid in kwargs["image_grid_thw"].reshape(-1, 3)]
+    return kwargs, lengths
+
+
+def materialize_images(refs: MMRefs, process_images: ProcessImages) -> dict[str, Tensor]:
+    """Decode the image refs of a micro batch into vision forward kwargs."""
+    kwargs, lengths = process_images([load_image(ref.url) for ref in refs.images])
+    expected = [ref.length for ref in refs.images]
+    if lengths != expected:
+        raise ValueError(f"Image placeholder lengths differ from vLLM: expected {expected}, got {lengths}")
+    return kwargs
+
+
+def setup_processor(config: TrainerModelConfig):
     """Load an ``AutoProcessor`` for VLM models. Returns ``None`` for text-only models."""
     from transformers import AutoProcessor
 

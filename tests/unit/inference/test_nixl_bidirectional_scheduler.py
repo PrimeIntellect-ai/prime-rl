@@ -17,12 +17,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import NixlConne
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
 
-from prime_rl.configs.inference import InferenceConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.inference.patches import monkey_patch_nixl_bidirectional_single_pull
 
 BLOCK_SIZE = 16
@@ -32,7 +33,7 @@ EOS_TOKEN_ID = 50256
 def _prefill_kv_transfer_config() -> dict:
     """The prefill engine's kv_transfer_config as prime-rl builds it for bidirectional P/D (NIXL only)."""
     config = InferenceConfig(deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={})
-    return config.for_pd_role("prefill").build_kv_transfer_config()
+    return config.engine_config(role="prefill").build_kv_transfer_config()
 
 
 def _scheduler(kv_transfer: dict) -> Scheduler:
@@ -65,15 +66,19 @@ def _scheduler(kv_transfer: dict) -> Scheduler:
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec(
-                ["layer"], FullAttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32)
+            KVCacheGroup.from_layers(
+                {
+                    "layer": FullAttentionManager.layer_config(
+                        AttentionSpec(block_size=BLOCK_SIZE, num_kv_heads=1, head_size=1, dtype=torch.float32)
+                    )
+                }
             )
         ],
     )
     return Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        log_stats=True,
+        collect_stats=True,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=BLOCK_SIZE,
     )
@@ -124,25 +129,25 @@ def single_pull_patch(monkeypatch):
 
 def test_prefill_role_recomputes_failed_loads():
     config = InferenceConfig(deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={})
-    prefill = config.for_pd_role("prefill").build_kv_transfer_config()
-    decode = config.for_pd_role("decode").build_kv_transfer_config()
+    prefill = config.engine_config(role="prefill").build_kv_transfer_config()
+    decode = config.engine_config(role="decode").build_kv_transfer_config()
     assert prefill["kv_load_failure_policy"] == "recompute"
     assert "kv_load_failure_policy" not in decode
-    # With the Mooncake store the policy sits on the top-level MultiConnector, where the scheduler reads it.
+    # With a second connector the policy sits on the top-level MultiConnector, where the scheduler reads it.
     mooncake = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
     config = InferenceConfig(
         deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={}, kv_cache_offload=mooncake
     )
-    prefill = config.for_pd_role("prefill").build_kv_transfer_config()
+    prefill = config.engine_config(role="prefill").build_kv_transfer_config()
     assert prefill["kv_connector"] == "MultiConnector" and prefill["kv_load_failure_policy"] == "recompute"
     assert KVTransferConfig(**prefill).kv_load_failure_policy == "recompute"
     # An explicit setting wins, and one-way P/D keeps vLLM's default.
     config = InferenceConfig(
         deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={}, kv_load_failure_policy="fail"
     )
-    assert config.for_pd_role("prefill").build_kv_transfer_config()["kv_load_failure_policy"] == "fail"
+    assert config.engine_config(role="prefill").build_kv_transfer_config()["kv_load_failure_policy"] == "fail"
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
-    assert "kv_load_failure_policy" not in config.for_pd_role("prefill").build_kv_transfer_config()
+    assert "kv_load_failure_policy" not in config.engine_config(role="prefill").build_kv_transfer_config()
 
 
 def test_declined_decode_read_prefills_locally(single_pull_patch):
@@ -190,3 +195,37 @@ def test_declined_decode_read_prefills_locally(single_pull_patch):
     scheduler.update_from_output(output, runner_output)
     assert not scheduler.requests and not scheduler.running and len(scheduler.waiting) == 0
     assert all(block.ref_cnt == 0 for block in scheduler.kv_cache_manager.block_pool.blocks)
+
+
+def test_keep_pause_does_not_wait_for_held_kv():
+    """A prefill that finished for remote decode holds its blocks until decode pulls them. While the engine is paused
+    with ``keep`` (PAUSED_ALL), that hold no longer counts as work, so the pause completes; it counts again on resume."""
+    from vllm.v1.core.sched.interface import PauseState
+
+    from prime_rl.inference.patches import monkey_patch_keep_pause_ignores_held_kv
+
+    monkey_patch_keep_pause_ignores_held_kv()
+    scheduler = _scheduler(_prefill_kv_transfer_config())
+    request = _turn2_request(508, BLOCK_SIZE * 2, num_remote_blocks=0)
+    request.kv_transfer_params = {"do_remote_decode": True, "do_remote_prefill": False}
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    scheduler.update_from_output(output, _output(request))
+    assert request.status == RequestStatus.FINISHED_LENGTH_CAPPED
+    output = scheduler.schedule()  # reports the finished request to the workers
+    scheduler.update_from_output(output, EMPTY_MODEL_RUNNER_OUTPUT)
+    assert request.request_id in scheduler.requests, "prefill holds the blocks for decode"
+    assert scheduler.has_requests()
+
+    scheduler.set_pause_state(PauseState.PAUSED_ALL)
+    assert not scheduler.has_requests()
+    assert request.request_id in scheduler.requests, "the blocks stay held while paused"
+
+    scheduler.set_pause_state(PauseState.UNPAUSED)
+    assert scheduler.has_requests()
+    output = scheduler.schedule()
+    runner_output = copy.deepcopy(EMPTY_MODEL_RUNNER_OUTPUT)
+    runner_output.kv_connector_output = KVConnectorOutput(finished_sending={request.request_id})
+    scheduler.update_from_output(output, runner_output)
+    assert not scheduler.has_requests()

@@ -175,15 +175,13 @@ def _triton_sinkhorn_bwd(
     return grad_input.view(original_shape)
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_C": bc, "BLOCK_S": bs}, num_warps=nw)
-        for bc in (64, 128, 256, 512)
-        for bs in (1, 2, 4, 8)
-        for nw in (2, 4, 8)
-    ],
-    key=["C", "N"],
-)
+def _post_bda_block_c(C: int) -> int:
+    """Hidden tile of the post-BDA kernels. The tiles are fixed rather than autotuned: they set the order of
+    the backward's reductions over the hidden dim and the forward's FMA contraction, so a timing-picked tile
+    would make the result depend on the process."""
+    return min(512, triton.next_power_of_2(C))
+
+
 @triton.jit
 def _triton_hpb_fwd_kernel(
     hr_ptr,
@@ -252,20 +250,21 @@ def _triton_h_post_bda_fwd(
     s, b, n, C = original_residual.shape
     sb = s * b
     dev = h_res.device
-    out = torch.empty(sb, n, C, dtype=original_residual.dtype, device=dev)
+    out = torch.empty(s, b, n, C, dtype=original_residual.dtype, device=dev)
+    out_flat = out.view(sb, n, C)
     hr_flat = h_res.contiguous().view(sb, n, n)
     orig_flat = original_residual.contiguous().view(sb, n, C)
     hp_flat = h_post.contiguous().view(sb, n)
     x_flat = x.contiguous().view(sb, C)
 
-    grid = lambda META: (triton.cdiv(sb, META["BLOCK_S"]), triton.cdiv(C, META["BLOCK_C"]))
-    _triton_hpb_fwd_kernel[grid](
+    block_s, block_c = 2, _post_bda_block_c(C)
+    _triton_hpb_fwd_kernel[(triton.cdiv(sb, block_s), triton.cdiv(C, block_c))](
         hr_flat,
         orig_flat,
         hp_flat,
         x_flat,
         x_flat,
-        out,
+        out_flat,
         sb,
         C,
         n,
@@ -275,24 +274,17 @@ def _triton_h_post_bda_fwd(
         orig_flat.stride(0),
         orig_flat.stride(1),
         orig_flat.stride(2),
-        out.stride(0),
-        out.stride(1),
-        out.stride(2),
+        out_flat.stride(0),
+        out_flat.stride(1),
+        out_flat.stride(2),
         HAS_BIAS=False,
+        BLOCK_C=block_c,
+        BLOCK_S=block_s,
+        num_warps=8,
     )
-    return out.view(s, b, n, C)
+    return out
 
 
-@triton.autotune(
-    configs=[
-        triton.Config({"BLOCK_S": bs, "BLOCK_C": bc}, num_warps=nw, num_stages=ns)
-        for bs in (1, 2, 4)
-        for bc in (128, 256, 512)
-        for nw in (2, 4, 8)
-        for ns in (2, 3)
-    ],
-    key=["C", "N"],
-)
 @triton.jit
 def _post_bda_bwd_kernel(
     go_ptr,
@@ -355,7 +347,7 @@ def _triton_h_post_bda_bwd(
     g_hp = torch.empty(sb, n, dtype=h_post.dtype, device=dev)
     g_x = torch.empty(sb, C, dtype=x.dtype, device=dev)
 
-    _post_bda_bwd_kernel[lambda META: (triton.cdiv(sb, META["BLOCK_S"]),)](
+    _post_bda_bwd_kernel[(sb,)](
         grad_output.contiguous(),
         h_res.contiguous(),
         original_residual.contiguous(),
@@ -368,6 +360,10 @@ def _triton_h_post_bda_bwd(
         sb,
         C,
         n,
+        BLOCK_S=1,
+        BLOCK_C=_post_bda_block_c(C),
+        num_warps=2,
+        num_stages=2,
     )
 
     return (

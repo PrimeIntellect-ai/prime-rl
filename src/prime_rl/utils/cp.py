@@ -11,7 +11,7 @@ from prime_rl.trainer.distributed.collectives import all_gather
 from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
-    from prime_rl.configs.trainer import ModelConfig
+    from prime_rl.configs.components.trainer.model import TrainerModelConfig
     from prime_rl.trainer.parallel_dims import ParallelDims
 
 
@@ -28,7 +28,7 @@ class CPContext:
         return self.cp_world_size > 1
 
 
-def setup_context_parallel(model: nn.Module, config: ModelConfig, parallel_dims: ParallelDims) -> None:
+def setup_context_parallel(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
     # The trainer leaves multimodal inputs unsharded; the VLM shards them after building their positions.
     if config.vlm is not None and not hasattr(model.model, "cp_context"):
         raise ValueError(f"{type(model).__name__} does not shard multimodal inputs for context parallelism; set cp=1")
@@ -77,7 +77,10 @@ def shard_for_cp(t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int
 
     chunked_t = torch.chunk(t, cp_world_size, dim=seq_dim)
 
-    return chunked_t[cp_rank]
+    # Clone: a slice is a view, and torch.compile compiles a layer that receives a view separately from one
+    # that receives a non-view. Later decoder layers receive non-views, so returning a view would compile the
+    # first layer twice.
+    return chunked_t[cp_rank].clone()
 
 
 def shard_position_ids_for_cp(position_ids: torch.Tensor, cp_rank: int, cp_world_size: int) -> torch.Tensor:
