@@ -37,11 +37,13 @@ class EngineEndpoints(BaseConfig):
 
     def urls(self, hosts: list[str]) -> list[str]:
         """The URL of every API server, node by node, on the nodes ``hosts``."""
-        return [
-            f"http://{reachable_host(host, self.host)}:{self.port + k}"
-            for host in hosts
-            for k in range(self.servers_per_node)
-        ]
+        urls = []
+        for node in hosts:
+            host = reachable_host(node, self.host)
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            urls += [f"http://{host}:{self.port + k}" for k in range(self.servers_per_node)]
+        return urls
 
 
 class InferenceEndpoints(BaseConfig):
