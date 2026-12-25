@@ -153,7 +153,7 @@ from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import (
 )
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer_prequantized
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
-from prime_rl.trainer.models.layers.fp32_linear import fp32_output_mm
+from prime_rl.trainer.models.layers.fp32_linear import FP32OutputMatmulBF16Backward
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
@@ -758,8 +758,8 @@ class DeepseekV4Compressor(nn.Module):
             compressed = self.kv_norm(pooled)
         else:
             tokens = hidden_states.flatten(0, 1)
-            kv = fp32_output_mm(tokens, self.kv_proj.weight).view(*hidden_states.shape[:2], -1)
-            gate = fp32_output_mm(tokens, self.gate_proj.weight).view(*hidden_states.shape[:2], -1)
+            kv = FP32OutputMatmulBF16Backward.apply(tokens, self.kv_proj.weight).view(*hidden_states.shape[:2], -1)
+            gate = FP32OutputMatmulBF16Backward.apply(tokens, self.gate_proj.weight).view(*hidden_states.shape[:2], -1)
             proj = self._fetch(torch.cat([kv, gate], dim=-1), packed, cp_group)
             pooled = self._pool(proj, entry_tok_idx, entry_local_idx)
             variance = pooled.pow(2).mean(-1, keepdim=True)
