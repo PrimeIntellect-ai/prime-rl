@@ -136,6 +136,18 @@ max_recv = 1.3     # routes a rank's buffers hold, as a multiple of its own rout
 chunk_tokens = 16384  # optional: tokens per rank per kernel call (long sequences)
 ```
 
+The `torch` dispatch runs LLEP on the gathered experts too: with `model.moe.compute.backend = "gathered"` (BF16) on every MoE layer and the expert-parallel group inside one node, `[trainer.model.moe.dispatch.llep]` plans the same way, dispatches every route to the rank that computes it, and pushes the moved experts' weights to their helpers on the copy engines (no SMs) as the layer starts; each grouped GEMM runs once on the rank's own experts and once on the experts it holds for others. Outputs and gradients are those of the same routes computed on the experts' own ranks, and a moved expert's weight gradient is summed in fp32 and rounded once. It runs with or without `copy_engine = true`, and needs the prime-mega-moe build with LLEP support and a CUDA 13.0 driver. `alpha` defaults to 1.0 here, since the busiest rank's GEMMs set the layer time; `max_recv` and `chunk_tokens` are Mega MoE's.
+
+```toml
+[trainer.model.moe.dispatch]
+type = "torch"
+token_copies = "per_rank"
+copy_engine = true
+
+[trainer.model.moe.dispatch.llep]
+max_foreign = 8    # experts a rank can compute for others (bf16 weights + fp32 gradients of memory each)
+```
+
 ### Context Parallelism
 
 CP shards a single sequence across multiple GPUs along the token dimension, for long-context sequences. It uses Ulysses: an all-to-all turns sequence-sharded Q/K/V into head-sharded Q/K/V over the full sequence, attention runs locally, and a second all-to-all shards the output back. Hybrid linear-attention/Mamba models (Qwen3.5, NemotronH) redistribute their recurrent layers the same way. Inkling 2 runs its relative-bias flex attention head-sharded like that, and its short convolutions read the three tokens before a shard from the rank that holds them. The sparse-attention models (DeepSeek-V4, DeepSeek-V4.1, GLM-5 DSA) keep queries sequence-sharded instead, which needs no head sharding. GLM-5 DSA and DeepSeek-V4.1 all-gather their keys. DeepSeek-V4 receives from the ranks before it only the tokens its sliding windows and compressors reach back into, pools the compressed entries that end in its own shard, and all-gathers those entries.
