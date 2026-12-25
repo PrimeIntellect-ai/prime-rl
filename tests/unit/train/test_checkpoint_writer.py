@@ -2,11 +2,14 @@
 and split fused parameters are, and keeps every tensor it wrote to a file until the file is done. `CheckpointWriter`
 bounds the files, so the copies of a save are freed file by file instead of piling up for the whole rank shard."""
 
+import resource
+import signal
 import weakref
 from unittest.mock import patch
 
+import pytest
 import torch
-from torch.distributed.checkpoint import FileSystemWriter
+from torch.distributed.checkpoint import CheckpointException, FileSystemWriter
 from torch.distributed.checkpoint import load as dcp_load
 from torch.distributed.checkpoint import save as dcp_save
 from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, MetadataIndex, TensorProperties
@@ -97,3 +100,16 @@ def test_writer_separates_model_weights_from_optimizer_in_layer_order(tmp_path):
         "app.model.model.layers.2.mlp.weight",
         "app.model.lm_head.weight",
     ]
+
+
+def test_failed_write_reports_the_os_error(tmp_path):
+    # A file size limit makes the kernel fail the tensor's write partway, as a full disk or quota does.
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1 << 20, hard))
+    try:
+        with pytest.raises(CheckpointException, match="File too large"):
+            dcp_save({"w": torch.randn(1024, 1024)}, storage_writer=CheckpointWriter(tmp_path), no_dist=True)
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, handler)

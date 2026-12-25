@@ -251,7 +251,14 @@ class CheckpointWriter(FileSystemWriter):
         for index, items in enumerate(files):
             file_name = f"{plan.storage_data.prefix}{index}{DEFAULT_SUFFIX}"
             file_queue.put((self.fs.concat_path(self.path, file_name), file_name, items))
-        return self._write_data(planner, file_queue)
+        try:
+            return self._write_data(planner, file_queue)
+        except RuntimeError as e:
+            # A write that fails mid-tensor (e.g. disk quota exceeded) makes torch.save's zip cleanup raise
+            # "unexpected pos A vs B" over the OSError; DCP's CheckpointException shows only that, so raise the OSError.
+            if isinstance(e.__context__, OSError):
+                raise e.__context__ from None
+            raise
 
 
 def _write_item_bytes(item: WriteItem) -> int:
