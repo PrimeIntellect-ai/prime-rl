@@ -20,18 +20,18 @@ _HASHES = [bytes([index]) * 32 for index in range(4)]
 
 @pytest.fixture(autouse=True)
 def _patch(monkeypatch):
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+    from vllm.distributed.aux_output_connector.worker import InlineAuxOutputWorkerConnector
 
-    monkeypatch.setattr(AuxOutputWorkerConnector, "_commit_output", AuxOutputWorkerConnector._commit_output)
+    monkeypatch.setattr(InlineAuxOutputWorkerConnector, "_commit_output", InlineAuxOutputWorkerConnector._commit_output)
     monkey_patch_aux_output_deferred_head_rows()
 
 
 def _make_worker(max_num_seqs: int):
     from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBuffer
     from vllm.distributed.aux_output_connector.store import BlockObjectStore
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+    from vllm.distributed.aux_output_connector.worker import InlineAuxOutputWorkerConnector
 
-    worker = object.__new__(AuxOutputWorkerConnector)
+    worker = object.__new__(InlineAuxOutputWorkerConnector)
     worker._store = BlockObjectStore(max_bytes=1 << 20, object_nbytes=_BLOCK_SIZE * int(np.prod(_SHAPE)))
     worker._buffer = RoutedExpertsBuffer(_DTYPE, _SHAPE, _BLOCK_SIZE, max_num_seqs, max_num_seqs * _BLOCK_SIZE, 2)
     worker._requests = {}

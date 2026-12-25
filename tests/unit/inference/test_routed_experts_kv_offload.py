@@ -32,7 +32,7 @@ def test_routed_experts_load_limit(prompt_start, num_computed_tokens, kv_transfe
 
 def test_offload_loads_below_prompt_start_need_no_retained_rows():
     import torch
-    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
+    from vllm.distributed.aux_output_connector.connector import InlineAuxOutputSchedulerConnector
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
@@ -44,7 +44,7 @@ def test_offload_loads_below_prompt_start_need_no_retained_rows():
     group = KVCacheGroup.from_layers({"l0": FullAttentionManager.layer_config(spec)})
     config = KVCacheConfig(num_blocks=12, kv_cache_tensors=[], kv_cache_groups=[group])
     manager = KVCacheManager(config, max_model_len=1024, scheduler_block_size=16, hash_block_size=16)
-    connector = AuxOutputSchedulerConnector(manager, num_objects=24)
+    connector = InlineAuxOutputSchedulerConnector(manager, num_objects=24)
     request = SimpleNamespace(
         request_id="r",
         block_hashes=[],

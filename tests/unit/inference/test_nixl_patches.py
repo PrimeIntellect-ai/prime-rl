@@ -277,6 +277,7 @@ def test_store_lookup_is_skipped_once_another_connector_matched():
 
     nixl_answer, store_answer = [(4096, True)], [(None, False)]
     multi = object.__new__(MultiConnector)
+    multi._range_load = False
     multi._requests_to_connector = {}
     multi._connectors = [
         connector("nixl", nixl_answer),

@@ -24,8 +24,9 @@ def _worker(ratio=1):
         kv_caches_base_addr={"e": {0: [1000, 50_000]}},
         block_stride_per_layer=[100, 10],
         block_len_per_layer=[90, 8],
-        _group_region_indices=[[0], [1]],
-        _physical_blocks_per_logical_kv_block=ratio,
+        region_num_blocks=[40, 40],
+        region_group_ids=[0, 1],
+        _physical_blocks_per_group=[1, ratio],
         _reqs_to_send={},
     )
 
@@ -53,8 +54,23 @@ def _state():
 
 
 def test_block_buffers_cover_every_kernel_block_of_the_group_regions():
-    assert kv_spill.block_buffers(_worker(), 0, 3) == ([1300], [90])
-    assert kv_spill.block_buffers(_worker(ratio=2), 1, 3) == ([50_060, 50_070], [8, 8])
+    worker = _worker()
+    assert kv_spill.block_buffers(kv_spill.group_runs(worker, 0), 1, 3) == ([1300], [90])
+    assert kv_spill.block_buffers(kv_spill.group_runs(worker, 1), 2, 3) == ([50_060, 50_070], [8, 8])
+
+
+def test_layers_packed_into_one_block_row_are_copied_and_registered_as_one():
+    """NIXL lists a packed layout's layers as separate regions over the same rows: two 40-byte pages and a padded
+    16-byte one per 100-byte row. Overlapping registrations fail, so the rows are registered once."""
+    worker = _worker()
+    worker.kv_caches_base_addr = {"e": {0: [1000, 1040, 1080]}}
+    worker.block_stride_per_layer, worker.block_len_per_layer = [100, 100, 100], [40, 40, 16]
+    worker.region_num_blocks, worker.region_group_ids = [10, 10, 10], [0, 0, 1]
+    assert kv_spill.group_runs(worker, 0) == [(1000, 80, 100)]
+    assert kv_spill.group_runs(worker, 1) == [(1080, 16, 100)]
+    assert kv_spill.buffers_to_register(worker) == [(1000, 996)]
+    # Separate allocations stay separate.
+    assert kv_spill.buffers_to_register(_worker()) == [(1000, 3990), (50_000, 398)]
 
 
 def _scheduler(sliding=(0, 4)):
@@ -197,7 +213,13 @@ def test_request_read_back_during_its_put_keeps_its_blocks_until_the_put_is_done
 
 def _engine(**overrides):
     worker = SimpleNamespace(
-        _has_mamba=False, region_mem_types=["VRAM"], use_host_buffer=False, world_size=1, dcp_size=1, pp_size=1
+        _has_mamba=False,
+        region_mem_types=["VRAM"],
+        use_host_buffer=False,
+        world_size=1,
+        dcp_size=1,
+        pp_size=1,
+        _layer_views={"l0": ({}, True)},
     )
     worker.__dict__.update(overrides)
     return worker
@@ -209,6 +231,7 @@ def test_spill_is_off_on_engines_whose_ranks_would_share_store_keys():
     for parallelism in ("world_size", "dcp_size", "pp_size"):
         assert "parallelism" in kv_spill.unsupported(_engine(**{parallelism: 2}))
     assert kv_spill.unsupported(_engine(_has_mamba=True)) == "unsupported KV layout"
+    assert "heads apart" in kv_spill.unsupported(_engine(_layer_views={"l0": ({}, True), "l1": ({}, False)}))
 
 
 def test_read_that_cannot_happen_gets_one_store_fetch():
@@ -249,10 +272,10 @@ def test_spill_uses_the_store_of_the_mooncake_connector_and_registers_the_region
     monkeypatch.setattr("vllm.distributed.kv_transfer.has_kv_transfer_group", lambda: True)
     monkeypatch.setattr("vllm.distributed.kv_transfer.get_kv_transfer_group", lambda: group)
 
-    worker = _engine(**_worker().__dict__, region_num_blocks=[10, 10])
+    worker = _engine(**_worker().__dict__)
     state = kv_spill._make_state(worker, 10.0, 6.0)
     assert state.store is store and state.replicate_config == "replicate"
-    assert registered == [(50_000, 98)]
+    assert registered == [(50_000, 398)]
 
 
 @pytest.fixture
