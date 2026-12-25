@@ -152,4 +152,4 @@ Eval metrics mirror the training rollout hierarchy under the `eval/<env>` scope:
 | `eval/<env>/all/<agent>/has_error/mean` | share of rollouts that raised |
 | `eval/<env>/all/seq_len/mean` | mean episode length in tokens |
 
-Task-specific env metrics (e.g. `correct_answer`, `format`) appear under the same prefix. The console summary line per source (`Evaluated <env> ... Reward 0.8125`) reports the epoch mean.
+Task-specific env metrics (e.g. `correct_answer`, `format`) appear under the same prefix, and so do the metrics of [trace detectors](training.md#trace-detectors) (`[[detectors]]`). The console summary line per source (`Evaluated <env> ... Reward 0.8125`) reports the epoch mean.

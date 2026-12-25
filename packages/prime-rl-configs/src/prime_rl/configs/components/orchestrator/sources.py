@@ -13,6 +13,26 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.utils.diff import Frozen, Live
 
 
+class DetectorConfig(BaseConfig):
+    """A trace detector: the callable at ``import_path``, which the source's env workers call
+    on each finished trace as ``fn(trace, **kwargs)``. It returns a number, such as a bool
+    (whether the trace shows the behaviour) or a count of hits, which the trace records as
+    its metric ``detector/<name>``."""
+
+    import_path: str
+    """Import path to the detector callable (e.g. ``my_module.empty_reply``)."""
+
+    name: str | None = None
+    """Name of the detector's trace metric. Defaults to the callable's name, the last part of ``import_path``."""
+
+    kwargs: dict[str, Any] = Field(default_factory=dict)
+    """Kwargs forwarded to the detector."""
+
+    @property
+    def resolved_name(self) -> str:
+        return self.name or self.import_path.rpartition(".")[2]
+
+
 class EnvConfig(BaseConfig):
     """One environment a run pulls from: the verifiers blocks it composes (``env`` — what
     runs, ``serve`` — how it's hosted) plus this orchestrator's own per-env knobs."""
@@ -31,6 +51,10 @@ class EnvConfig(BaseConfig):
 
     select: vf.SelectConfig = vf.SelectConfig()
     """Which of the taskset's tasks this source uses: ``include``/``exclude`` by ``idx``, ``ids``, ``keys`` or ``names``, then ``shuffle``, ``skip`` and ``limit``, applied in that order."""
+
+    detectors: list[DetectorConfig] = Field(default_factory=list)
+    """Trace detectors the env workers run on each finished trace of this source. Each
+    records the trace metric ``detector/<name>``, reported like the env's own metrics."""
 
     @model_validator(mode="before")
     @classmethod
@@ -54,6 +78,13 @@ class EnvConfig(BaseConfig):
             raise ValueError(
                 'Environment name "agg" is reserved for cross-env metric aggregation. Use a different name or id.'
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_unique_detector_names(self):
+        names = [detector.resolved_name for detector in self.detectors]
+        if duplicates := {name for name in names if names.count(name) > 1}:
+            raise ValueError(f"Duplicate detector names: {duplicates}. Set `name` to tell them apart.")
         return self
 
 
@@ -176,6 +207,9 @@ class SourceGroupConfig(BaseConfig):
     env: vf.SharedEnvConfig = vf.SharedEnvConfig()
     """Env knobs that every source inherits: the fields every env and taskset has, such
     as ``retries`` and ``timeout``."""
+
+    detectors: list[DetectorConfig] = Field(default_factory=list)
+    """Trace detectors that every source inherits unless it sets its own."""
 
     @model_validator(mode="before")
     @classmethod
