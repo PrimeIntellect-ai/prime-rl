@@ -63,7 +63,7 @@ def run_micro_batches(
     routing_stats = []
     for micro_step, micro_batch in enumerate(micro_batches):
         num_tokens += micro_batch["input_ids"].shape[1]
-        num_flops += perf_counter.flop_counter(micro_batch["seq_lens"].tolist())
+        num_flops += perf_counter.flop_counter(micro_batch["seq_lens"].tolist(), micro_batch.get("mm_kwargs"))
 
         with record_function("forward"):
             loss = compute_loss(micro_batch)

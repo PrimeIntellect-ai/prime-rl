@@ -11,30 +11,35 @@ from prime_rl.utils.logger import get_logger
 class FlopCounter:
     """Training FLOPs of packed documents.
 
-    6 FLOPs per active parameter per token, plus each sequence-mixing layer's FLOPs per document (a
-    token attends only within its own document). The model is walked once, at construction.
+    6 FLOPs per trainable and 4 per frozen active parameter per token (a frozen weight costs the forward and the
+    gradient of its input, not its own), plus each sequence-mixing layer's FLOPs per document (a token attends only
+    within its own document), plus the model's own count for a micro-batch's images (`multimodal_flops`), if it has
+    one. The model is walked once, at construction.
 
-    `flops_per_token_6dn` is the plain 6 * active params estimate (no attention, no LoRA discount), for
+    `flops_per_token_6dn` is the plain 6 * active params estimate (no attention, no frozen discount), for
     MFU comparable with the common 6ND convention.
     """
 
     def __init__(self, model: PreTrainedModelPrimeRL):
         active_params = model.num_active_params()
         self.flops_per_token_6dn = 6 * active_params
-        lora_params = [param for name, param in model.named_parameters() if "lora_A" in name or "lora_B" in name]
-        if lora_params:
-            # Frozen base matmuls cost forward (2x) and dX (2x); adapters cost 6x.
-            lora_active_params = count_active_params(model, lora_params)
-            self.matmul_flops_per_token = 4 * (active_params - lora_active_params) + 6 * lora_active_params
-        else:
-            self.matmul_flops_per_token = 6 * active_params
+        # Parameters a model counts per image rather than per token (`multimodal_flops`) are left out here.
+        per_image = {id(param) for param in getattr(model, "non_token_parameters", list)()}
+        trainable_active_params = count_active_params(
+            model, [param for param in model.parameters() if param.requires_grad and id(param) not in per_image]
+        )
+        self.matmul_flops_per_token = 4 * active_params + 2 * trainable_active_params
         self.attention_modules = [module for module in model.modules() if isinstance(module, AttentionFlops)]
+        self.multimodal_flops = getattr(model, "multimodal_flops", None)
 
-    def __call__(self, seq_lens: Sequence[int]) -> int:
-        return sum(
+    def __call__(self, seq_lens: Sequence[int], mm_kwargs: dict | None = None) -> int:
+        flops = sum(
             n * self.matmul_flops_per_token + sum(module.attention_flops(n) for module in self.attention_modules)
             for n in seq_lens
         )
+        if mm_kwargs is not None and self.multimodal_flops is not None:
+            flops += self.multimodal_flops(mm_kwargs)
+        return flops
 
 
 class PerfCounter:
