@@ -1,5 +1,4 @@
 import math
-import os
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -16,7 +15,6 @@ def apply_shared_vllm_patches():
     from vllm.tokenizers.registry import TokenizerRegistry
 
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
-    from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
 
@@ -24,14 +22,12 @@ def apply_shared_vllm_patches():
     RENDERER_REGISTRY.register("intellect4", "prime_rl.inference.vllm.intellect4", "Intellect4ServingRenderer")
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
-    patch_qwen4_moe()
     _patch_fi1s_cutedsl()
     _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
     monkey_patch_aux_output_deferred_head_rows()
-    monkey_patch_warn_pd_decode_load_refused()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     monkey_patch_kv_xfer_finished_tolerate_freed()
     monkey_patch_strip_routed_experts_from_chat()
@@ -95,9 +91,6 @@ def apply_shared_vllm_patches():
 
     # After the spec-decode coverage patch: the spill stores the blocks that patch exports.
     monkey_patch_nixl_spill_expiring_kv_to_store()
-    # Set by `server()` when the LoRA target modules include no expert layers.
-    if os.environ.get("PRIME_NO_MOE_LORA") == "1":
-        monkey_patch_no_moe_lora()
 
 
 def monkey_patch_nixl_bidirectional_single_pull():
@@ -449,7 +442,8 @@ def monkey_patch_skip_store_lookup_after_match():
 
     After a connector has matched, the remaining store connectors are not asked, and a request that arrives with a
     remote KV handle does not start the store's lookup prefetch. Other connectors are still asked, since they may
-    track requests through this call. A request without a match is looked up in the store as before.
+    track requests through this call. A request without a match is looked up in the store as before. The
+    ``range_aware`` load policy combines the matches of several connectors, so it still asks all of them.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1 import multi_connector
     from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.connector import MooncakeStoreConnector
@@ -459,7 +453,11 @@ def monkey_patch_skip_store_lookup_after_match():
     if getattr(cls.get_num_new_matched_tokens, "_prime_rl_skip_store_lookup", False):
         return
 
+    original = cls.get_num_new_matched_tokens
+
     def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        if self._range_load:
+            return original(self, request, num_computed_tokens)
         to_return = (0, False)
         for i, connector in enumerate(self._connectors):
             if to_return[0] > 0 and isinstance(connector, MooncakeStoreConnector):
@@ -727,17 +725,17 @@ def monkey_patch_engine_gc():
 
 def monkey_patch_packed_aux_outputs():
     """Send each step's routed experts from the output worker to EngineCore as one ``PackedAuxOutputs``."""
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+    from vllm.distributed.aux_output_connector.worker import InlineAuxOutputWorkerConnector
 
     from prime_rl.inference.vllm.routed_experts import PackedAuxOutputs
 
-    original_process_output = AuxOutputWorkerConnector.process_output
+    original_process_output = InlineAuxOutputWorkerConnector.process_output
 
     def process_output(self, pending):
         outputs = original_process_output(self, pending)
         return PackedAuxOutputs.pack(outputs) if outputs else outputs
 
-    AuxOutputWorkerConnector.process_output = process_output
+    InlineAuxOutputWorkerConnector.process_output = process_output
 
 
 AUX_OUTPUT_STORE_HEADROOM = 3
@@ -865,69 +863,11 @@ def monkey_patch_minimax_m2_think_end_passthrough():
 
 def monkey_patch_aux_output_deferred_head_rows():
     """Serve a deferred routed-experts emission after a mid-block KV load (`prime_rl.inference.vllm.aux_output_pd`)."""
-    from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
+    from vllm.distributed.aux_output_connector.worker import InlineAuxOutputWorkerConnector
 
     from prime_rl.inference.vllm import aux_output_pd
 
-    AuxOutputWorkerConnector._commit_output = aux_output_pd._commit_output
-
-
-def monkey_patch_warn_pd_decode_load_refused():
-    """Warn when a P/D decode instance refuses a KV load because the request asks for rows from before its end.
-
-    The prefill instance returns rows ``[start, R)``, where ``R`` stops short of the prompt by the connector's
-    prefill backoff, and the decode request asks for rows from ``R`` on (``routed_experts_prompt_start``, set by the
-    P/D router), so the decode instance's KV load ends at its emit start and is admitted without rows.
-    """
-    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
-
-    original_cap_external_hit = AuxOutputSchedulerConnector.cap_external_hit
-    if getattr(original_cap_external_hit, "_prime_rl_warns_pd_decode", False):
-        return
-
-    def cap_external_hit(self, request, num_local, num_external):
-        num_admitted = original_cap_external_hit(self, request, num_local, num_external)
-        if num_external and not num_admitted and _is_pd_decode_request(request):
-            _warn_pd_decode_load_refused(request, num_local + num_external)
-        return num_admitted
-
-    cap_external_hit._prime_rl_warns_pd_decode = True
-    AuxOutputSchedulerConnector.cap_external_hit = cap_external_hit
-
-
-_PD_DECODE_LOADS_REFUSED = {"count": 0, "last_warning": -math.inf}
-
-
-def _warn_pd_decode_load_refused(request, load_end: int) -> None:
-    """Warn, at most once a minute, that P/D decode requests recompute their prompt to produce routing rows.
-
-    A decode request's KV load ends where the prefill rows end, and the P/D router starts the decode request's
-    routed experts there. A request that asks for rows from an earlier position needs rows this instance does
-    not have, so its load is refused and the prompt is recomputed here: the rows stay correct, but the transfer
-    is wasted. The likely cause is a router that does not set the decode request's start.
-    """
-    import time
-
-    from vllm.logger import init_logger
-
-    _PD_DECODE_LOADS_REFUSED["count"] += 1
-    now = time.monotonic()
-    if now - _PD_DECODE_LOADS_REFUSED["last_warning"] < 60:
-        return
-    init_logger("vllm.prime_rl.routed_experts").warning(
-        f"Refused {_PD_DECODE_LOADS_REFUSED['count']} P/D decode KV load(s) since the last warning (e.g. "
-        f"routed_experts_prompt_start {request.sampling_params.routed_experts_prompt_start} before the loaded prompt "
-        f"end {load_end}), so this decode instance recomputes the prompt for its routing rows. The router is not "
-        "sending routed_experts_prompt_start = prefill start + prefill rows; upgrade vllm-router to "
-        "0.2.9 or later."
-    )
-    _PD_DECODE_LOADS_REFUSED.update(count=0, last_warning=now)
-
-
-def _is_pd_decode_request(request) -> bool:
-    """A request on a P/D decode instance (NIXL clears ``do_remote_prefill`` once scheduled, not ``remote_engine_id``)."""
-    params = request.kv_transfer_params or {}
-    return bool(params.get("remote_engine_id")) and not params.get("do_remote_decode")
+    InlineAuxOutputWorkerConnector._commit_output = aux_output_pd._commit_output
 
 
 def _routed_experts_load_limit(request, num_computed_tokens: int, block_size: int) -> int | None:
@@ -1184,26 +1124,6 @@ def monkey_patch_minimax_m2_for_lora():
             ".up_proj.": ".w3.",
         },
     )
-
-
-def monkey_patch_no_moe_lora():
-    """This disables LoRA for MoE layers and makes them pick better kernels.
-
-    Otherwise, the oracle will always try to pick TritonExperts.
-    For blackwells, we want TRTLLMFlashInfer.
-    """
-    from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
-
-    original_post_init = FusedMoEConfig.__post_init__
-
-    def _patched__post_init__(self: FusedMoEConfig):
-        original_post_init(self)
-        # Disable LoRA for MoE layers. `is_lora_enabled` is only read later during
-        # kernel selection (modular_kernel / unquantized oracle), never inside
-        # `__post_init__`, so flipping it after the original runs is sufficient.
-        self.is_lora_enabled = False
-
-    FusedMoEConfig.__post_init__ = _patched__post_init__
 
 
 def monkey_patch_minimax_m2_named_norm_loaders():

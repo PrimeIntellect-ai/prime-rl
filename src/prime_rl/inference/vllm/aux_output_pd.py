@@ -1,4 +1,4 @@
-"""`AuxOutputWorkerConnector._commit_output` that keeps the rows of a skipped partial first block.
+"""`InlineAuxOutputWorkerConnector._commit_output` that keeps the rows of a skipped partial first block.
 
 A request whose KV was loaded up to mid-block captures its first rows mid-block, and vLLM does not buffer the rows
 before the next block boundary (`buffer_start`), since that block is never published. A deferred emission (a first
@@ -6,7 +6,7 @@ compute step that samples nothing, e.g. a chunked prefill) then reads from the e
 lacks that block, and the engine step fails (`BlockObjectStoreError`). Under P/D a bidirectional readback ends
 mid-block at the next turn's emit start, so on a prefill instance this happens whenever the computed tail is split.
 
-The method below is vLLM 0.35's, plus the lines marked "prime-rl": the skipped rows are kept per worker until the
+The method below is vLLM 0.36's, plus the lines marked "prime-rl": the skipped rows are kept per worker until the
 request emits past them. Delete this module once vLLM keeps them itself.
 """
 
@@ -31,38 +31,13 @@ def _commit_output(self, pending) -> dict[str, AuxRequestOutput]:
         if state is None or state.emit_cursor >= state.buffer_start:
             del heads[request_id]
 
-    routed_experts = pending.routed_experts
-    num_sampled = pending.num_sampled
-    num_rejected = pending.num_rejected
-    assert routed_experts is not None and num_sampled is not None and num_rejected is not None, (
-        "auxiliary output CPU copy was not enqueued"
-    )
-
     # Publish the whole batch before materializing any consumer output.
     materialize_outputs: list[tuple[str, int, int]] = []
     block_batches = []
     outputs: dict[str, AuxRequestOutput] = {}
 
-    # Use the ModelRunner's actual batch boundaries rather than rebuilding them.
-    for request_id, token_start, start, end, sampled, rejected in zip(
-        pending.request_ids,
-        pending.token_starts,
-        pending.query_start_loc[:-1],
-        pending.query_start_loc[1:],
-        num_sampled,
-        num_rejected,
-        strict=True,
-    ):
-        request_num_tokens = end - start
-        assert request_num_tokens > 0, "auxiliary output request token count must be positive"
+    for request_id, token_start, num_tokens, sampled, rows in pending.kept_rows():
         state = self._requests[request_id]
-
-        # Capture precedes speculative acceptance, so discard the rejected
-        # suffix. Batch boundaries still span the full executed range.
-        rejected = int(rejected)
-        assert 0 <= rejected <= request_num_tokens, "auxiliary output rejected-token count is invalid"
-        rows = routed_experts[start : end - rejected]
-
         capture_start = token_start
         capture_cursor = state.capture_cursor
         if capture_cursor is None:
@@ -87,7 +62,7 @@ def _commit_output(self, pending) -> dict[str, AuxRequestOutput]:
         completed = buffer.capture(request_id, capture_start + skip, rows[skip:])
         token_end = capture_start + len(rows)
         state.capture_cursor = token_end
-        state.scheduled_cursor = token_start + request_num_tokens
+        state.scheduled_cursor = token_start + num_tokens
         block_batches.append((state, completed))
 
         if sampled > 0 and emit_start <= token_end:

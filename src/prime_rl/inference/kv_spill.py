@@ -81,7 +81,36 @@ def unsupported(worker) -> str | None:
         # Store keys name a block by content or by request, not by parallel rank: with tensor, decode-context or
         # pipeline parallelism every rank would write its own shard under the same key.
         return "tensor, decode-context and pipeline parallelism are not supported"
+    if not all(contiguous for _, contiguous in worker._layer_views.values()):
+        return "a KV cache layout that keeps a block's heads apart in memory is not supported"
     return None
+
+
+def region_bases(worker) -> list[int]:
+    """Base address of each NIXL region: one layer's array of kernel blocks."""
+    return worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank]
+
+
+def buffers_to_register(worker) -> list[tuple[int, int]]:
+    """(address, length) of the memory the regions cover, without overlaps: in a packed layout, the layers' regions
+    interleave over the same block rows."""
+    spans = sorted(
+        (base, base + (num_blocks - 1) * stride + length)
+        for base, num_blocks, stride, length in zip(
+            region_bases(worker),
+            worker.region_num_blocks,
+            worker.block_stride_per_layer,
+            worker.block_len_per_layer,
+            strict=True,
+        )
+    )
+    merged: list[tuple[int, int]] = []
+    for start, end in spans:
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return [(start, end - start) for start, end in merged]
 
 
 def _make_state(worker, lead_s: float, wait_s: float) -> _State | None:
@@ -103,18 +132,20 @@ def _make_state(worker, lead_s: float, wait_s: float) -> _State | None:
         logger.warning("KV spill: %s, spill is off", reason)
         return None
     store_worker = store_workers[0]
-    bases = worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank]
-    for region, base in enumerate(bases):
-        length = (worker.region_num_blocks[region] - 1) * worker.block_stride_per_layer[
-            region
-        ] + worker.block_len_per_layer[region]
+    buffers = buffers_to_register(worker)
+    for base, length in buffers:
         if base in store_worker._device_regions:
             continue
         ret = store_worker.store.register_buffer(base, length)
         if ret != 0:
-            logger.warning("KV spill: register_buffer failed (%s) for region %d, spill is off", ret, region)
+            logger.warning("KV spill: register_buffer failed (%s) for %d bytes, spill is off", ret, length)
             return None
-    logger.info("KV spill: ready on rank %s with %d regions", worker.tp_rank, len(bases))
+    logger.info(
+        "KV spill: ready on rank %s with %d regions in %d buffers",
+        worker.tp_rank,
+        len(region_bases(worker)),
+        len(buffers),
+    )
     return _State(store_worker.store, store_worker.store_replicate_config, lead_s, wait_s)
 
 
@@ -145,15 +176,30 @@ def handle_keys(scheduler, request_id: str, block_hashes, num_tokens: int, group
     return tuple(keys)
 
 
-def block_buffers(worker, group: int, block_id: int) -> tuple[list[int], list[int]]:
-    """Addresses and sizes of one logical block of a transfer group on this worker."""
-    ratio = worker._physical_blocks_per_logical_kv_block
-    bases = worker.kv_caches_base_addr[worker.engine_id][worker.tp_rank]
+def group_runs(worker, group: int) -> list[tuple[int, int, int]]:
+    """(base address, bytes, block stride) of the byte runs that make up a kernel block of a transfer group.
+
+    Regions stay in NIXL's order, which is the same on prefill and decode, so both sides lay out an object alike.
+    Layers that follow each other in a packed block row are one run."""
+    runs: list[tuple[int, int, int]] = []
+    for region, base in enumerate(region_bases(worker)):
+        if worker.region_group_ids[region] != group:
+            continue
+        length, stride = worker.block_len_per_layer[region], worker.block_stride_per_layer[region]
+        if runs and runs[-1][0] + runs[-1][1] == base and runs[-1][2] == stride:
+            runs[-1] = (runs[-1][0], runs[-1][1] + length, stride)
+        else:
+            runs.append((base, length, stride))
+    return runs
+
+
+def block_buffers(runs: list[tuple[int, int, int]], ratio: int, block_id: int) -> tuple[list[int], list[int]]:
+    """Addresses and sizes of one logical block, which holds ``ratio`` kernel blocks."""
     addrs, sizes = [], []
-    for region in worker._group_region_indices[group] or ():
+    for base, length, stride in runs:
         for kernel_block in range(block_id * ratio, (block_id + 1) * ratio):
-            addrs.append(bases[region] + kernel_block * worker.block_stride_per_layer[region])
-            sizes.append(worker.block_len_per_layer[region])
+            addrs.append(base + kernel_block * stride)
+            sizes.append(length)
     return addrs, sizes
 
 
@@ -162,10 +208,11 @@ def spill_plan(worker, held) -> tuple[list[str], list[list[int]], list[list[int]
     block_ids, group_keys = held
     keys, addrs, sizes = [], [], []
     for group, blocks in enumerate(block_ids):
+        runs = group_runs(worker, group)
+        if not runs:
+            continue
         for index, block_id in enumerate(blocks):
-            block_addrs, block_sizes = block_buffers(worker, group, block_id)
-            if not block_addrs:
-                continue
+            block_addrs, block_sizes = block_buffers(runs, worker._physical_blocks_per_group[group], block_id)
             keys.append(group_keys[group][index])
             addrs.append(block_addrs)
             sizes.append(block_sizes)
@@ -181,11 +228,12 @@ def fetch_plan(worker, meta, group_keys) -> tuple[list[str], list[list[int]], li
     ):
         if len(local_blocks) > len(remote_blocks) or len(group_keys[group]) != len(remote_blocks):
             return None
+        runs = group_runs(worker, group)
+        if not runs:
+            continue
         first = len(remote_blocks) - len(local_blocks)
         for offset, block_id in enumerate(local_blocks):
-            block_addrs, block_sizes = block_buffers(worker, group, block_id)
-            if not block_addrs:
-                continue
+            block_addrs, block_sizes = block_buffers(runs, worker._physical_blocks_per_group[group], block_id)
             keys.append(group_keys[group][first + offset])
             addrs.append(block_addrs)
             sizes.append(block_sizes)

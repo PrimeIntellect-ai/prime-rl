@@ -4,11 +4,7 @@ import numpy as np
 import pybase64
 import pytest
 
-from prime_rl.inference import patches
-from prime_rl.inference.patches import (
-    monkey_patch_nixl_sliding_window_backoff,
-    monkey_patch_warn_pd_decode_load_refused,
-)
+from prime_rl.inference.patches import monkey_patch_nixl_sliding_window_backoff
 
 
 def _kv_cache_manager(block_size=4):
@@ -24,11 +20,9 @@ def _kv_cache_manager(block_size=4):
 
 
 def test_pd_decode_load_ending_at_emit_start_needs_no_rows():
-    from vllm.distributed.aux_output_connector.connector import AuxOutputSchedulerConnector
+    from vllm.distributed.aux_output_connector.connector import InlineAuxOutputSchedulerConnector
 
-    monkey_patch_warn_pd_decode_load_refused()
-    connector = AuxOutputSchedulerConnector(_kv_cache_manager(), num_objects=24)
-    refused = patches._PD_DECODE_LOADS_REFUSED
+    connector = InlineAuxOutputSchedulerConnector(_kv_cache_manager(), num_objects=24)
 
     def decode(prompt_start):
         return SimpleNamespace(
@@ -43,14 +37,11 @@ def test_pd_decode_load_ending_at_emit_start_needs_no_rows():
 
     # The P/D router starts the decode request where the prefill rows end (prompt minus the prefill backoff):
     # the NIXL load of those 9 tokens needs no rows here, so it is admitted, and a local hit may reach it too.
-    refused.update(count=0, last_warning=float("inf"))
     assert connector.cap_external_hit(decode(9), 0, 9) == 9
     assert connector.max_cache_hit(decode(9)) == 9
-    assert refused["count"] == 0
     # A decode request that wants rows from earlier on (a router that does not set its start) cannot take an
-    # unaligned load without retained rows: it recomputes the prompt to produce them, which is counted and logged.
+    # unaligned load without retained rows: it recomputes the prompt to produce them.
     assert connector.cap_external_hit(decode(0), 0, 9) == 0
-    assert refused["count"] == 1
 
 
 def _generate_routed_experts(prompt_ids, output_ids, rows, prompt_start):
