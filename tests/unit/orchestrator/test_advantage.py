@@ -213,6 +213,17 @@ def test_grpo_singleton_group_is_zero():
     assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
 
 
+def test_require_success_trains_only_groups_with_a_solve():
+    config = GRPOAlgoConfig(require_success=True)
+    # failures and rule breaks only: no advantage, the rewards still recorded
+    heads = _score(GRPOAlgorithm(config, clients=None), _make_group([0.0, -0.2, 0.0, -0.2]))
+    assert [_scalar(head) for head in heads] == [0.0] * 4
+    assert _shaped(heads) == pytest.approx([0.0, -0.2, 0.0, -0.2])
+    solved = [_scalar(head) for head in _score(GRPOAlgorithm(config, clients=None), _make_group([1.0, -0.2, 0.0, 0.0]))]
+    assert solved == pytest.approx([1.0 - 0.2, -0.2 - 0.2, -0.2, -0.2])
+    assert _grpo(_make_group([0.0, -0.2])) == pytest.approx([0.1, -0.1])
+
+
 def test_grpo_length_weighted_baseline():
     # L = [10 + 20 (two turns, observation excluded), 10]: b = (30 * 1 + 10 * 0) / 40 = 0.75
     group = [
