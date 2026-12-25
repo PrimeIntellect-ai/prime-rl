@@ -77,6 +77,7 @@ from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
+from prime_rl.orchestrator.prefix_replay import PrefixReplayPool
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.train_source import TrainSource
@@ -115,6 +116,7 @@ from prime_rl.utils.diff import ConfigChange, diff_config, merge_resumed_config
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl.utils.logger import format_time, get_logger, setup_logger
 from prime_rl.utils.pathing import (
+    confined,
     get_all_ckpt_steps,
     get_broadcast_dir,
     get_config_dir,
@@ -229,6 +231,11 @@ class Orchestrator:
         self.ckpt_task: asyncio.Task | None = None
         self.reap_task: asyncio.Task | None = None
         self.policy = Policy(version=0, model_name="")
+        on_snapshots_seen = self.ckpt_manager.snapshots.orphan if self.ckpt_manager is not None else None
+        self.prefix_replay = PrefixReplayPool(
+            {source.resolved_name: source.prefix_replay for source in self.config.train.source},
+            on_snapshots_seen=on_snapshots_seen,
+        )
         self.gc = GarbageCollector(config.gc.interval) if config.gc else None
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
@@ -365,6 +372,29 @@ class Orchestrator:
 
         if self.ckpt_manager.remote is not None:
             await asyncio.to_thread(remove_uncommitted_orchestrator_steps, self.ckpt_manager.remote)
+        self.train_source = TrainSource(self.train_envs, prefix_replay=self.prefix_replay)
+        open_work = None
+        if self.resume_step is not None:
+            open_work = self.ckpt_manager.load(
+                self.progress, self.train_source, step=self.resume_step, path=self._resume_ckpt_path
+            )
+            self.progress.step = self.resume_step + 1
+            self.prefix_replay.set_step(self.progress.step)
+            if open_work is not None:
+                names = set(self.train_envs.names)
+                for group in open_work["groups"]:
+                    if group.env_name in names and group.fork_point is not None and group.group_id is not None:
+                        self.prefix_replay.adopt_in_use(
+                            str(group.group_id), group.env_name, group.task, group.target_episodes, group.fork_point
+                        )
+            if (
+                self._resume_ckpt_path is not None
+                and config.resume is not None
+                and config.resume.remote_url is not None
+            ):
+                # Rollouts were already hard-linked into resumed/; drop the temporary fork cache immediately.
+                shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
+                prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
         if config.resume is not None and config.resume.dir is None:
             ledger = self.ckpt_manager.snapshots
             remote_orch_steps = set(self._startup_remote_steps.orchestrator_committed)
@@ -375,21 +405,6 @@ class Orchestrator:
                 ):
                     ledger.record(step, [])
             await self.sweep_snapshots()
-        self.train_source = TrainSource(self.train_envs)
-        open_work = None
-        if self.resume_step is not None:
-            open_work = self.ckpt_manager.load(
-                self.progress, self.train_source, step=self.resume_step, path=self._resume_ckpt_path
-            )
-            self.progress.step = self.resume_step + 1
-            if (
-                self._resume_ckpt_path is not None
-                and config.resume is not None
-                and config.resume.remote_url is not None
-            ):
-                # Rollouts were already hard-linked into resumed/; drop the temporary fork cache immediately.
-                shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
-                prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
 
         get_logger().info("Waiting for policy inference pool to be ready")
         t0 = time.perf_counter()
@@ -893,6 +908,9 @@ class Orchestrator:
                 self.apply_config_update()
                 self.shipped_state = (step, build_state(self.progress, self.train_source, self.config_state()))
                 self.apply_control()
+            # Advance the prefix replay pool for the next step (pure in-memory; file unlink and
+            # snapshot sweep run after releasing sink_lock so remote discards never block ingestion).
+            retired_restore_paths = self.prefix_replay.advance_step(self.progress.step)
             # Checkpoint the step we just shipped (resume point: continue at step + 1).
             save_ckpt_time = await self.maybe_save_ckpt(step)
 
@@ -962,6 +980,11 @@ class Orchestrator:
 
             if not final:
                 await self.take_queued_batch()
+
+        if retired_restore_paths:
+            self.cleanup_prefix_replay_files(retired_restore_paths)
+        if self.train_envs is not None and self.has_unheld_orphan_snapshots():
+            await self.sweep_snapshots()
 
     async def finish(self) -> None:
         """``FINISHING``: wait for inference to apply the policy the trainer trains on the
@@ -1449,6 +1472,46 @@ class Orchestrator:
             self.controller.mark_saved(step)
         await self.sweep_snapshots()
 
+    def cleanup_prefix_replay_files(self, restore_paths: list[str]) -> None:
+        """Unlink confined local ``.restore`` files under ``prefix_replay/`` no longer needed."""
+        roots: list[Path] = [self.config.output_dir / "prefix_replay"]
+        ckpt_manager = getattr(self, "ckpt_manager", None)
+        if ckpt_manager is not None:
+            ckpt_dir = getattr(ckpt_manager, "ckpt_dir", None)
+            if ckpt_dir is not None:
+                roots.append(ckpt_dir / "prefix_replay")
+                roots.append(ckpt_dir.parent / "prefix_replay")
+        allowed_roots = list(dict.fromkeys(roots))
+        for path in restore_paths:
+            resolved: Path | None = None
+            last_exc: ValueError | None = None
+            for root in allowed_roots:
+                try:
+                    candidate = confined(path, root=root)
+                except ValueError as exc:
+                    last_exc = exc
+                    continue
+                if candidate.suffix != ".restore":
+                    last_exc = ValueError(f"path {path!r} is not a .restore file")
+                    continue
+                resolved = candidate
+                break
+            if resolved is None:
+                get_logger().warning(f"Refusing to remove prefix-replay restore file: {last_exc}")
+                continue
+            try:
+                resolved.unlink(missing_ok=True)
+            except OSError as exc:
+                get_logger().warning(f"Failed to remove prefix-replay restore file {path}: {exc!r}")
+
+    def has_unheld_orphan_snapshots(self) -> bool:
+        """Whether ``SnapshotLedger`` holds orphan snapshots not pinned by live prefix-replay forks."""
+        orphans = self.ckpt_manager.snapshots.orphans
+        if not orphans:
+            return False
+        held_ids = self.prefix_replay.live_snapshot_ids()
+        return any(snapshot["id"] not in held_ids for snapshot in orphans)
+
     async def sweep_snapshots(self, final: bool = False) -> None:
         """Delete the snapshots this run owns that nothing restores from anymore
         (``SnapshotLedger.sweep``). Best effort: what an env worker did not delete stays
@@ -1480,10 +1543,12 @@ class Orchestrator:
             for restore in late:
                 Path(restore.path).unlink(missing_ok=True)
         try:
+            held_ids = None if final else self.prefix_replay.live_snapshot_ids()
             deleted = await ledger.sweep(
                 self.ckpt_manager.ckpt_dir,
                 next(iter(self.train_envs)).discard,
                 kept,
+                held_ids=held_ids,
                 remote_steps=remote_steps,
             )
         except Exception as error:  # noqa: BLE001 - the snapshots stay in the ledger
@@ -1667,7 +1732,12 @@ class Orchestrator:
                 await self.watcher.stop()
                 # The stop lets a running pending hook finish, which may start a checkpoint.
                 await finish_ckpt()
-            if clean_exit and self.saves_rollouts:
+            retired_restore_paths = self.prefix_replay.drain_all()
+            if retired_restore_paths:
+                self.cleanup_prefix_replay_files(retired_restore_paths)
+            if self.train_envs is not None and (
+                (clean_exit and self.saves_rollouts) or self.ckpt_manager.snapshots.orphans
+            ):
                 await self.sweep_snapshots(final=True)
             if self.periodic_logger is not None:
                 await self.periodic_logger.stop()

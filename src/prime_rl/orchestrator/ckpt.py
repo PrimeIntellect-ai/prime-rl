@@ -588,34 +588,46 @@ class SnapshotLedger:
         discard: Callable[[list[dict]], Awaitable[list[str]]],
         kept: Callable[[list[int]], set[int]] | None = None,
         *,
+        held_ids: set[str] | None = None,
         remote_steps: set[int] | frozenset[int] = frozenset(),
     ) -> int:
         """Delete, through ``discard``, the snapshots nothing can restore from anymore:
         the orphans, and those of steps whose checkpoint directory is gone (the
         trainer's ``keep_last`` cleanup removes whole step directories), except the ones
-        a remaining step also holds. ``kept`` names the steps of the ledger that a
-        cleanup still to come keeps; the others count as gone. ``remote_steps`` are steps
-        retained in the remote object store whose local directories may have been evicted.
-        ``discard`` returns the ids it deleted; the rest stay for the next sweep. Returns
-        how many were deleted."""
+        a remaining step or ``held_ids`` still holds. ``kept`` names the steps of the
+        ledger that a cleanup still to come keeps; the others count as gone.
+        ``remote_steps`` are steps retained in the remote object store whose local
+        directories may have been evicted. ``discard`` returns the ids it deleted; the
+        rest stay for the next sweep. Returns how many were deleted."""
         keeps = set(self.steps) if kept is None else kept(sorted(self.steps))
         gone = [
             step
             for step in self.steps
             if step not in keeps or (step not in remote_steps and not get_step_path(ckpt_dir, step).exists())
         ]
-        held = {snapshot["id"] for step, snapshots in self.steps.items() if step not in gone for snapshot in snapshots}
+        step_held = {
+            snapshot["id"] for step, snapshots in self.steps.items() if step not in gone for snapshot in snapshots
+        }
+        held = step_held | (held_ids or set())
+        gone_dropped = [snapshot for step in gone for snapshot in self.steps[step] if snapshot["id"] not in step_held]
         unheld = [
-            snapshot
-            for snapshot in [*self.orphans, *(snapshot for step in gone for snapshot in self.steps[step])]
-            if snapshot["id"] not in held
+            *(snapshot for snapshot in self.orphans if snapshot["id"] not in held),
+            *(snapshot for snapshot in gone_dropped if snapshot["id"] not in held),
         ]
         candidates = list({snapshot["id"]: snapshot for snapshot in unheld}.values())
         deleted = set(await discard(candidates)) if candidates else set()
-        left = [snapshot for snapshot in candidates if snapshot["id"] not in deleted]
+        # Re-read self.orphans after the await so concurrent orphan()
+        # calls during discard() are neither dropped nor resurrected.
+        # Keep any snapshot from a gone step that was protected only by held_ids in orphans.
+        merged: dict[str, dict] = {}
+        for snapshot in [*self.orphans, *gone_dropped]:
+            sid = snapshot["id"]
+            if sid not in deleted:
+                merged.setdefault(sid, snapshot)
+        left = list(merged.values())
         if left != self.orphans or gone:
             for step in gone:
-                del self.steps[step]
+                self.steps.pop(step, None)
             self.orphans = left
             self.write()
         return len(deleted)

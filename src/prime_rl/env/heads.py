@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from verifiers.v1.trace import Error, RunInfo, Timing
 from verifiers.v1.types import Usage
 
+from prime_rl.env.fork import FORK_DEPTH_KEY, FORK_POINTS_KEY
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNLABELED
 
 MAX_ERROR_CHARS = 4000
@@ -181,11 +182,14 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     a node without labels has all its sampled tokens ``UNLABELED``."""
     counts: dict[int, int] = {}
     for node in trace.nodes:
+        sampled = int(np.count_nonzero(node.mask))
+        if not sampled:
+            continue
         if node.weight_versions:
             for span in node.weight_versions:
                 version = int(span.version) if span.version.isdigit() else UNLABELED
                 counts[version] = counts.get(version, 0) + span.end - span.start
-        elif sampled := int(np.count_nonzero(node.mask)):
+        else:
             counts[UNLABELED] = counts.get(UNLABELED, 0) + sampled
     return counts
 
@@ -213,7 +217,7 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
 
 
 def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
-    info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
+    info = {key: trace.info[key] for key in (PAYLOAD_INFO_KEY, FORK_POINTS_KEY, FORK_DEPTH_KEY) if key in trace.info}
     return TraceHead(
         id=trace.id,
         task=task_head(trace.task),

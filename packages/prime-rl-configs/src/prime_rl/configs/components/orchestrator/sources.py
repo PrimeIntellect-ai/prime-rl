@@ -1,7 +1,15 @@
 from typing import Annotated, Any, get_args
 
 import verifiers.v1 as vf
-from pydantic import AliasChoices, BaseModel, Field, SerializeAsAny, TypeAdapter, ValidationError, model_validator
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    Field,
+    SerializeAsAny,
+    TypeAdapter,
+    ValidationError,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from verifiers.v1.configs.agent import agent_config_fields
 
@@ -9,6 +17,27 @@ from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.algorithm import AlgoConfig, GRPOAlgoConfig
 from prime_rl.configs.components.env_worker_pool import ServeConfig
 from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    GroupSelectionStrategy as GroupSelectionStrategy,
+)
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    PositionSelectionStrategy as PositionSelectionStrategy,
+)
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    PrefixReplayConfig as PrefixReplayConfig,
+)
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    PrefixReplayTagConfig as PrefixReplayTagConfig,
+)
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    RolloutSelectionStrategy as RolloutSelectionStrategy,
+)
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    prefix_replay_tag_configs as prefix_replay_tag_configs,
+)
+from prime_rl.configs.components.orchestrator.prefix_replay import (
+    prefix_replay_tag_ratios as prefix_replay_tag_ratios,
+)
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.utils.diff import Frozen, Live
 
@@ -70,7 +99,7 @@ def inherit_defaults(defaults: dict[str, Any], source: dict) -> dict:
             if own is None or isinstance(own, dict):
                 merged[name] = vf.merge_defaults(value, own)
         elif name not in source:
-            merged[name] = value
+            merged[name] = dict(value) if isinstance(value, dict) else value
     return merged
 
 
@@ -83,6 +112,9 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
         if isinstance(key, str) and key in data:
             return True, data[key]
     return False, None
+
+
+_AUTO_CHECKPOINT_TAGS = ("end_of_rollout", "pre_compaction", "post_compaction")
 
 
 class TrainSourceConfig(EnvConfig):
@@ -108,6 +140,27 @@ class TrainSourceConfig(EnvConfig):
     curriculum: CurriculumConfig = CurriculumConfig()
     """Task sampler, admission gates and pass-rate window for this env. Setting only some
     fields keeps the group's curriculum for the rest."""
+
+    prefix_replay: Annotated[PrefixReplayConfig, Live()] = 0.0
+    """Per-env rollout prefix replay setting (float ratio or ``{tag: ratio}`` mapping).
+    Inherits ``orchestrator.train.prefix_replay`` when omitted; setting it on a source
+    replaces the group default for that env."""
+
+    @model_validator(mode="after")
+    def _enable_fork_checkpoints(self):
+        if isinstance(self.prefix_replay, dict):
+            tags = [tag for tag in _AUTO_CHECKPOINT_TAGS if tag in self.prefix_replay]
+            if tags:
+                for agent in agent_config_fields(self.env).values():
+                    if agent.client is not None:
+                        continue
+                    ckpt = agent.checkpoint
+                    if ckpt is None:
+                        continue
+                    for tag in tags:
+                        if hasattr(ckpt, tag) and tag not in ckpt.model_fields_set:
+                            setattr(ckpt, tag, True)
+        return self
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -222,6 +275,10 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    prefix_replay: Annotated[PrefixReplayConfig, Live()] = 0.0
+    """Default rollout prefix replay setting (float ratio or ``{tag: ratio}`` mapping)
+    inherited by every training source unless overridden on that source."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):
