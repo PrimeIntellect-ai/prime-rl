@@ -1001,12 +1001,14 @@ def test_sources_inherit_the_group_fields_they_leave_unset(
             },
             "select": {"limit": 8, "include": {"idx": [":100"]}},
             "env": {"retries": {"max_retries": 3}},
+            "detectors": [{"import_path": "my_detectors.leak"}],
             "source": [
                 {"env": {"taskset": {"id": "gsm8k"}}},
                 {
                     "name": "b",
                     "env": {"taskset": {"id": "gsm8k"}},
                     "group_size": 2,
+                    "detectors": [{"import_path": "my_detectors.mentions", "name": "tests"}],
                     "sampling": {
                         **({} if nested_sampling else overrides),
                         "reasoning_effort": "max",
@@ -1033,6 +1035,7 @@ def test_sources_inherit_the_group_fields_they_leave_unset(
     }
     assert b.select.limit == 8 and b.select.include.idx == [":100"] and b.select.include.names == ["x"]
     assert a.env.retries.max_retries == 3 and b.env.retries.max_retries == 3
+    assert [d.resolved_name for d in a.detectors] == ["leak"] and [d.resolved_name for d in b.detectors] == ["tests"]
     reloaded = EvalConfig.model_validate(config.model_dump(mode="json"))
     assert reloaded.source[1].model_dump() == b.model_dump()
 

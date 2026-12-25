@@ -160,6 +160,7 @@ class Env:
                 sampling=sampling,
                 on_delta=on_delta,
                 train=self.train_request(),
+                detectors=[detector.model_dump(mode="json") for detector in self.config.detectors],
                 run=run,
                 record=record,
                 live=live,
