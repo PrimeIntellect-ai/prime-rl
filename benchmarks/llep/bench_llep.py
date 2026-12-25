@@ -29,7 +29,7 @@ from common import (  # noqa: E402
     rel_err,
 )
 
-from prime_rl.configs.components.trainer.moe import LLEPConfig
+from prime_rl.configs.components.trainer.moe import MegaMoeLLEPConfig
 from prime_rl.trainer.distributed.token_dispatcher import TorchTokenDispatcher  # noqa: E402
 
 
@@ -323,7 +323,7 @@ def main() -> None:
         limit=args.limit,
         tokens_per_rank=args.tokens_per_rank,
         precision=args.precision,
-        options=LLEPConfig(
+        options=MegaMoeLLEPConfig(
             alpha=args.alpha,
             min_chunk=args.min_chunk,
             lam=args.lam,

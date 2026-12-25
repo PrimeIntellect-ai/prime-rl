@@ -15,7 +15,7 @@ import time
 import torch
 import torch.distributed as dist
 
-from prime_rl.configs.components.trainer.moe import LLEPConfig
+from prime_rl.configs.components.trainer.moe import MegaMoeLLEPConfig
 from prime_rl.trainer.distributed.token_dispatcher import FusedTokenDispatcher
 from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4MoE
@@ -72,7 +72,7 @@ def main() -> None:
     shape = (config.n_routed_experts, config.num_experts_per_tok, config.hidden_size, config.moe_intermediate_size)
     computes = {
         "mega": MegaMoEExpertCompute(*shape, group, args.tokens_per_rank, num_sms),
-        "llep": LLEPMegaMoEExpertCompute(*shape, group, args.tokens_per_rank, num_sms, LLEPConfig()),
+        "llep": LLEPMegaMoEExpertCompute(*shape, group, args.tokens_per_rank, num_sms, MegaMoeLLEPConfig()),
     }
     stacks = {name: build_layers(config, args.layers, rank, world, compute) for name, compute in computes.items()}
     gen = torch.Generator(device="cuda").manual_seed(rank)
