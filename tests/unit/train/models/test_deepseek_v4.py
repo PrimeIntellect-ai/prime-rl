@@ -7,11 +7,13 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import load_dcp_from_hf
-from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config, DeepseekV4ForCausalLM
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
+from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4 import attention as dsv4_attention
 from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Attention, PackedContext
+from prime_rl.trainer.models.deepseek_v4.modeling_deepseek_v4 import DeepseekV4ForCausalLM
 from prime_rl.trainer.models.deepseek_v4.rotary import DeepseekV4RotaryEmbedding
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.cp import CPContext
@@ -139,7 +141,7 @@ def _randomize(module: nn.Module) -> None:
 def get_prime_model(dtype: torch.dtype = torch.bfloat16) -> nn.Module:
     """A prime-rl model with non-degenerate weights and the LM head training code wraps it in."""
     with torch.device("cuda"), default_dtype(dtype):
-        model = DeepseekV4ForCausalLM._from_config(MODEL_CONFIG)
+        model = DeepseekV4ForCausalLM.from_config(MODEL_CONFIG)
     _randomize(model)
     inject_prime_lm_head(model, chunk_size=None)
     return model
@@ -243,7 +245,7 @@ def test_deepseek_v4_weight_conversion_roundtrip():
     model.convert_to_hf(state_dict)
     assert DeepseekV4ForCausalLM.is_hf_state_dict(state_dict)
     assert not DeepseekV4ForCausalLM.is_prime_state_dict(state_dict)
-    model.convert_to_prime(state_dict)
+    apply_hf_to_prime(state_dict, model.conversion_chain(model.config))
     assert DeepseekV4ForCausalLM.is_prime_state_dict(state_dict)
 
     assert set(state_dict) == set(original)
@@ -291,7 +293,7 @@ def test_deepseek_v4_hash_table_survives_the_load_path(tmp_path, monkeypatch):
     for layer_idx, table in tables.items():
         assert torch.equal(state_dict[f"layers.{layer_idx}.ffn.gate.tid2eid"], table)
 
-    model.convert_to_prime(state_dict)
+    apply_hf_to_prime(state_dict, model.conversion_chain(model.config))
     reloaded = DeepseekV4ForCausalLM(MODEL_CONFIG).to("cuda")
     reloaded.load_state_dict(state_dict)
     for layer_idx, table in tables.items():
@@ -308,10 +310,9 @@ def test_deepseek_v4_hash_table_survives_the_load_path(tmp_path, monkeypatch):
     monkeypatch.setattr("prime_rl.trainer.model.dcp_load", fake_dcp_load)
     monkeypatch.setattr("prime_rl.trainer.model.load_state_dict_keys", lambda path: meta_model.state_dict().keys())
     monkeypatch.setattr("torch.distributed.barrier", lambda *args, **kwargs: None)
-    monkeypatch.setattr("prime_rl.trainer.model.wait_for_master", lambda *args, **kwargs: None)
     monkeypatch.setattr("prime_rl.trainer.model.get_dcp_group", lambda: None)
 
-    load_dcp_from_hf(meta_model, ModelConfig(name=str(tmp_path)))
+    load_dcp_from_hf(meta_model, TrainerModelConfig(name=str(tmp_path)))
 
     torch.testing.assert_close(meta_model.model.layers[0].mlp.router.tid2eid, expected)
 
@@ -386,7 +387,7 @@ def test_deepseek_v4_on_disk_keys_map_to_the_names_vllm_expects():
     from vllm.models.deepseek_v4.nvidia.model import _make_deepseek_v4_weights_mapper
 
     with torch.device("meta"):
-        model = DeepseekV4ForCausalLM._from_config(MODEL_CONFIG)
+        model = DeepseekV4ForCausalLM.from_config(MODEL_CONFIG)
     on_disk_state_dict = model.convert_to_hf(dict(model.state_dict()))
     assert on_disk_state_dict, "vacuous probe: the model produced no weights to map"
 
@@ -509,6 +510,16 @@ def _assert_layout_is_consistent(packed: PackedContext, doc_lens: tuple[int, ...
         "an entry pools source tokens outside its own document's window"
     )
     assert torch.equal(packed.tok_doc_idx, _doc_ids(doc_lens)), "tok_doc_idx must follow the document lengths"
+    if compress_rate == COMPRESS_RATE:
+        _assert_index_row_lengths_match_device(packed, cp_rank=0)
+
+
+def _assert_index_row_lengths_match_device(packed: PackedContext, cp_rank: int) -> None:
+    """The indexer sizes its logits from the host row lengths, while DeepGEMM writes up to the device range
+    `[ks, ke)` the indexer computes; a longer device range would overwrite the next row's logits unchecked."""
+    start = packed.compression_layouts[COMPRESS_RATE].first_entry_of_doc[packed.tok_doc_idx]
+    stop = start + (packed.position_ids[0] + 1) // COMPRESS_RATE
+    assert torch.equal(packed.index_row_lengths[cp_rank], (stop - start).int().cpu())
 
 
 @pytest.mark.parametrize(
@@ -634,6 +645,8 @@ def test_halo_shards_give_every_entry_and_window_slot_exactly_once(doc_lens, cp_
     assert rows == 2 * HCA_COMPRESS_RATE - 1
 
     for rank, local in enumerate(halo):
+        assert torch.equal(local.index_row_lengths, whole.index_row_lengths.view(cp_world_size, n_queries))
+        _assert_index_row_lengths_match_device(local, rank)
         key_start = rank * n_queries - rows
         expected = whole.window_indices[rank * n_queries : (rank + 1) * n_queries]
         valid = local.window_indices >= 0

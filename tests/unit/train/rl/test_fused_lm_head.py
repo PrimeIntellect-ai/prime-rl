@@ -5,7 +5,7 @@ import pytest
 import torch
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-from prime_rl.configs.trainer import IcePopLossConfig
+from prime_rl.configs.components.trainer.loss import IcePopLossConfig
 from prime_rl.trainer.models import cast_float_and_contiguous
 from prime_rl.trainer.models.layers.lm_head import (
     FusedOutputLinear,
@@ -13,7 +13,7 @@ from prime_rl.trainer.models.layers.lm_head import (
     VanillaOutputLinear,
     inject_prime_lm_head,
 )
-from prime_rl.trainer.models.qwen3 import Qwen3ForCausalLM
+from prime_rl.trainer.models.qwen3.modeling_qwen3 import Qwen3ForCausalLM
 from prime_rl.trainer.rl.loss import (
     IcePopLoss,
     LossInputs,
@@ -419,7 +419,7 @@ def test_inject_prime_lm_head_vanilla():
     )
 
     with torch.device("cuda"), default_dtype(torch.bfloat16):
-        model = Qwen3ForCausalLM._from_config(config)
+        model = Qwen3ForCausalLM.from_config(config)
 
     # Wrap with VanillaOutputLinear (chunk_size=None)
     inject_prime_lm_head(model, chunk_size=None)
@@ -472,7 +472,7 @@ def test_inject_prime_lm_head_fused():
     )
 
     with torch.device("cuda"), default_dtype(torch.bfloat16):
-        model = Qwen3ForCausalLM._from_config(config)
+        model = Qwen3ForCausalLM.from_config(config)
 
     # Wrap with FusedOutputLinear
     inject_prime_lm_head(model, chunk_size=512)

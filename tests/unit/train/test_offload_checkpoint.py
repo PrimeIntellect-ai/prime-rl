@@ -12,7 +12,9 @@ weight update and optimizer state is compared by relative error.
 - Resume: save after step 2, train step 3 on, and train it again from the checkpoint. The loaded state must equal the
   saved one, and both step-3 states the straight 3-step run.
 - Load: a checkpoint of one strategy or layout, loaded into another, must restore the training state (FP32 weights,
-  optimizer states, lr, scheduler, progress). The one-GPU suite loads checkpoints of the full suite on one GPU.
+  optimizer states, lr, progress). The one-GPU suite loads checkpoints of the full suite on one GPU.
+- Reconfigure: a checkpoint loaded into a run whose lr and weight decay differ: the run's values must apply, with a
+  warning, and the rest of the training state must load.
 
 `CASES` run in the tiny GPU subset, the other suites in the full GPU suite. A case is one entry in its suite, a new
 strategy a `Setup` field. Run a suite without pytest (it writes `results-<suite>.json`; `one_gpu` runs with one process
@@ -43,22 +45,26 @@ from torch.distributed.checkpoint.api import CheckpointException
 from torch.distributed.checkpoint.state_dict import get_model_state_dict
 from torch.distributed.tensor import DTensor
 
-from prime_rl.configs.trainer import (
+from prime_rl.configs.blocks.model import TokenizerConfig
+from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.model import (
     ActivationOffloadingConfig,
+    FusionsConfig,
+    OffloadMode,
+    TrainerModelConfig,
+)
+from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
-    CheckpointConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
-    ModelConfig,
     MuonConfig,
-    OffloadMode,
     SignSGDConfig,
-    TokenizerConfig,
 )
 from prime_rl.trainer.ckpt import AppState, CheckpointManager, Progress, setup_model_files
 from prime_rl.trainer.micro_batches import run_micro_batches
 from prime_rl.trainer.model import get_full_offload_dtype_policy, resolve_auto_attn, setup_model, setup_tokenizer
-from prime_rl.trainer.optim import setup_optimizer
+from prime_rl.trainer.models.fusions import get_model_packed_parameters
+from prime_rl.trainer.optim import muon_matrix_partitions, setup_optimizer
 from prime_rl.trainer.parallel_dims import ParallelDims, get_parallel_dims
 from prime_rl.trainer.perf import FlopCounter
 from prime_rl.trainer.scheduler import setup_scheduler
@@ -66,7 +72,7 @@ from prime_rl.trainer.utils import clip_grad_norm_, prepare_gradient_offload, sc
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 from prime_rl.utils.cp import setup_context_parallel
-from prime_rl.utils.logger import setup_logger
+from prime_rl.utils.logger import get_logger, setup_logger
 
 pytestmark = [pytest.mark.gpu]
 
@@ -74,12 +80,18 @@ NUM_STEPS = 3
 SAVE_STEP = 2
 ROWS_PER_STEP = 4
 OPTIMIZERS = {"adamw": AdamWConfig, "muon": MuonConfig, "sign_sgd": SignSGDConfig}
-# The cosine schedule changes the lr every step, so a resume that loses the scheduler or the lr shows
+# The cosine schedule changes the lr every step, so a resume at the wrong position of the schedule shows
 SCHEDULES = {"cosine": CosineSchedulerConfig(warmup_steps=0), "constant": ConstantSchedulerConfig()}
 HYPERPARAMETERS = ("lr", "initial_lr", "betas", "eps", "weight_decay")
 # Full offload against no offloading: about 3x the worst relative errors measured, 3.6e-2 for a norm weight's update
 # and 6.9e-3 for an optimizer state
 TOLERANCES = {"update": 1e-1, "state": 2e-2}
+# Muon's Newton-Schulz amplifies the BF16 gradient sums' rounding in small matrices: up to 0.21 for a router gate's
+# update and 0.14 for an expert stack's
+MUON_TOLERANCES = {"update": 3e-1, "router_update": 5e-1, "state": 2e-2}
+# Fused against unfused GEMMs: up to 0.09 for an expert stack's update and 0.19 for a router gate's. Treating a fused
+# parameter as one matrix moves its updates by about 0.56.
+FUSION_TOLERANCES = {"update": 2.5e-1, "router_update": 5e-1}
 
 
 @dataclass(frozen=True)
@@ -98,11 +110,14 @@ class Setup:
     step_during_backward: bool = True
     """Full offload: False steps the CPU optimizer after the backward, as on SFT validation steps."""
     lr_schedule: Literal["cosine", "constant"] = "cosine"
+    lr: float = 1e-4
+    weight_decay: float = 0.01
     freeze_moe_router: bool = False
     async_save: bool = False
+    fusions: bool = True
 
-    def model_config(self, models_dir: Path) -> ModelConfig:
-        config = ModelConfig(
+    def model_config(self, models_dir: Path) -> TrainerModelConfig:
+        config = TrainerModelConfig(
             name=(models_dir / self.model).as_posix(),
             cp=self.cp,
             ep=self.ep,
@@ -110,6 +125,7 @@ class Setup:
             offload=self.offload,
             ac_offloading=ActivationOffloadingConfig() if self.ac_offloading else None,
             freeze_moe_router=self.freeze_moe_router,
+            fusions=FusionsConfig() if self.fusions else FusionsConfig(enabled=[]),
         )
         resolve_auto_attn(config)
         return config
@@ -122,6 +138,23 @@ class Offload:
     name: str
     setup: Setup
     reference: Setup
+
+
+@dataclass(frozen=True)
+class Partitions:
+    """Build `setup` and check that Muon orthogonalizes each matrix packed into a fused parameter on its own."""
+
+    name: str
+    setup: Setup
+
+
+@dataclass(frozen=True)
+class Fusions:
+    """Train `setup` with and without runtime fusions and compare the weight updates. Muon splits fused parameters
+    into the matrices they pack, so fusions change training only by the rounding of the fused GEMMs."""
+
+    name: str
+    setup: Setup
 
 
 @dataclass(frozen=True)
@@ -141,6 +174,16 @@ class Load:
     setup: Setup
 
 
+@dataclass(frozen=True)
+class Reconfigure:
+    """Load the checkpoint that `saved` writes after step 2 into a run of `setup`, whose lr and weight decay differ,
+    and train step 3."""
+
+    name: str
+    saved: Setup
+    setup: Setup
+
+
 DENSE, MOE = Setup("qwen3"), Setup("qwen3_moe")
 DENSE_CP2, MOE_EP2 = replace(DENSE, cp=2), replace(MOE, ep=2)
 OPTIMIZER, FULL = replace(DENSE, offload="optimizer"), replace(DENSE, offload="full")
@@ -151,11 +194,24 @@ CASES = [
     Offload("qwen3-dp2-full", FULL, replace(DENSE, max_norm=None)),
     Offload("qwen3-dp2-full-step_after_backward", replace(FULL, step_during_backward=False), FULL),
     Resume("resume-qwen3-dp2-optimizer-ac_offloading-async", replace(OPTIMIZER, ac_offloading=True, async_save=True)),
+    # Muon keeps gradient clipping under full offload, so its reference clips too
+    Offload("qwen3-dp2-muon-full", replace(FULL, optimizer="muon"), replace(DENSE, optimizer="muon")),
+    *(
+        Partitions(f"partitions-qwen3-dp2-muon-{offload}", replace(DENSE, offload=offload, optimizer="muon"))
+        for offload in ("none", "optimizer", "full")
+    ),
 ]
 FULL_SUITE_CASES = [
     Offload("qwen3-cp2-ac_offloading", replace(DENSE_CP2, ac_offloading=True), DENSE_CP2),
     Offload("qwen3-cp2-full", replace(DENSE_CP2, offload="full"), replace(DENSE_CP2, max_norm=None)),
     Offload("qwen3_moe-ep2-optimizer", replace(MOE_EP2, offload="optimizer"), replace(MOE_EP2, fused_adamw=False)),
+    *(
+        Partitions(f"partitions-qwen3_moe-ep2-muon-{offload}", replace(MOE_EP2, offload=offload, optimizer="muon"))
+        for offload in ("none", "full")
+    ),
+    Fusions("fusions-qwen3-dp2-muon", replace(DENSE, optimizer="muon")),
+    Fusions("fusions-qwen3_moe-ep2-muon", replace(MOE_EP2, optimizer="muon")),
+    Fusions("fusions-qwen3_moe-ep2-muon-full", replace(MOE_EP2, offload="full", optimizer="muon")),
     Offload(
         "qwen3_moe-ep2-muon-optimizer",
         replace(MOE_EP2, offload="optimizer", optimizer="muon"),
@@ -167,6 +223,30 @@ FULL_SUITE_CASES = [
         replace(MOE_EP2, offload="full", step_during_backward=False),
         replace(MOE_EP2, offload="full"),
     ),
+    Offload(
+        "qwen3_moe-ep2-muon-full",
+        replace(MOE_EP2, offload="full", optimizer="muon"),
+        replace(MOE_EP2, optimizer="muon"),
+    ),
+    # Without the step during backward, the momenta take the BF16 gradient sums, so compare to no offloading
+    Offload(
+        "qwen3_moe-ep2-muon-full-step_after_backward",
+        replace(MOE_EP2, offload="full", optimizer="muon", step_during_backward=False),
+        replace(MOE_EP2, optimizer="muon"),
+    ),
+    # A clip factor of ~0.02: the momentum's correction with the BF16 gradient sums must be exact
+    Offload(
+        "qwen3_moe-ep2-muon-full-clipped_hard",
+        replace(MOE_EP2, offload="full", optimizer="muon", max_norm=0.1),
+        replace(MOE_EP2, optimizer="muon", max_norm=0.1),
+    ),
+    # The tiny models' gradients are clipped every step, so the step during backward takes back its unclipped
+    # updates; without clipping it keeps them
+    Offload(
+        "qwen3_moe-ep2-muon-full-unclipped",
+        replace(MOE_EP2, offload="full", optimizer="muon", max_norm=None),
+        replace(MOE_EP2, optimizer="muon", max_norm=None),
+    ),
     Resume("resume-qwen3-dp2-none", DENSE),
     Resume("resume-qwen3-dp2-none-async", replace(DENSE, async_save=True)),
     Resume("resume-qwen3-dp2-optimizer", OPTIMIZER),
@@ -175,14 +255,35 @@ FULL_SUITE_CASES = [
     Resume("resume-qwen3-dp2-full-constant_lr", replace(FULL, lr_schedule="constant")),
     Resume("resume-qwen3-dp2-full-async-constant_lr", replace(FULL, lr_schedule="constant", async_save=True)),
     Resume("resume-qwen3-dp2-sign_sgd-full-constant_lr", replace(FULL, optimizer="sign_sgd", lr_schedule="constant")),
+    # A resumed run's first step runs after backward. With clipping, the step during backward takes back its
+    # unclipped updates in FP32, which rounds differently, so only unclipped Muon runs resume bitwise.
+    Resume("resume-qwen3-dp2-muon-full-unclipped", replace(FULL, optimizer="muon", max_norm=None)),
+    Resume(
+        "resume-qwen3-dp2-muon-full-unclipped-constant_lr",
+        replace(FULL, optimizer="muon", max_norm=None, lr_schedule="constant"),
+    ),
     Resume("resume-qwen3_moe-ep2-optimizer-ac_offloading", replace(MOE_EP2, offload="optimizer", ac_offloading=True)),
     # RL freezes the MoE routers by default
     Resume(
         "resume-qwen3_moe-ep2-full-frozen_router-constant_lr",
         replace(MOE_EP2, offload="full", lr_schedule="constant", freeze_moe_router=True),
     ),
+    Resume(
+        "resume-qwen3_moe-ep2-muon-full-unclipped-frozen_router-constant_lr",
+        replace(
+            MOE_EP2, offload="full", optimizer="muon", max_norm=None, lr_schedule="constant", freeze_moe_router=True
+        ),
+    ),
     *(
         Load(f"load-qwen3-dp2-{saved}-to-{loaded}", replace(DENSE, offload=saved), replace(DENSE, offload=loaded))
+        for saved, loaded in permutations(("none", "optimizer", "full"), 2)
+    ),
+    *(
+        Load(
+            f"load-qwen3-dp2-muon-{saved}-to-{loaded}",
+            replace(DENSE, offload=saved, optimizer="muon"),
+            replace(DENSE, offload=loaded, optimizer="muon"),
+        )
         for saved, loaded in permutations(("none", "optimizer", "full"), 2)
     ),
     Load(
@@ -193,6 +294,11 @@ FULL_SUITE_CASES = [
         replace(MOE, offload="full", lr_schedule="constant"),
         replace(MOE_EP2, offload="full", lr_schedule="constant"),
     ),
+    Load(
+        "load-qwen3_moe-dp2-to-ep2-muon-full-constant_lr",
+        replace(MOE, offload="full", optimizer="muon", lr_schedule="constant"),
+        replace(MOE_EP2, offload="full", optimizer="muon", lr_schedule="constant"),
+    ),
 ]
 # Checkpoints of the full suite, loaded on one GPU
 ONE_GPU_CASES = [
@@ -201,8 +307,18 @@ ONE_GPU_CASES = [
         ("qwen3-dp2-none", DENSE),
         ("qwen3-dp2-optimizer", OPTIMIZER),
         ("qwen3-dp2-full-constant_lr", replace(FULL, lr_schedule="constant")),
+        (
+            "qwen3-dp2-muon-full-unclipped-constant_lr",
+            replace(FULL, optimizer="muon", max_norm=None, lr_schedule="constant"),
+        ),
         ("qwen3_moe-ep2-optimizer-ac_offloading", replace(MOE_EP2, offload="optimizer", ac_offloading=True)),
     ]
+] + [
+    Reconfigure(
+        "reconfigure-qwen3-dp2-full-constant_lr-to-one_gpu",
+        replace(FULL, lr_schedule="constant"),
+        replace(FULL, lr_schedule="constant", lr=2e-4, weight_decay=0.02),
+    )
 ]
 SUITES = {"tiny": CASES, "full": FULL_SUITE_CASES, "one_gpu": ONE_GPU_CASES}
 TIMEOUTS = {"tiny": 5 * 60, "full": 20 * 60, "one_gpu": 5 * 60}
@@ -238,7 +354,7 @@ class Env:
                 compute_loss(model, row, cp_rank=0, cp_size=1)
                 self.rows[name].append({**row, "routed_experts": routing()})
 
-    def parallel_dims(self, config: ModelConfig) -> ParallelDims:
+    def parallel_dims(self, config: TrainerModelConfig) -> ParallelDims:
         # Device meshes are made once per layout, as in a trainer process
         if (config.cp, config.ep) not in self.layouts:
             self.layouts[config.cp, config.ep] = get_parallel_dims(config)
@@ -265,7 +381,9 @@ class Env:
 
     def ckpt_manager(self, setup: Setup) -> CheckpointManager:
         model_files = setup_model_files(setup.model_config(self.models_dir), self.tokenizer, processor=None)
-        return CheckpointManager(self.ckpt_dir(setup), CheckpointConfig(async_save=setup.async_save), model_files)
+        return CheckpointManager(
+            self.ckpt_dir(setup), TrainerCheckpointConfig(async_save=setup.async_save), model_files
+        )
 
     def save(self, run: "Run", until: int) -> tuple[CheckpointManager, dict]:
         """Train `run` up to step `until`, saving after SAVE_STEP. Returns the checkpoint and the hashed state it saved,
@@ -299,7 +417,9 @@ class Run:
         self.model = setup_model(self.config, self.parallel_dims, loading_from_checkpoint_later=from_checkpoint)
         if self.parallel_dims.cp_enabled:
             setup_context_parallel(self.model, self.config, self.parallel_dims)
-        self.optim_config = OPTIMIZERS[setup.optimizer](lr=1e-4, weight_decay=0.01, max_norm=setup.max_norm)
+        self.optim_config = OPTIMIZERS[setup.optimizer](
+            lr=setup.lr, weight_decay=setup.weight_decay, max_norm=setup.max_norm
+        )
         self.optimizer, self.gradient_manager = setup_optimizer(
             self.optim_config,
             list(self.model.named_parameters()),
@@ -311,7 +431,13 @@ class Run:
         if not setup.fused_adamw:
             for group in self.optimizer.param_groups:
                 group["fused"] = False
-        self.scheduler = setup_scheduler(self.optimizer, SCHEDULES[setup.lr_schedule], NUM_STEPS, self.optim_config.lr)
+        self.scheduler = setup_scheduler(
+            self.optimizer,
+            SCHEDULES[setup.lr_schedule],
+            NUM_STEPS,
+            self.optim_config.lr,
+            checkpoint_step=SAVE_STEP if from_checkpoint else None,
+        )
         self.progress = Progress()
         self.rows = env.rows[setup.model]
         self.perf_counter = SimpleNamespace(flop_counter=FlopCounter(self.model))
@@ -324,7 +450,7 @@ class Run:
             self.train_step(manager)
             if manager is not None and self.progress.step == SAVE_STEP:
                 saved = hashes(checkpoint_state(self))
-                manager.save(SAVE_STEP, self.model, [self.optimizer], self.scheduler, self.progress)
+                manager.save(SAVE_STEP, self.model, [self.optimizer], self.progress)
             if self.progress.step == until:
                 return saved
             self.progress.step += 1
@@ -376,7 +502,7 @@ class Run:
 
     def load(self, manager: CheckpointManager) -> dict[str, str]:
         """Load the checkpoint and go on at the next step, as the trainer resumes. Returns the hashed loaded state."""
-        manager.load(SAVE_STEP, self.model, [self.optimizer], self.scheduler, self.progress)
+        manager.load(SAVE_STEP, self.model, [self.optimizer], self.progress)
         loaded = hashes(checkpoint_state(self))
         self.progress.step += 1
         return loaded
@@ -408,7 +534,7 @@ def flatten(value, prefix: str = "") -> dict:
 
 def checkpoint_state(run: Run) -> dict:
     """What a checkpoint of `run` saves (`AppState.state_dict()`), flattened."""
-    return flatten(AppState(run.model, [run.optimizer], run.scheduler, run.progress).state_dict())
+    return flatten(AppState(run.model, [run.optimizer], progress=run.progress).state_dict())
 
 
 def sha256(value) -> str:
@@ -432,15 +558,15 @@ def differing(state: dict[str, str], reference: dict[str, str], label: str = "")
 
 def training_state(state: dict) -> dict:
     """What a load must restore under any offloading: the FP32 weights of the trained parameters, the optimizer states
-    and step counters, the param groups' hyperparameters, the scheduler and the progress counters. Works on states and
-    on their hashes."""
+    and step counters, the param groups' hyperparameters and the progress counters. Works on states and on their
+    hashes."""
     training = {}
     for key, value in state.items():
         if key.startswith("optimizers/state/"):
             training[key] = value
             fqn = key.removeprefix("optimizers/state/").rsplit("/", 1)[0]
             training.setdefault(f"weights/{fqn}", state[f"model/{fqn}"])
-        elif key.startswith(("scheduler/", "progress/")):
+        elif key.startswith("progress/"):
             training[key] = value
         elif key.startswith("optimizers/param_groups/") and key.rsplit("/", 1)[1] in HYPERPARAMETERS:
             training[key] = value
@@ -452,22 +578,25 @@ def relative_error(value: torch.Tensor, reference: torch.Tensor) -> float:
     return error / norm if norm > 0 else (0.0 if error == 0 else math.inf)
 
 
-def tolerance_errors(state: dict, reference: dict, initial_weights: dict) -> dict:
+def tolerance_errors(state: dict, reference: dict, initial_weights: dict, tolerances: dict[str, float]) -> dict:
     """The worst relative errors of the weight updates and of the optimizer state tensors, which must stay within the
-    tolerances. The other entries (step counters, learning rates, scheduler, progress) must be equal."""
-    errors = {"update": {}, "state": {}}
+    tolerances. The other entries (step counters, learning rates, progress) must be equal."""
+    errors = {kind: {} for kind in tolerances}
     unequal = sorted(state.keys() ^ reference.keys())
     for key in sorted(state.keys() & reference.keys()):
         value, ref = state[key], reference[key]
         if key.startswith("weights/"):
             initial = initial_weights[key.removeprefix("weights/")]
-            errors["update"][key] = relative_error(value - initial, ref - initial)
+            kind = "router_update" if ".mlp.router." in key and "router_update" in tolerances else "update"
+            errors[kind][key] = relative_error(value - initial, ref - initial)
         elif isinstance(value, torch.Tensor) and value.is_floating_point() and not key.endswith("/step"):
             errors["state"][key] = relative_error(value, ref)
         elif sha256(value) != sha256(ref):
             unequal.append(key)
-    worst = {kind: max(kind_errors.items(), key=lambda item: item[1]) for kind, kind_errors in errors.items()}
-    unequal += [f"{key}: {kind} error {error:.1e}" for kind, (key, error) in worst.items() if error > TOLERANCES[kind]]
+    worst = {
+        kind: max(kind_errors.items(), key=lambda item: item[1]) for kind, kind_errors in errors.items() if kind_errors
+    }
+    unequal += [f"{key}: {kind} error {error:.1e}" for kind, (key, error) in worst.items() if error > tolerances[kind]]
     return {"differing": unequal, "worst": worst}
 
 
@@ -475,8 +604,49 @@ def run_offload(case: Offload, env: Env) -> dict:
     # Full offload's math differs from that of the other strategies
     if (case.setup.offload == "full") != (case.reference.offload == "full"):
         state, reference = (training_state(env.train(setup)) for setup in (case.setup, case.reference))
-        return tolerance_errors(state, reference, env.initial_weights[case.setup.model])
+        tolerances = MUON_TOLERANCES if case.setup.optimizer == "muon" else TOLERANCES
+        return tolerance_errors(state, reference, env.initial_weights[case.setup.model], tolerances)
     return {"differing": differing(env.straight(case.setup), env.straight(case.reference))}
+
+
+def muon_matrices(optimizer) -> dict:
+    """The matrices Muon steps, by model parameter, under each offloading."""
+    offloaded = getattr(optimizer, "_offloaded_muon", None)
+    if offloaded is not None:
+        return offloaded._planner._matrices
+    return getattr(optimizer, "optimizer", optimizer)._matrices
+
+
+def run_partitions(case: Partitions, env: Env) -> dict:
+    run = Run(case.setup, env)
+    matrices = muon_matrices(run.optimizer)
+    expected = muon_matrix_partitions(run.model, set(matrices))
+    differing, checked = [], 0
+    for info in get_model_packed_parameters(run.model):
+        sizes = info.spec.muon_matrix_partitions(info.parameter)
+        if sizes is None or not info.parameter.requires_grad:
+            continue
+        checked += 1
+        if info.parameter not in matrices:
+            differing.append(f"{info.fqn}: not a Muon matrix")
+        elif matrices[info.parameter].partitions != expected[info.parameter]:
+            differing.append(
+                f"{info.fqn}: partitions {matrices[info.parameter].partitions}, expected {expected[info.parameter]}"
+            )
+    run.close()
+    return {"differing": differing if checked else ["no packed Muon matrices"]}
+
+
+def run_fusions(case: Fusions, env: Env) -> dict:
+    fused, unfused = (
+        {
+            f"weights/{key.removeprefix('model/')}": value
+            for key, value in env.train(setup).items()
+            if key.startswith("model/")
+        }
+        for setup in (replace(case.setup, fusions=True), replace(case.setup, fusions=False))
+    )
+    return tolerance_errors(fused, unfused, env.initial_weights[case.setup.model], FUSION_TOLERANCES)
 
 
 def run_resume(case: Resume, env: Env) -> dict:
@@ -507,7 +677,44 @@ def run_load(case: Load, env: Env) -> dict:
     return {"differing": differing(training_state(loaded), training_state(saved))}
 
 
-RUNNERS = {Offload: run_offload, Resume: run_resume, Load: run_load}
+def run_reconfigure(case: Reconfigure, env: Env) -> dict:
+    manager, saved = env.checkpoint(case.saved)
+    run = Run(case.setup, env, from_checkpoint=True)
+    warnings = []
+    sink = get_logger().add(lambda message: warnings.append(message.record["message"]), level="WARNING")
+    loaded = run.load(manager)
+    get_logger().remove(sink)
+    live = [(group["lr"], group["weight_decay"]) for group in run.optimizer.param_groups]
+    run.train(NUM_STEPS)
+    run.close()
+    changed = {"lr": (case.saved.lr, case.setup.lr), "weight_decay": (case.saved.weight_decay, case.setup.weight_decay)}
+    changed["initial_lr"] = changed["lr"]
+    unchanged_state = [
+        key for key in differing(training_state(loaded), training_state(saved)) if key.rsplit("/", 1)[1] not in changed
+    ]
+    group_warnings = [warning for warning in warnings if "group 0:" in warning]
+    missing = [
+        f"group {index}: {key} {old} -> {new}"
+        for index in range(len(live))
+        for key, (old, new) in changed.items()
+        if not any(f"group {index}: {key} {old} -> {new}" in warning for warning in group_warnings)
+    ]
+    return {
+        "differing": unchanged_state
+        + [f"live (lr, weight_decay) {value}" for value in live if value != (case.setup.lr, case.setup.weight_decay)]
+        + [f"warnings {warnings} lack {line}" for line in missing]
+        + ([f"{len(group_warnings)} param group warnings"] if len(group_warnings) != 1 else [])
+    }
+
+
+RUNNERS = {
+    Offload: run_offload,
+    Partitions: run_partitions,
+    Fusions: run_fusions,
+    Resume: run_resume,
+    Load: run_load,
+    Reconfigure: run_reconfigure,
+}
 
 
 def isolated(run, *args) -> dict:
@@ -537,7 +744,11 @@ def main(output_dir: Path, suite: str) -> None:
         results[case.name]["seconds"] = time.perf_counter() - start
         torch.cuda.empty_cache()
         # Checkpoints take ~1 GB each: keep those that later cases or the one-GPU launch load
-        kept = {env.ckpt_dir(later.saved) for later in cases[index + 1 :] + ONE_GPU_CASES if isinstance(later, Load)}
+        kept = {
+            env.ckpt_dir(later.saved)
+            for later in cases[index + 1 :] + ONE_GPU_CASES
+            if isinstance(later, (Load, Reconfigure))
+        }
         if get_world().is_master:
             for directory in (output_dir / "checkpoints").glob("*"):
                 if directory not in kept:

@@ -150,13 +150,17 @@ def _run_op(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, probe: to
 
 def _fake_fp8(a: torch.Tensor, block_rows: int, block_cols: int) -> torch.Tensor:
     """Round float32 `a` onto the e4m3 grid with one amax scale per `block_rows x block_cols` block, multiplying by
-    the exact reciprocal of the scale as vLLM does."""
+    the exact reciprocal of the scale as vLLM does. SM100 takes UE8M0 scales: the amax scale rounded up to a power of
+    two."""
     rows, cols = a.shape
     padded = a.new_zeros(math.ceil(rows / block_rows) * block_rows, math.ceil(cols / block_cols) * block_cols)
     padded[:rows, :cols] = a
     blocks = padded.view(padded.shape[0] // block_rows, block_rows, padded.shape[1] // block_cols, block_cols)
     amax = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-10)
     scale = amax / torch.full_like(amax, 448.0)
+    if ue8m0_for_device(a.device):
+        mantissa, exponent = torch.frexp(scale)
+        scale = torch.exp2(torch.where(mantissa == 0.5, exponent - 1, exponent).double()).float()
     rounded = (blocks * (1.0 / scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * scale
     return rounded.view_as(padded)[:rows, :cols]
 
@@ -312,3 +316,60 @@ def test_forward_does_not_sync_with_the_host():
 
     with _forbid_device_to_host_sync():
         grouped_fp8_gemm(x, weight, offs)
+
+
+def test_backward_with_host_counts_does_not_sync_with_the_host():
+    """Given the counts per expert on the host (as the EP dispatchers pass them), the backward launches without a
+    device-to-host sync, and its gradients are the same bytes as when it copies the counts from the device."""
+    x, weight, offs, _, probe = _inputs(COUNTS["ragged"], 512, 256, "align128")
+    used_rows = int(offs[-1])
+    expected = _run_op(x, weight, offs, probe)
+    x_leaf = x.clone().requires_grad_(True)
+    weight_leaf = weight.clone().requires_grad_(True)
+    out = grouped_fp8_gemm(x_leaf, weight_leaf, offs, torch.diff(offs, prepend=offs.new_zeros(1)).cpu())
+    loss = (out * probe).sum()
+    torch.cuda.synchronize()
+
+    with _forbid_device_to_host_sync():
+        loss.backward()
+
+    # The op leaves the rows of `out` and `grad_x` past `offs[-1]` unwritten
+    _assert_bitwise(out.detach()[:used_rows], expected[0][:used_rows], "out")
+    _assert_bitwise(x_leaf.grad[:used_rows], expected[1][:used_rows], "grad_x")
+    _assert_bitwise(weight_leaf.grad, expected[2], "grad_weight")
+
+
+@pytest.mark.parametrize("counts", COUNTS.values(), ids=COUNTS.keys())
+def test_fp8_all_gathered_weight_matches_the_op_bitwise(counts):
+    """The GEMM on a weight cast once by FSDP's FP8 all-gather (from the fp32 master on SM90, here one that bf16
+    represents exactly) gives the op's output and gradients exactly."""
+    from prime_rl.trainer.models.layers.fp8_expert_weights import (
+        Fp8ExpertMaster,
+        Fp8ExpertWeight,
+        prequantized_grouped_fp8_gemm,
+    )
+
+    torch.manual_seed(0)
+    in_features, out_features = SHAPES[0]
+    # The parameter layout: [experts, out, in]; the GEMM takes its [experts, in, out] view.
+    weight = (torch.randn(NUM_EXPERTS, out_features, in_features, device="cuda") * WEIGHT_STD).bfloat16()
+    tokens = torch.randn(sum(counts), in_features, device="cuda", dtype=torch.bfloat16)
+    x, offs, _ = _dispatch(tokens, counts, "align128")
+    used_rows = int(offs[-1])
+    grad_output = torch.randn(x.shape[0], out_features, device="cuda", dtype=torch.bfloat16)
+
+    reference_weight = weight.clone().requires_grad_()
+    reference_x = x.clone().requires_grad_()
+    reference = grouped_fp8_gemm(reference_x, reference_weight.transpose(1, 2), offs)
+    reference.backward(grad_output)
+
+    data, scale = Fp8ExpertMaster(weight.float())._blocks(torch.bfloat16)
+    fp8_weight = Fp8ExpertWeight(data, scale, torch.bfloat16).requires_grad_()
+    fp8_x = x.clone().requires_grad_()
+    out = prequantized_grouped_fp8_gemm(fp8_x, fp8_weight.transpose(1, 2), offs)
+    out.backward(grad_output)
+
+    # The op leaves the rows of `out` and `grad_x` past `offs[-1]` undefined
+    _assert_bitwise(out[:used_rows], reference[:used_rows], "output")
+    _assert_bitwise(fp8_x.grad[:used_rows], reference_x.grad[:used_rows], "input gradient")
+    _assert_bitwise(fp8_weight.grad, reference_weight.grad, "weight gradient")

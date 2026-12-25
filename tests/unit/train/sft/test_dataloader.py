@@ -1,11 +1,18 @@
 import gc
+import json
 
 import pytest
 import torch
 from datasets import Dataset
 
-from prime_rl.configs.sft import SFTDataConfig
-from prime_rl.trainer.data import get_dataset_progress, get_dataset_state, setup_dataloader, with_workers
+from prime_rl.configs.components.trainer.data import SFTDataConfig
+from prime_rl.trainer.data import (
+    get_dataset_progress,
+    get_dataset_state,
+    load_dataloader_state,
+    setup_dataloader,
+    with_workers,
+)
 from prime_rl.trainer.sft.data import FakeSource, HFSource, SFTDataset
 
 
@@ -295,12 +302,14 @@ def test_resume_starts_every_worker_at_the_same_draw(
         dataset, dataloader = loader(weights_after, gpu // cp_after, gpus_after // cp_after, workers_after)
         path = directory / f"rank_{gpu}.pt"
         dataloader.load_state_dict(
-            with_workers(
-                torch.load(path if path.exists() else directory / "rank_0.pt", weights_only=False), workers_after
-            )
+            with_workers(load_dataloader_state(path if path.exists() else directory / "rank_0.pt"), workers_after)
         )
         after.append((dataset, dataloader))
-    views = [dataset.saved_view(dl, directory, gpu, gpus_after) for gpu, (dataset, dl) in enumerate(after)]
+    # Through JSON, as the trainer gathers the views.
+    views = [
+        json.loads(json.dumps(dataset.saved_view(dl, directory, gpu, gpus_after)))
+        for gpu, (dataset, dl) in enumerate(after)
+    ]
     starts = {dataset.start_together(dl, views) for dataset, dl in after}
     iterators = [iter(dl) for _, dl in after]
     furthest = max(state["step"] for state in saved)

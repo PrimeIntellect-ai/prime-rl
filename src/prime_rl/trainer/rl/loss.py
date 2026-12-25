@@ -6,12 +6,7 @@ from beartype import beartype as typechecker
 from jaxtyping import Bool, Float, Int, jaxtyped
 from torch import Tensor
 
-from prime_rl.configs.trainer import (
-    CustomLossConfig,
-    IcePopLossConfig,
-    IPOLossConfig,
-    LossConfig,
-)
+from prime_rl.configs.components.trainer.loss import CustomLossConfig, IcePopLossConfig, IPOLossConfig, LossConfig
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.utils.utils import import_object
 
@@ -116,7 +111,7 @@ def shift_tensor_left(t: Tensor, pad_value: float = 0.0) -> Tensor:
     return torch.cat([t[:, 1:], torch.full_like(t[:, :1], pad_value)], dim=1)
 
 
-def shift_tensor_right(t: Float[Tensor, "batch seq"], pad_value: float | None = None) -> Float[Tensor, "batch seq"]:
+def shift_tensor_right(t: Float[Tensor, "batch seq"], pad_value: float = 0.0) -> Float[Tensor, "batch seq"]:
     """Shifts the tensor one token to the right, prepending a padding value.
 
     Used to realign logprobs/entropy after computing with shifted labels.
@@ -125,12 +120,10 @@ def shift_tensor_right(t: Float[Tensor, "batch seq"], pad_value: float | None = 
 
     Args:
         t: Tensor to shift right
-        pad_value: Value to use for position 0. If None, uses 0.0 for backward compatibility.
+        pad_value: Value to use for position 0.
                    For logprobs, should be log(1/vocab_size) to represent uniform distribution.
                    For entropy, should be log(vocab_size) to represent maximum entropy.
     """
-    if pad_value is None:
-        pad_value = 0.0
     return torch.cat([torch.full((t.shape[0], 1), pad_value, device=t.device, dtype=t.dtype), t[:, :-1]], dim=1)
 
 

@@ -2,6 +2,7 @@
 ``seq_len`` tokens."""
 
 import hashlib
+import json
 import os
 import resource
 import socket
@@ -13,12 +14,12 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
-import torch.distributed as dist
 from transformers.tokenization_utils import PreTrainedTokenizer
 
-from prime_rl.configs.pretrain import PretrainDataConfig
+from prime_rl.configs.components.trainer.data import PretrainDataConfig
 from prime_rl.trainer.data import SKIP_DATALOADER, StatefulIterableDataset, due, mixture_changed
 from prime_rl.utils.bin_packing import fill_rows
+from prime_rl.utils.distributed import all_gather_bytes
 from prime_rl.utils.logger import get_logger
 
 # Every step looks up documents in files of every source, so files stay open: up to the soft limit on open files (one
@@ -671,11 +672,16 @@ def warn_if_no_document_separator(shards: TokenShards, tokenizer: PreTrainedToke
         )
 
 
+def saved_data_state_from_loader_state(state: dict) -> dict:
+    """Extract the dataset cursor and plan from a loaded dataloader state dict."""
+    workers = state["_snapshot"]["_worker_snapshots"]
+    return next(iter(workers.values()))["dataset_state"]["dataset"]
+
+
 def saved_data_state(directory: Path) -> dict:
     """The data state in a checkpoint's dataloader files in ``directory``: at a step boundary, every worker of every
     rank saves the same cursor and plan, so the first worker's of rank 0."""
-    workers = torch.load(directory / "rank_0.pt", weights_only=True)["_snapshot"]["_worker_snapshots"]
-    return next(iter(workers.values()))["dataset_state"]["dataset"]
+    return saved_data_state_from_loader_state(torch.load(directory / "rank_0.pt", weights_only=True))
 
 
 def setup_token_dataset(
@@ -726,10 +732,9 @@ def check_ranks_see_same_data(sampler: TokenSampler) -> None:
     node that sees other files, tokens or documents would plan other steps and train on rows that overlap or miss the
     others'."""
     view = repr([sampler.inputs(), [str(path) for path in sampler.shards.paths]])
-    seen = [None] * dist.get_world_size()
-    dist.all_gather_object(seen, (hashlib.sha256(view.encode()).hexdigest(), socket.gethostname()))
+    seen = all_gather_bytes(json.dumps([hashlib.sha256(view.encode()).hexdigest(), socket.gethostname()]).encode())
     views = {}
-    for rank, (digest, host) in enumerate(seen):
+    for rank, (digest, host) in enumerate(map(json.loads, seen)):
         views.setdefault(digest, []).append(f"{rank} ({host})")
     if len(views) > 1:
         raise RuntimeError(
