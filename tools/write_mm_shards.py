@@ -1,8 +1,10 @@
 """Write a multimodal chat dataset as multimodal token shards for pretraining (`prime_rl.trainer.pretrain.mm_shards`).
 
 Rows have the SFT format: ``messages`` (OpenAI content parts; image parts hold bytes, a path or a data URL), and
-optionally ``message_loss_mask`` and ``tools``. Each row is rendered as SFT renders it, with the renderer and the
-stitched model's processor, so its tokens and targets are the ones SFT and serving see; it becomes one document,
+optionally ``message_loss_mask`` (which messages are targets, e.g. a captioned user turn) and ``tools``. Image tokens
+are never targets. With ``--raw-document``, a row is a document instead (an interleaved web page or a PDF): its
+messages' text and image parts in order, without a chat template, all text a target. Each row is rendered as SFT renders it, with the renderer and the stitched model's processor, so
+its tokens and targets are the ones SFT and serving see; it becomes one document,
 starting with BOS and ending with the separator as the documents of ``--like`` (a folder of text shards) do. The
 images keep their original bytes and are resized at train time to the size chosen here. Rows that do not fit
 ``--max-tokens``, have no image or no target, or whose images do not decode are dropped and counted in
@@ -45,7 +47,9 @@ CHUNK_ROWS = 512
 
 def image_bytes(part: dict) -> bytes:
     raw = part.get("image", part.get("image_url"))
-    raw = raw.get("url") if isinstance(raw, dict) else raw
+    if isinstance(raw, dict):
+        # An HF image dict ({bytes, path}) or an OpenAI image_url ({url}).
+        raw = raw.get("bytes") or raw.get("url") or raw.get("path")
     if isinstance(raw, (bytes, bytearray)):
         return bytes(raw)
     if raw.startswith("data:"):
@@ -55,9 +59,43 @@ def image_bytes(part: dict) -> bytes:
     return Path(raw.removeprefix("file://")).read_bytes()
 
 
+def render_document(messages: list[dict]) -> tuple[list[int], list[int], list[tuple[int, bytes, int, int]]] | str:
+    """A raw document: every message's text and image parts in order, without a chat template. All text is a target;
+    special tokens written in the text stay text."""
+    tokens, flags, images = [], [], []
+    for message in messages:
+        content = message.get("content")
+        for part in [{"type": "text", "text": content}] if isinstance(content, str) else content or []:
+            if part.get("type") in ("image", "image_url"):
+                data = image_bytes(part)
+                try:
+                    image = exif_transpose(Image.open(io.BytesIO(data)))
+                except (OSError, Image.DecompressionBombError):
+                    return "undecodable"
+                plan = plan_resize(image.width, image.height, VISION)
+                count = FORMAT.num_tokens(plan.width, plan.height)
+                images.append((len(tokens) + 1, data, plan.width, plan.height))
+                tokens += [FORMAT.image_start_token_id, *[FORMAT.image_token_id] * count, FORMAT.image_end_token_id]
+                flags += [0] * (count + 2)
+            elif part.get("text"):
+                ids = TOKENIZER(part["text"], add_special_tokens=False, split_special_tokens=True)["input_ids"]
+                tokens += ids
+                flags += [1] * len(ids)
+    return tokens, flags, images
+
+
 def render_row(row: dict) -> tuple[list[int], list[int], list[tuple[int, bytes, int, int]]] | str:
     """A row's tokens, loss flags and images (offset, bytes, resized width and height), or why it is dropped."""
     messages = _drop_null_fields(row["messages"])
+    if ARGS.raw_document:
+        rendered = render_document(messages)
+        if isinstance(rendered, str):
+            return rendered
+        tokens, flags, images = rendered
+        return finish(tokens, flags, images)
+    if ARGS.drop_reasoning:
+        for message in messages:
+            message.pop("reasoning_content", None)
     parts = [
         part
         for message in messages
@@ -76,10 +114,14 @@ def render_row(row: dict) -> tuple[list[int], list[int], list[tuple[int, bytes, 
         images.append((data, plan.width, plan.height))
         part.clear()
         part.update(type="image", image=data)
+    # As SFT's [data.loss_mask]: the renderer finds the assistant's targets; other roles add their message bodies.
+    roles = set(ARGS.loss_roles.split(","))
     sample = build_training_sample(
         RENDERER,
         messages,
-        tools=row.get("tools"),
+        role_to_mask=None if "assistant" in roles else (lambda message: message["role"] in roles),
+        tools=json.loads(row["tools"]) if isinstance(row.get("tools"), str) else row.get("tools"),
+        content_sft_roles=(roles & {"user", "system", "tool"}) or None,
         ensure_final_stop=True,
         message_loss_mask=row.get("message_loss_mask"),
     )
@@ -88,12 +130,24 @@ def render_row(row: dict) -> tuple[list[int], list[int], list[tuple[int, bytes, 
     placeholders = mm.mm_placeholders.get("image", []) if mm is not None else []
     if len(placeholders) != len(images):
         return "mismatch"
+    # Image tokens and their delimiters are never targets, also in a scored message (e.g. a scored user turn).
+    for placeholder in placeholders:
+        flags[placeholder.offset - 1 : placeholder.offset + placeholder.length + 1] = [0] * (placeholder.length + 2)
+    return finish(tokens, flags, [(p.offset, data, w, h) for p, (data, w, h) in zip(placeholders, images)])
+
+
+def finish(
+    tokens: list[int], flags: list[int], images: list[tuple[int, bytes, int, int]]
+) -> tuple[list[int], list[int], list[tuple[int, bytes, int, int]]]:
+    """Frame a rendered row as the text shards' documents are: BOS before, the separator after (a target when the
+    row's last token is one). The first position predicts nothing, so it is never a target."""
+    flags = [0, *flags[1:]]
     shift = 0
     if BOS is not None:
         tokens, flags, shift = [BOS, *tokens], [0, *flags], 1
     if SEPARATOR is not None:
-        tokens, flags = [*tokens, SEPARATOR], [*flags, flags[-1]]
-    return tokens, flags, [(p.offset + shift, data, w, h) for p, (data, w, h) in zip(placeholders, images)]
+        tokens, flags = [*tokens, SEPARATOR], [*flags, flags[-1] if flags else 0]
+    return tokens, flags, [(offset + shift, data, w, h) for offset, data, w, h in images]
 
 
 def write_chunk(chunk: int) -> Counter:
@@ -122,7 +176,7 @@ def write_chunk(chunk: int) -> Counter:
 
 
 def main() -> None:
-    global ARGS, DATASET, OUT, HEADER, FORMAT, VISION, RENDERER, BOS, SEPARATOR
+    global ARGS, DATASET, OUT, HEADER, FORMAT, VISION, RENDERER, TOKENIZER, BOS, SEPARATOR
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("dataset")
     parser.add_argument("out_dir", type=Path)
@@ -137,6 +191,26 @@ def main() -> None:
     parser.add_argument("--shard-tokens", type=int, default=None, help="tokens per shard at most (default: a chunk)")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--limit", type=int, default=None, help="the first rows only")
+    parser.add_argument(
+        "--drop-reasoning", action="store_true", help="leave out the assistant messages' reasoning_content"
+    )
+    parser.add_argument(
+        "--preserve-thinking",
+        action="store_true",
+        help="render every assistant turn's reasoning_content, not only after the last user message (renderers with "
+        "a preserve_thinking option, e.g. qwen3.6); agent traces attach images as user messages",
+    )
+    parser.add_argument(
+        "--raw-document",
+        action="store_true",
+        help="write each row as a document without a chat template: its messages' text and images in order, all "
+        "text a target (interleaved web pages, PDFs)",
+    )
+    parser.add_argument(
+        "--loss-roles",
+        default="assistant",
+        help="comma-separated roles whose messages are targets, as SFT's [data.loss_mask] (e.g. user,assistant)",
+    )
     ARGS = parser.parse_args()
 
     if ARGS.dataset.endswith(".parquet"):
@@ -151,10 +225,18 @@ def main() -> None:
     VISION = copy.deepcopy(config.vision_config)
     if ARGS.max_image_tokens is not None:
         VISION.max_patches = ARGS.max_image_tokens * VISION.merge_kernel_size**2
-    RENDERER = create_renderer(tokenizer, config_from_name(ARGS.renderer))
-    if config.image_token_id not in getattr(RENDERER, "mm_token_type_id_map", {}):
+    TOKENIZER = tokenizer
+    if not ARGS.raw_document:
+        renderer_config = config_from_name(ARGS.renderer)
+        if ARGS.preserve_thinking:
+            if "preserve_thinking" not in type(renderer_config).model_fields:
+                raise ValueError(f"Renderer {ARGS.renderer} has no preserve_thinking option")
+            renderer_config = renderer_config.model_copy(update={"preserve_thinking": True})
+        RENDERER = create_renderer(tokenizer, renderer_config)
+    if not ARGS.raw_document and config.image_token_id not in getattr(RENDERER, "mm_token_type_id_map", {}):
         raise ValueError(f"Renderer {type(RENDERER).__name__} does not spell images with the model's image token")
-    RENDERER._processor = StitchedVLMProcessor(tokenizer, MoonViTImageProcessor(VISION))
+    if not ARGS.raw_document:
+        RENDERER._processor = StitchedVLMProcessor(tokenizer, MoonViTImageProcessor(VISION))
 
     if ARGS.like is not None:
         like = TokenShards([ARGS.like])
@@ -173,7 +255,7 @@ def main() -> None:
         image_end_token_id=config.image_end_token_id,
         max_image_tokens=ARGS.max_image_tokens,
         tokenizer=HEADER.rsplit("|", 1)[0],
-        renderer=ARGS.renderer,
+        renderer="raw-document" if ARGS.raw_document else ARGS.renderer,
         source={"dataset": ARGS.dataset, "subset": ARGS.subset, "split": ARGS.split, "revision": ARGS.revision},
     )
     OUT = ARGS.out_dir
