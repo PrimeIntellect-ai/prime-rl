@@ -52,6 +52,10 @@ def setup_vllm_env(config: EngineConfig):
     # sees. Keep it off so rollout logprobs stay faithful for importance ratios.
     os.environ.setdefault("VLLM_ENFORCE_STRICT_TOOL_CALLING", "0")
 
+    # Weight updates (filesystem, NCCL, ModelExpress) drive vLLM's layerwise reload themselves. Its default, "auto",
+    # can prepare the model for direct reload at startup instead.
+    os.environ["VLLM_RELOAD_MODE"] = "layerwise"
+
     deep_gemm_enabled = "1" if config.use_deep_gemm else "0"
     os.environ["VLLM_USE_DEEP_GEMM"] = deep_gemm_enabled
     os.environ["VLLM_MOE_USE_DEEP_GEMM"] = deep_gemm_enabled

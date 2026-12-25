@@ -1,4 +1,4 @@
-"""Routed experts (R3) stored with the KV cache: an opt-in replacement for vLLM 0.34's per-step routed-experts path.
+"""Routed experts (R3) stored with the KV cache: an opt-in replacement for vLLM's per-step routed-experts path.
 
 Enabled by ``routed_experts_in_kv_cache`` on the inference engine config (on top of ``enable_return_routed_experts``),
 which sets ``PRIME_ROUTED_EXPERTS_IN_KV_CACHE=1`` for every vLLM process; `monkey_patch_routed_experts_in_kv_cache`
@@ -141,6 +141,33 @@ def _join(parts, fresh: np.ndarray | None) -> np.ndarray | None:
     return np.concatenate(chunks)
 
 
+def pack_logprobs(rows: list):
+    """The ``packed_logprobs`` of an ``EngineCoreOutputs`` from each output's own rows (None for an output without).
+
+    Held outputs come from other steps, whose rows can be narrower (a step's rows are as wide as its largest
+    ``logprobs``). The columns added to those are past what their request asked for, so nothing reads them."""
+    from vllm.v1.outputs import LogprobsLists
+
+    present = [r for r in rows if r is not None and len(r.logprobs)]
+    if not present:
+        return None
+    width = max(r.logprobs.shape[1] for r in present)
+
+    def pad(array: np.ndarray, value) -> np.ndarray:
+        return np.pad(array, ((0, 0), (0, width - array.shape[1])), constant_values=value)
+
+    starts, total = [], 0
+    for r in rows:
+        starts.append(total)
+        total += 0 if r is None else len(r.logprobs)
+    return LogprobsLists(
+        np.concatenate([pad(r.logprob_token_ids, 0) for r in present]),
+        np.concatenate([pad(r.logprobs, -np.inf) for r in present]),
+        np.concatenate([r.sampled_token_ranks for r in present]),
+        starts,
+    )
+
+
 class RoutesKVSchedulerConnector:
     """Replaces vLLM's AuxOutputSchedulerConnector: no block hashes, no store, no per-step outputs."""
 
@@ -167,8 +194,9 @@ class RoutesKVSchedulerConnector:
         self._next_key = 0
         # Finished request id -> (snapshot slices, key of its final gather or None) of its final output.
         self._finishing: dict[str, tuple[list, int | None]] = {}
-        # Gather key -> outputs waiting for its rows, in emission order, with their snapshot slices and fresh gather.
-        self.held: dict[int, list[tuple[int, object, list, int | None]]] = {}
+        # Gather key -> outputs waiting for its rows, in emission order, with their logprobs, snapshot slices and
+        # fresh gather.
+        self.held: dict[int, list[tuple[int, object, object, list, int | None]]] = {}
         # Requests with stop strings: request id -> next row to stream (-1 before the first).
         self._streamed: dict[str, int] = {}
         # Request id -> key of its newest held output, which its later outputs follow.
@@ -233,8 +261,18 @@ class RoutesKVSchedulerConnector:
         start = emit_start(request) if cursor < 0 else cursor
         self._finishing[request_id] = self._rows(request, start, snapshots)
 
-    def reset(self):
+    def reset(self, *, clear_dropped=True):
         pass
+
+    # Object delivery and its store, which this connector does not use.
+    def objects_dropped(self, keys):
+        pass
+
+    def loads_failed(self, request_ids):
+        pass
+
+    def flush_metadata(self):
+        return None
 
     # preemption snapshots -----------------------------------------------------------------------------------------
     def _snapshot(self, request) -> None:
@@ -300,63 +338,79 @@ class RoutesKVSchedulerConnector:
         if request.sampling_params is not None and request.sampling_params.stop:
             self._streamed[request.request_id] = -1
 
-    def _hold(self, request_id: str, parts: list, key: int | None, client: int, output, keep: list) -> None:
-        """Hold ``output`` until its rows arrive (``parts`` of snapshots, then gather ``key``'s), behind earlier held
-        outputs of the same request."""
+    def _hold(self, request_id: str, parts: list, key: int | None, client: int, output, logprobs, keep: list) -> None:
+        """Hold ``output`` and its logprobs until its rows arrive (``parts`` of snapshots, then gather ``key``'s),
+        behind earlier held outputs of the same request."""
         waits = [snapshot.key for snapshot, _, _ in parts if snapshot.rows is None]
         wait = max(waits + ([] if key is None else [key]), default=None)
         last = self._last_held.get(request_id)
         if last is not None and (wait is None or wait <= last):
-            self.held[last].append((client, output, parts, key))
+            self.held[last].append((client, output, logprobs, parts, key))
         elif wait is None:
             output.routed_experts = _join(parts, None)
-            keep.append(output)
+            keep.append((output, logprobs))
         else:
-            self.held.setdefault(wait, []).append((client, output, parts, key))
+            self.held.setdefault(wait, []).append((client, output, logprobs, parts, key))
             self._last_held[request_id] = wait
 
-    def _stream(self, output, client: int, keep: list) -> None:
+    def _stream(self, output, logprobs, client: int, keep: list) -> None:
         """Queue the rows up to a streamed request's last token, and hold its output until they arrive."""
         request_id = output.request_id
         request = self.requests[request_id]
         cursor = self._emit_cursor(request)
         parts, key = self._rows(request, cursor, self._snapshots.get(request_id, ()))
         self._streamed[request_id] = request.num_tokens - 1 if parts or key is not None else cursor
-        self._hold(request_id, parts, key, client, output, keep)
+        self._hold(request_id, parts, key, client, output, logprobs, keep)
 
     def postprocess(self, engine_core_outputs, model_runner_output):
-        """After update_from_output: hold outputs until their rows arrive, release those whose rows did."""
+        """After update_from_output: hold outputs until their rows arrive, release those whose rows did.
+
+        vLLM sends a step's logprobs next to its outputs, addressed by output index, so they are split up and packed
+        again for the outputs each client gets."""
         from vllm.v1.engine import EngineCoreOutputs
+
+        # Client -> its (output, logprobs) pairs, for the clients whose outputs change.
+        changed: dict[int, list] = {}
+
+        def split(eco) -> list:
+            packed = eco.packed_logprobs
+            return [(out, None if packed is None else packed.slice_request(i)) for i, out in enumerate(eco.outputs)]
 
         if self._finishing or self._streamed:
             for client, eco in engine_core_outputs.items():
                 keep = []
-                for out in eco.outputs:
+                for out, logprobs in split(eco):
                     request_id = out.request_id
                     if out.finish_reason is not None and request_id in self._finishing:
                         out.routed_experts = None
                         parts, key = self._finishing.pop(request_id)
-                        self._hold(request_id, parts, key, client, out, keep)
+                        self._hold(request_id, parts, key, client, out, logprobs, keep)
                     elif out.finish_reason is None and request_id in self._streamed:
                         out.routed_experts = None
-                        self._stream(out, client, keep)
+                        self._stream(out, logprobs, client, keep)
                     else:
-                        keep.append(out)
-                eco.outputs = keep
+                        keep.append((out, logprobs))
+                if len(keep) != len(eco.outputs):
+                    changed[client] = keep
         rows = getattr(model_runner_output, "aux_output_connector_output", None) if model_runner_output else None
         if rows:
             for key in [k for k in self._arriving if k in rows]:
                 self._arriving.pop(key).rows = rows[key].rows.copy()  # kept past this step
             for key in sorted(k for k in self.held if k in rows):
-                for client, out, parts, fresh in self.held.pop(key):
+                for client, out, logprobs, parts, fresh in self.held.pop(key):
                     if parts or fresh is not None:
                         out.routed_experts = _join(parts, None if fresh is None else rows[fresh].rows)
                     if self._last_held.get(out.request_id) == key:
                         del self._last_held[out.request_id]
-                    eco = engine_core_outputs.get(client)
-                    if eco is None:
-                        engine_core_outputs[client] = eco = EngineCoreOutputs(outputs=[])
-                    eco.outputs.append(out)
+                    if client not in engine_core_outputs:
+                        engine_core_outputs[client] = EngineCoreOutputs(outputs=[])
+                    if client not in changed:
+                        changed[client] = split(engine_core_outputs[client])
+                    changed[client].append((out, logprobs))
+        for client, outputs in changed.items():
+            eco = engine_core_outputs[client]
+            eco.outputs = [out for out, _ in outputs]
+            eco.packed_logprobs = pack_logprobs([logprobs for _, logprobs in outputs])
         return engine_core_outputs
 
     def pending(self) -> bool:
@@ -474,6 +528,9 @@ class RoutesKVPending:
 
     def enqueue_cpu_copy(self, num_sampled, num_rejected):
         self.rows_cpu = self.rows_gpu.to("cpu", non_blocking=True)
+
+    def take_dropped_objects(self):
+        return None
 
     def _pack(self, rows: np.ndarray):
         from prime_rl.inference.vllm.routed_experts import PackedAuxOutputs
