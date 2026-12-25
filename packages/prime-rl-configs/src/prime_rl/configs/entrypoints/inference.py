@@ -250,7 +250,8 @@ class InferenceSection(ServingSection):
             ),
             server={"port": port},
             vllm=vllm,
-            env_vars={**self.env_vars, **role_env},
+            # NIXL moves hybrid models' Mamba/GDN conv state only in the dim-first layout; others ignore it.
+            env_vars={"VLLM_SSM_CONV_STATE_LAYOUT": "DS", **self.env_vars, **role_env},
             **wired,
         )
 
