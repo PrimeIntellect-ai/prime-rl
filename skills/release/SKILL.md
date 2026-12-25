@@ -9,8 +9,8 @@ Releases are driven by [`.github/workflows/release.yml`](../../.github/workflows
 
 1. You create a **draft GitHub Release** with the notes inline (`gh release create --draft`).
 2. You open a **draft PR** that bumps `version` in `pyproject.toml`.
-3. Maintainer merges. The workflow tags the commit, builds the `prime-kernels` wheels and
-   attaches them to the draft, then promotes it.
+3. Maintainer merges. The workflow tags the commit, publishes the draft, and triggers the
+   image build (`image.yml`).
 
 Release notes live on the GitHub Release, not in the repo. Prime-rl is **not** on PyPI. `.dev` tags are handled separately by `prerelease.yml`; `release.yml` ignores them.
 
@@ -24,7 +24,17 @@ gh release list --repo PrimeIntellect-ai/prime-rl --limit 5
 
 SemVer (`MAJOR.MINOR.PATCH`). Confirm with the user before continuing.
 
-## 2. Draft the notes
+## 2. Remove the due back-compat shims
+
+Checkpoint shims live for three release cycles (see the back-compat rules in `AGENTS.md`). Each one has a `TODO(<version>)` note that names the release three minor versions after the first release that ships it. List the notes:
+
+```bash
+grep -rnE 'TODO\([0-9]+\.[0-9]+\.[0-9]+\)' src packages tools scripts tests
+```
+
+Remove each shim whose version is the new version or older, with its tests and docs mentions, before the release. List each checkpoint format that no longer resumes under `# Breaking Changes`. Also list there every config field and CLI flag that changed since the last release, with its migration.
+
+## 3. Draft the notes
 
 Match the prior release's structure: numbered highlights (`# 1.`, ...), then `# Breaking Changes`, `# Bug Fixes`, `# Misc`, `# Contributors`. Use `##` subsections inside a highlight when it bundles multiple items.
 
@@ -42,7 +52,7 @@ Tips:
 - Contributors: order by commit count, use the GH `@username` from the API (not git author names).
 - Verify any TOML field names against the actual config classes.
 
-## 3. Create the draft release
+## 4. Create the draft release
 
 ```bash
 NEW=v0.6.0
@@ -52,7 +62,7 @@ gh release view "$NEW" --json isDraft,tagName --jq '{tagName, isDraft}'   # expe
 
 Iterate with `gh release edit "$NEW" --notes-file /tmp/release-notes-$NEW.md`.
 
-## 4. Open the version-bump PR
+## 5. Open the version-bump PR
 
 ```bash
 git switch -c chore/release-$NEW
@@ -65,19 +75,6 @@ gh pr create --draft --title "chore: release $NEW" --body "Bumps version to ${NE
 
 Stop. Do not tag, push tags, or flip the draft to published — the workflow does that on merge.
 
-## 5. After it publishes: move the kernel pin
-
-The release now carries `prime_kernels-*.whl` for x86_64 and aarch64. Point installs at them
-so nobody compiles CUDA, in a follow-up PR:
-
-```bash
-gh release view "$NEW" --json assets --jq '.assets[].name'   # exact filenames, ABI and all
-```
-
-Update the `prime-kernels` URLs under `[tool.uv.sources]` in `pyproject.toml` to `$NEW`, then
-`uv sync --all-extras` to relock. The pin always trails one release — `$NEW`'s wheels do not
-exist until `$NEW` is built. See the `kernels` skill.
-
 ## Recovery
 
-If the workflow tagged the commit but failed to promote the draft, the next main push (or `workflow_dispatch` with `tag: v{new}`) re-promotes it. A rerun rebuilds and re-uploads the kernel wheels (`--clobber`), which is harmless.
+If the workflow tagged the commit but failed to publish the draft, re-run the failed workflow run, or run `release.yml` with `workflow_dispatch` and `tag: v{new}`. Either path publishes the draft and triggers the image build.

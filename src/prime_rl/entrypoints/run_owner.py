@@ -4,21 +4,21 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from prime_rl.configs.pretrain import PretrainConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.sft import SFTConfig
+from prime_rl.configs.entrypoints.pretrain import PretrainConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.configs.entrypoints.sft import SFTConfig
 from prime_rl.monitors.prime import launch_run
 
 
 def main() -> None:
     """``python -m prime_rl.entrypoints.run_owner {rl,sft,pretrain} <config> <command...>``: run a
-    multi-node SLURM job's step as the owner of its Prime run (``launch_run``). The step's
-    clean exit finishes the run; its non-zero exit, or SLURM's SIGTERM on cancel or time
-    limit, fails it."""
+    SLURM job's node agents (the node agent of a single-node job, or the job step on several nodes)
+    as the owner of its Prime run (``launch_run``). The command's clean exit finishes the run; its
+    non-zero exit, or SLURM's SIGTERM on cancel or time limit, fails it."""
     kind, path, *command = sys.argv[1:]
     config_cls = {"rl": RLConfig, "sft": SFTConfig, "pretrain": PretrainConfig}[kind]
     config = config_cls.model_validate_json(Path(path).read_text())
-    prime = config.orchestrator.monitors.prime if isinstance(config, RLConfig) else config.monitors.prime
+    prime = config.monitors.prime
     step: subprocess.Popen | None = None
 
     def forward(signum: int, frame: Any) -> None:
@@ -35,7 +35,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, terminate)
     try:
         with launch_run(config, prime):
-            # Started inside launch_run, so the step inherits the run's $RUN_ID.
+            # Started inside launch_run, so the step inherits the run's $PRL_RUN_ID.
             step = subprocess.Popen(command)
             code = step.wait()
             if code != 0:

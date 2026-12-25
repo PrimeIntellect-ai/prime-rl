@@ -7,6 +7,30 @@ T = TypeVar("T")
 R = TypeVar("R")
 
 
+def drain(items: list[T]) -> Iterator[T]:
+    """Consume a list in order, releasing each reference as it is yielded."""
+    items.reverse()
+    while items:
+        yield items.pop()
+
+
+def bounded_map(
+    executor: ThreadPoolExecutor, map_fn: Callable[[T], R], items: Iterable[T], max_in_flight: int
+) -> Iterator[R]:
+    """Ordered executor map with backpressure on submitted tasks and their results."""
+    pending: deque[Future[R]] = deque()
+    try:
+        for item in items:
+            pending.append(executor.submit(map_fn, item))
+            if len(pending) >= max_in_flight:
+                yield pending.popleft().result()
+        while pending:
+            yield pending.popleft().result()
+    finally:
+        for future in pending:
+            future.cancel()
+
+
 class WorkerPool:
     """Persistent background threads that map a function over an iterator in order, or the calling thread when ``num_workers`` is 0.
 
@@ -31,18 +55,7 @@ class WorkerPool:
         if self.executor is None:
             yield from map(map_fn, items)
             return
-        max_in_flight = 2 * self.num_workers
-        pending: deque[Future[R]] = deque()
-        try:
-            for item in items:
-                pending.append(self.executor.submit(map_fn, item))
-                if len(pending) >= max_in_flight:
-                    yield pending.popleft().result()
-            while pending:
-                yield pending.popleft().result()
-        finally:
-            for future in pending:
-                future.cancel()
+        yield from bounded_map(self.executor, map_fn, items, 2 * self.num_workers)
 
     def close(self) -> None:
         if self.executor is not None:

@@ -7,7 +7,14 @@ from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from tests.conftest import ProcessResult
 from tests.integration.dashboard_smoke import make_dashboard_test
-from tests.utils import check_hf_load, check_loss_goes_down, check_no_error, convert_checkpoint, strip_escape_codes
+from tests.utils import (
+    check_hf_load,
+    check_loss_goes_down,
+    check_no_error,
+    convert_checkpoint,
+    shared_gpu_args,
+    strip_escape_codes,
+)
 
 pytestmark = [pytest.mark.slow, pytest.mark.gpu]
 
@@ -43,7 +50,7 @@ def sft_process(
         "run",
         "sft",
         "@",
-        "configs/ci/integration/reverse-text-sft/start.toml",
+        "tests/integration/configs/reverse-text-sft/start.toml",
         "--deployment.num-train-gpus",
         "2",
         "--clean",
@@ -51,7 +58,6 @@ def sft_process(
         wandb_project,
         "--monitors.wandb.name",
         wandb_name,
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
@@ -76,14 +82,13 @@ def sft_resume_process(
         "run",
         "sft",
         "@",
-        "configs/ci/integration/reverse-text-sft/resume.toml",
+        "tests/integration/configs/reverse-text-sft/resume.toml",
         "--deployment.num-train-gpus",
         "2",
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",
         wandb_name,
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
@@ -109,14 +114,13 @@ def sft_full_offload_model_only_resume_process(
         "run",
         "sft",
         "@",
-        "configs/ci/integration/reverse-text-sft/full-offload-resume.toml",
+        "tests/integration/configs/reverse-text-sft/full-offload-resume.toml",
         "--deployment.num-train-gpus",
         "2",
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",
         f"{wandb_name}-full-offload-model-only-resume",
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
@@ -142,7 +146,7 @@ def rl_from_checkpoint_process(
         "run",
         "rl",
         "@",
-        "configs/ci/integration/reverse-text/start.toml",
+        "tests/integration/configs/reverse-text/start.toml",
         "--max-steps",
         "1",
         "--model.name",
@@ -156,11 +160,11 @@ def rl_from_checkpoint_process(
         wandb_project,
         "--monitors.wandb.name",
         f"{wandb_name}-rl-from-checkpoint",
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
         RL_FROM_CHECKPOINT_RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=RL_TIMEOUT)
 
@@ -221,22 +225,20 @@ def test_full_offload_model_only_resume_preserves_weights(
     before = _model_state(run_dir / "checkpoints" / "step_5", tmp_path / "step_5.pt")
     after = _model_state(run_dir / "checkpoints" / "step_6", tmp_path / "step_6.pt")
     assert before.keys() == after.keys()
-    # The runs train in different compute dtypes (fp32 vs bf16 under full offload),
-    # so compare in the dtype the resumed model actually loaded.
+    # Full offload loads the model weights into its FP32 masters and saves the masters as the model weights, so a
+    # step at lr 0 keeps them exactly
     for key in before:
-        assert torch.equal(before[key].to(torch.bfloat16), after[key].to(torch.bfloat16)), (
-            f"Weight mismatch after model-only resume: {key}"
-        )
+        assert torch.equal(before[key], after[key]), f"Weight mismatch after model-only resume: {key}"
 
 
 def test_convert_final_checkpoint(sft_resume_process: ProcessResult, run_dir: Path, tmp_path: Path):
     """The final DCP checkpoint converts to bf16 and fp8, and the exports reload in HF."""
     assert sft_resume_process.returncode == 0
     step_dir = run_dir / "checkpoints" / "step_10"
-    convert_checkpoint("dcp_to_bf16", step_dir)
-    convert_checkpoint("dcp_to_fp8", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_bf16.py", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_fp8.py", step_dir)
     check_hf_load(step_dir / "weights")
-    convert_checkpoint("fp8_to_bf16", step_dir / "weights-FP8", tmp_path / "dequant")
+    convert_checkpoint("tools/convert_fp8_to_bf16.py", step_dir / "weights-FP8", tmp_path / "dequant")
     check_hf_load(tmp_path / "dequant")
 
 
