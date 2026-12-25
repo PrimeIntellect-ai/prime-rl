@@ -145,9 +145,22 @@ class DispatcherMetrics:
     errored_by_kind_env: dict[tuple[Literal["train", "eval"], str], int] = field(
         default_factory=lambda: defaultdict(int)
     )
+    stale_train_inflight: int = 0
+    stale_train_unscheduled: int = 0
 
     def record_cancellation(self, *, kind: Literal["train", "eval"], env_name: str, n: int = 1) -> None:
         self.cancelled_by_kind_env[(kind, env_name)] += n
+
+    def record_stale_train_cancellation(self, *, inflight: int, unscheduled: int) -> None:
+        """Record stale train cancellations split by dispatch state.
+
+        ``inflight`` counts claimed in-flight requests cancelled by ``drop_group``
+        (including requests that already returned before claim and were discarded
+        without emission); ``unscheduled`` counts remaining slots that were never
+        dispatched. Already-emitted sibling episodes are excluded from both.
+        """
+        self.stale_train_inflight += inflight
+        self.stale_train_unscheduled += unscheduled
 
     def record_error(self, *, kind: Literal["train", "eval"], env_name: str) -> None:
         self.errored_by_kind_env[(kind, env_name)] += 1
@@ -163,6 +176,8 @@ class DispatcherMetrics:
             errored_total = sum(self.errored_by_kind_env.get((kind, e), 0) for e in envs)
             out[f"dispatcher/cancelled/{kind}"] = float(cancelled_total)
             out[f"dispatcher/errored/{kind}"] = float(errored_total)
+        out["dispatcher/stale_train/inflight"] = float(self.stale_train_inflight)
+        out["dispatcher/stale_train/unscheduled"] = float(self.stale_train_unscheduled)
         for env in train_envs | eval_envs:
             out[f"dispatcher/cancelled/{env}"] = float(
                 self.cancelled_by_kind_env.get(("train", env), 0) + self.cancelled_by_kind_env.get(("eval", env), 0)
@@ -172,6 +187,8 @@ class DispatcherMetrics:
             )
         self.cancelled_by_kind_env.clear()
         self.errored_by_kind_env.clear()
+        self.stale_train_inflight = 0
+        self.stale_train_unscheduled = 0
         return out
 
 
@@ -1080,7 +1097,18 @@ class Dispatcher:
             # always resolve from the group or a claimed meta.
             kind = group.kind if group is not None else claimed[-1][1].kind
             env_name = group.env_name if group is not None else claimed[-1][1].env_name
+            policy_version = (
+                (group.policy_version_at_start if group is not None else claimed[-1][1].policy_version)
+                if self._live_policy(kind, env_name)
+                else None
+            )
+            group_task = group.task if group is not None else claimed[-1][1].task
             self.metrics.record_cancellation(kind=kind, env_name=env_name, n=cancelled)
+            if kind == "train" and reason == "stale":
+                self.metrics.record_stale_train_cancellation(
+                    inflight=inflight_cancelled,
+                    unscheduled=unscheduled_cancelled,
+                )
             get_logger().debug(
                 f"Dropped {kind} group | group={str(group_id)[:8]} env={env_name} reason={reason} | "
                 f"cancelled={cancelled} (inflight={inflight_cancelled} unscheduled={unscheduled_cancelled})"
@@ -1093,6 +1121,10 @@ class Dispatcher:
                     step=group.step if group is not None else claimed[-1][1].step,
                     count=cancelled,
                     reason=reason,
+                    policy_version=policy_version,
+                    task_type=type(group_task).__name__,
+                    task_key=group_task.key,
+                    task_hash=group_task.hash,
                 )
             )
 
@@ -1137,6 +1169,10 @@ class Dispatcher:
                 step=group.step,
                 count=group.episodes_to_schedule,
                 reason="shutdown",
+                policy_version=group.policy_version_at_start if self._live_policy("train", group.env_name) else None,
+                task_type=type(group.task).__name__,
+                task_key=group.task.key,
+                task_hash=group.task.hash,
             )
             self.metrics.record_cancellation(kind="train", env_name=group.env_name, n=group.episodes_to_schedule)
         for task, meta in list(self.inflight.items()):
@@ -1155,6 +1191,10 @@ class Dispatcher:
                     step=meta.step,
                     count=0,
                     reason="shutdown",
+                    policy_version=meta.policy_version if self._live_policy("train", meta.env_name) else None,
+                    task_type=type(meta.task).__name__,
+                    task_key=meta.task.key,
+                    task_hash=meta.task.hash,
                 )
             cancelled_by_group[meta.group_id].count += 1
         if train_tasks:
@@ -1195,6 +1235,9 @@ class Dispatcher:
                     step=request.step,
                     count=count,
                     reason="superseded",
+                    task_type=type(request.task).__name__,
+                    task_key=request.task.key,
+                    task_hash=request.task.hash,
                 )
             )
         return cancelled
