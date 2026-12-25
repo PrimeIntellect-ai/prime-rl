@@ -147,6 +147,28 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks, compress) -
     assert [path.name for path in resume.archives(tmp_path)] == ["file.attempt_1", "file.attempt_2"]
 
 
+def test_take_landed_rotates_past_the_latest_archive_after_pruning(tmp_path) -> None:
+    config = EvalConfig(source=[{"env": {"id": "single_agent"}}], resume={})
+
+    def land(key: str) -> None:
+        resume.stamp_config(tmp_path, config.model_dump(mode="json"))
+        stream = ChunkedJsonl(get_trace_stream(tmp_path), max_bytes=100, compress=False)
+        stream.append(msgspec.json.encode({**_record("math", key), "id": key}) + b"\n")
+        stream.close()
+
+    land("old")
+    resume.take_landed(tmp_path, config)
+    land("archived")
+    resume.take_landed(tmp_path, config)
+    first, _ = resume.archives(tmp_path)
+    first.rename(tmp_path / "removed-attempt")
+    land("current")
+
+    saved = resume.take_landed(tmp_path, config)
+    assert [path.name for path in resume.archives(tmp_path)] == ["file.attempt_2", "file.attempt_3"]
+    assert [episode.id for episode, _ in resume.restored_episodes(saved)] == ["archived", "current"]
+
+
 @pytest.mark.parametrize("ok", [True, False])
 @pytest.mark.parametrize("traces,valid", [([], True), (None, False), ([{}], False)])
 def test_resume_validates_saved_episodes(tmp_path, ok, traces, valid) -> None:
