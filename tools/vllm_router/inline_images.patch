@@ -1,0 +1,1027 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 2db46e5..97724ed 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4891,6 +4891,7 @@ dependencies = [
+  "rustls",
+  "serde",
+  "serde_json",
++ "sha2",
+  "strum",
+  "tempfile",
+  "thiserror 2.0.18",
+diff --git a/Cargo.toml b/Cargo.toml
+index 7d8a510..aaf6414 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -28,6 +28,7 @@ tower-http = { version = "0.6", features = [
+ ] }
+ serde = { version = "1.0", features = ["derive"] }
+ serde_json = "1.0"
++sha2 = "0.10"
+ bytes = "1.8.0"
+ rand = "0.9.2"
+ reqwest = { version = "0.13", features = ["stream", "blocking", "json"] }
+diff --git a/py_src/vllm_router/router_args.py b/py_src/vllm_router/router_args.py
+index 0c1ddf0..c50890c 100644
+--- a/py_src/vllm_router/router_args.py
++++ b/py_src/vllm_router/router_args.py
+@@ -59,6 +59,7 @@ class RouterArgs:
+     pd_bidirectional_max_sessions: int = 1_000_000
+     # Whole-turn retries after a connection error (vLLM PD mode)
+     pd_turn_retries: int = 0
++    pd_bidirectional_image_token_id: Optional[int] = None
+     # Prometheus configuration
+     prometheus_port: Optional[int] = None
+     prometheus_host: Optional[str] = None
+@@ -350,6 +351,13 @@ class RouterArgs:
+             "/finish_session (x-session-id header first). Use a session-affine policy "
+             "(consistent_hash, rendezvous_hash, sticky_least_loaded).",
+         )
++        parser.add_argument(
++            f"--{prefix}pd-bidirectional-image-token-id",
++            type=int,
++            default=RouterArgs.pd_bidirectional_image_token_id,
++            help="Enable inline image reuse with --pd-bidirectional-kv for models with one "
++            "logical placeholder token per image. Supply the image pad token ID.",
++        )
+         parser.add_argument(
+             f"--{prefix}pd-bidirectional-ttl-secs",
+             type=int,
+diff --git a/src/config/types.rs b/src/config/types.rs
+index f69b375..f0e3f5a 100644
+--- a/src/config/types.rs
++++ b/src/config/types.rs
+@@ -115,6 +115,9 @@ pub struct PdBidirectionalKvConfig {
+     /// Maximum number of cached sessions
+     #[serde(default = "default_pd_bidirectional_max_sessions")]
+     pub max_sessions: usize,
++    /// Enable inline image reuse for models with one logical marker per image.
++    #[serde(default)]
++    pub image_token_id: Option<u32>,
+ }
+
+ fn default_pd_bidirectional_ttl_secs() -> u64 {
+@@ -131,6 +134,7 @@ impl Default for PdBidirectionalKvConfig {
+             enabled: false,
+             ttl_secs: default_pd_bidirectional_ttl_secs(),
+             max_sessions: default_pd_bidirectional_max_sessions(),
++            image_token_id: None,
+         }
+     }
+ }
+diff --git a/src/config/validation.rs b/src/config/validation.rs
+index 8fb0752..e17037a 100644
+--- a/src/config/validation.rs
++++ b/src/config/validation.rs
+@@ -492,6 +492,12 @@ impl ConfigValidator {
+             });
+         }
+         let bidirectional = &config.pd_bidirectional_kv;
++        if bidirectional.image_token_id.is_some() && !bidirectional.enabled {
++            return Err(ConfigError::IncompatibleConfig {
++                reason: "--pd-bidirectional-image-token-id requires --pd-bidirectional-kv"
++                    .to_string(),
++            });
++        }
+         if bidirectional.enabled {
+             if !direct_vllm_pd {
+                 return Err(ConfigError::IncompatibleConfig {
+@@ -872,6 +878,15 @@ mod tests {
+         assert!(ConfigValidator::validate(&config).is_err());
+     }
+
++    #[test]
++    fn test_image_token_id_requires_bidirectional_kv() {
++        let mut config = vllm_pd_config(None);
++        config.pd_bidirectional_kv.image_token_id = Some(42);
++        assert!(ConfigValidator::validate(&config).is_err());
++        config.pd_bidirectional_kv.enabled = true;
++        assert!(ConfigValidator::validate(&config).is_ok());
++    }
++
+     #[test]
+     fn test_pd_bidirectional_kv_requires_direct_vllm_pd_with_nixl() {
+         let mut config = vllm_pd_config(None);
+diff --git a/src/lib.rs b/src/lib.rs
+index c8b0119..5e0ee0a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -104,6 +104,7 @@ struct Router {
+     pd_bidirectional_ttl_secs: u64,
+     pd_bidirectional_max_sessions: usize,
+     pd_turn_retries: u32,
++    pd_bidirectional_image_token_id: Option<u32>,
+ }
+
+ impl Router {
+@@ -250,6 +251,7 @@ impl Router {
+                 enabled: self.pd_bidirectional_kv,
+                 ttl_secs: self.pd_bidirectional_ttl_secs,
+                 max_sessions: self.pd_bidirectional_max_sessions,
++                image_token_id: self.pd_bidirectional_image_token_id,
+             },
+             pd_turn_retries: self.pd_turn_retries,
+         })
+@@ -330,6 +332,7 @@ impl Router {
+         pd_bidirectional_ttl_secs = 450,
+         pd_bidirectional_max_sessions = 1_000_000,
+         pd_turn_retries = 0,
++        pd_bidirectional_image_token_id = None,
+     ))]
+     #[allow(clippy::too_many_arguments)]
+     fn new(
+@@ -396,6 +399,7 @@ impl Router {
+         pd_bidirectional_ttl_secs: u64,
+         pd_bidirectional_max_sessions: usize,
+         pd_turn_retries: u32,
++        pd_bidirectional_image_token_id: Option<u32>,
+     ) -> PyResult<Self> {
+         Ok(Router {
+             host,
+@@ -461,6 +465,7 @@ impl Router {
+             pd_bidirectional_ttl_secs,
+             pd_bidirectional_max_sessions,
+             pd_turn_retries,
++            pd_bidirectional_image_token_id,
+         })
+     }
+
+diff --git a/src/main.rs b/src/main.rs
+index a41a493..601ba2b 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -353,6 +353,10 @@ struct CliArgs {
+     #[arg(long, default_value_t = false)]
+     pd_bidirectional_kv: bool,
+
++    /// Enable inline image reuse for a model with this single image placeholder token ID
++    #[arg(long)]
++    pd_bidirectional_image_token_id: Option<u32>,
++
+     /// Seconds a decode handle stays usable; keep below the decode engines' decoder_kv_blocks_ttl
+     #[arg(long, default_value_t = 450)]
+     pd_bidirectional_ttl_secs: u64,
+@@ -609,6 +613,7 @@ impl CliArgs {
+                 enabled: self.pd_bidirectional_kv,
+                 ttl_secs: self.pd_bidirectional_ttl_secs,
+                 max_sessions: self.pd_bidirectional_max_sessions,
++                image_token_id: self.pd_bidirectional_image_token_id,
+             },
+             pd_turn_retries: self.pd_turn_retries,
+         })
+diff --git a/src/routers/http/mod.rs b/src/routers/http/mod.rs
+index eeb9651..8dc1503 100644
+--- a/src/routers/http/mod.rs
++++ b/src/routers/http/mod.rs
+@@ -4,6 +4,7 @@ pub mod dp_utils;
+ pub mod logprobs_merge;
+ pub mod openai_router;
+ pub mod pd_bidirectional;
++mod pd_images;
+ pub mod pd_router;
+ pub mod pd_types;
+ pub mod routed_experts_merge;
+diff --git a/src/routers/http/pd_bidirectional.rs b/src/routers/http/pd_bidirectional.rs
+index 67f08ae..e4c1800 100644
+--- a/src/routers/http/pd_bidirectional.rs
++++ b/src/routers/http/pd_bidirectional.rs
+@@ -10,7 +10,7 @@
+ //! of recomputing it, computes only the new tokens, and then serves decode as
+ //! usual.
+ //!
+-//! Two rules keep this correct:
++//! Three rules keep this correct:
+ //!
+ //! * **Exact token prefix.** Prefill uses the pulled KV for the first
+ //!   `remote_num_tokens` positions of its prompt without checking which tokens
+@@ -21,9 +21,8 @@
+ //!   templates often re-render history, so they never use handles.
+ //! * **Same request context.** The KV also depends on inputs beyond the token
+ //!   ids: the served model (which selects a LoRA adapter) and the prefix-cache
+-//!   salt are part of the handle's fingerprint, and multimodal requests
+-//!   (`features`, `content_parts`: identical placeholder tokens can carry
+-//!   different images) never capture or use a handle.
++//!   salt are part of the handle's fingerprint. Opt-in inline images must
++//!   match in content and position as well. Other media remain ineligible.
+ //! * **Single use.** The owner frees the blocks as soon as the reader reports the
+ //!   read, so a second read of the same handle (a retried turn, a client retry
+ //!   after an error, two in-flight requests of one session) returns freed memory
+@@ -31,6 +30,7 @@
+ //!   turn starts ([`BidirectionalKvCache::take`]), whatever happens to that turn,
+ //!   and retries never carry a handle.
+
++use super::pd_images::InlineImages;
+ use parking_lot::Mutex;
+ use serde_json::{json, Value};
+ use std::collections::hash_map::DefaultHasher;
+@@ -70,6 +70,7 @@ impl HandleLookup {
+ pub struct TokenPrefix {
+     len: usize,
+     hash: u64,
++    image_digest: Option<[u8; 32]>,
+ }
+
+ impl TokenPrefix {
+@@ -77,13 +78,16 @@ impl TokenPrefix {
+         Self {
+             len: tokens.len(),
+             hash: hash_tokens(tokens),
++            image_digest: None,
+         }
+     }
+
+     /// Whether `prompt` starts with exactly these tokens and has at least one
+     /// more (prefill must compute something).
+     pub fn is_prefix_of(&self, prompt: &[i64]) -> bool {
+-        prompt.len() > self.len && hash_tokens(&prompt[..self.len]) == self.hash
++        self.image_digest.is_none()
++            && prompt.len() > self.len
++            && hash_tokens(&prompt[..self.len]) == self.hash
+     }
+
+     /// [`TokenPrefix::of`] for the first `len` tokens of `prompt` followed by
+@@ -92,12 +96,20 @@ impl TokenPrefix {
+         Self {
+             len: len + completion.len(),
+             hash: prompt.hash_prefix_then(len, completion),
++            image_digest: None,
+         }
+     }
+
+     /// [`TokenPrefix::is_prefix_of`] for a prompt held as [`TokenIds`].
+     pub fn is_prefix_of_tokens(&self, prompt: &TokenIds) -> bool {
+-        prompt.len() > self.len && prompt.hash_prefix_then(self.len, &[]) == self.hash
++        self.matches(prompt, None)
++    }
++
++    fn matches(&self, prompt: &TokenIds, images: Option<&InlineImages>) -> bool {
++        prompt.len() > self.len
++            && self.image_digest.is_some() == images.is_some()
++            && self.image_digest == images.and_then(|m| m.digest_before(self.len))
++            && prompt.hash_prefix_then(self.len, &[]) == self.hash
+     }
+
+     pub fn len(&self) -> usize {
+@@ -127,7 +139,7 @@ pub fn request_key(request: &Value) -> u64 {
+
+ /// Whether the request carries multimodal inputs (`features` or
+ /// `content_parts`). Identical placeholder tokens can then stand for different
+-/// images, so the token ids do not determine the KV and handles are not used.
++/// images, so a token-only handle would be unsafe.
+ pub fn has_multimodal_inputs(request: &Value) -> bool {
+     ["features", "content_parts"]
+         .iter()
+@@ -189,6 +201,13 @@ impl TokenIds {
+         self.len() == 0
+     }
+
++    pub(super) fn at(&self, i: usize) -> i64 {
++        match self {
++            TokenIds::I32(ids) => i64::from(ids[i]),
++            TokenIds::I64(ids) => ids[i],
++        }
++    }
++
+     /// The ids as `i64`, as [`request_token_ids`] returns them.
+     pub fn to_i64_vec(&self) -> Vec<i64> {
+         match self {
+@@ -287,11 +306,21 @@ impl BidirectionalKvCache {
+         session_id: &str,
+         request_key: u64,
+         prompt: &TokenIds,
++    ) -> (Option<Value>, HandleLookup) {
++        self.take_turn(session_id, request_key, prompt, None)
++    }
++
++    pub(super) fn take_turn(
++        &self,
++        session_id: &str,
++        request_key: u64,
++        prompt: &TokenIds,
++        images: Option<&InlineImages>,
+     ) -> (Option<Value>, HandleLookup) {
+         self.take_checked(
+             session_id,
+             request_key,
+-            |prefix| prefix.is_prefix_of_tokens(prompt),
++            |prefix| prefix.matches(prompt, images),
+             Instant::now(),
+         )
+     }
+@@ -486,6 +515,31 @@ pub fn decode_handle_from_response_tokens(
+     )
+ }
+
++/// Match in logical token positions, but keep the original engine handle
++/// (including its expanded remote_num_tokens) intact for NIXL.
++pub(super) fn inline_decode_handle(
++    params: &Value,
++    decode_url: &str,
++    prompt: &TokenIds,
++    completion: &[i64],
++    images: &InlineImages,
++    expanded_len: usize,
++) -> Option<(Value, TokenPrefix)> {
++    let covered = usize::try_from(params.get("remote_num_tokens")?.as_u64()?).ok()?;
++    // Only accept handles covering the entire image-bearing prompt. A
++    // generated image marker would become a new input on the next turn.
++    let sampled = completion.get(..covered.checked_sub(expanded_len)?)?;
++    if images.contains_pad(sampled) {
++        return None;
++    }
++    let digest = images.digest_before(prompt.len())?;
++    decode_handle_with_prefix(params, decode_url, expanded_len, completion.len(), |_| {
++        let mut prefix = TokenPrefix::of_prompt_and_completion(prompt, prompt.len(), sampled);
++        prefix.image_digest = Some(digest);
++        prefix
++    })
++}
++
+ /// `fingerprint(covered)` is only called with
+ /// `0 < covered <= prompt_len + completion_len`.
+ fn decode_handle_with_prefix(
+diff --git a/src/routers/http/pd_images.rs b/src/routers/http/pd_images.rs
+new file mode 100644
+index 0000000..79b2303
+--- /dev/null
++++ b/src/routers/http/pd_images.rs
+@@ -0,0 +1,235 @@
++//! Image identity for token-in, inline-only P/D requests. The client sends
++//! one pad per image. The engine counts expanded pads in remote_num_tokens.
++use super::pd_bidirectional::TokenIds;
++use serde_json::Value;
++use sha2::{Digest, Sha256};
++
++/// Cumulative digests let a new screenshot extend an existing prefix.
++/// The session cache retains just the digest up to the covered position.
++#[derive(Debug)]
++pub(super) struct InlineImages {
++    pad: i64,
++    prefixes: Vec<(usize, [u8; 32])>,
++}
++
++impl InlineImages {
++    pub(super) fn parse(request: &Value, prompt: &TokenIds, pad: u32) -> Option<Self> {
++        if !request.get("return_token_ids")?.as_bool()?
++            || request.get("stream").is_some_and(|s| s != false)
++            || [
++                "features",
++                "mm_processor_kwargs",
++                "media_io_kwargs",
++                "ec_transfer_params",
++            ]
++            .iter()
++            .any(|k| request.get(*k).is_some_and(|v| !v.is_null()))
++        {
++            return None;
++        }
++        let parts = request.get("content_parts")?.as_array()?;
++        if parts.is_empty() {
++            return None;
++        }
++        let pad = i64::from(pad);
++        let mut offsets = (0..prompt.len()).filter(|&i| prompt.at(i) == pad);
++        let mut digest = Sha256::new();
++        let mut prefixes = Vec::with_capacity(parts.len());
++        for part in parts {
++            // Only immutable inline content. A UUID may override vLLM's
++            // content-based identity even when a data URL is present.
++            if part.as_object()?.len() != 2 || part.get("type")? != "image_url" {
++                return None;
++            }
++            let url = part.get("url")?.as_str()?;
++            let (header, data) = url.split_once(',')?;
++            if data.is_empty()
++                || !matches!(
++                    header,
++                    "data:image/png;base64" | "data:image/jpeg;base64" | "data:image/webp;base64"
++                )
++            {
++                return None;
++            }
++            let offset = offsets.next()?;
++            digest.update((offset as u64).to_le_bytes());
++            digest.update((url.len() as u64).to_le_bytes());
++            digest.update(url.as_bytes());
++            prefixes.push((offset, digest.clone().finalize().into()));
++        }
++        if offsets.next().is_some() {
++            return None;
++        }
++        Some(Self { pad, prefixes })
++    }
++
++    pub(super) fn digest_before(&self, len: usize) -> Option<[u8; 32]> {
++        self.prefixes
++            .iter()
++            .rev()
++            .find(|(pos, _)| *pos < len)
++            .map(|(_, hash)| *hash)
++    }
++
++    /// Check that the only rewrite was replacing each pad with a run of
++    /// that pad, in prompt order. Both workers must report the same layout.
++    pub(super) fn expanded_len(
++        &self,
++        prompt: &TokenIds,
++        prefill: &Value,
++        decode_ranges: &Value,
++        decode_hashes: &Value,
++    ) -> Option<usize> {
++        let expanded = prefill.get("prompt_token_ids")?.as_array()?;
++        if prefill.get("mm_placeholders")? != decode_ranges
++            || prefill.get("mm_hashes")? != decode_hashes
++            || decode_ranges.as_object()?.len() != 1
++            || decode_hashes.as_object()?.len() != 1
++        {
++            return None;
++        }
++        let ranges = decode_ranges.get("image")?.as_array()?;
++        let hashes = decode_hashes.get("image")?.as_array()?;
++        if ranges.len() != self.prefixes.len()
++            || hashes.len() != ranges.len()
++            || hashes.iter().any(|h| h.as_str().is_none_or(str::is_empty))
++        {
++            return None;
++        }
++        let mut ranges = ranges.iter();
++        let mut pos: usize = 0;
++        for i in 0..prompt.len() {
++            let token = prompt.at(i);
++            let count = if token == self.pad {
++                let range = ranges.next()?;
++                if range.get("offset")?.as_u64()? != pos as u64 {
++                    return None;
++                }
++                usize::try_from(range.get("length")?.as_u64()?).ok()?
++            } else {
++                1
++            };
++            let end = pos.checked_add(count)?;
++            if count == 0
++                || !expanded
++                    .get(pos..end)?
++                    .iter()
++                    .all(|v| v.as_i64() == Some(token))
++            {
++                return None;
++            }
++            pos = end;
++        }
++        (pos == expanded.len() && ranges.next().is_none()).then_some(pos)
++    }
++
++    pub(super) fn contains_pad(&self, tokens: &[i64]) -> bool {
++        tokens.contains(&self.pad)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::routers::http::pd_bidirectional::inline_decode_handle;
++    use serde_json::json;
++
++    fn request() -> Value {
++        json!({"return_token_ids":true,"content_parts":[
++            {"type":"image_url","url":"data:image/png;base64,YQ=="}
++        ]})
++    }
++
++    fn prompt() -> TokenIds {
++        TokenIds::I32(vec![7, 42, 8])
++    }
++
++    #[test]
++    fn bidirectional_images_reject_ambiguous_requests() {
++        let eligible = |r: &Value| InlineImages::parse(r, &prompt(), 42).is_some();
++        assert!(eligible(&request()));
++        for (key, value) in [
++            ("return_token_ids", json!(false)),
++            ("stream", json!(true)),
++            ("features", json!({})),
++            ("media_io_kwargs", json!({"resize":1})),
++            ("mm_processor_kwargs", json!({"min_pixels":8})),
++            ("ec_transfer_params", json!({})),
++        ] {
++            let mut r = request();
++            r[key] = value;
++            assert!(!eligible(&r), "{key}");
++        }
++        for (key, value) in [
++            ("url", "https://example.org/a.png"),
++            ("url", "data:image/png;base64,"),
++            ("uuid", "image-id"),
++            ("type", "video_url"),
++        ] {
++            let mut r = request();
++            r["content_parts"][0][key] = json!(value);
++            assert!(!eligible(&r), "{key}");
++        }
++        for ids in [vec![7, 8], vec![7, 42, 42, 8]] {
++            assert!(InlineImages::parse(&request(), &TokenIds::I32(ids), 42).is_none());
++        }
++    }
++
++    #[test]
++    fn bidirectional_images_require_exact_expansion_and_matching_workers() {
++        let images = InlineImages::parse(&request(), &prompt(), 42).unwrap();
++        let ranges = json!({"image":[{"offset":1,"length":2}]});
++        let hashes = json!({"image":["h"]});
++        let mut p =
++            json!({"prompt_token_ids":[7,42,42,8],"mm_placeholders":ranges,"mm_hashes":hashes});
++        let check =
++            |p: &Value| images.expanded_len(&prompt(), p, &p["mm_placeholders"], &p["mm_hashes"]);
++        assert_eq!(check(&p), Some(4));
++        assert_eq!(
++            images.expanded_len(&prompt(), &p, &ranges, &json!({"image":["other"]})),
++            None
++        );
++        assert_eq!(
++            images.expanded_len(&prompt(), &p, &Value::Null, &hashes),
++            None
++        );
++        for ids in [
++            json!([7, 42, 8]),
++            json!([7, 42, 43, 8]),
++            json!([7, 42, 42, 8, 1]),
++        ] {
++            let mut bad = p.clone();
++            bad["prompt_token_ids"] = ids;
++            assert_eq!(check(&bad), None);
++        }
++        for range in [
++            json!({"offset":2,"length":2}),
++            json!({"offset":1,"length":0}),
++            json!({"offset":1,"length":u64::MAX}),
++        ] {
++            let mut bad = p.clone();
++            bad["mm_placeholders"]["image"][0] = range;
++            assert_eq!(check(&bad), None);
++        }
++        p["mm_hashes"]["image"][0] = json!("");
++        assert_eq!(check(&p), None);
++    }
++
++    #[test]
++    fn bidirectional_images_do_not_reuse_partial_or_overstated_handles() {
++        let images = InlineImages::parse(&request(), &prompt(), 42).unwrap();
++        let capture = |covered: u64, completion: &[i64]| {
++            let p = json!({"remote_num_tokens":covered,"do_remote_decode":true,
++                "remote_engine_id":"d","remote_request_id":"r","remote_port":1,"remote_block_ids":[[1],[2]]});
++            inline_decode_handle(&p, "http://host:8000", &prompt(), completion, &images, 4)
++        };
++        assert!(capture(3, &[1, 2]).is_none());
++        assert!(capture(4, &[1, 2]).is_some());
++        assert!(capture(5, &[42, 2]).is_none());
++        assert!(capture(7, &[1, 2]).is_none());
++        let (handle, prefix) = capture(5, &[1, 2]).unwrap();
++        assert_eq!(handle["remote_num_tokens"], 5);
++        assert_eq!(prefix.len(), 4);
++        assert!(!prefix.is_prefix_of(&[7, 42, 8, 1, 2]));
++    }
++}
+diff --git a/src/routers/http/vllm_pd_router.rs b/src/routers/http/vllm_pd_router.rs
+index ba34da5..29a89bb 100644
+--- a/src/routers/http/vllm_pd_router.rs
++++ b/src/routers/http/vllm_pd_router.rs
+@@ -3,6 +3,7 @@
+ use super::dp_utils;
+ use super::logprobs_merge;
+ use super::pd_bidirectional::{self, BidirectionalKvCache, HandleLookup, TokenIds};
++use super::pd_images::InlineImages;
+ use super::pd_router::PdRouterBase;
+ use super::pd_types::{error_chain, PDRouterError};
+ use super::routed_experts_merge;
+@@ -68,6 +69,7 @@ pub struct VllmPDRouter {
+     mooncake_prefill_info: Arc<Mutex<HashMap<String, MooncakePrefillInfo>>>,
+     /// Per-session decode KV handles for bidirectional transfer (direct URL mode, NIXL)
+     bidirectional_kv: Option<Arc<BidirectionalKvCache>>,
++    image_token_id: Option<u32>,
+     /// Whole-turn retries after a connection error (direct URL mode)
+     pd_turn_retries: u32,
+ }
+@@ -156,8 +158,9 @@ const TOKEN_IN_GENERATE_PATH: &str = "/inference/v1/generate";
+ struct BidirectionalTurn {
+     /// Session key (same lookup as `/finish_session`)
+     session: String,
+-    /// Whether the turn may capture or use a handle (false for multimodal requests)
++    /// Unsupported media still consume the old handle without reading it.
+     eligible: bool,
++    images: Option<InlineImages>,
+     /// The turn's prompt token ids, to fingerprint what decode keeps for the next
+     /// turn (shared with the turn's [`TurnRequest`]; empty for ineligible turns)
+     prompt: Arc<TokenIds>,
+@@ -252,6 +255,10 @@ struct DecodeResponseView {
+     kv_transfer_params: Option<Value>,
+     #[serde(default)]
+     choices: Vec<ChoiceTokenIds>,
++    #[serde(default)]
++    mm_placeholders: Value,
++    #[serde(default)]
++    mm_hashes: Value,
+ }
+
+ #[derive(serde::Deserialize)]
+@@ -1078,6 +1085,8 @@ impl VllmPDRouter {
+                         decode_url,
+                         decode_json.get("kv_transfer_params"),
+                         completion,
++                        prefill_response_json,
++                        (&decode_json["mm_placeholders"], &decode_json["mm_hashes"]),
+                     );
+                 }
+             }
+@@ -1205,6 +1214,8 @@ impl VllmPDRouter {
+                         decode_url,
+                         view.kv_transfer_params.as_ref(),
+                         completion,
++                        prefill_response_json,
++                        (&view.mm_placeholders, &view.mm_hashes),
+                     );
+                 }
+             }
+@@ -1929,6 +1940,17 @@ impl VllmPDRouter {
+                     // MoRI-IO decode connector needs to know how many prefill DP ranks to handshake with.
+                     params["remote_dp_size"] = json!(self.intra_node_data_parallel_size);
+                 }
++                // NIXL otherwise retains every completed decode for its full TTL,
++                // even for chat requests that cannot produce a reusable handle.
++                // Keep the forward P->D transfer intact. Only opt out of D->P.
++                if self.bidirectional_kv.is_some()
++                    && self.image_token_id.is_some()
++                    && matches!(self.kv_connector, KvConnector::Nixl)
++                    && bidirectional_turn.is_none()
++                    && params.is_object()
++                {
++                    params["prime_rl_skip_reverse_kv"] = json!(true);
++                }
+                 decode_request["kv_transfer_params"] = params;
+                 debug!(
+                     "Added kv_transfer_params to decode request for {:?} connector",
+@@ -2110,8 +2132,8 @@ impl VllmPDRouter {
+     /// handle covers; text requests are re-tokenized and chat templates often
+     /// re-render history) that belongs to a session (same lookup as
+     /// `/finish_session`: x-session-id and the other session headers first, then
+-    /// session fields in the body). Multimodal turns are returned as ineligible:
+-    /// they neither capture nor use a handle, and drop the session's handle.
++    /// session fields in the body). Unsupported media neither capture nor use
++    /// a handle and drop the session's handle.
+     fn bidirectional_turn(
+         &self,
+         path: &str,
+@@ -2124,21 +2146,24 @@ impl VllmPDRouter {
+             return None;
+         }
+         let session = crate::policies::extract_session_id(request_text, request_headers)?;
+-        // Neither check reads `token_ids`, which the turn request holds apart.
+         let request = &turn_request.request;
+-        if pd_bidirectional::has_multimodal_inputs(request) {
+-            return Some(BidirectionalTurn {
+-                session,
+-                eligible: false,
+-                prompt: Arc::new(TokenIds::I32(Vec::new())),
+-                request_key: 0,
+-            });
+-        }
+-        // Absent or malformed `token_ids` (same rule as `request_token_ids`).
+-        let prompt = turn_request.token_ids.clone()?;
++        let multimodal = pd_bidirectional::has_multimodal_inputs(request);
++        let images = if multimodal {
++            self.image_token_id
++                .and_then(|id| InlineImages::parse(request, turn_request.token_ids.as_deref()?, id))
++        } else {
++            None
++        };
++        let eligible = !multimodal || images.is_some();
++        let prompt = if eligible {
++            turn_request.token_ids.clone()?
++        } else {
++            Arc::new(TokenIds::I32(Vec::new()))
++        };
+         Some(BidirectionalTurn {
+             session,
+-            eligible: true,
++            eligible,
++            images,
+             prompt,
+             request_key: pd_bidirectional::request_key(request),
+         })
+@@ -2158,6 +2183,8 @@ impl VllmPDRouter {
+         decode_url: &str,
+         params: Option<&Value>,
+         completion: Option<Vec<i64>>,
++        prefill: Option<&Value>,
++        decode_mm: (&Value, &Value),
+     ) {
+         let Some(cache) = self.bidirectional_kv.as_ref() else {
+             return;
+@@ -2165,12 +2192,30 @@ impl VllmPDRouter {
+         let (Some(params), Some(completion)) = (params, completion) else {
+             return;
+         };
+-        let Some((handle, prefix)) = pd_bidirectional::decode_handle_from_response_tokens(
+-            params,
+-            decode_url,
+-            &turn.prompt,
+-            &completion,
+-        ) else {
++        let result = if let Some(images) = &turn.images {
++            let Some(len) = prefill
++                .and_then(|p| images.expanded_len(&turn.prompt, p, decode_mm.0, decode_mm.1))
++            else {
++                RouterMetrics::record_pd_bidirectional_handle_dropped("image_layout", 1);
++                return;
++            };
++            pd_bidirectional::inline_decode_handle(
++                params,
++                decode_url,
++                &turn.prompt,
++                &completion,
++                images,
++                len,
++            )
++        } else {
++            pd_bidirectional::decode_handle_from_response_tokens(
++                params,
++                decode_url,
++                &turn.prompt,
++                &completion,
++            )
++        };
++        let Some((handle, prefix)) = result else {
+             return;
+         };
+         if cache.put(&turn.session, handle, prefix, turn.request_key) {
+@@ -2207,8 +2252,12 @@ impl VllmPDRouter {
+         let mut decode_handle = None;
+         if let (Some(cache), Some(turn)) = (&self.bidirectional_kv, bidirectional.as_ref()) {
+             if turn.eligible {
+-                let (handle, lookup) =
+-                    cache.take_tokens(&turn.session, turn.request_key, &turn.prompt);
++                let (handle, lookup) = cache.take_turn(
++                    &turn.session,
++                    turn.request_key,
++                    &turn.prompt,
++                    turn.images.as_ref(),
++                );
+                 RouterMetrics::record_pd_bidirectional_turn(lookup.as_str());
+                 match lookup {
+                     HandleLookup::Expired
+@@ -2391,6 +2440,7 @@ impl VllmPDRouter {
+                 kv_connector,
+                 mooncake_prefill_info: Arc::new(Mutex::new(HashMap::new())),
+                 bidirectional_kv: Self::build_bidirectional_kv(ctx, true),
++                image_token_id: ctx.router_config.pd_bidirectional_kv.image_token_id,
+                 pd_turn_retries: ctx.router_config.pd_turn_retries,
+             })
+         } else {
+@@ -2482,6 +2532,7 @@ impl VllmPDRouter {
+                 kv_connector,
+                 mooncake_prefill_info,
+                 bidirectional_kv: Self::build_bidirectional_kv(ctx, false),
++                image_token_id: ctx.router_config.pd_bidirectional_kv.image_token_id,
+                 pd_turn_retries: ctx.router_config.pd_turn_retries,
+             })
+         }
+@@ -3652,6 +3703,36 @@ mod tests {
+     /// Records the kv_transfer_params each side receives. Decode generates two
+     /// tokens per call and returns a retained-blocks handle (remote_request_id
+     /// "d-<n>", host "localhost") covering prompt + completion - 1 tokens, like
++    // A logical image marker occupies three engine positions. Both roles
++    // see the complete data URLs and independently expand the prompt.
++    fn mock_image_response(body: &Value, mut response: Value) -> Value {
++        if body["return_token_ids"] != true || body["content_parts"].is_null() {
++            return response;
++        }
++        let mut expanded = vec![];
++        let mut ranges = vec![];
++        for token in body["token_ids"].as_array().unwrap() {
++            if *token == 42 {
++                ranges.push(json!({"offset": expanded.len(), "length": 3}));
++                expanded.extend([42, 42, 42]);
++            } else {
++                expanded.push(token.as_i64().unwrap());
++            }
++        }
++        let parts = body["content_parts"].as_array().unwrap();
++        assert_eq!(parts.len(), ranges.len());
++        assert!(parts
++            .iter()
++            .all(|p| p["url"].as_str().unwrap().starts_with("data:image/")));
++        response["mm_placeholders"] = json!({"image": ranges});
++        response["mm_hashes"] = json!({"image": vec!["hash"; parts.len()]});
++        if response["kv_transfer_params"]["do_remote_decode"] == true {
++            response["kv_transfer_params"]["remote_num_tokens"] = json!(expanded.len() + 1);
++        }
++        response["prompt_token_ids"] = json!(expanded);
++        response
++    }
++
+     /// vLLM. Queued failures are returned by the next requests.
+     struct BidirMock {
+         prefill_url: String,
+@@ -3693,15 +3774,18 @@ mod tests {
+                     if let Some(failure) = pf.lock().unwrap().pop_front() {
+                         return mock_failure_response(failure);
+                     }
+-                    axum::Json(json!({
+-                        "choices": [{"token_ids": [1]}],
+-                        "kv_transfer_params": {
+-                            "do_remote_prefill": true, "do_remote_decode": false,
+-                            "remote_block_ids": [[10, 11]], "remote_engine_id": "p0",
+-                            "remote_request_id": "p-req", "remote_host": "10.9.9.9",
+-                            "remote_port": 5600
+-                        }
+-                    }))
++                    axum::Json(mock_image_response(
++                        &body,
++                        json!({
++                            "choices": [{"token_ids": [1]}],
++                            "kv_transfer_params": {
++                                "do_remote_prefill": true, "do_remote_decode": false,
++                                "remote_block_ids": [[10, 11]], "remote_engine_id": "p0",
++                                "remote_request_id": "p-req", "remote_host": "10.9.9.9",
++                                "remote_port": 5600
++                            }
++                        }),
++                    ))
+                     .into_response()
+                 }
+             };
+@@ -3710,16 +3794,17 @@ mod tests {
+                 decode_failures.clone(),
+                 decode_calls.clone(),
+             );
+-            let decode = move |axum::Json(body): axum::Json<Value>| {
+-                let (dp, df, dc) = (dp.clone(), df.clone(), dc.clone());
+-                async move {
+-                    dp.lock().unwrap().push(body["kv_transfer_params"].clone());
+-                    if let Some(failure) = df.lock().unwrap().pop_front() {
+-                        return mock_failure_response(failure);
+-                    }
+-                    let n = dc.fetch_add(1, Ordering::SeqCst) + 1;
+-                    let prompt_len = body["token_ids"].as_array().map_or(0, Vec::len);
+-                    axum::Json(json!({
++            let decode =
++                move |axum::Json(body): axum::Json<Value>| {
++                    let (dp, df, dc) = (dp.clone(), df.clone(), dc.clone());
++                    async move {
++                        dp.lock().unwrap().push(body["kv_transfer_params"].clone());
++                        if let Some(failure) = df.lock().unwrap().pop_front() {
++                            return mock_failure_response(failure);
++                        }
++                        let n = dc.fetch_add(1, Ordering::SeqCst) + 1;
++                        let prompt_len = body["token_ids"].as_array().map_or(0, Vec::len);
++                        axum::Json(mock_image_response(&body, json!({
+                         "choices": [{"token_ids": [1000 + n, 2000 + n]}],
+                         "kv_transfer_params": {
+                             "do_remote_prefill": false, "do_remote_decode": true,
+@@ -3728,10 +3813,10 @@ mod tests {
+                             "remote_host": "localhost", "remote_port": 5700,
+                             "remote_num_tokens": prompt_len + 1
+                         }
+-                    }))
++                    })))
+                     .into_response()
+-                }
+-            };
++                    }
++                };
+
+             let mut servers = Vec::new();
+             let mut urls = Vec::new();
+@@ -3750,6 +3835,7 @@ mod tests {
+                         "/inference/v1/generate",
+                         axum::routing::post(prefill.clone()),
+                     )
++                    .route("/v1/chat/completions", axum::routing::post(prefill.clone()))
+                     .route("/v1/completions", axum::routing::post(prefill)),
+                 axum::Router::new()
+                     .route("/health", axum::routing::get(|| async { "ok" }))
+@@ -3765,6 +3851,7 @@ mod tests {
+                         "/inference/v1/generate",
+                         axum::routing::post(decode.clone()),
+                     )
++                    .route("/v1/chat/completions", axum::routing::post(decode.clone()))
+                     .route("/v1/completions", axum::routing::post(decode)),
+             ] {
+                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+@@ -3928,6 +4015,49 @@ mod tests {
+         assert_eq!(params["remote_port"], 5700);
+     }
+
++    #[tokio::test]
++    async fn test_bidirectional_kv_no_reverse_lease_for_chat() {
++        for enabled in [true, false] {
++            let mock = BidirMock::start().await;
++            let mut router = mock.router(enabled, 0).await;
++            router.image_token_id = Some(42);
++            let mut headers = HeaderMap::new();
++            headers.insert("x-session-id", "eval".parse().unwrap());
++            let response = router.route_transparent(
++                Some(&headers),
++                "/v1/chat/completions",
++                &Method::POST,
++                json!({"model":"m","messages":[{"role":"user","content":"Hello"}],"max_tokens":8}),
++                None,
++            ).await;
++            assert_eq!(response.status(), StatusCode::OK);
++            let d = &mock.decode_params()[0];
++            assert_eq!(d["remote_request_id"], "p-req");
++            assert_eq!(d["do_remote_prefill"], true);
++            assert_eq!(
++                d.get("prime_rl_skip_reverse_kv"),
++                enabled.then_some(&Value::Bool(true))
++            );
++            assert!(mock.prefill_params()[0]
++                .get("prime_rl_skip_reverse_kv")
++                .is_none());
++        }
++    }
++
++    #[tokio::test]
++    async fn test_bidirectional_kv_skip_unsupported_media_keep_valid_images() {
++        let mock = BidirMock::start().await;
++        let mut router = mock.router(true, 0).await;
++        router.image_token_id = Some(42);
++        let mut s = image_turn();
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.extra["content_parts"][0]["url"] = json!("data:image/gif;base64,YQ==");
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        let d = mock.decode_params();
++        assert!(d[0].get("prime_rl_skip_reverse_kv").is_none());
++        assert_eq!(d[1]["prime_rl_skip_reverse_kv"], true);
++    }
++
+     #[tokio::test]
+     async fn test_bidirectional_kv_hands_previous_turn_to_prefill_once() {
+         let mock = BidirMock::start().await;
+@@ -3994,6 +4124,66 @@ mod tests {
+         assert_reads(&p[5], "d-5");
+     }
+
++    fn image_turn() -> TokenSession {
++        let mut session = TokenSession::new("images");
++        session.tokens = vec![1, 42, 3];
++        session.extra = json!({"model":"m","return_token_ids":true,
++            "content_parts":[{"type":"image_url","url":"data:image/png;base64,YQ=="}]});
++        session
++    }
++
++    #[tokio::test]
++    async fn test_bidirectional_inline_images_extend_and_replace() {
++        let mock = BidirMock::start().await;
++        let mut router = mock.router(true, 0).await;
++        router.image_token_id = Some(42);
++        let mut s = image_turn();
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.tokens.extend([42, 5]);
++        s.extra["content_parts"]
++            .as_array_mut()
++            .unwrap()
++            .push(json!({"type":"image_url","url":"data:image/png;base64,Yg=="}));
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.extra["content_parts"].as_array_mut().unwrap().swap(0, 1);
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.extra["content_parts"][0]["url"] = json!("data:image/png;base64,Yw==");
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.tokens.swap(0, 1);
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        s.extra["cache_salt"] = json!("other");
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        let p = mock.prefill_params();
++        assert_cold(&p[0]);
++        assert_reads(&p[1], "d-1");
++        assert_eq!(p[1]["remote_num_tokens"], 6); // 3 logical + 2 extra pads + 1 generated
++        assert_reads(&p[2], "d-2");
++        assert_eq!(p[2]["remote_num_tokens"], 15);
++        for params in &p[3..] {
++            assert_cold(params);
++        }
++    }
++
++    #[tokio::test]
++    async fn test_bidirectional_inline_images_opt_in_and_retry() {
++        let mock = BidirMock::start().await;
++        let mut router = mock.router(true, 1).await;
++        let mut s = image_turn();
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        router.image_token_id = Some(42);
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        mock.fail_prefill(&[MockFailure::Status(503)]);
++        assert_eq!(s.turn(&router).await, StatusCode::OK);
++        let p = mock.prefill_params();
++        for params in &p[..3] {
++            assert_cold(params);
++        }
++        assert_reads(&p[3], "d-3");
++        assert_cold(&p[4]);
++    }
++
+     #[tokio::test]
+     async fn test_bidirectional_kv_skips_multimodal_requests() {
+         // With features/content_parts, identical placeholder tokens can carry
