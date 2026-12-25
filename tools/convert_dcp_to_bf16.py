@@ -107,7 +107,7 @@ class Checkpoint:
     model: nn.Module
     model_config: TrainerModelConfig
     tokenizer_config: TokenizerConfig
-    source: str
+    source: str | None = None
 
 
 class MetadataReader(FileSystemReader):
@@ -208,6 +208,7 @@ def source_groups(checkpoint: Checkpoint) -> list[list[str]]:
     passthrough = [op for op in chain if isinstance(op, Passthrough)]
     if not frozen and not passthrough:
         return []
+    assert checkpoint.source is not None
     weight_map = source_weight_map(checkpoint.source)
     groups = []
     for key in frozen:
@@ -313,6 +314,7 @@ def write_weights(
         return write_shard(index, load_layer(checkpoint, keys))
 
     def write_source(index: int, keys: list[str]) -> tuple[str, dict[str, int]]:
+        assert checkpoint.source is not None
         weight_map = source_weight_map(checkpoint.source)
         shard = {}
         for file in sorted({weight_map[key] for key in keys}):
@@ -480,6 +482,7 @@ def convert(
             write_peft_adapter(checkpoint.model, load_adapter(checkpoint), staging_dir, lora)
         else:
             logger.info(f"Saving model assets to {staging_dir}")
+            assert checkpoint.source is not None
             save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
             logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU")
             write_weights(checkpoint, staging_dir, workers)

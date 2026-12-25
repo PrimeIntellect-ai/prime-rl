@@ -46,6 +46,7 @@ def convert(
     with tempfile.TemporaryDirectory(prefix=f".{output_dir.name}-", dir=output_dir.parent) as directory:
         staging_dir = Path(directory)
         logger.info(f"Saving model assets to {staging_dir}")
+        assert checkpoint.source is not None
         save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
         logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU and quantizing on {device}")
         weight_map = write_weights(checkpoint, staging_dir, workers, transform=quantize)
