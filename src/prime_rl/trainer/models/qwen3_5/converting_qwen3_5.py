@@ -9,6 +9,8 @@ def is_hf_state_dict(state_dict: dict[str, Tensor]) -> bool:
 
 
 def is_prime_state_dict(state_dict: dict[str, Tensor]) -> bool:
+    if any(name == "mtp.fc.weight" for name in state_dict):
+        return False
     if any(name.endswith("mlp.experts.gate_proj") for name in state_dict):
         return True
     has_qwen_layers = any(name.endswith("linear_attn.A_log") for name in state_dict)

@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
-from prime_rl.trainer.model import resolve_auto_attn
+from prime_rl.trainer.model import resolve_auto_attn, snapshot_converts_to_prime
 from prime_rl.trainer.models import get_custom_causal_lm_cls, get_custom_vlm_cls
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
@@ -15,6 +15,7 @@ from prime_rl.trainer.models.qwen3_5 import (
     Qwen3_5TextConfig,
     Qwen3_5VisionConfig,
 )
+from prime_rl.trainer.models.qwen3_5.converting_qwen3_5 import is_hf_state_dict, is_prime_state_dict
 from prime_rl.trainer.vlm import get_vision_encoder
 from prime_rl.utils.cp import CPContext
 
@@ -209,3 +210,19 @@ def test_moe_router_replay():
 
     out_replay["logits"].sum().backward()
     assert prime_model.model.embed_tokens.weight.grad is not None
+
+
+def test_qwen3_5_dense_hf_checkpoint_with_mtp_converts_to_prime():
+    """Dense HF Qwen3.5 checkpoints containing mtp.fc.weight must not be classified as prime."""
+    hf_dense_mtp = {"model.layers.0.linear_attn.A_log": None, "mtp.fc.weight": None}
+    prime_dense = {"model.layers.0.linear_attn.A_log": None}
+
+    assert is_hf_state_dict(hf_dense_mtp) is True
+    assert is_prime_state_dict(hf_dense_mtp) is False
+    assert is_hf_state_dict(prime_dense) is False
+    assert is_prime_state_dict(prime_dense) is True
+
+    model_stub = MagicMock()
+    model_stub.is_hf_state_dict.side_effect = is_hf_state_dict
+    model_stub.is_prime_state_dict.side_effect = is_prime_state_dict
+    assert snapshot_converts_to_prime(model_stub, hf_dense_mtp, prime_dense) is True
