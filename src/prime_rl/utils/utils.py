@@ -35,7 +35,7 @@ def _run_exit_callbacks() -> bool:
     return in_collective
 
 
-def _exit_now(code: int) -> None:
+def exit_now(code: int) -> None:
     """Exit without destroying the process group or joining background threads, which would wait for collectives
     other ranks may never join."""
     get_logger().complete()
@@ -51,7 +51,7 @@ def _process_group_initialized() -> bool:
 
 def _finish_exit() -> None:
     if _run_exit_callbacks():
-        _exit_now(1)
+        exit_now(1)
     destroy_process_group()
 
 
@@ -60,7 +60,7 @@ def _handle_keyboard_interrupt() -> None:
     distributed is initialized (those can block on in-flight collectives)."""
     _exit_callbacks.clear()
     if _process_group_initialized():
-        _exit_now(130)
+        exit_now(130)
 
 
 def destroy_process_group() -> None:
@@ -129,7 +129,7 @@ def clean_exit(func: Callable) -> Callable:
                     # A failed rank exits now, so the launcher tears the job down: destroying the process group
                     # (and joining background threads at exit) waits for collectives the other ranks may never
                     # join, until the NCCL watchdog fires.
-                    _exit_now(1)
+                    exit_now(1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 sys.exit(1)
             finally:
