@@ -131,20 +131,74 @@ def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monke
         _, params = scheduler.request_finished(request, ([5, 6, 7],))
         assert params["remote_num_tokens"] == request.num_computed_tokens and seen[-1][1] == ([5, 6, 7],)
 
-    # A recurrent state cannot be cut back: hand back nothing when a step ran past the last valid position (async
-    # scheduling after a stop token), and the blocks and state as they are when none did.
-    scheduler.kv_cache_config.kv_cache_groups.append(_group(MambaManager, 16))
-    stopped_heartbeats = []
-    scheduler._stop_heartbeat = stopped_heartbeats.append
-    scheduler._reqs_not_processed, scheduler._reqs_need_save = set(), {"turn-1": None}
-    num_seen = len(seen)
-    request = _FakeFinish(RequestStatus.FINISHED_STOPPED, 39, 39, dict(decode))
-    assert scheduler.request_finished(request, ([5, 6, 7], [9])) == (False, None)
-    assert len(seen) == num_seen and stopped_heartbeats == ["turn-1"]
-    assert scheduler._reqs_not_processed == {"turn-1"} and not scheduler._reqs_need_save
-    request = _FakeFinish(RequestStatus.FINISHED_STOPPED, 39, 38, dict(decode))
-    _, params = scheduler.request_finished(request, ([5, 6, 7], [9]))
-    assert params["remote_num_tokens"] == 38 and seen[-1] == (38, ([5, 6, 7], [9]))
+
+def test_hybrid_turn_is_handed_back_from_its_start(monkeypatch):
+    """A recurrent state cannot be cut back, so a turn that a step ran past is handed back up to the copy that decode
+    made when the turn started, and not at all without one. The copy is freed with the request's blocks."""
+    from vllm.v1.core.block_pool import BlockPool
+    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+    from vllm.v1.request import RequestStatus
+
+    from prime_rl.inference.patches import (
+        monkey_patch_nixl_bidirectional_spec_decode_coverage,
+        monkey_patch_nixl_bidirectional_turn_start_state,
+    )
+
+    def original(self, request, block_ids):
+        return True, {"remote_num_tokens": request.num_computed_tokens, "remote_block_ids": block_ids}
+
+    monkeypatch.setattr(NixlPullConnectorScheduler, "request_finished", original)
+    monkeypatch.setattr(
+        NixlPullConnectorScheduler, "bind_kv_cache_manager", NixlPullConnectorScheduler.bind_kv_cache_manager
+    )
+    monkeypatch.setattr(SingleTypeKVCacheManager, "pop_blocks_for_free", SingleTypeKVCacheManager.pop_blocks_for_free)
+    monkey_patch_nixl_bidirectional_spec_decode_coverage()
+    monkey_patch_nixl_bidirectional_turn_start_state()
+
+    pool = BlockPool(num_gpu_blocks=8, enable_caching=False, hash_block_size=16)
+    attention, mamba = object.__new__(FullAttentionManager), object.__new__(MambaManager)
+    attention.req_to_blocks, mamba.req_to_blocks = (
+        {"turn-1": pool.get_new_blocks(3)},
+        {"turn-1": pool.get_new_blocks(1)},
+    )
+    mamba.num_speculative_blocks, mamba.prefix_caching, mamba._pending_cow_copies = 0, False, []
+    mamba.num_cached_block, mamba._partial_hit_reqs = {}, {}
+    manager = SimpleNamespace(
+        coordinator=SimpleNamespace(single_type_managers=(attention, mamba)),
+        block_pool=pool,
+        allocate_slots=lambda request, num_new_tokens, num_new_computed_tokens=0: "allocated",
+    )
+    scheduler = object.__new__(NixlPullConnectorScheduler)
+    scheduler.is_bidirectional_kv_xfer_enabled = True
+    scheduler.kv_cache_config = SimpleNamespace(
+        kv_cache_groups=[_group(FullAttentionManager, 16), _group(MambaManager, 16)]
+    )
+    scheduler._stop_heartbeat = lambda request_id: None
+    scheduler._reqs_not_processed, scheduler._reqs_need_save = set(), {}
+    scheduler.bind_kv_cache_manager(manager)
+
+    # 23 prompt tokens, all but the last loaded from prefill, then 16 output tokens ending on a stop token.
+    decode = {"do_remote_decode": False, "do_remote_prefill": False, "_remote_blocks_processed": True}
+    request = _FakeFinish(None, 23, 22, decode)
+    request.num_prompt_tokens, request.num_output_tokens = 23, 0
+    assert manager.allocate_slots(request, 1) == "allocated"
+    manager.allocate_slots(request, 1)  # a later step does not copy again
+    [(source, copy)] = mamba._pending_cow_copies
+    assert source is mamba.req_to_blocks["turn-1"][0] and copy is not source
+
+    request.status, request.num_tokens = RequestStatus.FINISHED_STOPPED, 39
+    block_ids = ([5, 6, 7], [source.block_id])
+    request.num_computed_tokens = 38  # no step in flight: the running state matches
+    _, params = scheduler.request_finished(request, block_ids)
+    assert params == {"remote_num_tokens": 38, "remote_block_ids": block_ids}
+    request.num_computed_tokens = 39  # the stop token was fed in
+    _, params = scheduler.request_finished(request, block_ids)
+    assert params == {"remote_num_tokens": 22, "remote_block_ids": ([5, 6], [copy.block_id])}
+    assert request.num_computed_tokens == 39
+
+    assert mamba.pop_blocks_for_free("turn-1") == [source, copy]
+    assert scheduler.request_finished(request, block_ids) == (False, None)
+    assert scheduler._reqs_not_processed == {"turn-1"}
 
 
 def _lease_worker(monkeypatch, leases: dict[str, float]):
