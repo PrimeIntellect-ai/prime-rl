@@ -48,6 +48,24 @@ def open_chunk(directory: Path, number: int, suffix: str = ".jsonl") -> BinaryIO
         return pyzstd.SeekableZstdFile(path.with_name(path.name + ".zst"), "rb")
 
 
+def drop_torn_tail(path: Path) -> None:
+    """Cut a last line that a crash left without its newline: the next append would continue it, and
+    readers would lose both records."""
+    if not path.is_file():
+        return
+    with open(path, "r+b") as f:
+        size = end = f.seek(0, 2)
+        newline = -1
+        while end and newline < 0:
+            start = max(0, end - (1 << 20))
+            f.seek(start)
+            newline = f.read(end - start).rfind(b"\n")
+            end = start
+        keep = end + newline + 1
+        if keep < size:
+            f.truncate(keep)
+
+
 def seal(path: Path) -> None:
     """Compress a finished chunk beside itself, then drop the plain file."""
     target = path.with_name(path.name + ".zst")
@@ -85,7 +103,10 @@ class ChunkedJsonl:
         for number, plain in numbers.items():
             if plain and number != self.number and compress:
                 self._seal(number)
-        self.file = open(chunk_path(directory, self.number, suffix), "ab")
+        path = chunk_path(directory, self.number, suffix)
+        if suffix == ".jsonl":
+            drop_torn_tail(path)
+        self.file = open(path, "ab")
         self.size = self.file.tell()
 
     def append(self, *parts: bytes) -> tuple[int, int]:
