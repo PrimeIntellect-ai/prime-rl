@@ -183,11 +183,15 @@ class DeduplicatedPlan:
     inverse: Int[Tensor, "..."]
 
 
-class DeduplicatingRowShardedLookup(RowShardedLookup):
+class DeduplicatingRowShardedLookup:
     """`RowShardedLookup` that sends each distinct id once, for tables whose ids repeat a lot (DeepSeek-V4.1's engram).
 
     Finds the distinct ids without `torch.unique`, whose output size makes it wait for the GPU: the per-rank counts
     of distinct ids go through `RowShardedLookup`'s count exchange, whose one host sync serves every table."""
+
+    def __init__(self, mesh: DeviceMesh) -> None:
+        self._base = RowShardedLookup(mesh)
+        self.mesh = mesh
 
     def plan(self, num_rows: Sequence[int], ids: Sequence[Int[Tensor, "..."]]) -> list[DeduplicatedPlan]:
         num_ranks = self.mesh.size()
@@ -196,7 +200,7 @@ class DeduplicatingRowShardedLookup(RowShardedLookup):
             deduplicate_sorted(table_ids, table_rows_per_rank, num_ranks)
             for table_ids, table_rows_per_rank in zip(ids, rows_per_rank, strict=True)
         ]
-        send_splits, recv_splits = self.exchange_counts([send_counts for _, _, send_counts in tables])
+        send_splits, recv_splits = self._base.exchange_counts([send_counts for _, _, send_counts in tables])
         plans = []
         for (unique_ids, inverse, _), send, recv, table_rows_per_rank in zip(
             tables, send_splits, recv_splits, rows_per_rank, strict=True
@@ -209,10 +213,10 @@ class DeduplicatingRowShardedLookup(RowShardedLookup):
         return plans
 
     def receive(self, rows: tuple[Tensor, Tensor], plan: DeduplicatedPlan) -> Float[Tensor, "... head_dim"]:
-        return _ExpandRows.apply(super().receive(rows, plan.unique), plan.inverse)
+        return _ExpandRows.apply(self._base.receive(rows, plan.unique), plan.inverse)
 
     def send(self, weight: DTensor, plan: DeduplicatedPlan) -> tuple[Tensor, Tensor]:
-        return super().send(weight, plan.unique)
+        return self._base.send(weight, plan.unique)
 
 
 def deduplicate_sorted(

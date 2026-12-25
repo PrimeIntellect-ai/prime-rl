@@ -117,7 +117,7 @@ def _prepare(
     scales_of,
     streams: Streams,
     buffer: Tensor | None = None,
-    staged: set[int] = frozenset(),
+    staged: set[int] | frozenset[int] = frozenset(),
 ) -> tuple[Tensor, torch.cuda.Event]:
     """Form the unit's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, into its input buffer
     (``buffer``, where the gradient pipeline already staged those of ``staged``, by model parameter id). Returns the
@@ -723,6 +723,7 @@ class OffloadedMuon:
     def finish_hidden(self, gradients: dict[int, Tensor], *, gradient_scale: float, accumulation_scale: float) -> None:
         """Complete a step whose updates ran during backward. ``gradients`` maps each master's id to its gradient sum."""
         hidden = self._hidden
+        assert hidden is not None
         wait_start = time.perf_counter()
         with self._condition:
             if not self._condition.wait_for(lambda: hidden.workers_done == 2, timeout=self._timeout):

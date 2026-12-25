@@ -446,7 +446,7 @@ class DataLoader:
                 .reshape(packed_routed_experts.shape)
                 .unsqueeze(0)
             )
-        support = _decode_support(micro_batch.sampler_support)
+        support_ids, support_logprobs, support_offsets, support_replayed = _decode_support(micro_batch.sampler_support)
 
         def stream(name: str, dtype: type[np.generic]) -> Tensor | None:
             """Share writable packed streams with torch. Copy only to widen or detach a read-only frame."""
@@ -473,7 +473,10 @@ class DataLoader:
             mm_refs=micro_batch.mm_refs,
             mm_token_type_ids=stream("mm_token_type_ids", np.int64),
             routed_experts=routed_experts,
-            **support,
+            support_ids=support_ids,
+            support_logprobs=support_logprobs,
+            support_offsets=support_offsets,
+            support_replayed=support_replayed,
             rl_weights=stream("rl_weights", np.float32),
             ce_weights=stream("ce_weights", np.float32),
             ref_kl_weights=stream("ref_kl_weights", np.float32),
@@ -481,21 +484,23 @@ class DataLoader:
         )
 
 
-def _decode_support(support: SamplerSupport | None) -> dict[str, Tensor | None]:
+def _decode_support(
+    support: SamplerSupport | None,
+) -> tuple[Tensor | None, Tensor | None, Tensor | None, Tensor | None]:
     """The packed sampler support as token-major CSR tensors."""
     if support is None:
-        return dict(support_ids=None, support_logprobs=None, support_offsets=None, support_replayed=None)
+        return None, None, None, None
     counts = np.frombuffer(support.counts, dtype=np.int32)
     offsets = np.zeros(len(counts) + 1, dtype=np.int64)
     np.cumsum(counts, out=offsets[1:])
     logprobs = None
     if support.logprobs is not None:
         logprobs = torch.from_numpy(np.frombuffer(support.logprobs, dtype=np.float32).copy())
-    return dict(
-        support_ids=torch.from_numpy(np.frombuffer(support.ids, dtype=np.int32).copy()),
-        support_logprobs=logprobs,
-        support_offsets=torch.from_numpy(offsets),
-        support_replayed=torch.from_numpy(np.frombuffer(support.replayed, dtype=np.bool_).copy()),
+    return (
+        torch.from_numpy(np.frombuffer(support.ids, dtype=np.int32).copy()),
+        logprobs,
+        torch.from_numpy(offsets),
+        torch.from_numpy(np.frombuffer(support.replayed, dtype=np.bool_).copy()),
     )
 
 
@@ -566,12 +571,13 @@ def validate_score_centering_data(batch: TensorMicroBatch, *, vocab_size: int) -
     if not mask.any():
         return
     ids, values, offsets = batch["support_ids"], batch["support_logprobs"], batch["support_offsets"]
-    if ids is None or values is None:
+    replayed = batch["support_replayed"]
+    if ids is None or values is None or offsets is None or replayed is None:
         raise ValueError("Score centering requires top logprobs on every RL token")
     counts = offsets.diff()
     rows = torch.repeat_interleave(torch.arange(len(counts)), counts)
     errors = score_centering_data_errors(
-        batch["input_ids"][0], mask, ids, values, rows, batch["support_replayed"], vocab_size=vocab_size
+        batch["input_ids"][0], mask, ids, values, rows, replayed, vocab_size=vocab_size
     )
     raise_score_centering_data_errors([errors])
 

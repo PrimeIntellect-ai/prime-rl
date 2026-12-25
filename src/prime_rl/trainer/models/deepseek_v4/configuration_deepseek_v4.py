@@ -249,7 +249,7 @@ class DeepseekV4Config(PretrainedConfig):
         self.rope_parameters = self._nest_rope_parameters(raw_rope_parameters)
         self.validate_architecture()
 
-    def _nest_rope_parameters(self, raw_rope_parameters: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+    def _nest_rope_parameters(self: Any, raw_rope_parameters: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
         """Split RoPE parameters into the `main` and `compress` sets the rotary reads."""
         rope_parameters = raw_rope_parameters or {}
         if isinstance(rope_parameters.get("main"), dict) and isinstance(rope_parameters.get("compress"), dict):

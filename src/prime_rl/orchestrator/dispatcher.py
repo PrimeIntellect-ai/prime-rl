@@ -905,7 +905,7 @@ class Dispatcher:
     def queued_results(self) -> list[DispatchResult]:
         """The results waiting for the orchestrator, oldest first, without taking them:
         those in ``out_q`` and those on their way in."""
-        return [*self.out_q._queue, *self.emitting]
+        return [*getattr(self.out_q, "_queue"), *self.emitting]
 
     def _release_episodes(self, episodes: Iterable[EpisodeHead]) -> None:
         """Delete the training arrays env workers kept for episodes no sink will see."""
@@ -1046,8 +1046,10 @@ class Dispatcher:
     async def get(self) -> DispatchResult:
         """Take the next terminal result off ``out_q``."""
         item = await self.out_q.get()
-        if not isinstance(item, (DispatchFailure, GroupCancellation)) and item.run.work.type == "train":
-            self.queued_train_rollouts -= len(item.traces)
+        if not isinstance(item, (DispatchFailure, GroupCancellation)):
+            work = getattr(item.run, "work", None)
+            if work is not None and work.type == "train":
+                self.queued_train_rollouts -= len(item.traces)
         return item
 
     async def drop_group(self, group_id: uuid.UUID, *, reason: CancelReason) -> int:

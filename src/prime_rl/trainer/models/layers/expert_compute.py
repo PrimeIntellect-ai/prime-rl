@@ -49,6 +49,8 @@ class FusedDispatchExpertCompute(Protocol):
 
     def validate(self, experts: "GroupedExperts") -> None: ...
 
+    def validate_top_k(self, top_k: int) -> None: ...
+
     def __call__(
         self,
         experts: "GroupedExperts",
@@ -76,7 +78,7 @@ def broadcast_expert_bias(
 class GroupedGemmExpertCompute:
     def __init__(
         self,
-        gemm: Callable[[torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor],
+        gemm: Callable[..., torch.Tensor],
         token_group_alignment: int = 8,
     ) -> None:
         self.gemm = gemm

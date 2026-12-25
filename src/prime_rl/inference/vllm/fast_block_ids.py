@@ -122,8 +122,8 @@ def monkey_patch_fast_block_ids() -> None:
             _log_stats()
             return result
 
-        get_block_ids.__wrapped__ = orig_get
-        get_block_ids._prime_fast = True
+        setattr(get_block_ids, "__wrapped__", orig_get)
+        setattr(get_block_ids, "_prime_fast", True)
         KVCacheBlocks.get_block_ids = get_block_ids
 
     try:
@@ -157,8 +157,8 @@ def monkey_patch_fast_block_ids() -> None:
             _log_stats()
         return orig_alloc(self, request, blocks, num_external_tokens)
 
-    update_state_after_alloc.__wrapped__ = orig_alloc
-    update_state_after_alloc._prime_fast = True
+    setattr(update_state_after_alloc, "__wrapped__", orig_alloc)
+    setattr(update_state_after_alloc, "_prime_fast", True)
     cls.update_state_after_alloc = update_state_after_alloc
     logger.info(
         "Fast block ids: get_block_ids %s, NIXL update_state_after_alloc patched",

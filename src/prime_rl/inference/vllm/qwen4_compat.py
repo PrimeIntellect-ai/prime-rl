@@ -150,7 +150,7 @@ def _patch_qwen4_config_loading() -> None:
         config = vllm_config_utils._maybe_remap_hf_config_attrs(config)
         return adapted, config
 
-    parse._prime_rl_qwen4_moe = True
+    setattr(parse, "_prime_rl_qwen4_moe", True)
     parser_cls.parse = parse
 
 

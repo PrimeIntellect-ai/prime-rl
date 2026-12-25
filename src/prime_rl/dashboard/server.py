@@ -24,7 +24,7 @@ from collections import OrderedDict
 from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict, TypeGuard
 
 import msgspec
 import numpy as np
@@ -265,9 +265,13 @@ def source_total_episodes(source: dict) -> int | None:
     taskset = (source.get("env") or {}).get("taskset") or {}
     limit = (source.get("select") or {}).get("limit")
     tasks = taskset.get("tasks")
-    if limit is None and not tasks:
+    if limit is not None:
+        count = limit
+    elif tasks:
+        count = len(tasks)
+    else:
         return None
-    return (limit if limit is not None else len(tasks)) * (source.get("group_size") or 1)
+    return count * (source.get("group_size") or 1)
 
 
 def eval_totals(config: dict) -> dict[str, int | None]:
@@ -280,7 +284,9 @@ def eval_totals(config: dict) -> dict[str, int | None]:
 
 def eval_total_episodes(config: dict) -> int | None:
     totals = [source_total_episodes(s) for s in config.get("source") or []]
-    return None if any(t is None for t in totals) else sum(totals) or None
+    if any(t is None for t in totals):
+        return None
+    return sum(t for t in totals if t is not None) or None
 
 
 def run_meta(run_dir: Path, progress: bool = True) -> dict:
@@ -522,7 +528,7 @@ def report_title(path: Path) -> str | None:
 def list_reports(run: str) -> dict:
     """Markdown reports under <run>/reports/, newest first."""
     reports_dir = get_run_dir(run) / "reports"
-    rows = []
+    rows: list[dict[str, Any]] = []
     for path in reports_dir.glob("*.md") if reports_dir.is_dir() else []:
         try:
             stat = path.stat()
@@ -573,6 +579,10 @@ def read_metrics(run: str, offset: int = 0) -> dict:
     return {"rows": rows, "offset": offset + consumed, "size": size}
 
 
+def _is_num(value: object) -> TypeGuard[int | float]:
+    return type(value) in (int, float)
+
+
 @lru_cache(maxsize=8)
 class MetricColumns:
     """Transpose batches into a temporary file. Each block starts with per-series offsets."""
@@ -584,6 +594,8 @@ class MetricColumns:
 
     def __init__(self, path):
         self.lock = threading.Lock()
+        self.stat: os.stat_result | None = None
+        self.mark: bytes = b""
 
     def reset(self, run_dir):
         self.file, self.blocks, self.ids, self.keys = tempfile.TemporaryFile(buffering=0), [], {}, []
@@ -630,12 +642,12 @@ class MetricColumns:
                 continue
             step, win = row.get("step"), row.get("rollout/window")
             t = row.get("time") if row.get("time") is not None else row.get("_timestamp")
-            if step is None and type(win) not in (float, int) and type(t) in (float, int):
+            if step is None and not _is_num(win) and _is_num(t):
                 self.zero = float(t) if self.zero is None else self.zero
                 x, producer, axis = max(0, float(t) - self.zero), "infer", 1
-            elif type(step) in (float, int):
+            elif _is_num(step):
                 self.step = step if self.step is None else max(step, self.step)
-                x, axis = (win, 2) if type(win) in (float, int) else (step, 0)
+                x, axis = (win, 2) if _is_num(win) else (step, 0)
                 producer = self.producer(row)
             else:
                 continue
@@ -656,10 +668,10 @@ class MetricColumns:
             if axis == 1 and len(raw) > 128 << 10:
                 latest = row
         known = {k: i for i, k, _, axis in self.keys if axis & 1} if latest else {}
-        if stop > 1 << 20 and len(known) != len(self.order) and 1024 < len(known) <= 8192:
+        if stop > 1 << 20 and len(known) != len(self.order) and 1024 < len(known) <= 8192 and latest is not None:
             names = {k: known[k] for k in latest if k in known} | known
             self.order = array("I", names.values())
-            fs = [("step", type(None)), ("time", float)]
+            fs: list[Any] = [("step", type(None)), ("time", float)]
             fs += [(f"m{i}", float, msgspec.field(name=k, default=math.nan)) for k, i in names.items()]
             try:
                 st = msgspec.defstruct("Sample", [*fs, ("producer", object, None)], forbid_unknown_fields=True)
@@ -699,7 +711,7 @@ def metric_columns(run: str, offset: int, version: str, cursors: dict[int, int])
         raise HTTPException(400, "invalid metric cursors")
     index = MetricColumns(path)
     with index.lock, path.open("rb", buffering=2 << 20) as f:
-        fd, stat, old = f.fileno(), os.fstat(f.fileno()), getattr(index, "stat", None)
+        fd, stat, old = f.fileno(), os.fstat(f.fileno()), index.stat
         mark = os.pread(fd, min(64, old.st_size), max(0, old.st_size - 64)) if old else b""
         rewrote = old and (stat.st_size <= old.st_size and stat.st_ctime_ns != old.st_ctime_ns or mark != index.mark)
         if not index.version or not old or not os.path.samestat(old, stat) or rewrote:
@@ -1156,7 +1168,7 @@ def trace_semantic_edges(trace: dict, trace_index: int) -> list[dict]:
         return []
 
     incoming = {edge["target_node"] for edge in edges}
-    for target_node in sorted(call_nodes - incoming, key=call_order.get):
+    for target_node in sorted(call_nodes - incoming, key=call_order.__getitem__):
         source_node = physical_continuation_source(nodes, call_nodes, target_node)
         if source_node is None or call_order[source_node] >= call_order[target_node]:
             continue
@@ -1506,11 +1518,16 @@ def stream_index_file(run_dir: Path) -> Path:
     return get_index_path(get_trace_stream(run_dir))
 
 
-_BR_F = [(k, object, None) for k in sorted(SORT_KEYS | {"id", "line", "kind", "env", "ok", "position", "step"})]
+_BR_F: list[Any] = [
+    (k, object, None) for k in sorted(SORT_KEYS | {"id", "line", "kind", "env", "ok", "position", "step"})
+]
 _BR_F += [("chunk", int, 0), ("offset", int, 0), ("trace_ids", tuple, ())]
-_BR_NS = {"get": lambda r, k, d=None: getattr(r, k, d), "__getitem__": object.__getattribute__}
-_BR_NS["__setitem__"] = msgspec.Struct.__setattr__
-BrowseRow = msgspec.defstruct("BrowseRow", _BR_F, namespace=_BR_NS, gc=False)
+_BR_NS: dict[str, Any] = {
+    "get": lambda r, k, d=None: getattr(r, k, d),
+    "__getitem__": object.__getattribute__,
+    "__setitem__": msgspec.Struct.__setattr__,
+}
+BrowseRow: Any = msgspec.defstruct("BrowseRow", _BR_F, namespace=_BR_NS, gc=False)
 
 
 def index_rows(path: Path, annotations=False):
@@ -1712,8 +1729,8 @@ def list_stream_episodes(
     if page and isinstance(page[0], BrowseRow):
         with stream_index_file(run_dir).open("rb") as f:
             for i, r in enumerate(page):
-                f.seek(r.position)
-                page[i] = dict(msgspec.json.decode(f.readline()), step=r.step)
+                f.seek(getattr(r, "position"))
+                page[i] = dict(msgspec.json.decode(f.readline()), step=getattr(r, "step"))
     return {
         "etag": current_etag,
         "lines": lines,
@@ -1863,7 +1880,7 @@ def rendered_token_text(trace: dict, model: str | None) -> dict:
 
 
 def _view(name, keys, **fields):
-    return TypedDict(name, dict.fromkeys(keys.split(), object) | fields, total=False)
+    return TypedDict(name, dict.fromkeys(keys.split(), object) | fields, total=False)  # ty: ignore[invalid-argument-type]
 
 
 _cmn = "id task errors ok num_input_tokens num_output_tokens num_total_tokens num_turns usage stop_condition"
@@ -2027,7 +2044,7 @@ def episode_at(run_dir: Path, line: int) -> tuple[int, int]:
 def get_transcript(run: str, line: int, previous: str = "") -> Response:
     root = get_run_dir(run)
     path, at = require_stream(root), episode_at(root, line)
-    src = chunk_path(path, at[0]) if at else path
+    src = chunk_path(path, at[0])
     st = (src if src.exists() else src.with_suffix(".jsonl.zst")).stat()
     anns = [p.stat() for s in annotation_streams(root) if (p := get_index_path(s)).exists()]
     akey = [(a.st_ino, a.st_size, a.st_mtime_ns, a.st_ctime_ns) for a in anns]
@@ -2150,7 +2167,9 @@ def validate_view_command(cmd: dict) -> dict:
     address = (step, kind, subset)
     if any(value is not None for value in address) and not all(value is not None for value in address):
         raise HTTPException(400, "trace addressing needs step, kind, and subset together")
-    path = traces_path(run, step, kind, subset) if all(value is not None for value in address) else None
+    path = (
+        traces_path(run, step, kind, subset) if step is not None and kind is not None and subset is not None else None
+    )
 
     needs_episode = episode is not None or line is not None
     if needs_episode and path is None:
@@ -2168,6 +2187,7 @@ def validate_view_command(cmd: dict) -> dict:
             raise HTTPException(409, f"episode id {episode!r} is not unique in {kind}/{subset} at step {step}")
         line = cmd["line"] = matches[0]
     if line is not None:
+        assert path is not None
         rec = read_episode_at(path, line, episode_at(run_dir, line))
 
     selected_trace = None
@@ -2178,6 +2198,7 @@ def validate_view_command(cmd: dict) -> dict:
             raise HTTPException(404, f"trace {trace_index} not found in episode")
         selected_trace = traces[trace_index]
     if branch_index is not None:
+        assert selected_trace is not None
         nodes = selected_trace.get("nodes") or []
         parents = {node.get("parent") for node in nodes if "parent" in node}
         branches = [i for i in range(len(nodes)) if i not in parents]
@@ -2190,6 +2211,7 @@ def validate_view_command(cmd: dict) -> dict:
             raise HTTPException(400, "highlight must be a list of objects")
         if len(highlight) > 50:
             raise HTTPException(400, "highlight may contain at most 50 entries")
+        assert selected_trace is not None
         nodes = selected_trace.get("nodes") or []
         for h in highlight:
             unknown = set(h) - HIGHLIGHT_KEYS

@@ -102,7 +102,7 @@ def monkey_patch_fast_prefix_lookup() -> None:
     def _fast_map(block_pool):
         """The plain dict + block list of the pool's hash map, or None if this pool is not the stock one."""
         m = getattr(block_pool, "cached_block_hash_to_block", None)
-        if type(m) is not BlockHashToBlockMap or type(m).get_one_block is not orig_get_one:
+        if type(m) is not BlockHashToBlockMap or getattr(type(m), "get_one_block", None) is not orig_get_one:
             return None
         return m
 
@@ -136,8 +136,8 @@ def monkey_patch_fast_prefix_lookup() -> None:
             return ref
         return out
 
-    get_cached_block._prime_fast = True
-    get_cached_block.__wrapped__ = orig_get
+    setattr(get_cached_block, "_prime_fast", True)
+    setattr(get_cached_block, "__wrapped__", orig_get)
     BlockPool.get_cached_block = get_cached_block
 
     cdiv = stm.cdiv
@@ -361,8 +361,8 @@ def monkey_patch_fast_prefix_lookup() -> None:
             _log_stats()
             return out
 
-        find_longest_cache_hit._prime_fast = True
-        find_longest_cache_hit.__wrapped__ = orig
+        setattr(find_longest_cache_hit, "_prime_fast", True)
+        setattr(find_longest_cache_hit, "__wrapped__", orig)
         manager.find_longest_cache_hit = classmethod(find_longest_cache_hit)
         logger.info(f"Fast prefix lookup: patched {manager.__name__}.find_longest_cache_hit")
 

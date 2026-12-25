@@ -117,7 +117,8 @@ def main() -> None:
     set_proc_title("PrepareAttempt")
     name, args = sys.argv[1], sys.argv[2:]
     config = cli(entrypoint_run(name).config_class, args=args)
-    setup_logger(config.log.level or "info")
+    log = getattr(config, "log", None)
+    setup_logger((log.level if log is not None else None) or "info")
     config_dir, _ = start_attempt(config, Path(args[args.index("@") + 1]).parent)
     # A batch script reads the attempt from this file, not from ``configs/latest``, which another job of the run
     # may advance.

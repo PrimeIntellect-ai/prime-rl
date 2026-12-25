@@ -11,11 +11,11 @@ Annotation streams keep their float32 values in ``.bin`` chunks beside the lines
 and sealed the same way.
 """
 
+import io
 import logging
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import BinaryIO
 
 import pyzstd
 
@@ -39,7 +39,7 @@ def chunk_numbers(directory: Path, suffix: str = ".jsonl") -> dict[int, bool]:
     return numbers
 
 
-def open_chunk(directory: Path, number: int, suffix: str = ".jsonl") -> BinaryIO:
+def open_chunk(directory: Path, number: int, suffix: str = ".jsonl") -> io.BufferedIOBase:
     """A chunk for seeking reads, whether still plain or already sealed."""
     path = chunk_path(directory, number, suffix)
     try:

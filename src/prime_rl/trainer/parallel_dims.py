@@ -18,7 +18,7 @@
 # limitations under the License.
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 import torch.distributed as dist
@@ -42,11 +42,10 @@ class ParallelDims:
     ep: int
     world_size: int
 
-    _world_mesh: DeviceMesh = None
-    _submeshes: dict = None
+    _world_mesh: DeviceMesh | None = None
+    _submeshes: dict = field(default_factory=dict)
 
     def __post_init__(self):
-        self._submeshes = {}
         self._validate()
 
     def _validate(self):

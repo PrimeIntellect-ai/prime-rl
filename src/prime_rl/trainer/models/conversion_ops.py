@@ -44,9 +44,11 @@ StateDict = dict[str, Tensor]
 
 
 class ConvOp(ABC):
-    preserves_rows: bool = False
-    """True if converting the inputs sliced to ``[a:b]`` along dim 0 gives the outputs sliced to ``[a:b]`` along dim 0.
-    The streaming loader then converts each rank's dim-0 shard alone. False is always safe: it only reads whole tensors."""
+    @property
+    def preserves_rows(self) -> bool:
+        """True if converting the inputs sliced to ``[a:b]`` along dim 0 gives the outputs sliced to ``[a:b]`` along dim 0.
+        The streaming loader then converts each rank's dim-0 shard alone. False is always safe: it only reads whole tensors."""
+        return False
 
     @abstractmethod
     def hf_to_prime(self, sd: StateDict) -> None: ...
@@ -260,7 +262,11 @@ class SplitConcat(ConvOp):
             n = len(self.parts)
             assert total % n == 0, f"{self.combined}: dim {self.dim} size {total} not divisible by {n} parts"
             return [total // n] * n
-        return [int(size) for _, size in self.parts]
+        sizes: list[int] = []
+        for _, size in self.parts:
+            assert size is not None
+            sizes.append(int(size))
+        return sizes
 
     def hf_to_prime(self, sd: StateDict) -> None:
         if self.combined not in sd:
@@ -388,7 +394,7 @@ def routed_experts_op(
     ``Stack``s run. Prime always stores split gate/down/up projections, so the
     backward path always goes through the per-expert ``Stack`` unstack (the
     fused key is absent in prime, so the conditional takes the else branch)."""
-    stacks = [
+    stacks: list[ConvOp] = [
         Stack(
             stacked=f"{prefix}.{prime_experts}.{wn}",
             item=f"{prefix}.{hf_experts}.{{e}}.{hf_proj}{hf_proj_suffix}",

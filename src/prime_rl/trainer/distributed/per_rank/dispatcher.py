@@ -116,8 +116,9 @@ class FusedPerRankTokenDispatcher(TokenDispatcherBase[FusedDispatchState]):
         return FusedDispatchPlan(*counts, host_copy_start(host))
 
     def dispatch_planned(
-        self, plan: FusedDispatchPlan, x: Tensor, top_scores: Tensor, *, score_before_experts: bool
+        self, plan: object, x: Tensor, top_scores: Tensor, *, score_before_experts: bool
     ) -> tuple[Tensor, Tensor, FusedDispatchState]:
+        assert isinstance(plan, FusedDispatchPlan)
         return self._dispatch(self._receive(x, top_scores, plan), score_before_experts)
 
     def dispatch(

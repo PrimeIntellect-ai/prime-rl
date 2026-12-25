@@ -28,6 +28,7 @@ def _get_rope_type(config: Qwen3Config) -> str:
 class Qwen3DecoderLayer(nn.Module):
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
+        assert config.layer_types is not None and config.num_key_value_heads is not None
         self.hidden_size = config.hidden_size
         self.layer_type = config.layer_types[layer_idx]
 

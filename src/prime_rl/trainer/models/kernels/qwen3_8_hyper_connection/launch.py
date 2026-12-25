@@ -1,6 +1,8 @@
 """Launch configurations and host wrappers of the hyper-connection Triton kernels: the read forward and backward and the
 write backward."""
 
+from collections.abc import Mapping
+
 import torch
 import triton
 from torch import Tensor
@@ -35,7 +37,7 @@ _GATE_BACKWARD_CONFIGS = {128: (128, 64, 128, 4, 1, 2), 256: (64, 128, 256, 4, 1
 _STREAM_BACKWARD_CONFIGS = {128: (128, 64, 128, 4, 2, 2), 256: (64, 128, 256, 4, 1, 4), 512: (128, 64, 64, 4, 3, 8)}
 
 
-def _gate_config(configs: dict[int, tuple[int, ...]], rank: int) -> tuple[int, ...]:
+def _gate_config(configs: Mapping[int, tuple[int, ...]], rank: int) -> tuple[int, ...]:
     block_m, block_d, block_r, *rest = configs[_rank_class(rank)]
     return block_m, block_d, min(block_r, _rank_block(rank)), *rest
 
@@ -271,7 +273,9 @@ def read_backward(
     gradient the streams get from elsewhere, added to theirs. The rows go in blocks of CHUNK_TOKENS, so the
     ``(tokens, stream_count * hidden)`` intermediates exist for one block at a time."""
     grad_streams = torch.empty_like(streams)
-    grad_norm, grad_down, grad_up = 0, 0, 0
+    grad_norm = torch.zeros_like(norm_weight, dtype=torch.float32)
+    grad_down = torch.zeros_like(down_weight, dtype=torch.float32)
+    grad_up = torch.zeros_like(up_weight, dtype=torch.float32)
     for start in range(0, streams.shape[0], CHUNK_TOKENS):
         rows = slice(start, start + CHUNK_TOKENS)
         norm, down, up = _read_backward_rows(
@@ -287,7 +291,9 @@ def read_backward(
             None if grad_streams_in is None else grad_streams_in[rows],
             grad_streams[rows],
         )
-        grad_norm, grad_down, grad_up = grad_norm + norm, grad_down + down, grad_up + up
+        grad_norm += norm
+        grad_down += down
+        grad_up += up
     grad_down = grad_down * (1.0 + norm_weight.float())
     return grad_streams, grad_norm.to(norm_weight.dtype), grad_down.to(down_weight.dtype), grad_up.to(up_weight.dtype)
 

@@ -289,8 +289,9 @@ def train(config: TrainerConfig):
         )
         # Pinned here, on the worker thread, so the training loop copies the support to the GPU without blocking.
         for key in ("support_ids", "support_logprobs", "support_replayed"):
-            if micro_batch[key] is not None:
-                micro_batch[key] = micro_batch[key].pin_memory()
+            tensor = micro_batch[key]
+            if tensor is not None:
+                micro_batch[key] = tensor.pin_memory()
         return micro_batch
 
     micro_batch_workers = WorkerPool(config.data.num_workers)
@@ -503,13 +504,19 @@ def train(config: TrainerConfig):
                 routed_experts = None
 
             support = label_support = None
-            if micro_batch["support_offsets"] is not None and (
-                score_centering or bool(micro_batch["support_replayed"].any())
+            support_offsets = micro_batch["support_offsets"]
+            support_replayed = micro_batch["support_replayed"]
+            if (
+                support_offsets is not None
+                and support_replayed is not None
+                and (score_centering or bool(support_replayed.any()))
             ):
+                support_ids = micro_batch["support_ids"]
+                assert support_ids is not None
                 support = TokenSupport(
-                    ids=micro_batch["support_ids"],
-                    offsets=micro_batch["support_offsets"],
-                    replayed=micro_batch["support_replayed"],
+                    ids=support_ids,
+                    offsets=support_offsets,
+                    replayed=support_replayed,
                     logprobs=micro_batch["support_logprobs"],
                     sparse_backward=micro_batch["sparse_head_backward"],
                 ).to("cuda", non_blocking=True)
@@ -538,11 +545,8 @@ def train(config: TrainerConfig):
             mm_kwargs = micro_batch.pop("mm_kwargs")
             if mm_kwargs is not None:
                 mm_kwargs = {key: value.to("cuda") for key, value in mm_kwargs.items()}
-            mm_token_type_ids = (
-                micro_batch["mm_token_type_ids"].to("cuda")
-                if micro_batch.get("mm_token_type_ids") is not None
-                else None
-            )
+            raw_mm_token_type_ids = micro_batch.get("mm_token_type_ids")
+            mm_token_type_ids = raw_mm_token_type_ids.to("cuda") if raw_mm_token_type_ids is not None else None
 
             seq_lens = micro_batch["seq_lens"].to("cuda")
 
@@ -629,8 +633,10 @@ def train(config: TrainerConfig):
 
             trainer_support = None
             if score_centering and support is not None and support.logprobs is not None:
+                out_support_logprobs = out["support_logprobs"]
+                assert out_support_logprobs is not None
                 first_row = int(support.offsets[1])
-                trainer_support = torch.cat([out["support_logprobs"].new_zeros(first_row), out["support_logprobs"]])
+                trainer_support = torch.cat([out_support_logprobs.new_zeros(first_row), out_support_logprobs])
 
             # Compute loss
             sequence_lengths = micro_batch["sequence_lengths"]
@@ -703,11 +709,13 @@ def train(config: TrainerConfig):
                 tensor_stats.add(key, loss_tensor)
 
             # Debug log with *local, micro step* stats, evaluated only when debug logging is on
+            out_entropy = out["entropy"]
+            assert out_entropy is not None
             logger.opt(lazy=True).debug(
                 "Micro Step {} | Loss {:.4f} | Entropy {:.4f} | Mismatch KL {:.4f}",
                 lambda: f"{micro_step + 1}/{len(micro_batches)}",
                 lambda: loss.item() / max_scale * cp_size,
-                lambda: out["entropy"][loss_mask].mean().item(),
+                lambda: out_entropy[loss_mask].mean().item(),
                 lambda: mismatch_kl[mismatch_mask].mean().item(),
             )
 
@@ -775,6 +783,7 @@ def train(config: TrainerConfig):
         micro_batches = dataloader.get_batch()
         dropped_micro_batches = 0
         if not config.data.fake:
+            assert isinstance(dataloader, DataLoader)
             # Every rank plans the step from the same samples, so all plan the same; ranks that
             # did not would run collectives of different sizes and hang, so they stop here.
             digests = torch.tensor([dataloader.plan_digest, -dataloader.plan_digest], device="cuda")

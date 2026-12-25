@@ -1,6 +1,6 @@
-import asyncio
 import functools
 import importlib
+import inspect
 import math
 import os
 import sys
@@ -81,7 +81,7 @@ def clean_exit(func: Callable) -> Callable:
     cleaned up after the decorated function runs or raises an exception. Torch is
     looked up lazily: a process that never imported it (eval) has no group.
     """
-    if asyncio.iscoroutinefunction(func):
+    if inspect.iscoroutinefunction(func):
 
         @functools.wraps(func)
         async def async_wrapper(*args, **kwargs):
@@ -95,7 +95,7 @@ def clean_exit(func: Callable) -> Callable:
                 _handle_keyboard_interrupt()
                 raise
             except Exception:
-                get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
+                get_logger().opt(exception=True).error(f"Fatal error in {getattr(func, '__name__', repr(func))}")
                 _finish_wandb(exit_code=1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 # raise alone doesn't terminate the process in an async context —
@@ -120,7 +120,7 @@ def clean_exit(func: Callable) -> Callable:
                 _handle_keyboard_interrupt()
                 raise
             except Exception:
-                get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
+                get_logger().opt(exception=True).error(f"Fatal error in {getattr(func, '__name__', repr(func))}")
                 _finish_wandb(exit_code=1)
                 # Before the exit below skips the finally block. A callback may wait on other ranks' background
                 # threads (an async checkpoint write), which keep running while their main threads are stuck.

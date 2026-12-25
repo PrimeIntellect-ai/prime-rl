@@ -12,7 +12,7 @@ image-token runs here.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -30,12 +30,12 @@ def _image_urls(branch: vf.Branch) -> list[str]:
         if not isinstance(content, list):
             continue
         for part in content:
-            if getattr(part, "type", None) == "image_url":
+            if isinstance(part, vf.ImageUrlContentPart):
                 urls.append(part.image_url.url)
     return urls
 
 
-def _image_runs(token_types: list[int]) -> list[tuple[int, int]]:
+def _image_runs(token_types: Sequence[int] | np.ndarray) -> list[tuple[int, int]]:
     runs: list[tuple[int, int]] = []
     start: int | None = None
     for index, token_type in enumerate([*token_types, 0]):
@@ -47,7 +47,7 @@ def _image_runs(token_types: list[int]) -> list[tuple[int, int]]:
     return runs
 
 
-def _build_mm_refs(urls: list[str], token_types: list[int]) -> MMRefs | None:
+def _build_mm_refs(urls: list[str], token_types: Sequence[int] | np.ndarray) -> MMRefs | None:
     runs = _image_runs(token_types)
     if len(urls) != len(runs):
         raise ValueError(

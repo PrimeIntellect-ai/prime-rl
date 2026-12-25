@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from typing import Literal
+from typing import Any, Literal
 
 import wandb
 import wandb_workspaces.reports.v2 as wr
@@ -98,7 +98,7 @@ COLUMNS = 4
 ROWS = 6
 
 
-def line_panels(metrics: Sequence[str], regexes: Sequence[str]) -> list[wr.LinePlot]:
+def line_panels(metrics: Sequence[str], regexes: Sequence[str]) -> list[Any]:
     def axis(metric: str) -> str:
         if metric.startswith("inference/"):
             return "RelativeTime(Wall)"

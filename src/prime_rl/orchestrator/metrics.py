@@ -346,7 +346,7 @@ class TraceMetrics(StatGroup):
         )
         return out
 
-    def to_dict(self, prefix: str, *, subset: Subset) -> dict[str, float]:
+    def to_dict(self, prefix: str, *, subset: Subset = "all") -> dict[str, float]:
         return self.snapshot(prefix, subset=subset).to_dict()
 
 
@@ -439,8 +439,8 @@ class TrainMetrics(EpisodeMetrics):
     def reward(self) -> Stat:
         return Stat([float(record.trace.reward) for record in self.records])
 
-    def snapshot(self, *, prefix: str, subset: Subset) -> MetricWindow:
-        out = super().snapshot(prefix=prefix, subset=subset)
+    def snapshot(self, *, prefix: str, subset: Subset, include_solve_rates: bool = True) -> MetricWindow:
+        out = super().snapshot(prefix=prefix, subset=subset, include_solve_rates=include_solve_rates)
         for agent, traces in self.by_agent().items():
             metric_prefix = f"{prefix}/{subset}/{agent}"
             out.rate(

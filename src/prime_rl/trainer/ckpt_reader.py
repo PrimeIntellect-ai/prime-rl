@@ -498,7 +498,7 @@ class StreamingObjectStoreReader(StorageReader):
                     max_retries=self.max_retries,
                     retry_base_seconds=self.retry_base_seconds,
                 )
-            buf[rel_start:rel_end] = part
+            buf[rel_start:rel_end] = memoryview(part)
             on_bytes(rel_end - rel_start)
 
         await asyncio.gather(*(fetch_part(offset) for offset in range(0, span.length, self.max_range_bytes)))

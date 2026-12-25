@@ -8,6 +8,7 @@ import os
 import sys
 import types
 from pathlib import Path
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -15,7 +16,7 @@ import torch.distributed as dist
 sys.path.insert(0, str(Path(__file__).parent))
 from common import clamped_swiglu, make_routing  # noqa: E402
 
-from prime_rl.configs.components.trainer.moe import LLEPConfig
+from prime_rl.configs.components.trainer.moe import MegaMoeLLEPConfig
 from prime_rl.trainer.models.layers.activations import ClampedSilu  # noqa: E402
 from prime_rl.trainer.models.layers.llep_mega_moe import LLEPMegaMoEExpertCompute  # noqa: E402
 from prime_rl.trainer.models.layers.mega_moe import MegaMoEExpertCompute, reserve_sms_for_comm  # noqa: E402
@@ -114,7 +115,7 @@ def main() -> None:
             group,
             args.tokens_per_rank,
             num_sms,
-            LLEPConfig(chunk_tokens=args.chunk_tokens),
+            MegaMoeLLEPConfig(chunk_tokens=args.chunk_tokens),
             args.precision,
         ),
     }
@@ -132,8 +133,8 @@ def main() -> None:
             )
             x = x0.clone().requires_grad_()
             scores = scores0.clone().requires_grad_()
-            y = compute(experts, x, scores, topk)
-            if args.repush and name == "llep_mega":
+            y = compute(cast(Any, experts), x, scores, topk)
+            if args.repush and isinstance(compute, LLEPMegaMoEExpertCompute):
                 from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
 
                 state = _STATES[compute.state_key]

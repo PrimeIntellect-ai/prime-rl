@@ -34,6 +34,7 @@ from typing import TextIO
 
 import msgspec
 import obstore
+from obstore import ObjectMeta
 from obstore.exceptions import BaseError, GenericError
 from obstore.store import ObjectStore, from_url
 
@@ -255,7 +256,7 @@ class CheckpointSync:
             reporter.clear()
         self.logger.info(f"Uploaded step {step} to the remote in {time.perf_counter() - start_time:.1f}s")
 
-    async def _get(self, objects: list[dict], *, reporter: SyncProgressReporter | None = None) -> None:
+    async def _get(self, objects: list[ObjectMeta], *, reporter: SyncProgressReporter | None = None) -> None:
         in_flight = asyncio.Semaphore(DOWNLOAD_PARTS_IN_FLIGHT)
         local_bytes = 0
 
@@ -268,7 +269,7 @@ class CheckpointSync:
                 local_bytes += end - start
                 reporter.update(local_bytes * self.num_nodes)
 
-        async def get_object(meta: dict) -> None:
+        async def get_object(meta: ObjectMeta) -> None:
             file = self.ckpt_dir / meta["path"]
             file.parent.mkdir(parents=True, exist_ok=True)
             partial = atomic_partial_path(file)

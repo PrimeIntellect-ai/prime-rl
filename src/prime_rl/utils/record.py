@@ -1,9 +1,10 @@
 import fcntl
 import os
 import time
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
 import msgspec
 
@@ -33,7 +34,7 @@ def write_record(path: Path, record: dict[str, Any]) -> None:
 
 
 @contextmanager
-def record_lock(path: Path) -> Iterator[None]:
+def record_lock(path: Path) -> Generator[None]:
     """Cross-process read-modify-write lock for a record that several processes of
     one run merge into: POSIX flock on a sibling .lock file. The lock file is NEVER
     unlinked: a waiting writer can still hold the unlinked inode's lock while a new

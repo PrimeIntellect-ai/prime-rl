@@ -203,7 +203,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
     data: BaseDataConfig
     """Training data and its batching."""
 
-    log: SupervisedLogConfig = SupervisedLogConfig()
+    log: SupervisedLogConfig = SupervisedLogConfig()  # ty: ignore[incompatible-mutable-override]
     """Logging."""
 
     val: BaseValConfig | ValConfig | None = None
@@ -258,10 +258,12 @@ class SupervisedTrainerSection(TrainerRunConfig):
     def auto_setup_val(self):
         if not isinstance(self.val, ValConfig):
             return self
+        seq_lens: list[int] = []
         for val_set in self.val.set:
             if val_set.seq_len is None:
                 val_set.seq_len = self.data.seq_len
-        longest = max(val_set.seq_len for val_set in self.val.set)
+            seq_lens.append(val_set.seq_len)
+        longest = max(seq_lens)
         if self.val.micro_batch_tokens is None:
             row_len = max(self.data.seq_len * self.data.micro_batch_size, longest)
             self.val.micro_batch_tokens = -(-row_len // self.model.cp) * self.model.cp
@@ -274,8 +276,10 @@ class SupervisedTrainerSection(TrainerRunConfig):
         if self.model.cp > 1:
             if self.data.seq_len % self.model.cp != 0:
                 raise ValueError("Sequence length must be divisible by CP degree")
-            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % self.model.cp != 0:
-                raise ValueError("val.micro_batch_tokens must be divisible by CP degree")
+            if isinstance(self.val, ValConfig):
+                assert self.val.micro_batch_tokens is not None
+                if self.val.micro_batch_tokens % self.model.cp != 0:
+                    raise ValueError("val.micro_batch_tokens must be divisible by CP degree")
             if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % self.model.cp != 0:
                 raise ValueError("Validation sequence length must be divisible by CP degree")
         return self
@@ -286,6 +290,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
         if dispatch.type == "mega_moe":
             row_lens = [self.data.micro_batch_size * self.data.seq_len]
             if isinstance(self.val, ValConfig):
+                assert self.val.micro_batch_tokens is not None
                 row_lens.append(self.val.micro_batch_tokens)
             elif self.val is not None:
                 row_lens.append(self.val.data.micro_batch_size * self.val.data.seq_len)

@@ -29,7 +29,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -309,7 +309,7 @@ def kill_group(process: subprocess.Popen) -> None:
 
 
 @contextmanager
-def local_agent(config_dir: Path, environ: Mapping[str, str] = os.environ) -> Iterator[NodeAgent]:
+def local_agent(config_dir: Path, environ: Mapping[str, str] = os.environ) -> Generator[NodeAgent]:
     """Start every process of the run whose launch files are in ``config_dir`` on this machine; stop them when the
     block exits."""
     agent = NodeAgent(config_dir / LAUNCH_FILE, 0, [LOCALHOST], environ)

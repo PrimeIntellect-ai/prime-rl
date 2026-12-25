@@ -1,6 +1,6 @@
 import hashlib
 from dataclasses import replace
-from typing import Iterable, Iterator, Literal
+from typing import Any, Iterable, Iterator, Literal
 
 import torch
 from torch.nn import Module
@@ -53,6 +53,9 @@ def target_owned_storage(model_runner) -> set[int]:
 
 class WeightRPCMixin:
     """Weight RPCs shared by every weight-transport worker extension."""
+
+    model_runner: Any
+    vllm_config: Any
 
     def update_draft_weights(self, weight_dir: str) -> None:
         """Load a draft checkpoint from disk, independent of the policy weight transport. The checkpoint is read
@@ -145,7 +148,7 @@ def load_weights_checkpoint_layerwise(
     ]
     with torch.device(device), set_current_vllm_config(vllm_config):
         initialize_layerwise_reload(model)
-        model.load_weights(state_iter)  # type: ignore
+        model.load_weights(state_iter)
         finalize_layerwise_reload(model, model_config)
         for module, name, original in tensor_attributes:
             updated = getattr(module, name)

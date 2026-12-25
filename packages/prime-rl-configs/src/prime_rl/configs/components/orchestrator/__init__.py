@@ -320,8 +320,8 @@ class OrchestratorSection(BaseConfig):
         if self.eval is not None:
             for env in self.eval.source:
                 if getattr(env.sampling, "top_k", None) is None:
-                    env.sampling.top_k = -1
-                env.sampling.logprobs = None
+                    setattr(env.sampling, "top_k", -1)
+                setattr(env.sampling, "logprobs", None)
         return self
 
     @property
@@ -366,13 +366,13 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
             ports.append(LaunchPort(name="control", port=self.control.port))
         return ports
 
-    monitors: MonitorsConfig = MonitorsConfig()
+    monitors: MonitorsConfig = MonitorsConfig()  # ty: ignore[incompatible-attribute-override]
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
     run_name: str | None = None
     """Name of the run the process belongs to. It labels the sandboxes the process starts."""
 
-    ckpt: OrchestratorCheckpointConfig | None = None
+    ckpt: OrchestratorCheckpointConfig | None = None  # ty: ignore[incompatible-mutable-override]
     """Checkpoint configuration."""
 
     resume: ResumeConfig | None = None

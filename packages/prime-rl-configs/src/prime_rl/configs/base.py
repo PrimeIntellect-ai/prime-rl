@@ -1,5 +1,6 @@
 import json
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar, Literal, TypeVar
 
@@ -135,7 +136,7 @@ class EntrypointConfig(BaseConfig):
         return {}
 
 
-def with_run_env(components: dict[str, ComponentConfig], env_vars: dict[str, str]) -> dict[str, ComponentConfig]:
+def with_run_env(components: Mapping[str, ComponentConfig], env_vars: dict[str, str]) -> dict[str, ComponentConfig]:
     """``components`` with ``env_vars`` under each one's own ``env_vars``."""
     return {
         key: component.model_copy(update={"env_vars": {**env_vars, **component.env_vars}})

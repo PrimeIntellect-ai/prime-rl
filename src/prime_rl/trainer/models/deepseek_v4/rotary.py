@@ -1,10 +1,9 @@
 from collections.abc import Callable
+from typing import Any
 
 import torch
 from torch import nn
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
-
-from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 
 # The rope types whose inverse frequencies are fixed once computed. The two left out,
 # `dynamic` and `longrope`, rescale theirs per forward against the running sequence length,
@@ -32,7 +31,7 @@ class DeepseekV4RotaryEmbedding(nn.Module):
     frequencies that were meant to be rescaled and never were.
     """
 
-    def __init__(self, config: DeepseekV4Config, device: torch.device | None = None):
+    def __init__(self, config: Any, device: torch.device | None = None):
         super().__init__()
         self.config = config
         # Only the nested per-rope-type sub-dicts are real rope types; a flat leftover
@@ -78,12 +77,13 @@ class DeepseekV4RotaryEmbedding(nn.Module):
 
     @staticmethod
     def compute_default_rope_parameters(
-        config: DeepseekV4Config,
+        config: Any,
         device: torch.device | None = None,
         seq_len: int | None = None,
         layer_type: str | None = None,
     ) -> tuple[torch.Tensor, float]:
         """Unscaled inverse frequencies for one rope type's partial rotary slice."""
+        assert layer_type is not None
         rope_parameters = config.rope_parameters[layer_type]
         base = rope_parameters["rope_theta"]
         partial_rotary_factor = rope_parameters.get("partial_rotary_factor", 1.0)

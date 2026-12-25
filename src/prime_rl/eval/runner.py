@@ -19,6 +19,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import verifiers.v1 as vf
 
@@ -116,10 +117,13 @@ class EvalRunner:
 
         # The launcher-set $PRL_RUN_ID is the run identity; standalone runs mint a local one.
         self.run_id = os.environ.get("PRL_RUN_ID") or uuid.uuid4().hex
+        assert config.model is not None
 
         get_logger().info(f"Initializing inference pool (base_url={config.client.base_url}, model={config.model})")
         self.clients = InferenceClient(config.client, model_name=config.model)
-        self.admin_plane = AdminPlane(config.client, roles=config.inference_metrics_roles)
+        self.admin_plane = AdminPlane(
+            config.client, roles=cast(list[str | None] | None, config.inference_metrics_roles)
+        )
 
         get_logger().info("Loading eval environment(s)")
         self.eval_envs = EvalEnvs(
@@ -149,7 +153,7 @@ class EvalRunner:
         # only used when the engine doesn't report its max context length.
         fallback_cost = max((source.sampling.max_tokens or 0) for source in config.source) or 8192
         self.concurrency = ConcurrencyController(config.concurrency, fallback_cost=fallback_cost)
-        self.dispatcher = Dispatcher(
+        dispatcher = Dispatcher(
             train_envs=None,
             eval_envs=self.eval_envs,
             train_source=None,
@@ -168,11 +172,12 @@ class EvalRunner:
             on_pause=self.concurrency.pause,
             on_resume=self.concurrency.resume,
         )
+        self.dispatcher = dispatcher
         # No ``on_overload``: eval episodes are measurements and are never
         # cancelled — a cut only blocks admission until the pool drains.
         self.concurrency.bind(
-            set_limit=self.dispatcher.set_limit,
-            get_inflight=lambda: self.dispatcher.current_inflight,
+            set_limit=dispatcher.set_limit,
+            get_inflight=lambda: dispatcher.current_inflight,
         )
         if not self.defer_workers:
             await self._start_metrics()
@@ -183,16 +188,18 @@ class EvalRunner:
         """A replay with no work left can run entirely from the recorded traces."""
         if not needed:
             return
+        assert self.admin_plane is not None and self.config.model is not None
         await asyncio.gather(self.eval_envs.connect_loaded(needed), self.admin_plane.wait_for_ready(self.config.model))
         await self._start_metrics()
 
     async def _start_metrics(self) -> None:
         config = self.config
+        assert self.admin_plane is not None
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor.
         self.inference_metrics = InferenceMetricsCollector(
             self.admin_plane.clients,
-            roles=config.inference_metrics_roles,
+            roles=cast(list[str | None] | None, config.inference_metrics_roles),
             on_load=self.concurrency.observe,
         )
         # A pinned cap needs no load signal. Its first scrape can run in the background
@@ -218,7 +225,9 @@ class EvalRunner:
         )
 
     @staticmethod
-    def _restore_batches(restored: list[vf.Episode | resume.ArchivedEpisode]) -> Iterator[list[EpisodeHead]]:
+    def _restore_batches(
+        restored: list[vf.Episode[Any, Any, Any] | resume.ArchivedEpisode],
+    ) -> Iterator[list[EpisodeHead]]:
         # Amortize thread handoffs and monitor writes for small traces.
         # A large or unsized record ends the batch.
         batch = []
@@ -234,6 +243,7 @@ class EvalRunner:
             yield batch
 
     async def start(self) -> None:
+        assert self.dispatcher is not None and self.periodic_logger is not None
         self.dispatcher_task = asyncio.create_task(self.dispatcher.start(), name="dispatcher")
         if self.config.control is not None:
             app = create_app(self.concurrency)
@@ -245,7 +255,7 @@ class EvalRunner:
         fired: list[str],
         step: int,
         *,
-        restored: Sequence[vf.Episode | resume.ArchivedEpisode] = (),
+        restored: Sequence[vf.Episode[Any, Any, Any] | resume.ArchivedEpisode] = (),
         superseding_step: Callable[[], int | None] | None = None,
     ) -> None:
         """Run the epoch ``EvalSource.trigger`` queued for ``step`` in the fired envs and
@@ -268,6 +278,7 @@ class EvalRunner:
         get_logger().info(
             f"Starting evals in {', '.join(fired)} at step {step} ({total_rollouts} total rollouts{restored_part})"
         )
+        assert self.dispatcher is not None
         self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=f"eval was triggered at step {step}")
 
         pending = {env_name for env_name in fired if self.eval_sink.batch_size_for(env_name) > 0}
@@ -293,7 +304,7 @@ class EvalRunner:
             # Bound both sides during partial replay. The same consumer handles
             # fresh results, failures and cancellations without waiting on an empty queue.
             if pages is not None and (not arrivals or self.dispatcher.out_q.empty()):
-                page = await asyncio.to_thread(next, pages, None)
+                page = await asyncio.to_thread(lambda it=pages: next(it, None))
                 if page is None:
                     pages = None
                 else:
@@ -399,6 +410,7 @@ class EvalRunner:
     def collect_pipeline_view(self) -> tuple[str, dict[str, float]]:
         """Pipeline view for the ``PeriodicLogger``: per-env epoch progress plus the
         in-flight pool against the controller's current cap."""
+        assert self.dispatcher is not None
         disp_gauges = self.dispatcher.gauges()
         disp_drain = self.dispatcher.metrics.drained(train_envs=set(), eval_envs={env.name for env in self.eval_envs})
 
@@ -419,6 +431,7 @@ class EvalRunner:
 
     async def drain(self) -> None:
         """Stop the background loggers so nothing logs after the monitors finalize."""
+        assert self.periodic_logger is not None
         await self.periodic_logger.stop()
         if self.inference_metrics is not None:
             await self.inference_metrics.stop()

@@ -34,6 +34,7 @@ def _linear_factor(epoch: int, horizon: int | None, warmup_steps: int, decay_ste
         return min_factor + (1 - min_factor) * epoch / warmup_steps
     if decay_steps == 0:
         return 1.0
+    assert horizon is not None
     decay_epoch = min(max(epoch - (horizon - decay_steps), 0), decay_steps - 1)
     return min_factor + (1 - min_factor) * (decay_steps - 1 - decay_epoch) / (decay_steps - 1)
 
@@ -81,6 +82,7 @@ def setup_scheduler(
                 min_factor=_min_lr_factor(scheduler_config.min_lr, lr),
             )
         case "cosine":
+            assert horizon is not None
             factor = partial(
                 _cosine_factor,
                 horizon=horizon,

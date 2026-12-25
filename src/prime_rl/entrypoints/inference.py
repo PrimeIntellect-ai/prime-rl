@@ -1,5 +1,6 @@
 from pathlib import Path
 
+from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.entrypoints import slurm
 from prime_rl.entrypoints.attempt import start_attempt, write_bundle
@@ -47,6 +48,7 @@ def inference_local(config: InferenceConfig):
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
     router = config.components()["router"]
+    assert isinstance(router, RouterConfig)
     logger.info(format_log_message(log_dir=log_dir, inference=True))
     host = "localhost" if router.host == "0.0.0.0" else router.host
     logger.info(f"Serving on http://{host}:{router.port}/v1")

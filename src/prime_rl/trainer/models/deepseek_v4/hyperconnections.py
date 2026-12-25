@@ -1,7 +1,8 @@
+from typing import Any
+
 import torch
 from torch import nn
 
-from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.kernels.deepseek_v4 import dsv4_mhc
 from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_mhc_pre import fused_mhc_pre
 from prime_rl.trainer.models.layers import norms
@@ -42,7 +43,7 @@ class DeepseekV4HyperConnection(nn.Module):
     and the Sinkhorn iterations run in fp32; only `collapsed` is cast back to the input dtype.
     """
 
-    def __init__(self, config: DeepseekV4Config):
+    def __init__(self, config: Any):
         super().__init__()
         self.hc_mult = config.hc_mult
         self.hc_sinkhorn_iters = config.hc_sinkhorn_iters
@@ -81,7 +82,7 @@ class DeepseekV4HyperConnection(nn.Module):
 class DeepseekV4HyperHead(nn.Module):
     """Final collapse of the `hc_mult` residual streams, before the model's last norm."""
 
-    def __init__(self, config: DeepseekV4Config):
+    def __init__(self, config: Any):
         super().__init__()
         self.hc_mult = config.hc_mult
         self.norm_eps = config.rms_norm_eps

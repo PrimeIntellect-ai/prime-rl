@@ -72,7 +72,7 @@ class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
     """``[weight_broadcast]`` through ModelExpress as a process takes it: the section plus the transfer group
     size."""
 
-    host: str | None = None
+    host: str | None = None  # ty: ignore[incompatible-attribute-override]
     """ModelExpress server host. None finds the run's own server, the ``modelexpress-server`` component, in
     ``PRL_HOSTS``."""
 

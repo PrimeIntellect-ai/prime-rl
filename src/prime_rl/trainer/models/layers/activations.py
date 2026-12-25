@@ -67,9 +67,13 @@ class Silu(Activation):
 
 ActivationType = Literal["silu", "relu2", "clamped_swiglu", "softcapped_swiglu"]
 
-ActivationDispatch: dict[ActivationType, type[Activation]] = {
+ActivationDispatch: dict[str, type[Activation]] = {
     "clamped_swiglu": ClampedSwiglu,
     "silu": Silu,
     "relu2": Relu2,
     "softcapped_swiglu": SoftcappedSwiglu,
 }
+
+
+def resolve_activation(activation: str | Activation) -> Activation | type[Activation]:
+    return ActivationDispatch[activation] if isinstance(activation, str) else activation

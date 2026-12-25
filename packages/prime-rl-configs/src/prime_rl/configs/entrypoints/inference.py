@@ -139,7 +139,7 @@ class InferenceSection(ServingSection):
             raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
         if self.deployment.bidirectional_kv_transfer.spill_to_store is not None:
             offloads = self.kv_cache_offload_by_role
-            if any(offloads[role] is None or offloads[role].type != "mooncake" for role in ("prefill", "decode")):
+            if any((offload := offloads[role]) is None or offload.type != "mooncake" for role in ("prefill", "decode")):
                 raise ValueError(
                     "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
                     "decode: it provides the store that expiring turns are written to."
@@ -193,8 +193,10 @@ class InferenceSection(ServingSection):
         self,
         weight_broadcast: str = "filesystem",
         require_admin_token: bool = False,
-        role: PDRole | None = None,
         server_per_rank: bool | None = None,
+        *,
+        role: PDRole | None = None,
+        **wired: Any,
     ) -> EngineConfig:
         """The engine process's config. A disaggregated deployment runs one engine config per ``role``, each with a
         server per rank. Another engine runs a ``server_per_rank`` when it is sized per node; None takes it from
@@ -204,7 +206,7 @@ class InferenceSection(ServingSection):
                 raise ValueError(f"Only a disaggregated deployment has a {role} engine.")
             if server_per_rank is None:
                 server_per_rank = self.deployment.type == "multi_node"
-            return super().engine_config(weight_broadcast, require_admin_token, server_per_rank)
+            return super().engine_config(weight_broadcast, require_admin_token, server_per_rank, **wired)
         if role is None:
             raise ValueError("A disaggregated deployment runs a prefill and a decode engine: pass the role.")
         deployment = self.deployment
@@ -217,11 +219,11 @@ class InferenceSection(ServingSection):
         }
         if not self.vllm.enable_lora:
             vllm["api_server_count"] = dp_local
-        wired: dict[str, Any] = {}
+        role_wired: dict[str, Any] = {}
         if role == "prefill":
             port = deployment.prefill_port
             if deployment.bidirectional_kv_transfer is not None and self.kv_load_failure_policy is None:
-                wired["kv_load_failure_policy"] = "recompute"
+                role_wired["kv_load_failure_policy"] = "recompute"
             role_vllm: dict[str, Any] = {"all2all_backend": "deepep_high_throughput"}
             role_vllm.update(deployment.prefill_vllm_overrides)
             role_env: dict[str, str] = {}
@@ -237,7 +239,7 @@ class InferenceSection(ServingSection):
             role_vllm.update(deployment.decode_vllm_overrides)
             role_env = dict(deployment.decode_env_vars)
             if isinstance(self.router, LlmdRouterConfig):
-                wired["pd_sidecar"] = PDSidecarConfig(port_offset=self.router.decode_sidecar_port - port)
+                role_wired["pd_sidecar"] = PDSidecarConfig(port_offset=self.router.decode_sidecar_port - port)
         vllm.update({key.replace("-", "_"): value for key, value in role_vllm.items()})
         return super().engine_config(
             weight_broadcast,
@@ -251,6 +253,7 @@ class InferenceSection(ServingSection):
             server={"port": port},
             vllm=vllm,
             env_vars={**self.env_vars, **role_env},
+            **role_wired,
             **wired,
         )
 
@@ -263,7 +266,7 @@ class InferenceSection(ServingSection):
         """The engine component configs: ``engine``, or ``engine-prefill`` and ``engine-decode``."""
         if isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
             return {
-                f"engine-{role}": self.engine_config(weight_broadcast, require_admin_token, role)
+                f"engine-{role}": self.engine_config(weight_broadcast, require_admin_token, role=role)
                 for role in ("prefill", "decode")
             }
         return {"engine": self.engine_config(weight_broadcast, require_admin_token, server_per_rank=server_per_rank)}
@@ -295,15 +298,15 @@ class InferenceSection(ServingSection):
         """The Mooncake master process's config, or None unless Mooncake KV offload is enabled."""
         return mooncake_master_config(self.kv_cache_offload_by_role)
 
-    def router_config(self, engines: dict[str, EngineConfig]) -> RouterConfig:
+    def router_config(self, engines: dict[str, EngineConfig], **wired: Any) -> RouterConfig:
         deployment = self.deployment
-        wired: dict[str, Any] = {}
+        role_wired: dict[str, Any] = {}
         if isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
             if deployment.bidirectional_kv_transfer:
-                wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
+                role_wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
             if isinstance(self.router, LlmdRouterConfig):
-                wired["decode_port"] = deployment.decode_port
-        return super().router_config(engines, **wired)
+                role_wired["decode_port"] = deployment.decode_port
+        return super().router_config(engines, **role_wired, **wired)
 
 
 class InferenceConfig(InferenceSection, EntrypointConfig):
@@ -357,6 +360,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         deployment = self.deployment
         if deployment.type == "single_node":
             vllm = self.vllm
+            assert isinstance(vllm.data_parallel_size, int)
             gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * vllm.pipeline_parallel_size
             placement = self.engine_placement(1, 1, gpus)
         else:

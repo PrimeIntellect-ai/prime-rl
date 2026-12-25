@@ -267,6 +267,7 @@ class SparseMlaAttention(nn.Module):
         # The zero row past the last token is the indexer's sentinel.
         kv_latent = F.pad(kv_latent, (0, 0, 0, 1)).unsqueeze(2)
 
+        assert sparse_mla is not None
         out, _ = sparse_mla(query, kv_latent, indices, self.dsa_backend, self.scaling, self.kv_lora_rank)
         out = torch.einsum("bshk,hdk->bshd", out, value_weight)
         return self.o_proj(out.reshape(batch_size, local_tokens, self.num_heads * self.v_head_dim))

@@ -54,6 +54,7 @@ class EvalSource(Reconfigurable):
 
     def reconfigure(self, update: ConfigUpdate) -> None:
         """New intervals apply from the next policy update; an epoch already queued runs out."""
+        assert update.config.eval is not None
         self.intervals = dict(update.config.eval.intervals)
 
     def trigger(
@@ -79,7 +80,16 @@ class EvalSource(Reconfigurable):
         # dispatcher rotates at example granularity. ``try_schedule``'s
         # continue-group branch still keeps each example's group_size
         # rollouts back-to-back, so per-example prefix-cache locality holds
-        iters = [iter(plan_rollouts(self.tasks_by_env[name], self.group_sizes[name], saved[name])) for name in fired]
+        iters = [
+            iter(
+                plan_rollouts(
+                    self.tasks_by_env[name],
+                    self.group_sizes[name],
+                    saved[name],  # ty: ignore[invalid-argument-type]
+                )
+            )
+            for name in fired
+        ]
         for round_tasks in zip_longest(*iters):
             for env_name, planned in zip(fired, round_tasks, strict=True):
                 if planned is None:

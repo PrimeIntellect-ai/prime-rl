@@ -67,19 +67,19 @@ class PretrainTrainerSection(SupervisedTrainerSection):
     """The pretraining trainer fields, at the top level of the ``pretrain`` entrypoint: next-token loss on tokenized
     shards, with the weights initialized from scratch by default."""
 
-    model: PretrainModelConfig = PretrainModelConfig()
+    model: PretrainModelConfig = PretrainModelConfig()  # ty: ignore[incompatible-mutable-override]
     """The model to train, its parallelism, precision and kernels."""
 
-    data: PretrainDataConfig
+    data: PretrainDataConfig  # ty: ignore[incompatible-mutable-override]
     """Training shards and their batching."""
 
-    val: ValConfig | None = None
+    val: ValConfig | None = None  # ty: ignore[incompatible-mutable-override]
     """Validation on held-out document sets. If None, no validation runs."""
 
-    optim: PretrainOptimizerConfig = PretrainAdamWConfig()
+    optim: PretrainOptimizerConfig = PretrainAdamWConfig()  # ty: ignore[incompatible-mutable-override]
     """Optimizer."""
 
-    scheduler: PretrainSchedulerConfig = PretrainLinearSchedulerConfig()
+    scheduler: PretrainSchedulerConfig = PretrainLinearSchedulerConfig()  # ty: ignore[incompatible-mutable-override]
     """Learning rate schedule. From a random init, Adam's first updates at the full learning rate are unstable, so
     warm up first."""
 
@@ -106,5 +106,5 @@ class PretrainTrainerConfig(PretrainTrainerSection, ComponentConfig):
     def ports(self, placement: Placement) -> list[LaunchPort]:
         return trainer_ports(self.control, self.weight_broadcast, placement)
 
-    weight_broadcast: WeightBroadcastConfig | None = None
+    weight_broadcast: WeightBroadcastConfig | None = None  # ty: ignore[incompatible-mutable-override]
     """Weight transport for online evals. None without online evals."""

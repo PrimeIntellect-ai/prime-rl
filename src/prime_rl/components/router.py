@@ -1,4 +1,3 @@
-import itertools
 import os
 import signal
 import socket
@@ -103,15 +102,19 @@ def router_command(config: RouterConfig) -> list[str]:
 
 def _resolve_ipv4(host: str, url: str) -> str:
     deadline = time.monotonic() + RESOLVE_TIMEOUT_S
-    for attempt in itertools.count():
+    attempt = 0
+    while True:
         try:
             # llm-d's file discovery takes IPv4 addresses only.
-            return socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+            addr = socket.getaddrinfo(host, None, socket.AF_INET)[0][4][0]
+            assert isinstance(addr, str)
+            return addr
         except socket.gaierror as e:
             if time.monotonic() >= deadline:
                 raise ValueError(f"Cannot resolve the host of engine URL {url!r} to an IPv4 address: {e}") from e
             if attempt == 0:
                 get_logger().warning(f"Cannot resolve {host!r} yet ({e}), retrying for {RESOLVE_TIMEOUT_S:.0f} s")
+            attempt += 1
             time.sleep(RESOLVE_INTERVAL_S)
 
 
@@ -147,7 +150,7 @@ def llmd_endpoints(config: RouterConfig) -> list[dict[str, Any]]:
 
 
 def _profile(name: str, scorers: dict[str, float], filter_ref: str | None = None) -> dict[str, Any]:
-    plugins = [{"pluginRef": filter_ref}] if filter_ref else []
+    plugins: list[dict[str, Any]] = [{"pluginRef": filter_ref}] if filter_ref else []
     plugins += [{"pluginRef": scorer, "weight": weight} for scorer, weight in scorers.items()]
     return {"name": name, "plugins": [*plugins, {"pluginRef": "max-score-picker"}]}
 
@@ -349,7 +352,7 @@ def run_llmd(config: RouterConfig) -> int:
 def wire_router(config: RouterConfig, wiring: Wiring) -> RouterConfig:
     """``config`` with the URL of every API server of its ``engines``, unless it lists URLs itself. A router of a
     run on several machines binds every interface, because its clients dial its host from ``PRL_HOSTS``."""
-    update = {} if wiring.is_local else {"host": "0.0.0.0"}
+    update: dict[str, Any] = {} if wiring.is_local else {"host": "0.0.0.0"}
     if not (config.worker_urls or config.prefill_urls or config.decode_urls):
         urls: dict[str | None, list[str]] = {None: [], "prefill": [], "decode": []}
         for engine in config.engines:

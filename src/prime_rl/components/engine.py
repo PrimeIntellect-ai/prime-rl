@@ -53,10 +53,12 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
     """
     vllm = config.vllm
     servers = vllm.data_parallel_size_local
+    assert servers is not None
     gpus_per_server = vllm.tensor_parallel_size * vllm.pipeline_parallel_size
     if len(gpus) < servers * gpus_per_server:
         raise ValueError(f"{servers} servers of {gpus_per_server} GPUs each do not fit on the GPUs {gpus}")
     group_size = vllm.data_parallel_size
+    assert isinstance(group_size, int)
     grouped = group_size > 1 and vllm.enable_expert_parallel
     nodes_per_group = group_size // servers if grouped else 1
     rank_in_group = wiring.node_rank % nodes_per_group
@@ -135,6 +137,7 @@ def serve_per_rank(config: EngineConfig) -> int:
         while True:
             for process in processes:
                 if (code := process.poll()) is not None:
+                    assert isinstance(process.args, list)
                     logger.error(f"Server {process.args[-1]} exited with code {code}")
                     return code or 1
             time.sleep(1)

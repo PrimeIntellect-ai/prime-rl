@@ -19,7 +19,7 @@ class GptOssConfig(PretrainedConfig):
         "layers": (["hidden_states"], ["hidden_states"]),
         "norm": (["hidden_states"], ["hidden_states"]),
     }
-    base_model_ep_plan = {
+    base_model_ep_plan = {  # ty: ignore[invalid-assignment]
         "layers.*.mlp.router": "ep_router",
         "layers.*.mlp.experts.gate_proj": "grouped_gemm",
         "layers.*.mlp.experts.gate_proj_bias": "grouped_gemm",

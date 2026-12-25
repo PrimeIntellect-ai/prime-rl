@@ -379,7 +379,7 @@ class DeepseekV41Attention(nn.Module):
 
         # Raised here rather than from the first forward, where it would surface as an ImportError
         # or a tilelang compile failure a long way from the config that caused it.
-        if dsv4_sparse_attn is None:
+        if dsv4_sparse_attn is None or sparse_attn_shape_error is None:
             raise ValueError("DeepSeek V4.1 needs the tilelang sparse-attention kernel; install the `gpu` extra")
         self.dsa_backend = config.dsa_backend
         blocker = sparse_attn_shape_error(self.num_heads, 1, self.head_dim, self.dsa_backend)
@@ -490,6 +490,7 @@ class DeepseekV41Attention(nn.Module):
             top_k_indices=state.top_k_indices if self.compress_ratio else None,
             window_indices=packed.window_indices,
         )
+        assert dsv4_sparse_attn is not None
         attn_output, _ = dsv4_sparse_attn(
             q,
             inputs.kv_buf,

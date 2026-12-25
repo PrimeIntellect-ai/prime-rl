@@ -162,6 +162,7 @@ def _create_rotary_emb(config: AfmoeConfig) -> RotaryEmbedding:
 
 
 def _get_afmoe_attention(config: AfmoeConfig, layer_idx: int) -> nn.Module:
+    assert config.layer_types is not None
     is_local = config.layer_types[layer_idx] == "sliding_attention"
 
     attn_config = AfmoeAttentionConfig(
@@ -193,6 +194,7 @@ class AfmoeDecoderLayer(nn.Module):
         self.layer_idx = layer_idx
 
         self.self_attn = _get_afmoe_attention(config, layer_idx)
+        assert config.layer_types is not None
         self.attention_type = config.layer_types[layer_idx]
 
         self.input_layernorm = RMSNorm(RMSNormConfig(hidden_size=config.hidden_size, eps=config.rms_norm_eps))

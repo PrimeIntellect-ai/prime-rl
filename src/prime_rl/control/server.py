@@ -1,6 +1,6 @@
 import contextlib
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from pathlib import Path
 
 import uvicorn
@@ -59,7 +59,7 @@ class _UvicornServer(uvicorn.Server):
     """Leaves signal handling to the host process."""
 
     @contextlib.contextmanager
-    def capture_signals(self) -> Iterator[None]:
+    def capture_signals(self) -> Generator[None]:
         yield
 
 

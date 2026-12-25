@@ -11,10 +11,15 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from prime_rl.trainer.distributed.per_rank.compute import GatheredCompute
 from prime_rl.trainer.distributed.token_dispatcher import LocalTokenDispatcher, TokenDispatcher
 from prime_rl.trainer.models.fusions import fuse_gate_up_projections
 from prime_rl.trainer.models.kernels.router_topk import router_topk
-from prime_rl.trainer.models.layers.activations import Activation, ActivationDispatch, ActivationType
+from prime_rl.trainer.models.layers.activations import (
+    Activation,
+    ActivationDispatch,
+    resolve_activation,
+)
 from prime_rl.trainer.models.layers.expert_compute import (
     BF16ExpertCompute,
     ExpertCompute,
@@ -68,10 +73,10 @@ class MoEArgs:
 
     # experts
     expert_type: ExpertType = "gated"
-    activation: ActivationType = "silu"
+    activation: str = "silu"
 
     # router
-    score_func: ScoreFuncType = "sigmoid"
+    score_func: str = "sigmoid"
     route_norm: bool = False
     route_scale: float = 1.0
     score_before_experts: bool = True
@@ -94,7 +99,7 @@ class GroupedExperts(nn.Module):
         num_experts: int,
         *,
         expert_type: ExpertType = "gated",
-        activation: ActivationType | Activation = "silu",
+        activation: str | Activation = "silu",
         bias: bool = False,
         compute: ExpertCompute | FusedDispatchExpertCompute | None = None,
     ):
@@ -111,12 +116,12 @@ class GroupedExperts(nn.Module):
         self.up_proj_bias = nn.Parameter(torch.empty(num_experts, hidden_dim)) if bias else None
         self.down_proj_bias = nn.Parameter(torch.empty(num_experts, dim)) if bias else None
 
-        self.activation = ActivationDispatch[activation] if isinstance(activation, str) else activation
+        self.activation = resolve_activation(activation)
         if expert_type == "non_gated":
             self.supported_fusions = {}
         self.set_compute(compute or BF16ExpertCompute())
 
-    def set_compute(self, compute: ExpertCompute | FusedDispatchExpertCompute) -> None:
+    def set_compute(self, compute: ExpertCompute | FusedDispatchExpertCompute | GatheredCompute) -> None:
         compute.validate(self)
         self.compute = compute
 
@@ -128,6 +133,7 @@ class GroupedExperts(nn.Module):
         """``routing`` is ``num_tokens_per_expert`` for dispatched tokens grouped by expert, optionally followed by the
         same counts on the host, or ``top_scores, selected_experts_indices`` for undispatched tokens when the compute
         fuses dispatch."""
+        assert not isinstance(self.compute, GatheredCompute)
         return self.compute(self, x, *routing)
 
     def init_weights(self, init_std: float):
@@ -161,7 +167,7 @@ class TokenChoiceTopKRouter(nn.Module):
         dim: int,
         num_experts: int,
         top_k: int,
-        score_func: ScoreFuncType,
+        score_func: str,
         route_norm: bool,
         route_scale: float,
         *,

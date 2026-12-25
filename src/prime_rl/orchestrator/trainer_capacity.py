@@ -61,6 +61,6 @@ class TrainerCapacity:
         return 1 - self.steps[-1].busy / self.steps[-1].period if self.steps else 0.0
 
     def gauges(self) -> dict[str, float]:
-        if self.rate is None:
+        if self.rate is None or self.busy is None:
             return {}
         return {"trainer_capacity/rollouts_per_s": self.rate, "trainer_capacity/busy": self.busy}

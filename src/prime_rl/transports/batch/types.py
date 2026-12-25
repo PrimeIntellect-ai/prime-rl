@@ -204,28 +204,28 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     """A micro batch of data for training, built by a trainer rank from a ``MicroBatchPlan``.
     Per-token streams are numpy arrays of the ``MICRO_BATCH_DTYPES``."""
 
-    input_ids: memoryview
-    loss_mask: memoryview
-    advantages: memoryview
-    inference_logprobs: memoryview
-    position_ids: memoryview
+    input_ids: np.ndarray
+    loss_mask: np.ndarray
+    advantages: np.ndarray
+    inference_logprobs: np.ndarray
+    position_ids: np.ndarray
     sequence_lengths: list[int]
-    temperatures: memoryview  # Per-token temperatures used during generation
+    temperatures: np.ndarray  # Per-token temperatures used during generation
     env_names: list[str]  # One per sequence, parallel to ``sequence_lengths``
     seq_lens: list[int]
-    ref_logprobs: memoryview | None = None
+    ref_logprobs: np.ndarray | None = None
     routed_experts: RoutedExperts | None = None
 
     mm_refs: MMRefs | None = None
     # mm_token_type_ids: token type ids per token [batch seq] (0=text, 1=image, 2=video)
-    mm_token_type_ids: memoryview | None = None
+    mm_token_type_ids: np.ndarray | None = None
 
     # Per-token component weight streams (see TrainingSample). ``None`` means
     # absent: no ce/ref_kl component, rl weight 1.0 everywhere — packing
     # materializes a stream as soon as one packed sample carries it.
-    rl_weights: memoryview | None = None
-    ce_weights: memoryview | None = None
-    ref_kl_weights: memoryview | None = None
+    rl_weights: np.ndarray | None = None
+    ce_weights: np.ndarray | None = None
+    ref_kl_weights: np.ndarray | None = None
 
     sampler_support: SamplerSupport | None = None
 
@@ -236,4 +236,4 @@ class MicroBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     branch_indices: list[int] | None = None
     # Trailing padding tokens, folded into the last sequence's length by ``pad_micro_batch``.
     padding: int = 0
-    staleness: memoryview | None = None
+    staleness: np.ndarray | None = None

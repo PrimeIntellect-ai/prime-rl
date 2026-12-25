@@ -35,6 +35,7 @@ class LagunaRotaryEmbedding(nn.Module):
         self.rope_type = {}
 
         for layer_type in self.layer_types:
+            assert self.config.rope_parameters is not None
             rope_params = self.config.rope_parameters[layer_type]
             self.rope_type[layer_type] = rope_params["rope_type"]
             rope_init_fn: Callable = self.compute_default_rope_parameters
@@ -52,6 +53,7 @@ class LagunaRotaryEmbedding(nn.Module):
         seq_len: int | None = None,
         layer_type: str | None = None,
     ) -> tuple[torch.Tensor, float]:
+        assert config is not None and config.rope_parameters is not None and layer_type is not None
         rope_params = config.rope_parameters[layer_type]
         base = rope_params["rope_theta"]
         partial_rotary_factor = rope_params.get("partial_rotary_factor", 1.0)
@@ -130,9 +132,10 @@ class LagunaFlashAttention(FlashAttention):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
-        attention_mask: torch.Tensor | None = None,
         cu_seqlens: torch.LongTensor | None = None,
         max_seqlen: int | None = None,
+        *,
+        attention_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)

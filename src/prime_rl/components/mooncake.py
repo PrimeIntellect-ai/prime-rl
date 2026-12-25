@@ -8,7 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, Thread
@@ -304,7 +304,7 @@ def plan_mooncake_clients(
             f"{MOONCAKE_MAX_CLIENTS} Mooncake clients, the ports that launch.json lists"
         )
     shards = _split_segment_bytes(offload.cpu.num_bytes, len(target_nodes))
-    plans = [
+    plans: list[tuple[int, str, int, int | None]] = [
         (MOONCAKE_CLIENT_PORT + idx, ",".join(device_numa_groups[node]), shard, node)
         for idx, (node, shard) in enumerate(zip(target_nodes, shards))
     ]
@@ -479,7 +479,7 @@ def client_ip(master_host: str, wiring: Wiring) -> str | None:
 
 
 @contextmanager
-def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> Iterator[None]:
+def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> Generator[None]:
     """Ensure ``PYTHONHASHSEED=0`` for offloaded engines and manage Kubernetes ``mooncake_client`` lifecycle."""
     if kv_cache_offload is not None:
         os.environ.setdefault("PYTHONHASHSEED", "0")

@@ -3,7 +3,7 @@ from typing import Literal
 import torch
 from torch import nn
 
-from prime_rl.trainer.models.layers.activations import Activation, ActivationDispatch, ActivationType
+from prime_rl.trainer.models.layers.activations import Activation, resolve_activation
 
 ExpertType = Literal["gated", "non_gated"]
 
@@ -17,14 +17,14 @@ class FeedForward(nn.Module):
         hidden_dim: int,
         *,
         expert_type: ExpertType = "gated",
-        activation: ActivationType | Activation = "silu",
+        activation: str | Activation = "silu",
         bias: bool = False,
     ) -> None:
         super().__init__()
         self.gate_proj = nn.Linear(dim, hidden_dim, bias=bias) if expert_type == "gated" else None
         self.up_proj = nn.Linear(dim, hidden_dim, bias=bias)
         self.down_proj = nn.Linear(hidden_dim, dim, bias=bias)
-        self.activation = ActivationDispatch[activation] if isinstance(activation, str) else activation
+        self.activation = resolve_activation(activation)
 
     def forward(self, x: torch.Tensor, routed_experts: torch.Tensor | None = None) -> torch.Tensor:
         gate = self.gate_proj(x) if self.gate_proj is not None else None
@@ -42,7 +42,7 @@ class FeedForward(nn.Module):
 class SigmoidGatedFeedForward(FeedForward):
     """Gated feed-forward layer scaled by a per-token sigmoid output gate (Qwen3.5 shared expert)."""
 
-    def __init__(self, dim: int, hidden_dim: int, activation: ActivationType) -> None:
+    def __init__(self, dim: int, hidden_dim: int, activation: str) -> None:
         super().__init__(dim=dim, hidden_dim=hidden_dim, expert_type="gated", activation=activation)
         self.output_gate = nn.Linear(dim, 1, bias=False)
 

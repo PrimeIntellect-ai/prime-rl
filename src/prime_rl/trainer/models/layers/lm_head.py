@@ -328,6 +328,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
         assert hidden.shape[0] == inv_temperature.shape[0], "hidden/inv_temperature N mismatch"
         assert chunk_size > 0
         if support_ids is not None:
+            assert offsets is not None and support_rows is not None and replay is not None
             assert offsets.shape == (hidden.shape[0] + 1,), f"expected offsets [N+1], got {tuple(offsets.shape)}"
 
         device = hidden.device
@@ -341,6 +342,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             torch.empty(support_ids.shape, device=device, dtype=torch.float32) if support_ids is not None else None
         )
         if sparse_backward:
+            assert support_ids is not None
             label_logits = torch.empty((n,), device=device, dtype=torch.float32)
             entry_logits = torch.empty(support_ids.shape, device=device, dtype=torch.float32)
 
@@ -357,6 +359,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             target_logits = torch.zeros((token_count,), device=device, dtype=torch.float32)
 
             if support_ids is not None:
+                assert offsets is not None and support_rows is not None
                 first, last = int(offsets[start]), int(offsets[end])
                 ids_chunk, rows_chunk = support_ids[first:last], support_rows[first:last] - start
                 support_logits = torch.full((last - first,), float("-inf"), device=device, dtype=torch.float32)
@@ -384,6 +387,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             logz_full = m + torch.log(s)
             logz_chunk = logz_full
             if support_ids is not None:
+                assert offsets is not None and replay is not None and support_logprobs is not None
                 support_logz = segment_logsumexp(support_logits, (offsets[start : end + 1] - first).to(device))
                 logz_chunk = torch.where(replay[start:end], support_logz, logz_full)
                 support_logprobs[first:last] = support_logits - logz_chunk[rows_chunk]
@@ -460,6 +464,7 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
             grad_scale = -grad_chunk
             grad_head = None
             if support_ids is not None:
+                assert offsets is not None and support_rows is not None and replay is not None
                 first, last = int(offsets[start]), int(offsets[end])
                 ids_chunk, rows_chunk = support_ids[first:last], support_rows[first:last] - start
                 replay_chunk = replay[start:end]
@@ -498,9 +503,9 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 if softcap is not None:
                     grad_logits = grad_logits * (1 - tanh_logits.square())
 
-                if needs_hidden:
+                if grad_hidden is not None:
                     grad_hidden[start:end].add_(grad_logits.to(hidden.dtype) @ weight_chunk)
-                if needs_weight:
+                if grad_weight is not None:
                     grad_weight[vocab_start:vocab_end].add_(grad_logits.to(weight.dtype).t() @ hidden_chunk)
 
         return grad_hidden, grad_weight, None, None, None, None, None, None, None, None, None
@@ -604,9 +609,9 @@ class _ChunkedCrossEntropySumFn(torch.autograd.Function):
                 if softcap is not None:
                     grad_logits = grad_logits.mul_(1 - tanh_logits.square())
                 grad_logits = grad_logits.to(hidden.dtype)
-                if needs_hidden:
+                if grad_hidden is not None:
                     torch.mm(grad_logits, weight, out=grad_hidden[start:end])
-                if needs_weight:
+                if grad_weight is not None:
                     grad_weight.addmm_(grad_logits.t(), hidden_chunk)
             # Free this chunk's logits before the next chunk's GEMM allocates its own.
             del logits, grad_logits
@@ -690,6 +695,7 @@ def _patch_model_forward(model: nn.Module) -> None:
     ) -> PrimeLmOutput:
         if position_ids is None:
             reference_tensor = input_ids if input_ids is not None else inputs_embeds
+            assert reference_tensor is not None
             position_ids = torch.arange(reference_tensor.shape[1], device=reference_tensor.device).unsqueeze(0)
         model_kwargs = {"input_ids": input_ids, "position_ids": position_ids, **kwargs}
         if inputs_embeds is not None:

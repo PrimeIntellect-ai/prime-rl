@@ -103,6 +103,7 @@ class HyperConnection(nn.Module):
         residual_state: tuple[torch.Tensor, torch.Tensor | None],
     ) -> torch.Tensor:
         expanded_states, injection_weights = residual_state
+        assert injection_weights is not None
         residual_streams = expanded_states.unflatten(-1, (self.stream_count, self.hidden_size))
         return (residual_streams + block_output.unsqueeze(-2) * injection_weights.unsqueeze(-1)).flatten(-2)
 

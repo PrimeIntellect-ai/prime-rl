@@ -1,5 +1,6 @@
 import itertools
 import json
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Callable, Literal, cast
 
@@ -7,10 +8,10 @@ import numpy as np
 import torch
 from datasets import Dataset, load_dataset
 from renderers import AutoRendererConfig, RendererConfig, merge_chat_template_kwargs
-from renderers.base import RenderedTrainingSample, Renderer, build_training_sample, create_renderer
+from renderers.base import Message, RenderedTrainingSample, Renderer, build_training_sample, create_renderer
 from torch import Tensor
 from torchdata.stateful_dataloader import StatefulDataLoader
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import PreTrainedTokenizerBase
 
 from prime_rl.configs.components.trainer.data import LossMaskConfig, SFTColumnsConfig, SFTDataConfig
 from prime_rl.trainer.data import (
@@ -111,7 +112,7 @@ class RendererResolver:
 
     def __init__(
         self,
-        tokenizer: PreTrainedTokenizer,
+        tokenizer: PreTrainedTokenizerBase,
         config: RendererConfig,
         columns: dict[str, str] | None = None,
     ):
@@ -188,8 +189,8 @@ class HFSource:
         self.order: np.ndarray | range = range(self.size)
         self.order_pass: tuple[int, int, int] | None = None
 
-    def _process(self, example: dict) -> dict | None:
-        def resolve_messages(example: dict) -> list[dict]:
+    def _process(self, example: dict) -> Sample | None:
+        def resolve_messages(example: dict) -> list[Message]:
             # `messages` takes precedence over explicit split fields and is interpreted
             # as a whole-chat training sample with an empty prompt. Null-check rather
             # than key-check: Arrow schema union adds `messages: null` to
@@ -210,7 +211,7 @@ class HFSource:
             # Strip nulls before deserializing so genuine nulls inside tool-call
             # argument strings survive.
             messages = [_drop_null_fields(m) for m in messages]
-            return deserialize_tool_calls(messages)
+            return cast(list[Message], deserialize_tool_calls(messages))
 
         messages = resolve_messages(example)
 
@@ -220,7 +221,7 @@ class HFSource:
         if isinstance(tools, str):
             tools = json.loads(tools)
 
-        def should_mask(message: dict) -> bool:
+        def should_mask(message: Message) -> bool:
             assert "role" in message, "Message must have a role"
             match message["role"]:
                 case "user":
@@ -289,7 +290,8 @@ class HFSource:
             input_ids = input_ids[:cut]
             target_ids = target_ids[:cut]
             loss_mask = loss_mask[:cut]
-            mm_token_type_ids = mm_token_type_ids[:cut]
+            if mm_token_type_ids is not None:
+                mm_token_type_ids = mm_token_type_ids[:cut]
             if not set(renderer.get_stop_token_ids()) & set(target_ids):
                 return None
 
@@ -358,16 +360,22 @@ class SFTDataset(StatefulIterableDataset):
 
     def __init__(
         self,
-        sources: list[HFSource | FakeSource],
+        sources: Sequence[HFSource | FakeSource],
         weights: list[float] | None = None,
         max_epochs: int | None = None,
         dp_rank: int = 0,
         dp_size: int = 1,
     ):
         super().__init__(dp_rank, dp_size)
-        self.sources = sources
+        self.sources = list(sources)
         if weights is None:
-            weights = [1.0] if len(sources) == 1 else [float(source.size) for source in sources]
+            if len(sources) == 1:
+                weights = [1.0]
+            else:
+                weights = []
+                for source in sources:
+                    assert source.size is not None
+                    weights.append(float(source.size))
         assert len(weights) == len(sources) and sum(weights) > 0
         self.weights = weights
         self.num_rows = sum(source.size for source in sources if source.size is not None)
@@ -559,7 +567,7 @@ def load_sft_dataset(config: SFTDataConfig) -> dict[str, Dataset]:
 
 
 def setup_sft_dataset(
-    tokenizer: PreTrainedTokenizer,
+    tokenizer: PreTrainedTokenizerBase,
     config: SFTDataConfig,
     *,
     dp_rank: int,
@@ -582,7 +590,7 @@ def setup_sft_dataset(
         raise ValueError("SFT data requires a renderer config.")
     if raw_datasets is None:
         raw_datasets = load_sft_dataset(config)
-    sources = []
+    sources: list[HFSource | FakeSource] = []
     for source in config.source:
         source_renderer_config = renderer_config
         if source.renderer:
@@ -592,7 +600,8 @@ def setup_sft_dataset(
                     "(e.g. [renderer] name = 'qwen3.8'), not renderer.name = 'auto'"
                 )
             source_renderer_config = merge_chat_template_kwargs(renderer_config, source.renderer)
-        renderers = RendererResolver(tokenizer, source_renderer_config, columns=source.columns.renderer)
+        columns = source.columns or SFTColumnsConfig()
+        renderers = RendererResolver(tokenizer, source_renderer_config, columns=columns.renderer)
         sources.append(
             HFSource(
                 raw_datasets[source.name],
@@ -603,13 +612,14 @@ def setup_sft_dataset(
                 seq_len=config.seq_len,
                 loss_mask_config=config.loss_mask,
                 process_images=process_images,
-                columns=source.columns,
+                columns=columns,
             )
         )
-    weights = [source.weight for source in config.source]
+    raw_weights = [source.weight for source in config.source]
+    weights = [w for w in raw_weights if w is not None] if None not in raw_weights else None
     return SFTDataset(
         sources,
-        weights=None if None in weights else weights,
+        weights=weights,
         max_epochs=max_epochs,
         dp_rank=dp_rank,
         dp_size=dp_size,

@@ -137,6 +137,7 @@ def main() -> None:
         top_scores.grad = None
         y = fn()
         torch.cuda.synchronize()
+        assert x.grad is not None and top_scores.grad is not None
         return y.detach().clone(), x.grad.clone(), top_scores.grad.clone(), [p.grad.clone() for p in params]
 
     y_ref, dx_ref, ds_ref, dp_ref = grads_after(run(baseline, backward=True))

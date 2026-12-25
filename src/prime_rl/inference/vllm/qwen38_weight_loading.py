@@ -82,5 +82,5 @@ def patch_qwen38_weight_loading() -> None:
             info.load_numel_total = 0
         return loaded | skipped
 
-    load_weights._prime_rl_filters_ple_shards = True
+    setattr(load_weights, "_prime_rl_filters_ple_shards", True)
     Qwen4ExpNGramEmbedding.load_weights = load_weights

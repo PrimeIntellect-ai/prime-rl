@@ -196,7 +196,7 @@ class RLMonitorsConfig(MonitorsConfig):
     """The monitors of an ``rl`` run: the trainer and the orchestrator log to one run per monitor. The trace options
     of the file monitor go in ``[orchestrator.monitors.file]``, as only the orchestrator logs episodes."""
 
-    file: FileMonitorStorageConfig | None = FileMonitorStorageConfig()
+    file: FileMonitorStorageConfig | None = FileMonitorStorageConfig()  # ty: ignore[incompatible-attribute-override]
     """Log metrics and episode traces to the run's output directory. Disable with ``--no-monitors.file``."""
 
 
@@ -323,7 +323,7 @@ class RLConfig(EntrypointConfig):
 
     @property
     def num_infer_replicas(self) -> int:
-        if self.infer_nodes_per_replica == 0:
+        if self.deployment.type != "multi_node" or self.infer_nodes_per_replica == 0:
             return 0
         return self.deployment.total_infer_nodes // self.infer_nodes_per_replica
 
@@ -336,6 +336,7 @@ class RLConfig(EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return 1
+        assert isinstance(inference.vllm.data_parallel_size, int)
         return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
 
     @property
@@ -346,7 +347,9 @@ class RLConfig(EntrypointConfig):
     def score_centering_logprobs(self, sampling: TrainSamplingConfig) -> int:
         """The sampler logprobs that score centering reads. A replayed support comes back whole with its sampler
         logprobs, whatever the count."""
-        return 1 if sampling.truncates_distribution() else self.trainer.loss.score_centering_topk
+        loss = self.trainer.loss
+        assert loss.type == "icepop"
+        return 1 if sampling.truncates_distribution() else loss.score_centering_topk
 
     @property
     def captures_sampling_masks(self) -> bool:
@@ -422,6 +425,7 @@ class RLConfig(EntrypointConfig):
         return monitors
 
     def _weight_broadcast_config(self) -> dict[str, Any]:
+        assert self.weight_broadcast is not None
         return weight_broadcast_config(
             self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
         )
@@ -479,6 +483,7 @@ class RLConfig(EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return {}
+        assert self.weight_broadcast is not None
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open. Each node
         # of a multi-node run starts its own engine, with a server per rank.
         return inference.engine_configs(
@@ -831,7 +836,7 @@ class RLConfig(EntrypointConfig):
     @model_validator(mode="after")
     def validate_enough_devices_for_nccl(self):
         if self.deployment.type == "single_node":
-            if self.weight_broadcast.type == "nccl":
+            if self.weight_broadcast is not None and self.weight_broadcast.type == "nccl":
                 if self.deployment.num_train_gpus + self.deployment.num_infer_gpus < 2:
                     raise ValueError(
                         "NCCL weight broadcast requires at least 2 GPUs to build the broadcast process group."

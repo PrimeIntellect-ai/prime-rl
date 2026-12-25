@@ -18,8 +18,10 @@ import hashlib
 import re
 import shutil
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import obstore
 from obstore.exceptions import BaseError, NotFoundError
@@ -163,7 +165,7 @@ def local_orchestrator_steps(ckpt_dir: Path) -> set[int]:
     }
 
 
-def _meta_version(meta: dict) -> str:
+def _meta_version(meta: Mapping[str, Any]) -> str:
     e_tag = meta.get("e_tag")
     if e_tag:
         return f"etag:{e_tag}"
