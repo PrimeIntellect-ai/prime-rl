@@ -74,11 +74,12 @@ from prime_rl.trainer.models.layers.quantized_weights import (
     state_dict_holds_masters,
 )
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
+from prime_rl.trainer.models.moonvit import MoonViT
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
-from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
+from prime_rl.trainer.vlm import get_language_model, get_multimodal_projector, get_vision_encoder
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -102,6 +103,29 @@ KV_ROUNDING_MODEL_TYPES = (
 # necessary for training INTELLECT-3 with Muon.
 torch._dynamo.config.recompile_limit = 16  # default: 8
 torch._dynamo.config.cache_size_limit = 64  # default: 8
+
+
+def freeze_language_model(model: nn.Module) -> None:
+    """Freeze everything but the multimodal projector and the vision encoder (which has its own switch)."""
+    projector = get_multimodal_projector(model)
+    if projector is None:
+        raise ValueError(f"{type(model).__name__} has no separate multimodal projector to train alone")
+    trainable = {id(param) for module in (projector, get_vision_encoder(model)) for param in module.parameters()}
+    num_frozen = 0
+    for param in model.parameters():
+        if id(param) not in trainable:
+            param.requires_grad = False
+            num_frozen += 1
+    get_logger().info(f"Froze {num_frozen} language model parameters")
+
+
+def freeze_multimodal_projector(model: nn.Module) -> None:
+    projector = get_multimodal_projector(model)
+    if projector is None:
+        raise ValueError(f"{type(model).__name__} has no separate multimodal projector to freeze")
+    for param in projector.parameters():
+        param.requires_grad = False
+    get_logger().info("Froze the multimodal projector")
 
 
 def freeze_vision_encoder(vision_encoder: nn.Module) -> None:
@@ -593,15 +617,22 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         expert_mesh_info = _get_mesh_info(dp_mod_ep_mesh)
         assert isinstance(expert_mesh_info, FSDPMeshInfo)
 
+    ignored_params = set()
     if config.vlm is not None:
         vision_encoder = get_vision_encoder(model)
         if vision_encoder is None:
             raise ValueError(f"VLM model {config.name} has no recognized vision encoder")
 
-        fully_shard(vision_encoder, mesh=hsdp_mesh, **fsdp_config)
-        get_logger().info(f"Applied FSDP to vision encoder (frozen={config.vlm.freeze_vision_encoder})")
+        if getattr(model, "replicate_vision_encoder", False):
+            # A frozen tower has no gradient to reduce: every rank keeps a full copy instead of gathering it.
+            if not config.vlm.freeze_vision_encoder:
+                raise ValueError(f"{type(model).__name__} trains with a frozen vision encoder only")
+            ignored_params.update(vision_encoder.parameters())
+            get_logger().info("Replicated the frozen vision encoder outside FSDP")
+        else:
+            fully_shard(vision_encoder, mesh=hsdp_mesh, **fsdp_config)
+            get_logger().info(f"Applied FSDP to vision encoder (frozen={config.vlm.freeze_vision_encoder})")
 
-    ignored_params = set()
     for table in [module for module in model.modules() if isinstance(module, NGramTable)]:
         if config.freeze_engram_tables:
             # A frozen table has no gradient to reduce, and FSDP would copy its whole local shard every step. Keyed on
@@ -1004,6 +1035,11 @@ def apply_compile(model: nn.Module, compile_config: CompileConfig):
     get_logger().info(
         f"Compiled {len(language_model.layers)} layers (fullgraph={compile_config.fullgraph}, mode={compile_config.mode})"
     )
+    vision_encoder = get_vision_encoder(model)
+    if isinstance(vision_encoder, MoonViT):
+        # Images vary in patch count, so the blocks compile for dynamic shapes.
+        for block in vision_encoder.encoder.blocks:
+            block.compile(dynamic=True, fullgraph=compile_config.fullgraph, mode=compile_config.mode)
 
 
 def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
@@ -1176,6 +1212,10 @@ def setup_model(
 
     if frozen_vision_encoder is not None:
         freeze_vision_encoder(frozen_vision_encoder)
+    if config.vlm is not None and config.vlm.freeze_language_model:
+        freeze_language_model(model)
+    if config.vlm is not None and config.vlm.freeze_projector:
+        freeze_multimodal_projector(model)
 
     # FP32 masters, so that the checkpoint's FP32 values survive loading whatever the optimization dtype
     for module in get_fp32_modules(model):

@@ -25,6 +25,7 @@ from prime_rl.trainer.models.inkling2 import (
 from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, cast_float_and_contiguous
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
+from prime_rl.trainer.models.moonvit import MoonViTConfig
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerConfig, MuseGlimmerTextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHOmniConfig
 from prime_rl.trainer.models.qwen3_5 import (
@@ -42,6 +43,7 @@ from prime_rl.trainer.models.qwen3_8_flash_next import (
     Qwen4MoeVisionConfig,
 )
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeConfig
+from prime_rl.trainer.models.stitched_vlm import StitchedVLMConfig
 
 # Make custom config discoverable by AutoConfig
 AutoConfig.register("afmoe", AfmoeConfig, exist_ok=True)
@@ -59,6 +61,7 @@ AutoConfig.register("inkling2_loop", Inkling2LoopConfig, exist_ok=True)
 AutoConfig.register("inkling2_loop_text", Inkling2LoopTextConfig, exist_ok=True)
 AutoConfig.register("laguna", LagunaConfig, exist_ok=True)
 AutoConfig.register("minimax_m2", MiniMaxM2Config, exist_ok=True)
+AutoConfig.register("moonvit", MoonViTConfig, exist_ok=True)
 AutoConfig.register("muse_glimmer", MuseGlimmerConfig, exist_ok=True)
 AutoConfig.register("muse_glimmer_text", MuseGlimmerTextConfig, exist_ok=True)
 AutoConfig.register("nemotron_h", NemotronHConfig, exist_ok=True)
@@ -74,6 +77,7 @@ AutoConfig.register("qwen4_exp_text", Qwen3_8FlashNextTextConfig, exist_ok=True)
 AutoConfig.register("qwen4_moe", Qwen4MoeConfig, exist_ok=True)
 AutoConfig.register("qwen4_moe_text", Qwen4MoeTextConfig, exist_ok=True)
 AutoConfig.register("qwen4_moe_vision", Qwen4MoeVisionConfig, exist_ok=True)
+AutoConfig.register("stitched_vlm", StitchedVLMConfig, exist_ok=True)
 
 # Each config class with its model class as "<family>.<class>", defined in the family's `modeling_<family>` module.
 # The modeling code imports its kernels' packages (mamba_ssm, fla, tilelang), so `_load_model_cls` imports it only
@@ -162,6 +166,7 @@ _CUSTOM_VLM_MAPPING: dict[str, str] = {
     "qwen4_moe": "qwen3_8_flash_next.Qwen3_8FlashNextForCausalLM",
     "glm5_next": "glm5_next.Glm5NextForCausalLM",
     "muse_glimmer": "muse_glimmer.MuseGlimmerForCausalLM",
+    "stitched_vlm": "stitched_vlm.StitchedVLM",
 }
 
 
