@@ -64,7 +64,7 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
     procs = []
 
     def fake_spawn() -> None:
-        i = len(pool.workers)
+        i = len(procs)
         addr = f"ipc://{pool._worker_path(i)}"
         srv = pool.ctx.socket(zmq.ROUTER)
         srv.bind(addr)
@@ -75,7 +75,9 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
         proc.is_alive.return_value = True
         sockets.append(srv)
         procs.append(proc)
-        pool.workers.append({"process": proc, "dealer": dealer, "pipe": MagicMock(), "active": 0, "index": i})
+        pool.workers.append(
+            {"process": proc, "dealer": dealer, "pipe": MagicMock(), "active": 0, "index": i, "ready": True}
+        )
         if pool._poller is not None:
             pool._poller.register(dealer, zmq.POLLIN)
 
