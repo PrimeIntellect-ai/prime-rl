@@ -14,7 +14,7 @@ import numpy as np
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.monitors.file.traces import get_annotations_dir, get_index_path, get_trace_stream
-from prime_rl.monitors.file.traces.chunks import ChunkedJsonl
+from prime_rl.monitors.file.traces.chunks import ChunkedJsonl, drop_torn_tail
 from prime_rl.monitors.file.traces.index import index_row
 from prime_rl.monitors.file.traces.live import get_live_dir, get_pending_dir
 from prime_rl.monitors.file.traces.update import STREAM_FIELDS, update_index_row
@@ -115,7 +115,7 @@ class FileMonitor(Monitor):
         self.producer = producer
         index = get_index_path(get_trace_stream(output_dir))
         # a relaunch appends to the stream it finds, so the numbering carries on
-        self._logged = sum(1 for _ in index.open("rb")) if index.is_file() else 0
+        self._logged = sum(line.endswith(b"\n") for line in index.open("rb")) if index.is_file() else 0
         self.path = get_file_monitor_dir(output_dir) / self.config.path
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._live_cleared = False
@@ -239,7 +239,9 @@ class FileMonitor(Monitor):
         stream before the index: a row a reader sees points at a record it can read."""
         if directory not in self._streams:
             stream = ChunkedJsonl(directory, self.config.chunk_bytes, self.config.compress)
-            self._streams[directory] = (stream, open(get_index_path(directory), "ab"))
+            index = get_index_path(directory)
+            drop_torn_tail(index)
+            self._streams[directory] = (stream, open(index, "ab"))
         return self._streams[directory]
 
     def _value_stream(self, directory: Path) -> ChunkedJsonl:
