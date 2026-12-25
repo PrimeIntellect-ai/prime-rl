@@ -25,9 +25,12 @@ def apply_shared_vllm_patches():
     monkey_patch_routed_experts_cut_loaded_prefix_hits()
     monkey_patch_kv_xfer_finished_tolerate_freed()
     from prime_rl.inference.vllm.nvfp4_dispatch import patch_nvfp4_per_token_dispatch
+    from prime_rl.inference.vllm.nvfp4_linear import register_nvfp4_online_quantization
 
     patch_nvfp4_per_token_dispatch()
+    register_nvfp4_online_quantization()
     monkey_patch_bidirectional_handle_spec_decode()
+    monkey_patch_dspark_draft_nvfp4_kv()
     monkey_patch_strip_routed_experts_from_chat()
     monkey_patch_skip_prompt_routing_for_chat()
     monkey_patch_dp_coordinator_startup_timeout()
@@ -357,6 +360,39 @@ def monkey_patch_aux_output_store():
             super().__init__(max_bytes=AUX_OUTPUT_STORE_HEADROOM * max_bytes, object_nbytes=object_nbytes)
 
     aux_worker.BlockObjectStore = _RoomyBlockObjectStore
+
+
+def monkey_patch_dspark_draft_nvfp4_kv():
+    """Experiment: let a dspark drafter's own attention cache use plain ``nvfp4`` KV under an MLA target.
+
+    dspark builds the drafter's ``VllmConfig`` by copying the target's and swapping in the drafter's cache dtype; the
+    copy re-runs ``validate_nvfp4_kv_cache_with_mla`` against the target's (MLA) model config and rejects the
+    drafter's ``nvfp4``. Attach that cache config after the copy instead, only for the drafter.
+    """
+    from vllm.config import VllmConfig
+    from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark_utils
+
+    original = dspark_utils.replace
+    if getattr(original, "_prime_rl_draft_nvfp4_kv", False):
+        return
+
+    def replace(obj, /, **changes):
+        cache_config = changes.get("cache_config")
+        if (
+            isinstance(obj, VllmConfig)
+            and cache_config is not None
+            and cache_config.cache_dtype == "nvfp4"
+            and obj.model_config is not None
+            and obj.model_config.use_mla
+        ):
+            changes.pop("cache_config")
+            new = original(obj, **changes)
+            object.__setattr__(new, "cache_config", cache_config)
+            return new
+        return original(obj, **changes)
+
+    replace._prime_rl_draft_nvfp4_kv = True
+    dspark_utils.replace = replace
 
 
 def monkey_patch_bidirectional_handle_spec_decode():

@@ -88,7 +88,25 @@ class EvalRunner:
         self.run_name = os.environ.get("PRL_RUN_NAME")
 
         get_logger().info(f"Initializing inference pool (base_url={config.client.base_url}, model={config.model})")
-        self.clients = InferenceClient(config.client, model_name=config.model)
+        if os.environ.get("PRL_EVAL_TOKEN_IN") == "1":
+            # Experiment: roll evals out token-in through /inference/v1/generate with session ids, like RL.
+            # PRL_EVAL_RENDERER=<file.py:Class> picks a custom renderer, PRL_EVAL_TOKENIZER its tokenizer.
+            from renderers.configs import CustomRendererConfig, DeepSeekV4RendererConfig
+
+            if os.environ.get("PRL_EVAL_RENDERER"):
+                renderer = CustomRendererConfig(import_path=os.environ["PRL_EVAL_RENDERER"])
+            else:
+                renderer = DeepSeekV4RendererConfig(enable_thinking=True, reasoning_effort="max")
+            self.clients = InferenceClient(
+                config.client, model_name=config.model, train_client_type="renderer", renderer_config=renderer
+            )
+            if os.environ.get("PRL_EVAL_TOKENIZER"):
+                self.clients.train_client = self.clients.train_client.model_copy(
+                    update={"renderer_model_name": os.environ["PRL_EVAL_TOKENIZER"]}
+                )
+            self.clients.eval_client = self.clients.train_client
+        else:
+            self.clients = InferenceClient(config.client, model_name=config.model)
         self.admin_plane = AdminPlane(config.client, roles=config.inference_metrics_roles)
 
         get_logger().info("Loading eval environment(s)")
