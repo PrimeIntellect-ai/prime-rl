@@ -190,6 +190,13 @@ def main() -> None:
             and not (native_vlm and path.name.endswith("preprocessor_config.json"))
         ):
             shutil.copy(path, out / path.name)
+    # A stitched_vlm maps to no tokenizer class, so name the one the text model resolves to: its tokenizer_config.json
+    # may name an older class (Qwen3.5/3.6 name Qwen2Tokenizer, whose pre-tokenizer splits combining marks).
+    tokenizer_config = out / "tokenizer_config.json"
+    if tokenizer_config.exists():
+        values = json.loads(tokenizer_config.read_text())
+        values["tokenizer_class"] = type(tokenizer).__name__
+        tokenizer_config.write_text(json.dumps(values, indent=2, ensure_ascii=False) + "\n")
     config.save_pretrained(out)
     print(f"Stitched {args.text_model} + K3 MoonViT-V2 ({len(tensors)} vision tensors) into {out}")
 
