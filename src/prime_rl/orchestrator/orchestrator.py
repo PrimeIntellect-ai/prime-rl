@@ -783,7 +783,8 @@ class Orchestrator:
             "progress/total_rollouts": self.progress.total_samples,
             "progress/total_tasks": self.progress.total_problems,
         }
-        if window.attempts and window.discarded / window.attempts > 0.5:
+        unexpected_discarded = window.discarded - window.early_stopped
+        if window.attempts and unexpected_discarded / window.attempts > 0.5:
             get_logger().warning(
                 f"Discarded {window.discarded}/{window.attempts} episodes "
                 f"({window.discarded / window.attempts:.1%}): stale={window.stale}, "

@@ -85,6 +85,40 @@ def raw_field(data: dict, name: str, field: FieldInfo) -> tuple[bool, Any]:
     return False, None
 
 
+class GroupEarlyStopConfig(BaseConfig):
+    """Cancel a train group's remaining rollouts once enough of the group is done and its
+    pass rate falls inside the source's ``curriculum`` ``[min_pass_rate, max_pass_rate]`` window.
+
+    Once at least ``ceil(min_done_fraction * group_size)`` rollouts of a group have
+    finished, the dispatcher checks the pass rate (fraction of trainable traces that passed,
+    using ``Trace.passed`` / ``shaping_passed``) every ``check_every`` completions. If the
+    group is trainable and its pass rate is in ``[min_pass_rate, max_pass_rate]``, the
+    remaining rollouts in the group are cancelled and the completed subset trains. Otherwise
+    the group keeps waiting until either it enters the window or all ``group_size`` rollouts
+    finish.
+
+    When ``abort_infeasible`` is enabled, a group is also cancelled immediately (even before
+    ``min_done_fraction``) as soon as its remaining rollouts can no longer bring the pass
+    rate into ``[min_pass_rate, max_pass_rate]``.
+    """
+
+    min_done_fraction: float = Field(gt=0.0, lt=1.0)
+    """Fraction of ``group_size`` that must complete before early stopping can trigger (0 < x < 1)."""
+
+    check_every: int = Field(1, ge=1)
+    """Check early-stop eligibility every N completions starting from ``ceil(min_done_fraction * group_size)``.
+    Larger values reduce optional-stopping bias by checking only at discrete checkpoints."""
+
+    abort_infeasible: bool = True
+    """Cancel remaining rollouts immediately when it is provably impossible for the group
+    to reach ``[min_pass_rate, max_pass_rate]`` (zero within-group bias on trained groups)."""
+
+    max_solved_none_retries: int = Field(0, ge=0)
+    """When a group finishes solved-none (no pass and no positive reward), immediately sample
+    another fresh group for the same task up to this many extra times (finite tasksets only).
+    0 disables."""
+
+
 class TrainSourceConfig(EnvConfig):
     """One training source: an environment plus its sampling, group size, algorithm and curriculum."""
 
@@ -108,6 +142,11 @@ class TrainSourceConfig(EnvConfig):
     curriculum: CurriculumConfig = CurriculumConfig()
     """Task sampler, admission gates and pass-rate window for this env. Setting only some
     fields keeps the group's curriculum for the rest."""
+
+    early_stop: GroupEarlyStopConfig | None = None
+    """Optional partial-group early stopping: cancel remaining rollouts once at least
+    ``min_done_fraction`` of the group finishes and falls inside ``curriculum``'s
+    ``[min_pass_rate, max_pass_rate]`` window."""
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -222,6 +261,9 @@ class TrainConfig(SourceGroupConfig):
 
     algo: Annotated[AlgoConfig, Frozen()] = GRPOAlgoConfig()
     """Training algorithm that every training source inherits."""
+
+    early_stop: GroupEarlyStopConfig | None = None
+    """Optional partial-group early stopping that every training source inherits unless it sets its own."""
 
     @model_validator(mode="after")
     def validate_unique_env_names(self):
