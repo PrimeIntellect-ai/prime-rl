@@ -570,7 +570,7 @@ class FlashAttention(nn.Module):
 
     def _compute_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens, max_seqlen):
         """Run the flash attention kernel. q/k/v are [total_tokens, heads, dim]."""
-        kwargs: dict = {"causal": self.is_causal}
+        kwargs: dict = {"causal": self.is_causal, "softmax_scale": self.scaling}
         sliding_window = getattr(self, "sliding_window", None)
         if sliding_window is not None:
             if not self.is_causal:
