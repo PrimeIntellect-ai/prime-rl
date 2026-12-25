@@ -322,6 +322,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             logger.warning("model.moe_balance is set, but this model has no MoE layers; ignoring it")
     elif isinstance(config, PretrainTrainerConfig) and is_tt_moe_model(model):
         logger.warning("Training a MoE without load balancing: model.moe_balance is not set")
+    extra_state = {"moe_balancer": balancer} if balancer is not None else None
 
     # Optionally, resume training from a checkpoint
     progress = Progress()
@@ -336,7 +337,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             progress,
             dataloader=dataloader if not skip.skip_dataloader else None,
             path=external_local_path,
-            moe_balancer=balancer,
+            extra_state=extra_state,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
@@ -647,7 +648,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
-            ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
+            ckpt_manager.save(
+                progress.step, model, [optimizer], progress, dataloader=dataloader, extra_state=extra_state
+            )
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
@@ -794,7 +797,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     if config.ckpt is not None or step_action is not None:
         controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
+        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, extra_state=extra_state)
         ckpt_manager.wait()
         if not paused:
             ckpt_manager.maybe_clean()

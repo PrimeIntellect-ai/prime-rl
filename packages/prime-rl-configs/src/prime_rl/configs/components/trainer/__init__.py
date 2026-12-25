@@ -66,6 +66,17 @@ class TrainerSection(BaseTrainerConfig):
             raise ValueError("model.moe_balance is only supported in supervised training (sft / pretrain).")
         return self
 
+    @model_validator(mode="after")
+    def validate_npo(self):
+        if self.loss.type != "npo":
+            return self
+        # The anchor is a second copy of every weight, updated in place on the GPU after each optimizer step
+        if self.model.lora is not None:
+            raise ValueError('trainer.loss.type = "npo" does not support LoRA.')
+        if self.model.offload == "full":
+            raise ValueError('trainer.loss.type = "npo" does not support model.offload = "full".')
+        return self
+
 
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the

@@ -54,6 +54,7 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
+from prime_rl.configs.components.trainer.loss import sampler_head_size
 from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
@@ -339,20 +340,20 @@ class RLConfig(EntrypointConfig):
         return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
 
     @property
-    def score_centering(self) -> bool:
-        loss = self.trainer.loss
-        return loss.type == "icepop" and loss.score_centering
+    def sampler_heads(self) -> int | None:
+        """The sampler top logprobs per token that the trainer's loss reads (score centering, NPO), or None."""
+        return sampler_head_size(self.trainer.loss)
 
-    def score_centering_logprobs(self, sampling: TrainSamplingConfig) -> int:
-        """The sampler logprobs that score centering reads. A replayed support comes back whole with its sampler
-        logprobs, whatever the count."""
-        return 1 if sampling.truncates_distribution() else self.trainer.loss.score_centering_topk
+    def sampler_head_logprobs(self, sampling: TrainSamplingConfig) -> int:
+        """The sampler logprobs that the loss reads. A replayed support comes back whole with its sampler logprobs,
+        whatever the count."""
+        return 1 if sampling.truncates_distribution() else self.sampler_heads
 
     @property
     def captures_sampling_masks(self) -> bool:
         """Truncated train sampling needs the engines to return the sampling masks that the trainer replays.
-        Recorded sampler logprobs, which score centering requests, are captured next to them."""
-        return self.score_centering or any(
+        Recorded sampler logprobs, which score centering and NPO request, are captured next to them."""
+        return self.sampler_heads is not None or any(
             sampling.truncates_distribution() or sampling.logprobs for sampling in self.orchestrator.policy_samplings
         )
 
@@ -443,10 +444,10 @@ class RLConfig(EntrypointConfig):
         orchestrator = self.orchestrator.model_copy(deep=True)
         if self.launch_draft is not None and orchestrator.speculative_decoding is None:
             orchestrator.speculative_decoding = SpeculativeDecodingConfig(draft=self.launch_draft)
-        if self.score_centering:
+        if self.sampler_heads is not None:
             orchestrator.update_policy_samplings(
                 lambda sampling: copy_validated(
-                    sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
+                    sampling, logprobs=max(sampling.logprobs or 0, self.sampler_head_logprobs(sampling))
                 )
             )
         engines = self.engine_configs()
@@ -906,17 +907,17 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_score_centering(self):
-        if not self.score_centering:
+    def validate_sampler_heads(self):
+        if self.sampler_heads is None:
             return self
         if not self.orchestrator.policy_samplings:
-            raise ValueError("Score centering requires a policy-sampled training source")
+            raise ValueError("Score centering and NPO require a policy-sampled training source")
         for sampling in self.orchestrator.policy_samplings:
             if sampling.temperature <= 0:
-                raise ValueError("Score centering requires stochastic sampling (temperature > 0)")
-            k = self.score_centering_logprobs(sampling)
+                raise ValueError("Score centering and NPO require stochastic sampling (temperature > 0)")
+            k = self.sampler_head_logprobs(sampling)
             if sampling.logprobs is not None and sampling.logprobs < k:
-                raise ValueError(f"Score centering needs sampling.logprobs >= {k}")
+                raise ValueError(f"Score centering and NPO need sampling.logprobs >= {k}")
         return self
 
     @model_validator(mode="after")

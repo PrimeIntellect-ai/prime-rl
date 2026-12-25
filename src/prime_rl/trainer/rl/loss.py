@@ -6,7 +6,13 @@ from beartype import beartype as typechecker
 from jaxtyping import Bool, Float, Int, jaxtyped
 from torch import Tensor
 
-from prime_rl.configs.components.trainer.loss import CustomLossConfig, IcePopLossConfig, IPOLossConfig, LossConfig
+from prime_rl.configs.components.trainer.loss import (
+    CustomLossConfig,
+    IcePopLossConfig,
+    IPOLossConfig,
+    LossConfig,
+    NPOLossConfig,
+)
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.utils.utils import import_object
 
@@ -31,6 +37,8 @@ class LossInputs:
     sampler_support_logprobs: Float[Tensor, " entries"] | None = None
     support_rows: Int[Tensor, " entries"] | None = None
     support_replayed: Bool[Tensor, " seq"] | None = None
+    anchor_logprobs: Float[Tensor, " seq"] | None = None
+    anchor_support_logprobs: Float[Tensor, " entries"] | None = None
 
 
 @dataclass
@@ -289,6 +297,64 @@ class IcePopLoss:
         return LossOutputs(loss=loss, metrics=metrics)
 
 
+class NPOLoss:
+    """NPO loss type (https://arxiv.org/abs/2612.41057): per RL token, ``-A * h(a) + E_v~mu[h(v)^2] / 2``, where
+    ``h(v) = log(pi(v) / anchor(v)) - E_u~mu[log(pi(u) / anchor(u))]`` is the policy's log ratio to the anchor centered
+    under the sampler ``mu``, and ``a`` the sampled token. Its gradient is ``-(A - h(a))`` times the score centered
+    under ``mu``: score centering's, pulled back toward the anchor. The expectations run over the sampler's recorded
+    head and one tail, the mass the head leaves, which a replayed support (complete) does not have; the policy's and
+    the anchor's tails are the mass their own heads leave, floored at 1e-6, below which FP32 head logprobs do not resolve
+it. The sums run in FP64."""
+
+    def __init__(self, config: NPOLossConfig):
+        self.config = config
+
+    def loss(self, inputs: LossInputs) -> LossOutputs:
+        mask = inputs.loss_mask
+        if inputs.support_rows is None or inputs.anchor_logprobs is None:
+            raise ValueError("NPO requires the sampler top logprobs and the anchor logprobs on every RL token")
+        rows = inputs.support_rows.long()
+
+        def row_sum(values: Tensor) -> Tensor:
+            return values.new_zeros(mask.shape[0]).index_add(0, rows, values)
+
+        head = inputs.trainer_support_logprobs.double()
+        anchor_head = inputs.anchor_support_logprobs.detach().double()
+        mu = inputs.sampler_support_logprobs.detach().double().exp()
+        if not bool((row_sum(torch.ones_like(mu)) > 0)[mask].all()):
+            raise ValueError("NPO is missing sampler heads on RL tokens")
+        mu_head = row_sum(mu)
+        mu_tail = torch.where(inputs.support_replayed, 0.0, (1.0 - mu_head).clamp_min(0.0))
+        # FP32 sampler logprobs can sum a little above one: normalize the partition
+        total = mu_head + mu_tail
+        w_head, w_tail = mu / total[rows], mu_tail / total
+        has_tail = w_tail > 0
+
+        def log_tail(logprobs: Tensor) -> Tensor:
+            # FP32 head logprobs resolve a tail down to about 1e-6, the floor score centering also takes
+            mass = 1.0 - row_sum(logprobs.exp())
+            return torch.where(has_tail, mass.clamp_min(1e-6).log(), 0.0)
+
+        log_ratio_head = head - anchor_head
+        log_ratio_tail = log_tail(head) - log_tail(anchor_head)
+        mean = row_sum(w_head * log_ratio_head) + w_tail * log_ratio_tail
+        variance = row_sum(w_head * (log_ratio_head - mean[rows]).square()) + w_tail * (log_ratio_tail - mean).square()
+        h = inputs.trainer_logprobs.double() - inputs.anchor_logprobs.detach().double() - mean
+
+        per_token_loss = (-inputs.advantages.double() * h + variance / 2)[mask]
+        if inputs.loss_weights is not None:
+            per_token_loss = per_token_loss * inputs.loss_weights[mask]
+        loss = per_token_loss.sum().to(inputs.trainer_logprobs.dtype)
+
+        log_importance_ratio = inputs.trainer_logprobs[mask] - inputs.inference_logprobs[mask]
+        metrics = {
+            "npo/variance": variance[mask].detach().float(),
+            "npo/centered_log_ratio": h[mask].detach().float(),
+            "mismatch_kl": _mismatch_kl_from_log_ratio(log_importance_ratio.detach()),
+        }
+        return LossOutputs(loss=loss, metrics=metrics)
+
+
 def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
     """
     Ref-KL loss type (on-policy distillation): the reverse KL to the reference
@@ -370,6 +436,8 @@ def setup_rl_loss_fn(loss_config: LossConfig) -> Loss:
             return IPOLoss(loss_config)
         case IcePopLossConfig():
             return IcePopLoss(loss_config)
+        case NPOLossConfig():
+            return NPOLoss(loss_config)
         case _:
             raise TypeError(f"Unsupported RL loss config: {type(loss_config).__name__}")
 
@@ -389,6 +457,8 @@ def compute_loss(
     ref_kl_scale: float,
     support: TokenSupport | None = None,
     trainer_support_logprobs: Float[Tensor, " entries"] | None = None,
+    anchor_logprobs: list[Float[Tensor, " seq_i"]] | None = None,
+    anchor_support_logprobs: Float[Tensor, " entries"] | None = None,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
     Compute loss for packed sequences (batch size = 1, multiple sequences packed along sequence dimension).
@@ -423,6 +493,8 @@ def compute_loss(
         ref_kl_scale: Divisor of the ref_kl loss sum
         support: Token-aligned sampler support of the whole micro batch, or None
         trainer_support_logprobs: Trainer logprobs of every ``support`` entry
+        anchor_logprobs: NPO anchor logprobs for each sequence, or None
+        anchor_support_logprobs: NPO anchor logprobs of every ``support`` entry
 
     Returns:
         Tuple of (scaled_loss, aggregated_metrics)
@@ -438,6 +510,8 @@ def compute_loss(
         ce_weights = [None] * n
     if ref_kl_weights is None:
         ref_kl_weights = [None] * n
+    if anchor_logprobs is None:
+        anchor_logprobs = [None] * n
 
     sample_supports = [{}] * n
     if trainer_support_logprobs is not None:
@@ -452,6 +526,9 @@ def compute_loss(
                     sampler_support_logprobs=support.logprobs[first:last],
                     support_rows=rows[first:last] - start,
                     support_replayed=support.replayed[start:end],
+                    anchor_support_logprobs=(
+                        anchor_support_logprobs[first:last] if anchor_support_logprobs is not None else None
+                    ),
                 )
             )
             start = end
@@ -469,7 +546,7 @@ def compute_loss(
     rl_loss = trainer_logprobs[0].sum() * 0.0
     ce_loss = 0.0
     ref_kl_loss = 0.0
-    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, sample_support in zip(
+    for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, anchor_logp, sample_support in zip(
         trainer_logprobs,
         inference_logprobs,
         ref_logprobs,
@@ -478,6 +555,7 @@ def compute_loss(
         rl_weights,
         ce_weights,
         ref_kl_weights,
+        anchor_logprobs,
         sample_supports,
         strict=True,
     ):
@@ -490,6 +568,7 @@ def compute_loss(
                 advantages=adv,
                 loss_mask=component_mask,
                 loss_weights=weights,
+                anchor_logprobs=anchor_logp,
                 **sample_support,
             )
 

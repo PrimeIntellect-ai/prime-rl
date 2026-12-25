@@ -567,7 +567,7 @@ def validate_score_centering_data(batch: TensorMicroBatch, *, vocab_size: int) -
         return
     ids, values, offsets = batch["support_ids"], batch["support_logprobs"], batch["support_offsets"]
     if ids is None or values is None:
-        raise ValueError("Score centering requires top logprobs on every RL token")
+        raise ValueError("Score centering and NPO require top logprobs on every RL token")
     counts = offsets.diff()
     rows = torch.repeat_interleave(torch.arange(len(counts)), counts)
     errors = score_centering_data_errors(

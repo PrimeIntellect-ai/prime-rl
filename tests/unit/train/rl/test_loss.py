@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from prime_rl.configs.components.trainer.loss import CustomLossConfig, IcePopLossConfig, IPOLossConfig
+from prime_rl.configs.components.trainer.loss import CustomLossConfig, IcePopLossConfig, IPOLossConfig, NPOLossConfig
 from prime_rl.trainer.models.layers.lm_head import TokenSupport
 from prime_rl.trainer.rl.loss import (
     IcePopLoss,
@@ -57,6 +57,55 @@ def test_icepop_score_centering_matches_dense_gradient(head_size, q_head, consta
     torch.testing.assert_close(actual_gradient, reference_gradient, atol=2e-7, rtol=2e-6)
     if constant_advantage:
         torch.testing.assert_close(actual_gradient, torch.zeros_like(logits), atol=2e-7, rtol=0)
+
+
+@pytest.mark.parametrize("head_size", [2, 5])
+def test_npo_matches_dense_objective(head_size):
+    """NPO's loss and gradient equal the paper's objective (Eq. 5) computed over the explicit partition: the sampler's
+    head tokens, then one tail category (none when the head is the whole vocabulary, a replayed support)."""
+    vocab, rows = 5, 3
+    generator = torch.Generator().manual_seed(0)
+    logits = torch.randn(rows, vocab, generator=generator, dtype=torch.float64, requires_grad=True)
+    anchor = torch.randn(rows, vocab, generator=generator, dtype=torch.float64).log_softmax(-1)
+    sampler = torch.randn(rows, vocab, generator=generator, dtype=torch.float64).log_softmax(-1)
+    sampled = torch.tensor([0, 3, 1])
+    advantages = torch.tensor([1.3, -0.7, 0.4], dtype=torch.float64)
+    logp = logits.log_softmax(-1)
+    head = torch.arange(head_size)
+
+    def partition(logprobs):
+        if head_size == vocab:
+            return logprobs
+        return torch.cat((logprobs[:, :head_size], logprobs[:, head_size:].logsumexp(-1, keepdim=True)), dim=-1)
+
+    weights = partition(sampler).exp()
+    log_ratio = partition(logp) - partition(anchor)
+    mean = (weights * log_ratio).sum(-1)
+    variance = (weights * (log_ratio - mean.unsqueeze(-1)).square()).sum(-1)
+
+    def pick(t):
+        return t.gather(-1, sampled.unsqueeze(-1)).squeeze(-1)
+
+    h = pick(logp) - pick(anchor) - mean
+    reference = (-advantages * h + variance / 2).sum()
+
+    inputs = LossInputs(
+        trainer_logprobs=pick(logp),
+        inference_logprobs=pick(sampler),
+        ref_logprobs=None,
+        advantages=advantages,
+        loss_mask=torch.ones(rows, dtype=torch.bool),
+        trainer_support_logprobs=logp[:, head].flatten(),
+        sampler_support_logprobs=sampler[:, head].flatten(),
+        support_rows=torch.arange(rows).repeat_interleave(head_size),
+        support_replayed=torch.full((rows,), head_size == vocab),
+        anchor_logprobs=pick(anchor),
+        anchor_support_logprobs=anchor[:, head].flatten(),
+    )
+    actual = setup_rl_loss_fn(NPOLossConfig(topk=head_size)).loss(inputs).loss
+    torch.testing.assert_close(actual, reference)
+    actual_gradient = torch.autograd.grad(actual, logits, retain_graph=True)[0]
+    torch.testing.assert_close(actual_gradient, torch.autograd.grad(reference, logits)[0])
 
 
 def test_icepop_score_centering_excludes_non_rl_tokens():
