@@ -367,8 +367,6 @@ decode_blocks_ttl_s = 480   # how long decode keeps a finished turn's blocks
 
 A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Requires the `vllm-router` router. HiSparse decode instances are not supported.
 
-For hybrid models with recurrent (Mamba or linear-attention) layers, a turn that ends on a stop token is handed back up to its start, and the next turn's prefill recomputes its output: with async scheduling, one more step has already advanced the recurrent state past the tokens the handle covers. Decode copies the state when a turn starts, which takes one KV cache block per recurrent cache group for as long as it keeps the request's blocks. If the cache has no free block for the copy, the turn is not handed back.
-
 ##### Spilling idle turns to a store
 
 Decode pins a finished turn's blocks for the whole `decode_blocks_ttl_s`, so sessions that pause between turns fill decode's KV cache with KV nobody is using, and a turn that returns after the lease (or within the router's 30 s margin before it) is recomputed in full. `spill_to_store` removes that trade-off:
