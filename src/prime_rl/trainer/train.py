@@ -521,7 +521,14 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         logger.info(f"Tracing to {config.trace_path}")
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
     max_peak_memory = 0.0
-    while True:
+    step_action, paused = None, False
+    # A resume can start past the end: from the final step's checkpoint, or with a lowered ``max_steps``
+    past_end = config.max_steps is not None and progress.step > config.max_steps
+    if past_end:
+        logger.warning(
+            f"Nothing left to train: resumed after step {progress.step - 1} with max_steps={config.max_steps}"
+        )
+    while not past_end:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
         if gc_handler is not None:
@@ -792,19 +799,20 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
-        controller.progress.report("saving_checkpoint", step=progress.step)
-        logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
-        ckpt_manager.wait()
-        if not paused:
-            ckpt_manager.maybe_clean()
+        if not past_end:
+            controller.progress.report("saving_checkpoint", step=progress.step)
+            logger.info(f"Saving final checkpoint at step {progress.step}")
+            ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
+            ckpt_manager.wait()
+            if not paused:
+                ckpt_manager.maybe_clean()
         ckpt_manager.close()
         if step_action is not None:
             controller.mark_saved(progress.step)
 
     # Broadcast the final weights so the evals process can run its forced final epoch. A paused
-    # run has no final epoch.
-    if weight_sender is not None and not paused:
+    # run has no final epoch, and past the end the startup broadcast already sent the final weights.
+    if weight_sender is not None and not paused and not past_end:
         logger.info("Broadcasting final weights")
         weight_sender.broadcast(model, step=progress.step)
 
