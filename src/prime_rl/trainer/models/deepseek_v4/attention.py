@@ -153,6 +153,7 @@ from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import (
 )
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer_prequantized
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
+from prime_rl.trainer.models.layers.fp32_linear import fp32_output_mm
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.utils.cp import CPContext, gather_for_cp
@@ -713,7 +714,11 @@ class DeepseekV4Compressor(nn.Module):
         packed: PackedContext,
         cp_group: dist.ProcessGroup | None = None,
     ) -> torch.Tensor:
-        """Compress `(batch, seq_len, hidden_size)` to `(batch, n_entries, head_dim)`."""
+        """Compress `(batch, seq_len, hidden_size)` to `(batch, n_entries, head_dim)`.
+
+        The torch path computes as vLLM's compressor does, in fp32 from the projections through RoPE, and returns
+        fp32 for the caller to round once. The cuDNN path rounds to bf16 after the projections and the pooling.
+        """
         if packed.cp_halo is not None:
             shard = packed.cp_halo.entry_shards[self.compress_rate]
             cu_seqlens, cu_entries, pool_row = shard.cu_seqlens, shard.cu_entries, shard.pool_row
@@ -724,8 +729,8 @@ class DeepseekV4Compressor(nn.Module):
             cu_seqlens, cu_entries, pool_row = layout.cu_seqlens, layout.cu_entries, None
             entry_tok_idx, entry_local_idx = layout.entry_tok_idx, layout.entry_local_idx
             out_rows = layout.entry_tok_idx.shape[0]
-        kv, gate = self.kv_proj(hidden_states), self.gate_proj(hidden_states)
         if self.cudnn_pooling and hidden_states.dtype == torch.bfloat16:
+            kv, gate = self.kv_proj(hidden_states), self.gate_proj(hidden_states)
             # Fetched apart, kv and gate each arrive contiguous, as the kernels read them.
             pooled = self._pool_cudnn(
                 self._fetch(kv, packed, cp_group),
@@ -736,10 +741,15 @@ class DeepseekV4Compressor(nn.Module):
             )
             if pool_row is not None:
                 pooled = pooled[:, pool_row]
+            compressed = self.kv_norm(pooled)
         else:
+            tokens = hidden_states.flatten(0, 1)
+            kv = fp32_output_mm(tokens, self.kv_proj.weight).view(*hidden_states.shape[:2], -1)
+            gate = fp32_output_mm(tokens, self.gate_proj.weight).view(*hidden_states.shape[:2], -1)
             proj = self._fetch(torch.cat([kv, gate], dim=-1), packed, cp_group)
             pooled = self._pool(proj, entry_tok_idx, entry_local_idx)
-        compressed = self.kv_norm(pooled)
+            variance = pooled.pow(2).mean(-1, keepdim=True)
+            compressed = pooled * torch.rsqrt(variance + self.kv_norm.variance_epsilon) * self.kv_norm.weight
 
         entry_first_tok_pos = entry_local_idx * self.compress_rate
         cos_sin_cache = self.rotary_emb.cos_sin_cache(self.rope_layer_type)
@@ -796,7 +806,8 @@ class DeepseekV4Indexer(nn.Module):
     ) -> torch.Tensor:
         batch, seq_len, _ = hidden_states.shape
         assert batch == 1, f"the indexer needs a packed batch of size 1, got {batch}"
-        compressed_kv = self.compressor.compress(hidden_states, packed, cp_group=cp_group)
+        # vLLM rounds the indexer's keys to bf16 once, after RoPE, before their fp8 quantization.
+        compressed_kv = self.compressor.compress(hidden_states, packed, cp_group=cp_group).to(hidden_states.dtype)
         n_entries = compressed_kv.shape[1]
 
         cos_sin_cache = self.compressor.rotary_emb.cos_sin_cache(self.compressor.rope_layer_type)
@@ -1051,12 +1062,14 @@ class DeepseekV4Attention(nn.Module):
             else None
         )
         compressed_kv, top_k_indices = compressed if compressed is not None else (None, None)
-        if self.kv_precision == "nvfp4" and compressed_kv is not None and self.compressor.compress_rate == 4:
+        if compressed_kv is not None and self.kv_precision == "nvfp4" and self.compressor.compress_rate == 4:
             # Only the ratio-4 compressor's cache is NVFP4; decode reads it requantized to fp8.
-            compressed_kv = dsv4_nvfp4_kv_fake_quant(compressed_kv, self.config.qk_rope_head_dim)
-        elif self.kv_precision != "bf16" and compressed_kv is not None:
-            # Not the sliding-window fake quant: vLLM's compressor store floors the scale, not the amax.
-            compressed_kv = dsv4_compressed_kv_fake_quant(compressed_kv, self.config.qk_rope_head_dim)
+            compressed_kv = dsv4_nvfp4_kv_fake_quant(compressed_kv, self.config.qk_rope_head_dim).to(kv.dtype)
+        elif compressed_kv is not None:
+            compressed_kv = compressed_kv.to(kv.dtype)
+            if self.kv_precision != "bf16":
+                # Not the sliding-window fake quant: vLLM's compressor store floors the scale, not the amax.
+                compressed_kv = dsv4_compressed_kv_fake_quant(compressed_kv, self.config.qk_rope_head_dim)
         kv = kv.transpose(1, 2)  # (b, 1, T, d)
         inputs = SparseAttnInputs.build(
             kv=kv,

@@ -133,6 +133,8 @@ def _nvfp4_kv_fake_quant_kernel(
     row = tl.program_id(0).to(tl.int64)
     col = tl.arange(0, WIDTH)
     x = tl.load(X + row * head_dim + col, mask=col < head_dim, other=0.0).to(tl.float32)
+    # The cache quantizes NoPE from its bf16 rounding and RoPE from the value itself.
+    x = tl.where(col < nope_dim, x.to(tl.bfloat16).to(tl.float32), x)
 
     groups = tl.reshape(x, (WIDTH // GROUP, GROUP))
     amax = tl.max(tl.abs(groups), axis=1)
@@ -167,10 +169,11 @@ def _nvfp4_kv_fake_quant_kernel(
 def dsv4_nvfp4_kv_fake_quant(x: torch.Tensor, rope_dim: int) -> torch.Tensor:
     """The value sparse decode reads for `x` from an NVFP4 compressed KV cache, in `x`'s dtype.
 
-    The leading `head_dim - rope_dim` channels are stored as e2m1 with one e4m3 scale
+    The leading `head_dim - rope_dim` channels, rounded to bf16 first, are stored as e2m1 with one e4m3 scale
     `e4m3(clamp(amax / 6, 2^-9, 448))` per `NVFP4_GROUP` channels, then requantized for decode to e4m3 with
     one power-of-two scale `2^ceil(log2(max(amax, 1e-4) / 448))` per `QUANT_TILE` channels; the trailing
-    `rope_dim` channels are stored as unscaled e4m3.
+    `rope_dim` channels are stored as unscaled e4m3. Pass the fp32 value the cache writer quantizes, so the
+    RoPE channels round once.
 
     Args:
         x: `(..., head_dim)`, `head_dim` a power of two and `head_dim - rope_dim` a multiple of `QUANT_TILE`.
