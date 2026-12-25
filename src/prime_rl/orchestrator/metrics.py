@@ -676,7 +676,7 @@ class RolloutWindow:
         self.attempts += attempts
         discarded = [episode for episode in episodes if not any(t.id in queued_trace_ids for t in episode.traces)]
         self.discarded += len(discarded) + len(failures) + cancelled
-        if cancellation is not None:
+        if cancellation is not None and cancellation.reason != "stale":
             self.cancelled += sum(episode.id in episodes.cancelled for episode in discarded) + cancelled
         else:
             self.stale += sum(episode.id in episodes.cancelled for episode in discarded) + cancelled
