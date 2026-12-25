@@ -2721,6 +2721,47 @@ def test_sft_sections_keep_the_values_the_user_wrote():
     assert scratch.engine_configs()["engine"].vllm.load_format == "dummy"
 
 
+def test_sft_online_evals_allow_different_inference_model_and_validate_tp_via_engine_layout():
+    single = SFTConfig.model_validate(
+        {
+            "model": {"name": "Qwen/Qwen3-8B"},
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {"vllm": {"model": "Qwen/Qwen3-8B-FP8"}},
+            "deployment": {"num_train_gpus": 1, "num_infer_gpus": 1},
+        }
+    )
+    assert single.engine_configs()["engine"].vllm.model == "Qwen/Qwen3-8B-FP8"
+    assert single.online_eval_config().model == "Qwen/Qwen3-8B-FP8"
+    assert single.trainer_config().model.name == "Qwen/Qwen3-8B"
+
+    multi = SFTConfig.model_validate(
+        {
+            "model": {"name": "Qwen/Qwen3-8B"},
+            "eval": SFT_ONLINE_EVAL,
+            "inference": {"vllm": {"model": "Qwen/Qwen3-8B-FP8"}},
+            "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1},
+            "max_steps": 10,
+            "slurm": {},
+        }
+    )
+    assert multi.engine_configs()["engine"].vllm.model == "Qwen/Qwen3-8B-FP8"
+    assert multi.online_eval_config().model == "Qwen/Qwen3-8B-FP8"
+
+    external = SFTConfig.model_validate({"model": {"name": "Qwen/Qwen3-8B"}, "eval": SFT_ONLINE_EVAL})
+    assert external.online_eval_config().model == "Qwen/Qwen3-8B"
+
+    with pytest.raises(ValidationError, match="must be divisible by inference.vllm.tensor_parallel_size"):
+        SFTConfig.model_validate(
+            {
+                "eval": SFT_ONLINE_EVAL,
+                "inference": {"vllm": {"tensor_parallel_size": 3}},
+                "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1, "gpus_per_node": 8},
+                "max_steps": 10,
+                "slurm": {},
+            }
+        )
+
+
 PD_INFERENCE = {
     "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
     "router": {"type": "vllm-router"},

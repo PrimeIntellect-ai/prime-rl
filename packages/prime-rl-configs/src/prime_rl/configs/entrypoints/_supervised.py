@@ -201,7 +201,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 list(self.env_worker_pool_configs()), self.env_worker_pool_port
             ),
             env_worker_pool_owner=self.run_dir.as_posix(),
-            model=self.model.name,
+            model=self.inference.vllm.model if self.inference is not None else self.model.name,
             run_name=self.run.name,
             weight_broadcast=self.weight_broadcast_config(),
             max_steps=self.max_steps,
@@ -370,16 +370,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                     f"deployment.num_infer_nodes ({self.deployment.num_infer_nodes}) must be divisible by the "
                     f"nodes of one inference replica, inference.deployment.num_nodes ({self.inference.nodes_per_replica})."
                 )
-            if self.inference.vllm.model != self.model.name:
-                raise ValueError(
-                    f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "
-                    f"({self.model.name}). Remove inference.vllm.model to inherit it."
-                )
-            if self.deployment.gpus_per_node % self.inference.vllm.tensor_parallel_size != 0:
-                raise ValueError(
-                    f"deployment.gpus_per_node ({self.deployment.gpus_per_node}) must be divisible by "
-                    f"inference.vllm.tensor_parallel_size ({self.inference.vllm.tensor_parallel_size})."
-                )
             if self.max_steps is None:
                 warnings.warn(
                     "Online evals without max_steps: the evals process never sees a final checkpoint, "
@@ -412,12 +402,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 f"Total GPU count ({total_gpus} = {self.deployment.num_train_gpus} train + "
                 f"{self.deployment.num_infer_gpus} infer) exceeds gpus_per_node "
                 f"({self.deployment.gpus_per_node})."
-            )
-
-        if self.inference.vllm.model != self.model.name:
-            raise ValueError(
-                f"inference.vllm.model ({self.inference.vllm.model}) does not match model.name "
-                f"({self.model.name}). Remove inference.vllm.model to inherit it."
             )
         return self
 
