@@ -355,7 +355,8 @@ class TrainerModelConfig(BaseModelConfig):
         ):
             raise ValueError(
                 "model.ac.token_chunk_size does not support model.moe_balance.seq_aux_coeff or lei_coeff: "
-                "those losses couple tokens across the micro-batch, while token chunking runs each MoE layer per chunk."
+                "those losses couple tokens across the micro-batch, while token chunking runs each MoE layer per chunk. "
+                'Set both to 0 (seq_aux_coeff defaults to 1e-4 for model.moe_balance.type = "quantile").'
             )
         return self
 
