@@ -70,7 +70,8 @@ def selective_log_softmax(
 def _segment_logsumexp(values: Tensor, rows: Tensor, num_rows: int) -> Tensor:
     """Differentiable logsumexp per row of flat ``values``; -inf for empty rows (their gradient is zero)."""
     row_max = values.new_full((num_rows,), float("-inf")).scatter_reduce(0, rows, values.detach(), "amax")
-    total = values.new_zeros(num_rows).index_add(0, rows, torch.exp(values - row_max[rows]))
+    safe_max = torch.where(row_max == float("-inf"), 0.0, row_max)
+    total = values.new_zeros(num_rows).index_add(0, rows, torch.exp(values - safe_max[rows]))
     return row_max + torch.where(total > 0, total, 1.0).log()
 
 
@@ -271,7 +272,8 @@ class IcePopLoss:
                 centering_metrics["score_centering/logit_correction_l1"] = (
                     row_sum((mass - p * total_mass[rows]).abs()) + (1.0 - p_head).clamp_min(0.0) * total_mass.abs()
                 )[mask]
-            correction = loss_config.adv_tau * advantages.detach() * row_sum(mass * head)[mask]
+            weighted_head = torch.where(mass != 0, mass * head, 0.0)
+            correction = loss_config.adv_tau * advantages.detach() * row_sum(weighted_head)[mask]
             if weights is not None:
                 correction = correction * weights
             # Rejected sampled actions still contribute the centering correction.
