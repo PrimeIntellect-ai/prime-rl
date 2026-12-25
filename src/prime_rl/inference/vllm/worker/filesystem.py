@@ -5,6 +5,7 @@ from prime_rl.inference.vllm.worker.weight_transfer import (
     checkpoint_weights,
     get_weight_model,
     load_weights_checkpoint_layerwise,
+    require_ngram_tables,
 )
 
 # This is to get type hints for the Worker class but not actually extend it at runtime as this is required by vLLM worker extension
@@ -27,4 +28,5 @@ class FileSystemWeightUpdateWorker(WeightRPCMixin, Worker):
         """Update weights from a specified path in shared filesystem containing a HF-compatible checkpoint."""
         model = get_weight_model(self.model_runner, "model")
         weights = checkpoint_weights(model, weight_path, self.load_config)
+        weights = require_ngram_tables(model, weights, self.load_config)
         load_weights_checkpoint_layerwise(model, weights, self.model_runner.model_config, self.vllm_config)

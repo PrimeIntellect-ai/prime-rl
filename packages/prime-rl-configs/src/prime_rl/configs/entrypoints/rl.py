@@ -54,7 +54,11 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
+from prime_rl.configs.components.trainer.model import (
+    FROZEN_ENGRAM_MODELEXPRESS_ERROR,
+    InitConfig,
+    validate_frozen_engram_tables,
+)
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
 
@@ -820,6 +824,13 @@ class RLConfig(EntrypointConfig):
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
+        if self.inference is not None:
+            validate_frozen_engram_tables(
+                self.trainer.model,
+                self.inference.vllm.model,
+                "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
+                "the HF model that its run started from.",
+            )
         if self.weight_broadcast.type != "filesystem" and retain:
             raise ValueError(
                 f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
