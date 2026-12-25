@@ -275,6 +275,13 @@ def test_strict_staleness_drops_trace_dispatched_past_bound():
         assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/rollout/dropped"] == 1
         assert await s.add(episode([trace()], group="fresh", version=2)) is not None
 
+        # A group the dispatcher cancels as stale counts as stale, its finished rollouts included.
+        s = sink(strict=True, group_size={"g": 2}.get)
+        await s.add(episode([trace()]))
+        await s.cancel(GroupCancellation("train", "test", "g", 1, 1, "stale"))
+        window = s.take_rollout_window(force=True)
+        assert (window.stale, window.cancelled) == (2, 0)
+
     asyncio.run(run())
 
 
