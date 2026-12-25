@@ -8,9 +8,11 @@ parameters are ``model.visual.*`` (Kimi-K3's ``vision_tower.*``) and ``model.mul
 """
 
 import functools
+import itertools
 import math
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.profiler import record_function
@@ -24,6 +26,15 @@ from prime_rl.utils.cp import shard_for_cp, shard_position_ids_for_cp
 
 # Names of the stitched vision keys, to check that a text model's weight conversion leaves them alone.
 VISION_KEYS = ("model.visual.encoder.blocks.0.wqkv.weight", "model.multi_modal_projector.linear_1.weight")
+
+
+def balanced_owners(sizes: list[int], ranks: int) -> list[int]:
+    """The rank of every item, largest first to the least loaded rank (the same on every rank)."""
+    load, owners = [0] * ranks, [0] * len(sizes)
+    for item in sorted(range(len(sizes)), key=lambda i: -sizes[i]):
+        rank = min(range(ranks), key=lambda r: load[r])
+        owners[item], load[rank] = rank, load[rank] + sizes[item]
+    return owners
 
 
 class VisionProjector(nn.Module):
@@ -62,6 +73,37 @@ class StitchedInnerModel:
     multi_modal_projector: VisionProjector
     image_token_ids: tuple[int, int, int]
 
+    def encode_images(self, pixel_values: Tensor, image_grid_thw: Tensor) -> Tensor:
+        """The frozen tower's features of every image, in order. The ranks of a context-parallel group hold the same
+        row: each encodes a share of its images (balanced by patches) and they gather the features, so a row's images
+        are encoded once rather than on every rank. This reads the images' sizes on the host, once per micro-batch."""
+        cp = self.cp_context
+        if not cp.cp_enabled:
+            return self.visual(pixel_values, image_grid_thw)
+        patches = image_grid_thw.prod(-1).tolist()
+        tokens = [count // self.visual.config.merge_kernel_size**2 for count in patches]
+        owners = balanced_owners(patches, cp.cp_world_size)
+        starts = [0, *itertools.accumulate(patches)]
+        mine = [image for image, owner in enumerate(owners) if owner == cp.cp_rank]
+        width = self.visual.config.hidden_size * self.visual.config.merge_kernel_size**2
+        if mine:
+            own = self.visual(
+                torch.cat([pixel_values[starts[image] : starts[image + 1]] for image in mine]),
+                image_grid_thw[mine],
+            )
+        else:
+            own = pixel_values.new_empty((0, width), dtype=next(self.visual.parameters()).dtype)
+        per_rank = [sum(t for t, owner in zip(tokens, owners) if owner == rank) for rank in range(cp.cp_world_size)]
+        padded = F.pad(own, (0, 0, 0, max(per_rank) - own.shape[0]))
+        gathered = padded.new_empty((cp.cp_world_size * padded.shape[0], width))
+        dist.all_gather_into_tensor(gathered, padded, group=cp.cp_group)
+        filled = [rank * padded.shape[0] for rank in range(cp.cp_world_size)]
+        pieces = []
+        for count, owner in zip(tokens, owners):
+            pieces.append(gathered[filled[owner] : filled[owner] + count])
+            filled[owner] += count
+        return torch.cat(pieces)
+
     def embed_images(
         self,
         input_ids: Tensor,
@@ -81,7 +123,7 @@ class StitchedInnerModel:
             return inputs_embeds + 0.0 * dummy
 
         with torch.no_grad(), record_function("vlm/vision_tower"):
-            features = self.visual(pixel_values, image_grid_thw)
+            features = self.encode_images(pixel_values, image_grid_thw)
         with record_function("vlm/projector"):
             image_embeds = projector(features)
         with record_function("vlm/infill"):
