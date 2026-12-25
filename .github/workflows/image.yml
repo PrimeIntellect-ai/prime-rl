@@ -1,6 +1,11 @@
 name: Image
 
 on:
+  workflow_call:
+    inputs:
+      dev_tag:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       ref:
@@ -25,12 +30,13 @@ on:
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: primeintellect-ai/prime-rl
-  BUILD_REF: ${{ inputs.ref || github.ref_name }}
+  AUTOMATED: ${{ inputs.dev_tag != '' || github.actor == 'github-actions[bot]' }}
+  BUILD_REF: ${{ inputs.dev_tag || inputs.ref || github.ref_name }}
   BUILD_TAG: ${{ inputs.tag || '' }}
   BUILD_PLATFORMS: ${{ inputs.platforms || 'both' }}
 
 concurrency:
-  group: build-image-${{ inputs.tag || inputs.ref || github.ref_name }}
+  group: build-image-${{ inputs.dev_tag || inputs.tag || inputs.ref || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -40,32 +46,42 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Require maintain or admin
-        # Gate MANUAL dispatches only; other events (e.g. release) are
-        # already privileged and pass through. Guard the step, not the job —
-        # a skipped job would skip `prepare` via `needs: authorize`.
-        if: github.event_name == 'workflow_dispatch'
+      - name: Require maintain or admin for manual builds
+        if: inputs.dev_tag == '' && (github.actor != 'github-actions[bot]' || github.triggering_actor != github.actor)
         env:
           GH_TOKEN: ${{ github.token }}
-          ACTOR: ${{ github.triggering_actor }}
-          REPO: ${{ github.repository }}
         run: |
-          # Restricted to repo members with maintain or admin. Automated
-          # in-repo dispatches (devx_tag dev-image builds, the release build)
-          # run as github-actions[bot] via GITHUB_TOKEN — allow those through.
-          if [ "$ACTOR" = "github-actions[bot]" ]; then
-            echo "Dispatcher is repo automation ($ACTOR); allowed."
-            exit 0
+          role=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$GITHUB_TRIGGERING_ACTOR/permission" --jq '.role_name')
+          if [[ "$role" != maintain && "$role" != admin ]]; then
+            echo "::error::Manual image builds require maintain or admin."
+            exit 1
           fi
-          role=$(gh api "repos/${REPO}/collaborators/${ACTOR}/permission" --jq '.role_name' 2>/dev/null || true)
-          echo "Dispatcher $ACTOR has repo role: ${role:-<none>}"
-          case "$role" in
-            admin|maintain)
-              echo "Authorized." ;;
-            *)
-              echo "::error::$ACTOR (role: ${role:-none}) is not allowed to trigger image builds; requires maintain or admin." >&2
-              exit 1 ;;
-          esac
+
+      - name: Validate automated release request
+        if: env.AUTOMATED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEV_TAG: ${{ inputs.dev_tag }}
+        run: |
+          if [[ -n "$DEV_TAG" ]]; then
+            # Only the main-branch prerelease workflow creates unpublished .dev tags.
+            if [[ "$GITHUB_WORKFLOW_REF" != "PrimeIntellect-ai/prime-rl/.github/workflows/prerelease.yml@refs/heads/main" ||
+                  ! "$DEV_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+\.dev[0-9]+$ ]]; then
+              echo "::error::Expected a .dev tag from prerelease.yml on main."
+              exit 1
+            fi
+          else
+            if [[ "$GITHUB_REF" != refs/heads/main || ! "$BUILD_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ||
+                  -n "$BUILD_TAG" || "$BUILD_PLATFORMS" != both ]]; then
+              echo "::error::Automated dispatches must build a release tag from main without overrides."
+              exit 1
+            fi
+            published=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$BUILD_REF" --jq 'select(.draft == false) | .tag_name')
+            if [[ "$published" != "$BUILD_REF" ]]; then
+              echo "::error::Expected a published release for $BUILD_REF."
+              exit 1
+            fi
+          fi
 
   prepare:
     name: Prepare
@@ -106,7 +122,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ env.BUILD_REF }}
+          ref: ${{ env.AUTOMATED == 'true' && format('refs/tags/{0}', env.BUILD_REF) || env.BUILD_REF }}
           fetch-depth: 0
 
       - name: Resolve image vars
@@ -114,6 +130,7 @@ jobs:
         env:
           INPUT_REF: ${{ env.BUILD_REF }}
           INPUT_TAG: ${{ env.BUILD_TAG }}
+          DEV_TAG: ${{ inputs.dev_tag }}
           PLATFORMS: ${{ env.BUILD_PLATFORMS }}
         run: |
           if [ -n "$INPUT_TAG" ] && [ "$INPUT_TAG" != "$INPUT_REF" ] && [ "$INPUT_REF" != "main" ]; then
@@ -130,7 +147,17 @@ jobs:
           # `git describe` so the tag carries the nearest release, commit
           # distance and short sha (e.g. v0.7.0-42-g1a2b3c4d5-fix-my-branch)
           # and can't collide with a clean release tag.
-          if [ -n "$INPUT_TAG" ]; then
+          if [ "$AUTOMATED" = "true" ]; then
+            if [[ -n "$DEV_TAG" && "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+              echo "::error::Dev tag $DEV_TAG must point to the prerelease commit."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/main; then
+              echo "::error::Image tag $INPUT_REF must be reachable from main."
+              exit 1
+            fi
+            tag="$INPUT_REF"
+          elif [ -n "$INPUT_TAG" ]; then
             tag=$(sanitize "$INPUT_TAG")
           elif tag=$(git describe --tags --exact-match 2>/dev/null); then
             :
