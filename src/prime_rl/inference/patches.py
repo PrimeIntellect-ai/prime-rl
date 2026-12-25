@@ -86,6 +86,7 @@ def apply_shared_vllm_patches():
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
+    monkey_patch_nixl_bidirectional_turn_start_state()
     monkey_patch_keep_pause_ignores_held_kv()
     monkey_patch_freeze_nixl_leases_during_keep_pause()
     monkey_patch_drop_reservation_of_failed_kv_load()
@@ -183,7 +184,7 @@ def trim_block_ids_to_tokens(block_ids, kv_cache_groups, num_tokens: int):
 
 
 def monkey_patch_nixl_bidirectional_spec_decode_coverage():
-    """Bidirectional NIXL with speculative decoding: decode's handle covers only tokens with valid KV.
+    """Bidirectional NIXL: decode's handle covers only tokens with valid KV, and recurrent state that matches them.
 
     When a request finishes, decode exports its retained blocks for the next turn's prefill with
     ``remote_num_tokens = request.num_computed_tokens``. With speculative decoding, the last step also computed the
@@ -196,9 +197,17 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
 
     Report ``num_tokens - 1`` and drop the blocks past it, per KV cache group, before vLLM clips sliding-window
     groups to their in-window tail (clipping a list with an extra trailing block would cut a block the window needs).
-    Without speculative decoding, ``num_computed_tokens`` is already ``num_tokens - 1`` and nothing changes.
+
+    Async scheduling computes past ``num_tokens - 1`` too: a turn that ends on a stop token has a step in flight that
+    feeds the stop token in. Attention KV is cut back as above, but a recurrent (Mamba) state is one running value that
+    has already absorbed the extra tokens, so prefill would continue from it and process them twice. Hybrid models
+    therefore hand back the copy of the state from the start of the turn (see
+    ``monkey_patch_nixl_bidirectional_turn_start_state``) and the KV up to it, and prefill recomputes the turn's
+    output. Without a copy, they hand back nothing. Reporting ``num_tokens`` instead does not help when routed experts
+    are returned, because vLLM refuses a load that covers the final token, whose routing rows the caller still needs.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.request import RequestStatus
 
     cls = pull_scheduler.NixlPullConnectorScheduler
@@ -216,6 +225,16 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
             and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
             and 0 < valid < request.num_computed_tokens
         ):
+            if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
+                state = turn_start_state(self, request.request_id)
+                if state is None:
+                    self._stop_heartbeat(request.request_id)
+                    # Clear the tracking of a possible send on the workers, as vLLM does when a turn offers nothing.
+                    self._reqs_not_processed.add(request.request_id)
+                    self._reqs_need_save.pop(request.request_id, None)
+                    return False, None
+                valid, state_block_ids = state
+                block_ids = tuple(state_block_ids.get(i, blocks) for i, blocks in enumerate(block_ids))
             block_ids = trim_block_ids_to_tokens(block_ids, self.kv_cache_config.kv_cache_groups, valid)
             computed = request.num_computed_tokens
             request.num_computed_tokens = valid
@@ -227,6 +246,111 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
 
     request_finished._prime_rl_spec_decode_coverage = True
     cls.request_finished = request_finished
+
+
+def turn_start_state(nixl_scheduler, request_id: str) -> tuple[int, dict[int, list[int]]] | None:
+    """The number of tokens a request's turn-start copy covers, and the copy's block ids per KV cache group."""
+    copies = {
+        i: manager._prime_rl_turn_start[request_id]
+        for i, manager in enumerate(getattr(nixl_scheduler, "_prime_rl_state_managers", ()))
+        if request_id in getattr(manager, "_prime_rl_turn_start", ())
+    }
+    if not copies:
+        return None
+    num_tokens = next(iter(copies.values()))[0]
+    return num_tokens, {i: [block.block_id] for i, (_, block) in copies.items()}
+
+
+def monkey_patch_nixl_bidirectional_turn_start_state():
+    """Bidirectional NIXL with hybrid models: decode keeps a copy of each turn's starting recurrent state to hand back.
+
+    The recurrent (Mamba) state is updated in place, so when a turn finishes with a step in flight, decode no longer
+    has a state that matches the turn's tokens. The state that prefill sent does: it covers the prompt but its last
+    token. Copy it, and any ring buffer that is overwritten the same way, in the step that finishes the prompt, with
+    vLLM's own copy-on-write block copies, which run before that step's forward. A copy takes one block per such
+    group for as long as decode keeps the request's other blocks. It is skipped when the KV cache has no free block,
+    and for models with other kinds of cache groups (a sliding window has dropped the blocks an earlier position needs).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.utils import clip_ssm_state_blocks
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+        SingleTypeKVCacheManager,
+    )
+
+    cls = pull_scheduler.NixlPullConnectorScheduler
+    original_bind = cls.bind_kv_cache_manager
+    if getattr(original_bind, "_prime_rl_turn_start_state", False):
+        return
+
+    def state_blocks(managers, request, num_new_tokens: int, num_new_computed_tokens: int) -> list:
+        """The (manager, block) pairs that hold a decode request's running state, if this step finishes its prompt."""
+        params = request.kv_transfer_params or {}
+        if (
+            params.get("do_remote_decode")
+            or not params.get("_remote_blocks_processed")
+            or num_new_computed_tokens
+            or request.num_output_tokens
+            or not request.num_computed_tokens
+            or request.num_computed_tokens + num_new_tokens < request.num_prompt_tokens
+        ):
+            return []
+        found = []
+        for manager in managers:
+            if isinstance(manager, FullAttentionManager):
+                continue
+            if request.request_id in getattr(manager, "_prime_rl_turn_start", ()):
+                return []
+            blocks = manager.req_to_blocks.get(request.request_id) or []
+            blocks = clip_ssm_state_blocks(blocks, getattr(manager, "num_speculative_blocks", 0))
+            if not blocks or blocks[0].is_null:
+                return []
+            found.append((manager, blocks[0]))
+        return found
+
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        original_bind(self, kv_cache_manager)
+        managers = kv_cache_manager.coordinator.single_type_managers
+        kinds = {type(manager) for manager in managers}
+        if (
+            not self.is_bidirectional_kv_xfer_enabled
+            or MambaManager not in kinds
+            or not kinds <= {FullAttentionManager, MambaManager, CircularBufferManager}
+        ):
+            return
+        self._prime_rl_state_managers = managers
+        original_allocate = kv_cache_manager.allocate_slots
+
+        def allocate_slots(request, num_new_tokens, num_new_computed_tokens=0, *args, **kwargs):
+            sources = state_blocks(managers, request, num_new_tokens, num_new_computed_tokens)
+            num_tokens = request.num_computed_tokens
+            new_blocks = original_allocate(request, num_new_tokens, num_new_computed_tokens, *args, **kwargs)
+            pool = kv_cache_manager.block_pool
+            if new_blocks is None or not sources or pool.get_num_free_blocks() < len(sources):
+                return new_blocks
+            for (manager, source), copy in zip(sources, pool.get_new_blocks(len(sources)), strict=True):
+                # The scheduler drops one reference to both blocks once the step that copies them has run.
+                manager._pending_cow_copies.append((source, copy))
+                source.ref_cnt += 1
+                copy.ref_cnt += 1
+                manager.__dict__.setdefault("_prime_rl_turn_start", {})[request.request_id] = (num_tokens, copy)
+            return new_blocks
+
+        kv_cache_manager.allocate_slots = allocate_slots
+
+    bind_kv_cache_manager._prime_rl_turn_start_state = True
+    cls.bind_kv_cache_manager = bind_kv_cache_manager
+
+    original_pop = SingleTypeKVCacheManager.pop_blocks_for_free
+
+    def pop_blocks_for_free(self, request_id: str) -> list:
+        blocks = original_pop(self, request_id)
+        _, copy = getattr(self, "_prime_rl_turn_start", {}).pop(request_id, (0, None))
+        return blocks if copy is None else [*blocks, copy]
+
+    SingleTypeKVCacheManager.pop_blocks_for_free = pop_blocks_for_free
 
 
 def monkey_patch_keep_pause_ignores_held_kv():
