@@ -20,9 +20,9 @@ from renderers import custom_renderer_config
 from prime_rl.configs.base import BaseConfig, ComponentConfig, EntrypointConfig, dump_components, dump_resolved_config
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import (
-    CostLengthPenaltyConfig,
-    LinearLengthPenaltyConfig,
-    LinearSubagentLengthPenaltyConfig,
+    LengthPenaltyConfig,
+    ModelPricingConfig,
+    ToolPricingConfig,
 )
 from prime_rl.configs.components.engine import EngineConfig, EngineSection
 from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
@@ -508,38 +508,52 @@ def test_toml_discriminated_union_switch_variant(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "penalty,expected_type",
+    "penalty",
     [
-        ({}, LinearLengthPenaltyConfig),
-        ({"num_output_tokens_weight": 0.5}, LinearLengthPenaltyConfig),
-        ({"type": "linear"}, LinearLengthPenaltyConfig),
-        ({"type": "linear-subagent"}, LinearSubagentLengthPenaltyConfig),
-        ({"type": "linear-subagent", "subagent_token_weight": 0.2}, LinearSubagentLengthPenaltyConfig),
-        ({"type": "cost", "weight": 4e-6, "num_input_tokens_weight": 0.25}, CostLengthPenaltyConfig),
+        {},
+        {"lambda_cost": 0.5, "lambda_time": 0.002},
+        {
+            "lambda_cost": 0.5,
+            "lambda_time": 0.002,
+            "max_penalty": 1.0,
+            "model": {
+                "input_cost_per_million": 1.0,
+                "cached_input_cost_per_million": 0.1,
+                "output_cost_per_million": 4.0,
+                "overhead_seconds": 0.5,
+                "input_tokens_per_second": 20000.0,
+                "output_tokens_per_second": 100.0,
+            },
+            "tools": {
+                "default_cost": 0.001,
+                "costs": {"web_search": 0.005},
+                "latencies": {"web_search": 1.5},
+            },
+        },
     ],
 )
-def test_length_penalty_variants_are_opt_in(tmp_path, penalty, expected_type):
+def test_length_penalty_is_opt_in_and_validates(tmp_path, penalty):
     assert GRPOAlgoConfig().length_penalty is None
     direct = GRPOAlgoConfig.model_validate({"length_penalty": penalty})
     write_toml(tmp_path / "penalty.toml", {"length_penalty": penalty})
     from_toml = cli(GRPOAlgoConfig, args=["@", str(tmp_path / "penalty.toml")])
-    assert type(direct.length_penalty) is expected_type
+    assert isinstance(direct.length_penalty, LengthPenaltyConfig)
+    assert isinstance(direct.length_penalty.model, ModelPricingConfig)
+    assert isinstance(direct.length_penalty.tools, ToolPricingConfig)
     assert from_toml.length_penalty == direct.length_penalty
-    if expected_type is LinearSubagentLengthPenaltyConfig:
-        assert direct.length_penalty.subagent_token_weight == penalty.get("subagent_token_weight", 0.0)
-    else:
-        assert "subagent_token_weight" not in direct.length_penalty.model_dump()
-    with pytest.raises(ValidationError):
-        GRPOAlgoConfig.model_validate({"length_penalty": {"type": "linear", "subagent_token_weight": 0.0}})
+
     for bad in (
-        {},
-        {"weight": -1},
-        {"weight": 4e-6, "num_input_tokens_weight": -0.25},
-        {"weight": 4e-6, "alpha": 1.5},
-        {"weight": 4e-6, "subagent_token_weight": 0.0},
+        {"lambda_cost": -0.1},
+        {"lambda_time": -0.01},
+        {"max_penalty": -1.0},
+        {"model": {"output_tokens_per_second": 0.0}},
+        {"model": {"input_cost_per_million": -1.0}},
+        {"tools": {"costs": {"web_search": -0.5}}},
+        {"tools": {"latencies": {"web_search": -1.0}}},
+        {"unknown_field": 1.0},
     ):
         with pytest.raises(ValidationError):
-            GRPOAlgoConfig.model_validate({"length_penalty": {"type": "cost", **bad}})
+            GRPOAlgoConfig.model_validate({"length_penalty": bad})
 
 
 def test_toml_discriminated_union_override_switch_variant(tmp_path):
