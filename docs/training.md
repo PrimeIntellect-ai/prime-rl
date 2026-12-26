@@ -10,6 +10,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
 - [RL Trainer](#rl-trainer)
   - [Launch](#launch)
   - [Useful Knobs](#useful-knobs)
+  - [Training Regimes](#training-regimes)
   - [Algorithms](#algorithms)
   - [Important Metrics](#important-metrics)
 - [SFT Trainer](#sft-trainer)
@@ -154,6 +155,37 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `--clean` | Wipe the run directory before starting. Useful when re-running a named run during iteration. |
 | `--max-steps N` | Stop after `N` trainer steps. Overrides the config value. |
 | `--dry-run` | Resolve + validate the full config, write per-process configs to `<run_dir>/configs/latest/resolved/`, and exit without launching. With `[slurm]`, they go to `<run_dir>/launcher/bundles/<run id>/resolved/`, since the job creates its attempt when it starts. The fastest way to debug a misbehaving config. |
+
+### Training Regimes
+
+To vary per-group generation options (such as `reasoning_effort` or `sampling.max_tokens`), GRPO `length_penalty`, or `group_size` on the same environment without duplicating `[[orchestrator.train.source]]` or spawning extra env worker pools, define a named regime map under `[orchestrator.train.regimes]`:
+
+```toml
+[orchestrator.train.algo.length_penalty]
+type = "linear"
+target_length = 4096
+weight = 1e-6
+
+[orchestrator.train.regimes.low]
+weight = 0.25
+reasoning_effort = "low"
+length_penalty = { weight = 2e-6 }       # inherits type & target_length from algo.length_penalty
+
+[orchestrator.train.regimes.med]
+weight = 0.50
+reasoning_effort = "medium"
+
+[orchestrator.train.regimes.high]
+weight = 0.25
+reasoning_effort = "high"
+disable_length_penalty = true            # unpenalized anchor despite algo.length_penalty
+```
+
+When a group opens, the orchestrator samples one regime by relative `weight` and applies it to all rollouts in that group so group-relative advantages compare rollouts under the same regime.
+
+- **Inheritance & per-source overrides:** Group-level `[orchestrator.train.regimes]` is inherited key-by-key by every `[[orchestrator.train.source]]`. Individual sources can tweak a single field (`regimes.low.length_penalty.weight = 3e-6`), pause a regime (`regimes.med.weight = 0`), add a source-specific regime, or opt out entirely with `regimes = {}`.
+- **Live updates:** `weight`, `reasoning_effort`, `sampling`, `length_penalty`, `disable_length_penalty`, and `group_size` on existing regimes are all live-updatable via `update_config` (open groups keep the regime they started with; new groups use the updated values).
+- **Metrics:** When regimes are configured, per-regime metrics are logged under `train/regime/<name>/...` alongside per-regime rollout shares under `rollout/regime_share/<name>`.
 
 ### Algorithms
 

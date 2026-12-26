@@ -91,6 +91,7 @@ from prime_rl.orchestrator.types import (
     TrainBatch,
 )
 from prime_rl.orchestrator.utils import (
+    episode_group_id,
     intercept_vf_logging,
     max_rollout_staleness,
     min_fresh_version,
@@ -439,6 +440,7 @@ class Orchestrator:
             on_result=self.train_source.on_result,
             on_groups_closed=self.train_source.close_groups,
             group_size=self.train_source.group_size,
+            group_regime=self.train_source.group_regime,
         )
         self.concurrency = ConcurrencyController(config.concurrency, fallback_cost=config.seq_len)
         if open_work is not None:
@@ -879,6 +881,11 @@ class Orchestrator:
         self.trainer_capacity.shipped(batch.cohort.num_traces, self.sender.last_requested_at)
         self.concurrency.trainer_shipped()
         wait_for_policy_time = shipped_at - send_start_time - send_batch_time
+        group_regimes = {
+            gid: regime
+            for episode in batch.cohort.episodes
+            if (gid := episode_group_id(episode)) and (regime := self.train_source.group_regime(gid)) is not None
+        }
         # No await since the trainer took the batch: a rollout checkpoint finds the
         # batch either unshipped or shipped.
         self.train_sink.shipped(batch)
@@ -900,6 +907,8 @@ class Orchestrator:
                 metrics = effective.metrics.to_wandb(prefix="train/agg", subset="effective")
                 for env_name, env_pool in effective.by_env().items():
                     metrics |= env_pool.metrics.to_wandb(prefix=f"train/{env_name}", subset="effective")
+                for regime, regime_pool in effective.by_regime(group_regimes).items():
+                    metrics |= regime_pool.metrics.to_wandb(prefix=f"train/regime/{regime}", subset="effective")
                 num_input = sum(record.trace.num_input_tokens for record in effective.records)
                 num_output = sum(record.trace.num_output_tokens for record in effective.records)
                 metrics |= {
@@ -1372,7 +1381,10 @@ class Orchestrator:
             "groups": groups,
             "episodes": episodes,
             "open_groups": dict(self.train_source.open_groups),
-            "reopened": [(env_name, task.key, size) for env_name, task, size in self.train_source.reopened],
+            "reopened": [
+                (entry[0], entry[1].key, entry[2], entry[3]) if len(entry) >= 4 else (entry[0], entry[1].key, entry[2])
+                for entry in self.train_source.reopened
+            ],
             "max_inflight": int(self.concurrency.max_inflight),
         }
 
