@@ -527,13 +527,15 @@ def score_centering_data_errors(
     def any_per_token(flags: Tensor) -> Tensor:
         return torch.zeros(rl_mask.numel(), dtype=torch.int32, device=ids.device).index_add_(0, rows, flags.int()) > 0
 
+    # On wide supports, float32 accumulation can move the mass across the 1e-4 tolerance.
+    # Sum before sorting so the temporary doubles do not overlap the sort buffers.
+    q = values.new_zeros(rl_mask.numel(), dtype=torch.float64).index_add_(0, rows, values.exp().double())
     in_vocab = (ids >= 0) & (ids < vocab_size)
     # Out-of-vocabulary ids get unique keys: they fail the first check, not this one
     keys = torch.where(in_vocab, rows * vocab_size + ids, -1 - torch.arange(ids.numel(), device=ids.device))
     sorted_keys, order = keys.sort()
     duplicate = torch.zeros_like(ids, dtype=torch.bool)
     duplicate[order[1:]] = sorted_keys[1:] == sorted_keys[:-1]
-    q = torch.zeros(rl_mask.numel(), dtype=values.dtype, device=values.device).index_add_(0, rows, values.exp())
     errors = torch.stack(
         [
             ~any_per_token(torch.ones_like(rows, dtype=torch.bool)) | any_per_token(~in_vocab),
