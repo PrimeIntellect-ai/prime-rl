@@ -15,17 +15,25 @@ from prime_rl.trainer.models.layers.quantized_weights import QuantizedMaster, Qu
 
 
 def quantize_weights(weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """vLLM's load-time quantizer for ``[E, N, K]`` expert weights: packed E2M1, E4M3 block scales, and one FP32
-    decode scale per expert."""
-    from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_moe_weight_to_nvfp4
+    """Quantize ``[E, N, K]`` weights to vLLM's packed E2M1, E4M3 block scales and FP32 per-expert decode scales."""
+    assert weight.is_cuda, "NVFP4 weight quantization requires CUDA weights"
 
-    packed, block_scales, expert_scales = _quantize_moe_weight_to_nvfp4(weight.bfloat16())
+    from vllm.model_executor.layers.quantization.online.nvfp4 import FLOAT8_E4M3_MAX, NVFP4_BLOCK_SIZE
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import FLOAT4_E2M1_MAX
+    from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
+
     num_experts, n, k = weight.shape
-    return (
-        packed.view(torch.uint8).view(num_experts, n, k // 2),
-        block_scales.view(torch.float8_e4m3fn).view(num_experts, n, k // 16),
-        expert_scales,
-    )
+    assert k % NVFP4_BLOCK_SIZE == 0, f"last dim must be a multiple of {NVFP4_BLOCK_SIZE}, got {k}"
+    weight = weight.bfloat16().contiguous()
+    amax = weight_amax(weight.flatten(1), dim=-1).float().clamp_min(1e-8)
+    expert_scale = (FLOAT4_E2M1_MAX * FLOAT8_E4M3_MAX) / amax
+    packed = torch.empty((num_experts, n, k // 2), dtype=torch.uint8, device=weight.device)
+    block_scales = torch.empty((num_experts, n, k // NVFP4_BLOCK_SIZE), dtype=torch.uint8, device=weight.device)
+    for expert in range(num_experts):
+        torch.ops._C.scaled_fp4_quant.out(
+            weight[expert], expert_scale[expert], False, output=packed[expert], output_scale=block_scales[expert]
+        )
+    return packed, block_scales.view(torch.float8_e4m3fn), 1.0 / expert_scale
 
 
 class NVFP4ExpertWeight(QuantizedWeight):
