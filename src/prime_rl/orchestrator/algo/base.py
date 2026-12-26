@@ -18,10 +18,10 @@ if TYPE_CHECKING:
 
 
 def has_sampled_tokens(trace: vf.Trace | TraceHead) -> bool:
-    """Whether any node of the trace has trainable (model-sampled) tokens."""
+    """Whether a trainable branch of the trace contains sampled tokens."""
     if isinstance(trace, vf.Trace):
-        return any(np.any(node.mask) for node in trace.nodes)
-    return trace.has_sampled_tokens
+        return any(np.any(node.mask) for branch in trace.branches if branch.trainable for node in branch.nodes)
+    return trace.trainable_tokens > 0
 
 
 def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
