@@ -153,13 +153,14 @@ def _profile(name: str, scorers: dict[str, float], filter_ref: str | None = None
 
 
 def epp_config(config: RouterConfig, endpoints_path: Path) -> dict[str, Any]:
-    """The llm-d Endpoint Picker config. The vllmhttp parser also parses ``/inference/v1/generate`` (token ids),
-    so prefix-cache scoring covers the OpenAI and the token-in routes."""
+    """The llm-d Endpoint Picker config. The openai parser parses the OpenAI routes and the vllmhttp parser the
+    token-in ``/inference/v1/generate`` route, so prefix-cache scoring covers both."""
     llmd = config.router
     assert isinstance(llmd, LlmdRouterConfig)
     plugins: list[dict[str, Any]] = [
         {"name": "file-disc", "type": "file-discovery", "parameters": {"path": str(endpoints_path), "watchFile": True}},
         {"name": "vllmhttp-parser", "type": "vllmhttp-parser"},
+        {"name": "openai-parser", "type": "openai-parser"},
     ]
     if is_disaggregated(config):
         # A request with at least non_cached_tokens uncached prompt tokens runs the prefill profile first.
@@ -193,7 +194,7 @@ def epp_config(config: RouterConfig, endpoints_path: Path) -> dict[str, Any]:
         "kind": "EndpointPickerConfig",
         "plugins": plugins,
         "schedulingProfiles": profiles,
-        "requestHandler": {"parser": {"pluginRef": "vllmhttp-parser"}},
+        "requestHandler": {"parsers": [{"pluginRef": "vllmhttp-parser"}, {"pluginRef": "openai-parser"}]},
         "dataLayer": {"discovery": {"pluginRef": "file-disc"}},
     }
 
