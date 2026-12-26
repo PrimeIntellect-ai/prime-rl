@@ -252,6 +252,20 @@ class OrchestratorSection(BaseConfig):
 
         return self
 
+    @model_validator(mode="after")
+    def validate_reference_temperature(self):
+        """The ref_kl loss (opd/opsd) subtracts trainer logprobs, taken at the sampling temperature, from
+        reference prefill logprobs, which vLLM always returns at temperature 1."""
+        for source in self.train.source:
+            if source.algo.action_loss_type == "ref_kl" and source.sampling.temperature != 1:
+                raise ValueError(
+                    f"Train source '{source.resolved_name}' uses {source.algo.type}, which requires "
+                    f"sampling.temperature = 1 (got {source.sampling.temperature}): reference logprobs are prefill "
+                    "scores at temperature 1 while trainer logprobs use the sampling temperature, biasing the "
+                    "ref_kl term. Set the source's sampling.temperature to 1 or use another algo."
+                )
+        return self
+
     @property
     def policy_samplings(self) -> list[TrainSamplingConfig]:
         """Sampling of each train source that samples from the policy, else the group's when
