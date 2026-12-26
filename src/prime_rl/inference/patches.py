@@ -35,6 +35,7 @@ def apply_shared_vllm_patches():
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     monkey_patch_kv_xfer_finished_tolerate_freed()
     monkey_patch_strip_routed_experts_from_chat()
+    monkey_patch_accept_reasoning_content()
     monkey_patch_skip_prompt_routing_for_chat()
     monkey_patch_minimax_m2_for_lora()
     monkey_patch_minimax_m2_named_norm_loaders()
@@ -996,6 +997,34 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
     _max_loadable_tokens._prime_rl_routed_experts_clamp = True
     OffloadingConnector._max_loadable_tokens = _max_loadable_tokens
     MooncakeStoreConnector.get_num_new_matched_tokens = _get_num_new_matched_tokens
+
+
+def monkey_patch_accept_reasoning_content():
+    """Read an input assistant message's reasoning from ``reasoning_content`` when ``reasoning`` is absent.
+
+    vLLM's chat parsing reads only ``reasoning`` from assistant messages and drops ``reasoning_content``, the name
+    DeepSeek, Qwen and SGLang clients use and the one verifiers' chat dialect sends. Every renderer and chat template
+    then renders those turns without their reasoning. ``parse_chat_messages`` and its async variant look the
+    per-message parser up at call time, so wrapping it covers both.
+    """
+    from vllm.renderers.chat_utils import chat_message
+
+    if getattr(chat_message.parse_chat_message_content, "_prime_rl_reads_reasoning_content", False):
+        return
+
+    _original = chat_message.parse_chat_message_content
+
+    def _patched(message, *args, **kwargs):
+        if (
+            message.get("role") == "assistant"
+            and message.get("reasoning") is None
+            and message.get("reasoning_content") is not None
+        ):
+            message = {**message, "reasoning": message["reasoning_content"]}
+        return _original(message, *args, **kwargs)
+
+    _patched._prime_rl_reads_reasoning_content = True
+    chat_message.parse_chat_message_content = _patched
 
 
 def monkey_patch_strip_routed_experts_from_chat():
