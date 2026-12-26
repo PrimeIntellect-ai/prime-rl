@@ -5,6 +5,7 @@ Minimal end-to-end configs for the algorithms against bundled verifiers envs, us
 | Config | Algorithm | Frozen model | Notes |
 |---|---|---|---|
 | `grpo.toml` | `grpo` | none | |
+| `repo_r.toml` (overlay) | `grpo` + REPO-R | none | Fixed-ζ REPO-R with PPO clipping |
 | `max_rl.toml` | `max_rl` | none | GRPO with mean-normalized advantages (maximum-likelihood RL) |
 | `opd.toml` | `opd` | local vLLM (`Qwen3-0.6B-Reverse-Text-RL`) | |
 | `opd_lora.toml` | `opd` | local vLLM (`Qwen3-0.6B-Reverse-Text-RL`) | trains a LoRA adapter (rank 8) |
@@ -31,12 +32,18 @@ CUDA_VISIBLE_DEVICES=1 uv run inference \
 ```
 
 ## Run the debug configs
+The [REPO-R](https://arxiv.org/abs/2603.11682) overlay applies the paper’s Appendix D.2
+stop-gradient advantage rescaling with a fixed coefficient and uses a clipped PPO
+surrogate. To compare against the same surrogate without rescaling, keep the overlay
+and set `zeta = 0.0` under `[trainer.loss.kwargs]`. The plain GRPO config uses IPO instead.
 
 Every config writes to the default `outputs/` directory, so running two back-to-back — or re-running one — fails with `FileExistsError`. Pass a distinct `--output-dir outputs/<algo>` per config (recommended for a sweep) or `--clean` to wipe and restart.
 
 ```bash
 # GRPO (no frozen model)
 uv run rl @ dev/algo/grpo.toml --output-dir outputs/grpo
+# GRPO advantages with fixed-ζ REPO-R (run from the repository root)
+uv run rl @ dev/algo/grpo.toml @ dev/algo/repo_r.toml --output-dir outputs/repo_r
 
 # MaxRL (no frozen model)
 uv run rl @ dev/algo/max_rl.toml --output-dir outputs/max_rl
