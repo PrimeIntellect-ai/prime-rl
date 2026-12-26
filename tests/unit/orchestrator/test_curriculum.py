@@ -376,6 +376,24 @@ def test_curriculum_matches_gates_by_name() -> None:
     assert loaded == ["kept"]
 
 
+@pytest.mark.parametrize("custom_pools", [False, True])
+def test_difficulty_pool_ignores_late_results_for_removed_tasks(custom_pools: bool) -> None:
+    kept, removed = reload_tasks([0, 1])
+    pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)} if custom_pools else None
+    config = DifficultyPoolSamplerConfig(pools=pools)
+    sampler = DifficultyPoolSampler(config, [kept])
+    sampler.observe(make_rollout(kept, reward=0.0, advantage=0.0))
+
+    # An in-flight group from the previous taskset finishes after resume.
+    sampler.observe(make_rollout(removed, reward=1.0, advantage=1.0))
+    assert sampler.metrics()["pool/unseen"] == 0.0
+
+    restored = DifficultyPoolSampler(config, [kept, removed])
+    restored.load_state_dict(sampler.state_dict())
+    assert restored.task_pool(removed.key) is None
+    assert removed.key not in restored.task_pass_rates
+
+
 def test_difficulty_pool_sampler_drops_observations_of_removed_tasks() -> None:
     tasks = reload_tasks(list(range(3)))
     pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}

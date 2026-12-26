@@ -86,6 +86,9 @@ class DifficultyPoolSampler(TaskSampler):
         key = group[0].task.key
         if key is None:
             raise ValueError("A finalized group is missing Task.key")
+        # A rollout checkpoint can finish work for a task removed on resume.
+        if key not in self.tasks_by_key:
+            return
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         if survivors:
             env = group[0].env
