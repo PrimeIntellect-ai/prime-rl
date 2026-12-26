@@ -111,30 +111,32 @@ def test_top_logprobs_validate_only_rl_tokens_and_complete_support(corruption):
 
 
 @pytest.mark.parametrize(
-    ("first_prob", "tail_mass", "error"),
+    ("width", "first_prob", "tail_mass", "error"),
     [
-        (0.75, 0.25, None),
-        (0.90, 0.10, None),
-        (0.7502, 0.25, "Sampler head mass exceeds one"),
-        (0.8998, 0.10, "Sampler probabilities must normalize"),
+        (10_000, 0.75, 0.25, None),
+        (10_000, 0.90, 0.10, None),
+        (10_000, 0.7502, 0.25, "Sampler head mass exceeds one"),
+        (10_000, 0.8998, 0.10, "Sampler probabilities must normalize"),
+        # Stored FP32 logprobs give masses 0.999900041 and 0.999899959, on either side of the cutoff.
+        (6, 0.327, 0.6729, None),
+        (6, 0.164, 0.8359, "Sampler probabilities must normalize"),
     ],
 )
-def test_score_centering_wide_replay_mass(first_prob, tail_mass, error):
+def test_score_centering_replay_mass(width, first_prob, tail_mass, error):
     import torch
 
     from prime_rl.trainer.rl.data import raise_score_centering_data_errors, score_centering_data_errors
 
-    # A dominant token followed by many small probabilities can round the mass
-    # in either direction by more than the validation tolerance in float32.
-    width = 10_000
+    # Round the stored logprobs once, independently of the device under test.
     probs = torch.full((width,), tail_mass / (width - 1), dtype=torch.float32)
     probs[0] = first_prob
+    values = probs.double().log().float()
     for device in ["cpu"] + (["cuda"] if torch.cuda.is_available() else []):
         flags = score_centering_data_errors(
             input_ids=torch.tensor([0], device=device),
             rl_mask=torch.tensor([True], device=device),
             ids=torch.arange(width, device=device),
-            values=probs.log().to(device),
+            values=values.to(device),
             rows=torch.zeros(width, dtype=torch.long, device=device),
             replayed=torch.tensor([True], device=device),
             vocab_size=width,
