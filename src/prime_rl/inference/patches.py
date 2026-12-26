@@ -76,6 +76,7 @@ def apply_shared_vllm_patches():
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
+    monkey_patch_keep_prefix_cache_across_lora_updates()
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
@@ -1064,6 +1065,29 @@ def monkey_patch_skip_prompt_routing_for_chat():
     _log_inputs._prime_rl_skips_prompt_routing = True
     OpenAIServingChat._log_inputs = _log_inputs
     init_logger("vllm.prime_rl.routed_experts").info("Chat requests return routed experts only for their completions.")
+
+
+def monkey_patch_keep_prefix_cache_across_lora_updates():
+    """A running rollout keeps its prefix cache when the policy's LoRA adapter is updated, as with full weights.
+
+    vLLM hashes the adapter's path into every block, so that re-pointing a name at another adapter does not reuse the
+    old one's KV. Each policy version is a new path, so an update would drop the cache of every running rollout. The
+    orchestrator's ``cache_salt`` already separates the versions: a rollout keeps the salt of the version it started
+    with. Requests with a salt therefore hash without the path; those without one keep vLLM's behaviour.
+    """
+    from vllm.v1.core import kv_cache_utils
+
+    original = kv_cache_utils._gen_lora_extra_hash_keys
+    if getattr(original, "_prime_rl_salted", False):
+        return
+
+    def _gen_lora_extra_hash_keys(request):
+        if request.lora_request and request.cache_salt:
+            return [("lora", request.lora_request.lora_name, "")]
+        return original(request)
+
+    _gen_lora_extra_hash_keys._prime_rl_salted = True
+    kv_cache_utils._gen_lora_extra_hash_keys = _gen_lora_extra_hash_keys
 
 
 def _patch_qwen35_moe_lora_format():
