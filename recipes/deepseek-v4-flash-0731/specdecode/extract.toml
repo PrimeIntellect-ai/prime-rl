@@ -1,0 +1,36 @@
+# Hidden-state extraction for training a DeepSeek-V4 DSpark draft, on one 8-GPU B200 node with the serving numerics
+# of gpu/infer/b200.toml (online MXFP8, fp8 KV and indexer KV). See docs/specdecode.md.
+#
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/specdecode/extract.toml
+#
+# Captures layers 41-43 (the outputs of layers 40-42, the draft's target layers) and 44, which prime-rl maps to the
+# hc_head output (the final norm's input) so the trainer can rebuild the verifier's logits. Cached tokens are not
+# captured, so prefix caching is off. Each captured token takes a slot of every KV group on V4's packed layout, so the
+# engines run eager with more memory for the cache.
+[vllm]
+data_parallel_size = 8
+enable_expert_parallel = true
+quantization = "mxfp8"
+quantization_config = { ignore = ["*.wo_a", "*.indexer.*"] }
+moe_backend = "flashinfer_trtllm"
+all2all_backend = "flashinfer_nvlink_one_sided"
+attention_config = { indexer_kv_dtype = "fp8" }
+enable_prefix_caching = false
+enforce_eager = true
+gpu_memory_utilization = 0.90
+# Profiled KV sizing: the extensible cache keeps free the warmup's torch reservation growth, which varies from start to
+# start and can leave less than one 256k-token request needs.
+enable_extensible_kv_cache = false
+max_num_seqs = 16
+max_num_batched_tokens = 16384
+
+[vllm.speculative_config]
+method = "extract_hidden_states"
+num_speculative_tokens = 1
+draft_model_config = { hf_config = { eagle_aux_hidden_state_layer_ids = [41, 42, 43, 44] } }
+
+[vllm.kv_transfer_config]
+kv_connector = "SegmentHiddenStatesConnector"
+kv_connector_module_path = "prime_rl.specdecode.connector"
+kv_role = "kv_producer"
+kv_connector_extra_config = { shared_storage_path = "outputs/specdecode/hidden-states", allow_custom_save_path = true }

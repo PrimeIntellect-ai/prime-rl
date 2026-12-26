@@ -1,0 +1,9 @@
+# Serve a DeepSeek-V4 DSpark draft (DeepSeek's DeepSeek-V4-Flash-DSpark head, or one fine-tuned with
+# tools/specdecode_train_dspark.py) with an fp8 draft KV cache. The draft directory's name must contain "dspark".
+#
+#   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ <single-node overlay> \
+#       @ recipes/deepseek-v4-flash-0731/specdecode/dspark.toml --vllm.speculative-config.model <draft dir>
+[vllm.speculative_config]
+method = "dspark"
+num_speculative_tokens = 3
+kv_cache_dtype = "fp8"
