@@ -428,13 +428,14 @@ def _check_mvcc_backward_gradient_parity_impl(model_dir: Path) -> dict[str, Any]
     attn_ref.zero_grad(set_to_none=True)
     x_in_mvcc = m_mvcc.model.embed_norm(m_mvcc.model.embed_tokens(batch.input_ids)).detach().requires_grad_(True)
     x_in_ref = x_in_mvcc.detach().clone().requires_grad_(True)
-    cu_seqlens = torch.tensor([0, S], dtype=torch.int32, device="cuda")
-    doc_ids = torch.zeros((1, S), dtype=torch.int32, device="cuda")
     pos = torch.arange(S, device="cuda").unsqueeze(0)
+    positions = pos[0]
 
     out_a_mvcc = attn_mvcc(
-        x_in_mvcc, x_in_mvcc, x_in_mvcc, batch.position_ids, cu_seqlens, doc_ids, None,
-        layer_mvcc_plan=batch.mvcc_plan.for_layer(0), sconv_src_idx=batch.mvcc_plan.sconv_src_idx,
+        x_in_mvcc, x_in_mvcc, x_in_mvcc, positions, None,
+        layer_mvcc_plan=batch.mvcc_plan.for_layer(0),
+        mvcc_positions=batch.mvcc_plan.position_ids,
+        sconv_src_idx=batch.mvcc_plan.effective_sconv_src_idx,
     )
     torch.manual_seed(999)
     grad_out = torch.randn_like(out_a_mvcc)
@@ -442,8 +443,8 @@ def _check_mvcc_backward_gradient_parity_impl(model_dir: Path) -> dict[str, Any]
 
     hs_shape = (1, S, -1, attn_ref.head_dim)
     q_r = attn_ref.q_l2_clip(attn_ref.q_proj(x_in_ref).view(hs_shape)).transpose(1, 2)
-    k_r = attn_ref.k_l2_clip(attn_ref.k_sconv(attn_ref.k_proj(x_in_ref), cu_seqlens, doc_ids).view(hs_shape)).transpose(1, 2)
-    v_r = attn_ref.v_norm(attn_ref.v_sconv(attn_ref.v_proj(x_in_ref), cu_seqlens, doc_ids).view(hs_shape).float()).to(x_in_ref.dtype).transpose(1, 2)
+    k_r = attn_ref.k_l2_clip(attn_ref.k_sconv(attn_ref.k_proj(x_in_ref), positions).view(hs_shape)).transpose(1, 2)
+    v_r = attn_ref.v_norm(attn_ref.v_sconv(attn_ref.v_proj(x_in_ref), positions).view(hs_shape).float()).to(x_in_ref.dtype).transpose(1, 2)
     r_r = attn_ref.rel_l2_clip(attn_ref.r_proj(x_in_ref).view(1, S, attn_ref.num_heads, -1))
     rel_r = torch.matmul(r_r, attn_ref.rel_logits_proj)
     gate_r = attn_ref.g_proj(x_in_ref)
@@ -508,9 +509,8 @@ def _check_mvcc_backward_gradient_parity_impl(model_dir: Path) -> dict[str, Any]
     # 2) Explicit dense-attention 2-epoch reference forward + backward (independent of FlexAttention!)
     m_ref.zero_grad(set_to_none=True)
     x = m_ref.model.embed_norm(m_ref.model.embed_tokens(batch.input_ids))
-    doc_ids = torch.zeros((1, S), dtype=torch.int32, device="cuda")
-    cu_seqlens = torch.tensor([0, S], dtype=torch.int32, device="cuda")
     pos = torch.arange(S, device="cuda").unsqueeze(0)
+    positions = pos[0]
     block_states = x.new_zeros(1, S, 0, m_ref.config.hidden_size)
 
     for layer_idx, layer in enumerate(m_ref.model.layers):
@@ -539,11 +539,11 @@ def _check_mvcc_backward_gradient_parity_impl(model_dir: Path) -> dict[str, Any]
         hs_shape = (1, S, -1, attn.head_dim)
         q_st = attn.q_proj(q_in)
         if attn.is_sliding:
-            k_st = attn.k_sconv(attn.k_proj(k_in), cu_seqlens, doc_ids)
-            v_st = attn.v_sconv(attn.v_proj(v_in), cu_seqlens, doc_ids)
+            k_st = attn.k_sconv(attn.k_proj(k_in), positions)
+            v_st = attn.v_sconv(attn.v_proj(v_in), positions)
         else:
-            k_st = attn.k_sconv(attn.k_proj(k_in), k_in, cu_seqlens, doc_ids)
-            v_st = attn.v_sconv(attn.v_proj(v_in), v_in, cu_seqlens, doc_ids)
+            k_st = attn.k_sconv(attn.k_proj(k_in), k_in, positions)
+            v_st = attn.v_sconv(attn.v_proj(v_in), v_in, positions)
         r_st = attn.r_proj(q_in)
         gate = attn.g_proj(q_in)
         sinks = attn.sink_proj(q_in).transpose(1, 2)  # [1, H, S]
@@ -599,7 +599,7 @@ def _check_mvcc_backward_gradient_parity_impl(model_dir: Path) -> dict[str, Any]
         attn_out = attn_out.transpose(1, 2).reshape(1, S, -1).contiguous()
         attn_out = (attn_out.float() * torch.sigmoid(gate.float())).to(x.dtype)
         attn_out = attn.o_proj(attn_out)
-        attn_out = layer.post_attention_convolution(attn_out, cu_seqlens, doc_ids)
+        attn_out = layer.post_attention_convolution(attn_out, positions)
 
         if layer.is_block_boundary:
             block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
@@ -609,7 +609,7 @@ def _check_mvcc_backward_gradient_parity_impl(model_dir: Path) -> dict[str, Any]
 
         mlp_in = layer.mlp_input(mlp_q, block_states, residual)[..., 0, :]
         mlp_out = layer.mlp(layer.post_attention_layernorm(mlp_in).to(x.dtype), routed_experts=routed_fixed[:, :, layer_idx])
-        mlp_out = layer.post_mlp_convolution(mlp_out, cu_seqlens, doc_ids)
+        mlp_out = layer.post_mlp_convolution(mlp_out, positions)
         x = (residual.float() + mlp_out.float()).to(x.dtype)
 
     x = m_ref.model.final_input(m_ref.model.attn_res.output_query, block_states, x)[..., 0, :]
