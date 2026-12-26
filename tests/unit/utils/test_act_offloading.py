@@ -30,3 +30,15 @@ def test_tensor_saved_twice_is_offloaded_once():
     loss.backward()
     assert not offloader.shared_copies
     assert torch.equal(x.grad, shared + x.detach().cos() * shared)
+
+
+def test_micro_batches_ahead_of_the_gpu_reuse_pinned_memory():
+    model = nn.Linear(1, 1).cuda()
+    x = torch.randn(8192, 4096, device="cuda", requires_grad=True)
+    pinned = torch.cuda.host_memory_stats()["allocated_bytes.current"]
+    torch.cuda._sleep(5_000_000_000)
+    for _ in range(4):
+        with OffloadActivations(model):
+            loss = x.sin().cos().sum()
+        loss.backward()
+    assert torch.cuda.host_memory_stats()["allocated_bytes.current"] - pinned == 2 * x.nbytes
