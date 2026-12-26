@@ -131,10 +131,18 @@ class ModelFiles:
     tokenizer: PreTrainedTokenizerBase
     processor: ProcessorMixin | None
     generation_config: GenerationConfig | None
+    source_config: dict[str, Any] | None = None
+    """The config.json at ``model.name``. The step directory gets this one: vLLM reads fields that ``config``'s class
+    drops or renames."""
 
     def save(self, directory: Path) -> None:
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "config.json").write_text(self.config.to_json_string(use_diff=False))
+        config_json = (
+            self.config.to_json_string(use_diff=False)
+            if self.source_config is None
+            else json.dumps(self.source_config, indent=2) + "\n"
+        )
+        (directory / "config.json").write_text(config_json)
         if self.generation_config is not None:
             self.generation_config.to_json_file(directory / "generation_config.json")
         # The processor saves its own tokenizer, which the configured one (pad token, chat template) overrides.
@@ -273,7 +281,8 @@ def setup_model_files(
 ) -> ModelFiles:
     generation_config = load_generation_config(config.name)
     model_config = AutoConfig.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
-    return ModelFiles(model_config, tokenizer, processor, generation_config)
+    source_config, _ = PretrainedConfig.get_config_dict(config.name)
+    return ModelFiles(model_config, tokenizer, processor, generation_config, source_config)
 
 
 # Fields of a saved config.json that are metadata, not architecture.
@@ -296,10 +305,12 @@ def describe_change(key: str, old: Any, new: Any) -> str:
 
 
 def architecture_changes(saved: dict, current: dict, config: PretrainedConfig, prefix: str = "") -> list[str]:
-    """The fields in which two dumps of ``config`` differ, recursing into sub-configs (e.g. a VLM's ``text_config``)."""
-    # A field only the current dump has (e.g. added by a newer transformers version) takes the value this version
-    # derives from the saved fields, as layer_types follows num_hidden_layers.
-    filled = {**json.loads(type(config).from_dict(saved).to_json_string(use_diff=False)), **saved}
+    """The fields in which a saved config.json and a dump of ``config`` differ, recursing into sub-configs (e.g. a VLM's
+    ``text_config``)."""
+    # Read ``saved`` as this version reads it: a published config.json names or nests some fields differently, and a
+    # field only the current dump has (e.g. added by a newer transformers version) takes the value derived from the
+    # saved fields, as layer_types follows num_hidden_layers.
+    filled = json.loads(type(config).from_dict(saved).to_json_string(use_diff=False))
     changes = []
     for key in sorted((filled.keys() | current.keys()) - NOT_ARCHITECTURE):
         old, new = filled.get(key), current.get(key)
