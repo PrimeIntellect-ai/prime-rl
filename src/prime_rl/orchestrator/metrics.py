@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -254,6 +254,17 @@ class TraceMetrics(StatGroup):
     )
     RATES = ("is_truncated", "is_timeout", "is_completed")
 
+    def __init__(
+        self,
+        records: list[TraceRecord],
+        *,
+        correctness_threshold: float | None = None,
+        correctness_thresholds: Mapping[str, float | None] | None = None,
+    ) -> None:
+        super().__init__(records)
+        self.correctness_threshold = correctness_threshold
+        self.correctness_thresholds = correctness_thresholds
+
     def stats(self) -> dict[str, Stat]:
         return {
             name: Stat([float(getattr(trace, name)) for trace in self.traces])
@@ -298,14 +309,33 @@ class TraceMetrics(StatGroup):
         reasons = [trace.dropped for trace in self.traces if trace.dropped is not None]
         return {reason: reasons.count(reason) for reason in sorted(set(reasons))}
 
+    def _threshold_for(self, record: TraceRecord) -> float | None:
+        if self.correctness_thresholds is None:
+            return self.correctness_threshold
+        return self.correctness_thresholds.get(episode_env_name(record.episode), self.correctness_threshold)
+
     def solve_counts(self) -> tuple[dict[str, float], int]:
         """How many groups solved none, all or some of their task, among the groups with a pass verdict
         (``group_passed``), and how many groups have one."""
         groups: dict = {}
         for record in self.records:
-            groups.setdefault(episode_group_id(record.episode), []).append(record.trace)
+            groups.setdefault(episode_group_id(record.episode), []).append(record)
         return solve_counts(
-            group_verdicts([(trace.passed, trace.reward, trace.has_error) for trace in group])
+            group_verdicts(
+                [
+                    (
+                        _passed_or_threshold(
+                            record.trace.passed,
+                            record.trace.reward,
+                            record.trace.has_error,
+                            self._threshold_for(record),
+                        ),
+                        record.trace.reward,
+                        record.trace.has_error,
+                    )
+                    for record in group
+                ]
+            )
             for group in groups.values()
         )
 
@@ -356,16 +386,28 @@ class EpisodeMetrics:
         episodes: list[EpisodeHead],
         records: list[TraceRecord],
         cancelled: set[str] | None = None,
+        *,
+        correctness_threshold: float | None = None,
+        correctness_thresholds: Mapping[str, float | None] | None = None,
     ) -> None:
         self.episodes = episodes
         self.records = records
         self.cancelled_ids = cancelled if cancelled is not None else set()
+        self.correctness_threshold = correctness_threshold
+        self.correctness_thresholds = correctness_thresholds
 
     def by_agent(self) -> dict[str, TraceMetrics]:
         per_agent: dict[str, list[TraceRecord]] = {}
         for record in self.records:
             per_agent.setdefault(record.trace.agent.name, []).append(record)
-        return {name: TraceMetrics(records) for name, records in sorted(per_agent.items())}
+        return {
+            name: TraceMetrics(
+                records,
+                correctness_threshold=self.correctness_threshold,
+                correctness_thresholds=self.correctness_thresholds,
+            )
+            for name, records in sorted(per_agent.items())
+        }
 
     def _episode_stat(self, attr: str) -> Stat:
         by_episode = {id(episode): 0.0 for episode in self.episodes}
@@ -456,6 +498,20 @@ class TrainMetrics(EpisodeMetrics):
         return out
 
 
+def _passed_or_threshold(
+    passed: bool | None,
+    reward: float,
+    has_error: bool,
+    correctness_threshold: float | None,
+) -> bool | None:
+    """Resolve a trace's pass flag before grouping: the env's ``Trace.passed`` wins, an unjudged
+    errored trace stays ``None`` so ``group_verdicts`` can skip all-errored groups, and a
+    configured ``correctness_threshold`` classifies an unjudged non-errored trace by reward."""
+    if passed is None and not has_error and correctness_threshold is not None:
+        return reward >= correctness_threshold
+    return passed
+
+
 def group_verdicts(entries: Sequence[tuple[bool | None, float, bool]]) -> list[bool] | None:
     """Pass verdicts for one group's traces: an errored trace the env did not judge counts as
     not passed so it does not hide its siblings' verdicts, unless every trace in the group
@@ -499,8 +555,15 @@ def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
 
 
 class EvalMetrics(EpisodeMetrics):
-    def __init__(self, episodes: list[EpisodeHead], records: list[TraceRecord], group_size: int) -> None:
-        super().__init__(episodes, records)
+    def __init__(
+        self,
+        episodes: list[EpisodeHead],
+        records: list[TraceRecord],
+        group_size: int,
+        *,
+        correctness_threshold: float | None = None,
+    ) -> None:
+        super().__init__(episodes, records, correctness_threshold=correctness_threshold)
         self.group_size = group_size
 
     @property
@@ -525,12 +588,15 @@ class EpisodeCollection:
         admitted: set[str] | None = None,
         cancelled: set[str] | None = None,
         predicate: Callable[[TraceRecord], bool] | None = None,
+        *,
+        correctness_thresholds: Mapping[str, float | None] | None = None,
     ) -> None:
         self.episodes = episodes if episodes is not None else []
         self.sampled_trace_ids = sampled_trace_ids if sampled_trace_ids is not None else set()
         self.admitted = admitted if admitted is not None else {episode.id for episode in self.episodes}
         self.cancelled = cancelled if cancelled is not None else set()
         self._predicate = predicate
+        self.correctness_thresholds = correctness_thresholds
         self._records_cache: tuple[int, int, int, int, list[TraceRecord]] | None = None
 
     @property
@@ -629,6 +695,7 @@ class TrainEpisodes(EpisodeCollection):
                 and not record.trace.is_dropped
                 and record.trace.agent.trainable
             ),
+            correctness_thresholds=self.correctness_thresholds,
         )
 
     def by_env(self) -> dict[str, TrainEpisodes]:
@@ -636,13 +703,25 @@ class TrainEpisodes(EpisodeCollection):
         for episode in self.selected_episodes:
             grouped.setdefault(episode_env_name(episode), []).append(episode)
         return {
-            env_name: TrainEpisodes(episodes, self.sampled_trace_ids, self.admitted, self.cancelled, self._predicate)
+            env_name: TrainEpisodes(
+                episodes,
+                self.sampled_trace_ids,
+                self.admitted,
+                self.cancelled,
+                self._predicate,
+                correctness_thresholds=self.correctness_thresholds,
+            )
             for env_name, episodes in grouped.items()
         }
 
     @property
     def metrics(self) -> TrainMetrics:
-        return TrainMetrics(self.selected_episodes, self.records, self.cancelled)
+        return TrainMetrics(
+            self.selected_episodes,
+            self.records,
+            self.cancelled,
+            correctness_thresholds=self.correctness_thresholds,
+        )
 
 
 @dataclass
@@ -703,9 +782,12 @@ class EvalEpisodes(EpisodeCollection):
         episodes: list[EpisodeHead],
         group_size: int,
         predicate: Callable[[TraceRecord], bool] | None = None,
+        *,
+        correctness_threshold: float | None = None,
     ) -> None:
         super().__init__(episodes, predicate=predicate)
         self.group_size = group_size
+        self.correctness_threshold = correctness_threshold
 
     @property
     def effective(self) -> EvalEpisodes:
@@ -715,11 +797,17 @@ class EvalEpisodes(EpisodeCollection):
             predicate=lambda record: (
                 not record.trace.has_error and not record.trace.is_dropped and record.trace.agent.trainable
             ),
+            correctness_threshold=self.correctness_threshold,
         )
 
     @property
     def metrics(self) -> EvalMetrics:
-        return EvalMetrics(self.selected_episodes, self.records, self.group_size)
+        return EvalMetrics(
+            self.selected_episodes,
+            self.records,
+            self.group_size,
+            correctness_threshold=self.correctness_threshold,
+        )
 
 
 class EvalAccumulator:
@@ -730,9 +818,16 @@ class EvalAccumulator:
     immediately dropping the head instead of retaining all episodes across the epoch.
     """
 
-    def __init__(self, env_name: str, group_size: int) -> None:
+    def __init__(
+        self,
+        env_name: str,
+        group_size: int,
+        *,
+        correctness_threshold: float | None = None,
+    ) -> None:
         self.env_name = env_name
         self.group_size = group_size
+        self.correctness_threshold = correctness_threshold
         self.prefix = f"eval/{env_name}"
         self.window = MetricWindow()
         self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
@@ -767,7 +862,7 @@ class EvalAccumulator:
         else:
             self.policy_versions.add(span.start)
 
-        ep_all = EvalEpisodes([episode], self.group_size)
+        ep_all = EvalEpisodes([episode], self.group_size, correctness_threshold=self.correctness_threshold)
         ep_eff = ep_all.effective
         self.window.extend(ep_all.metrics.snapshot(prefix=self.prefix, subset="all", include_solve_rates=False))
         self.window.extend(ep_eff.metrics.snapshot(prefix=self.prefix, subset="effective", include_solve_rates=False))
@@ -780,7 +875,11 @@ class EvalAccumulator:
             self._all_timeout[1] += 1
             if group_id is not None:
                 self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(
-                    (trace.passed, reward, trace.has_error)
+                    (
+                        _passed_or_threshold(trace.passed, reward, trace.has_error, self.correctness_threshold),
+                        reward,
+                        trace.has_error,
+                    )
                 )
 
             # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).

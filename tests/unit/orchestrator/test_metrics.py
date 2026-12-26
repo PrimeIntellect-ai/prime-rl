@@ -260,6 +260,108 @@ def test_solve_rates():
     assert rates == (0.25, 0.25, 0.5)
 
 
+def test_solve_rates_with_correctness_threshold():
+    continuous = {
+        "all_high": [0.95, 0.98],
+        "boundary": [0.8, 0.85],
+        "all_low": [0.05, 0.02],
+        "mixed": [0.5, 0.9],
+    }
+    episodes = [mk(reward=r, group_id=g, env_name="cont") for g, rs in continuous.items() for r in rs]
+
+    # Without a threshold, continuous-reward groups have no verdict and are skipped.
+    default_out = train_episodes(episodes).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert not any("solved_" in key for key in default_out)
+
+    # With a threshold, all_high + boundary -> solved_all, all_low -> solved_none, mixed -> solved_some.
+    threshold_out = TrainEpisodes(
+        episodes,
+        {ep.traces[0].id for ep in episodes},
+        {ep.id for ep in episodes},
+        correctness_thresholds={"cont": 0.8},
+    ).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert (
+        threshold_out["train/agg/all/agent/solved_all"],
+        threshold_out["train/agg/all/agent/solved_none"],
+        threshold_out["train/agg/all/agent/solved_some"],
+    ) == (0.5, 0.25, 0.25)
+
+
+def test_correctness_threshold_defers_to_passed_and_errored_traces():
+    # An env-provided verdict wins over the reward threshold.
+    passed_group = [mk(reward=0.95, passed=False, group_id="p"), mk(reward=0.2, passed=True, group_id="p")]
+    out = TrainEpisodes(
+        passed_group,
+        {ep.traces[0].id for ep in passed_group},
+        {ep.id for ep in passed_group},
+        correctness_thresholds={"env": 0.8},
+    ).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+
+    # A trace that errored before the env judged it did not pass, however high its reward.
+    error_group = [mk(reward=0.95, has_error=True, group_id="e"), mk(reward=0.9, group_id="e")]
+    out = TrainEpisodes(
+        error_group,
+        {ep.traces[0].id for ep in error_group},
+        {ep.id for ep in error_group},
+        correctness_thresholds={"env": 0.8},
+    ).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+
+    # When every trace in a group errored without an env verdict, the group is skipped even with a threshold.
+    all_errored = [mk(reward=0.95, has_error=True, group_id="ae"), mk(reward=0.0, has_error=True, group_id="ae")]
+    out = TrainEpisodes(
+        all_errored,
+        {ep.traces[0].id for ep in all_errored},
+        {ep.id for ep in all_errored},
+        correctness_thresholds={"env": 0.8},
+    ).metrics.to_wandb(prefix="train/agg", subset="all")
+    assert not any("solved_" in key for key in out)
+
+
+def test_solve_rates_mixed_env_thresholds_and_rollout_window():
+    mixed_episodes = [
+        mk(reward=0.85, group_id="m0", env_name="math"),
+        mk(reward=0.90, group_id="m0", env_name="math"),  # >= 0.8 -> solved_all
+        mk(reward=0.45, group_id="c0", env_name="code"),
+        mk(reward=0.40, group_id="c0", env_name="code"),  # < 0.5 -> solved_none
+        mk(reward=1.0, group_id="b0", env_name="binary"),
+        mk(reward=0.0, group_id="b0", env_name="binary"),  # None (binary) -> solved_some
+    ]
+    thresholds = {"math": 0.8, "code": 0.5, "binary": None}
+    batch = TrainEpisodes(
+        mixed_episodes,
+        {ep.traces[0].id for ep in mixed_episodes},
+        {ep.id for ep in mixed_episodes},
+        correctness_thresholds=thresholds,
+    )
+    agg = batch.metrics.to_wandb(prefix="train/agg", subset="all")
+    assert (
+        agg["train/agg/all/agent/solved_all"],
+        agg["train/agg/all/agent/solved_none"],
+        agg["train/agg/all/agent/solved_some"],
+    ) == pytest.approx((1 / 3, 1 / 3, 1 / 3))
+
+    # .effective must retain correctness_thresholds when sliced.
+    eff_all = batch.effective.metrics.to_wandb(prefix="train/agg", subset="all")
+    assert (
+        eff_all["train/agg/all/agent/solved_all"],
+        eff_all["train/agg/all/agent/solved_none"],
+        eff_all["train/agg/all/agent/solved_some"],
+    ) == pytest.approx((1 / 3, 1 / 3, 1 / 3))
+
+    window = RolloutWindow()
+    for env_name, env_episodes in batch.by_env().items():
+        window.observe(env_episodes, [], None, env_name=env_name, queued_trace_ids=set())
+    window_out = window.metrics.to_dict()
+    assert window_out["train/agg/all/agent/solved_all"] == pytest.approx(1 / 3)
+    assert window_out["train/agg/all/agent/solved_none"] == pytest.approx(1 / 3)
+    assert window_out["train/agg/all/agent/solved_some"] == pytest.approx(1 / 3)
+    assert window_out["train/math/all/agent/solved_all"] == 1.0
+    assert window_out["train/code/all/agent/solved_none"] == 1.0
+    assert window_out["train/binary/all/agent/solved_some"] == 1.0
+
+
 def test_stop_condition_breakdown():
     truncated = [mk(is_truncated=True, stop_condition=c) for c in ("length", "max_turns", "prompt_too_long")]
     out = train_wandb(truncated + [mk(stop_condition=None)])
@@ -485,3 +587,49 @@ def test_an_errored_trace_keeps_the_verdict_the_env_gave_it():
     group = [mk(reward=0.7, passed=True, group_id="A"), mk(reward=0.8, passed=True, has_error=True, group_id="A")]
     out = train_wandb(group)
     assert out["train/agg/all/agent/solved_all"] == 1.0
+
+
+def test_eval_solve_rates_with_correctness_threshold():
+    from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
+
+    from prime_rl.configs.components.orchestrator.sources import EvalSourceConfig
+    from prime_rl.orchestrator.eval_sink import EvalSink
+    from prime_rl.orchestrator.metrics import dispatch_failure_metrics
+
+    episodes = [
+        mk(reward=0.85, group_id="g0"),
+        mk(reward=0.90, group_id="g0"),  # solved_all
+        mk(reward=0.20, group_id="g1"),
+        mk(reward=0.79, group_id="g1"),  # solved_none
+    ]
+    for ep in episodes:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+    acc = EvalAccumulator("x", group_size=2, correctness_threshold=0.8)
+    for ep in episodes:
+        acc.add_episode(ep)
+    ref = EvalEpisodes(episodes, group_size=2, correctness_threshold=0.8)
+    got = acc.to_wandb()
+    expected = (
+        ref.metrics.to_wandb(prefix="eval/x", subset="all")
+        | ref.effective.metrics.to_wandb(prefix="eval/x", subset="effective")
+        | dispatch_failure_metrics([], prefix="eval/x/all", total_attempts=len(episodes))
+    )
+    assert got == pytest.approx(expected)
+    assert got["eval/x/all/agent/solved_all"] == 0.5
+    assert got["eval/x/all/agent/solved_none"] == 0.5
+    assert got["eval/x/all/agent/solved_some"] == 0.0
+    # pass@k keeps reading Trace.passed / binary rewards, not the solve threshold.
+    assert not any("pass@" in key or "pass^" in key for key in got)
+
+    eval_cfg = EvalSourceConfig(name="x", env={"id": "single-agent"}, group_size=2, correctness_threshold=0.8)
+    sink = EvalSink(eval_envs=SimpleNamespace(get=lambda name: SimpleNamespace(config=eval_cfg, examples=[1, 2])))
+    assert sink._accumulator(("x", 0)).correctness_threshold == 0.8
+
+    # All-errored unjudged eval groups are skipped even when correctness_threshold is set.
+    all_errored_eval = [mk(reward=0.95, has_error=True, group_id="ae"), mk(reward=0.0, has_error=True, group_id="ae")]
+    for ep in all_errored_eval:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+    err_acc = EvalAccumulator("x", group_size=2, correctness_threshold=0.8)
+    for ep in all_errored_eval:
+        err_acc.add_episode(ep)
+    assert not any("solved_" in key for key in err_acc.to_wandb())
