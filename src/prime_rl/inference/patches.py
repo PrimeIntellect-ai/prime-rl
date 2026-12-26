@@ -95,6 +95,9 @@ def apply_shared_vllm_patches():
 
     # After the spec-decode coverage patch: the spill stores the blocks that patch exports.
     monkey_patch_nixl_spill_expiring_kv_to_store()
+    from prime_rl.inference.vllm.dsv4_nvfp4_kv import patch_deepseek_v4_nvfp4_kv_cache
+
+    patch_deepseek_v4_nvfp4_kv_cache()
     # Set by `server()` when the LoRA target modules include no expert layers.
     if os.environ.get("PRIME_NO_MOE_LORA") == "1":
         monkey_patch_no_moe_lora()
