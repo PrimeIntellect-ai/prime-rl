@@ -36,6 +36,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import copy_weight_, default_weight_loader
+from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
 from vllm.models.inkling2.nvidia.attention import Inkling2Attention
 from vllm.models.inkling2.nvidia.ops.attention import compute_log_scaling_tau
@@ -491,33 +492,35 @@ class Inkling2LoopModel(Inkling2Model):
         self, positions: torch.Tensor, inputs_embeds: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, list[torch.Tensor]]:
         """Prelude, `num_passes` core passes, then the coda."""
-        if self.aux_hidden_state_layers:
-            raise NotImplementedError("DSpark drafts are not supported for looped Inkling2")
+        aux_hidden_states = []
         stack = self._new_stack(inputs_embeds)
         tau = self._log_scaling_tau(positions)
         num_blocks = restart_blocks = 0
         bank = None
-        for i, pass_idx in self.visits:
+        for visit, (i, pass_idx) in enumerate(self.visits):
             if i == self.loop_core.start:
                 if pass_idx == 0:
                     restart_blocks = num_blocks
                 else:
-                    # Every pass restarts from the state the prelude left. The
-                    # first core layer seals the prelude's partial as a block, so
-                    # it is still in place at `stack[restart_blocks]`; what the
+                    # Drop the previous pass's updates from the stack; what the
                     # previous pass added after it is the bank of the messages.
                     bank = stack[restart_blocks + 1 : num_blocks + 1].clone()
                     num_blocks = restart_blocks
+            if visit in self.aux_hidden_state_layers:
+                aux_hidden_states.append(stack[num_blocks].clone())
             num_blocks = self._run_layer(i, stack, num_blocks, positions, tau, pass_idx, bank if pass_idx else None)
-        return self._mix(
+        out = self._mix(
             stack[:num_blocks],
             stack[num_blocks],
             self.attn_res.output_query,
             self.norm,
         )[0]
+        if self.aux_hidden_state_layers:
+            return out, [*aux_hidden_states, out]
+        return out
 
 
-class Inkling2ForCausalLM(nn.Module):
+class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
     """Text-only Inkling2 (`Inkling2ForConditionalGeneration` and its looped
     `Inkling2LoopForConditionalGeneration`, minus images)."""
 
@@ -580,7 +583,7 @@ class Inkling2ForCausalLM(nn.Module):
         )
 
     def get_language_model(self) -> nn.Module:
-        return self.model
+        return self
 
     def set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         self.model.aux_hidden_state_layers = tuple(layers)
