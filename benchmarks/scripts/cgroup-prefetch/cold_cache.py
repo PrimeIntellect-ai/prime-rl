@@ -1,4 +1,11 @@
-"""Evict checkpoint pages with posix_fadvise, check page residency with mincore, or populate clean page cache."""
+"""Evict checkpoint pages with posix_fadvise, check page residency with mincore, or populate clean page cache.
+
+Prefer ``--fill-from`` (``fill_cache_from_paths``) as the default way to create clean page-cache pressure: reading
+existing large files populates ``inactive_file`` without local disk writes or temporary files to clean up. Use
+``--fill-dir`` only when no large readable files are available; disk writes are split into ~1 GiB files with per-file
+``fsync``, capped at 256 GiB per run unless ``--allow-large-fill`` is passed, and automatically removed on exit
+(including ``SIGTERM`` and ``KeyboardInterrupt``) unless ``--keep-fill`` is specified.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +13,8 @@ import argparse
 import ctypes
 import mmap
 import os
+import signal
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -13,6 +22,8 @@ import numpy as np
 
 GIB = 1 << 30
 MIB = 1 << 20
+MAX_WRITE_FILL_GIB = 256.0
+DEFAULT_FILL_FILE_MIB = 1024
 _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
 
 _LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
@@ -93,31 +104,91 @@ def _read_file_sequentially(path: Path, max_bytes: int | None = None) -> int:
     return read_total
 
 
-def fill_cache_from_dir(fill_dir: Path, target_gib: float, num_files: int = 8, workers: int = 8) -> int:
-    """Create temporary files in fill_dir and fsync so clean inactive_file sits in page cache."""
+def _cleanup_paths(paths: list[Path]) -> int:
+    removed = 0
+    for path in paths:
+        try:
+            path.unlink()
+            removed += 1
+        except FileNotFoundError:
+            pass
+    return removed
+
+
+def fill_cache_from_dir(
+    fill_dir: Path,
+    target_gib: float,
+    *,
+    file_size_bytes: int = DEFAULT_FILL_FILE_MIB * MIB,
+    allow_large_fill: bool = False,
+    keep_fill: bool = False,
+) -> tuple[int, int, int]:
+    """Write temporary ~1 GiB files in fill_dir with per-file fsync, cleaning up on exit unless keep_fill is set.
+
+    Prefer ``fill_cache_from_paths`` whenever existing large files are available so no disk writes are needed.
+    Returns ``(bytes_written, files_written, files_removed)``.
+    """
+    if target_gib > MAX_WRITE_FILL_GIB and not allow_large_fill:
+        raise ValueError(
+            f"Refusing to write {target_gib:.2f} GiB (> {MAX_WRITE_FILL_GIB:.0f} GiB cap) to local disk. "
+            "Prefer --fill-from to read existing large files into page cache without disk writes, "
+            "or pass --allow-large-fill explicitly."
+        )
+    if file_size_bytes <= 0:
+        raise ValueError(f"file_size_bytes must be positive, got {file_size_bytes}")
+
     fill_dir.mkdir(parents=True, exist_ok=True)
-    target_bytes = int(target_gib * GIB)
-    per_file = (target_bytes + num_files - 1) // num_files
+    target_bytes = max(1, int(round(target_gib * GIB)))
+    sizes = [min(file_size_bytes, target_bytes - offset) for offset in range(0, target_bytes, file_size_bytes)]
     chunk = b"\xab" * (16 * MIB)
+    pid = os.getpid()
 
-    def _write_one(idx: int) -> int:
-        path = fill_dir / f"cache_fill_{idx:02d}.bin"
-        written = 0
-        with open(path, "wb") as f:
-            while written < per_file:
-                n = min(len(chunk), per_file - written)
-                f.write(chunk if n == len(chunk) else chunk[:n])
-                written += n
-            f.flush()
-            os.fsync(f.fileno())
-        return written
+    created_files: list[Path] = []
+    stop_event = threading.Event()
+    prev_sigterm = None
+    is_main_thread = threading.current_thread() is threading.main_thread()
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return sum(pool.map(_write_one, range(num_files)))
+    if is_main_thread:
+
+        def _handle_sigterm(signum: int, _frame: object) -> None:
+            stop_event.set()
+            raise SystemExit(128 + signum)
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    total_written = 0
+    files_written = 0
+    files_removed = 0
+    try:
+        for idx, file_bytes in enumerate(sizes):
+            if stop_event.is_set():
+                break
+            path = fill_dir / f"cache_fill_{pid}_{idx:04d}.bin"
+            created_files.append(path)
+            written = 0
+            with open(path, "wb") as f:
+                while written < file_bytes:
+                    if stop_event.is_set():
+                        break
+                    n = min(len(chunk), file_bytes - written)
+                    f.write(chunk if n == len(chunk) else chunk[:n])
+                    written += n
+                f.flush()
+                if not stop_event.is_set():
+                    os.fsync(f.fileno())
+            total_written += written
+            files_written += 1
+    finally:
+        if is_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        if not keep_fill:
+            files_removed = _cleanup_paths(created_files)
+
+    return total_written, files_written, files_removed
 
 
 def fill_cache_from_paths(paths: list[Path], target_gib: float, workers: int = 8) -> int:
-    """Read existing unrelated files once sequentially into page cache up to target_gib."""
+    """Default cache-pressure method: read existing unrelated files sequentially into page cache without disk writes."""
     target_bytes = int(target_gib * GIB)
     selected: list[tuple[Path, int]] = []
     planned = 0
@@ -149,17 +220,41 @@ def main() -> None:
         action="store_true",
         help="Raise an error when --check finds any resident checkpoint pages",
     )
-    parser.add_argument("--fill-dir", type=Path, default=None, help="Directory for temporary local cache-fill files")
-    parser.add_argument("--fill-from", type=Path, nargs="*", default=None, help="Unrelated paths to read into cache")
+    parser.add_argument(
+        "--fill-from",
+        type=Path,
+        nargs="*",
+        default=None,
+        help="Preferred: existing unrelated paths to read into page cache (no disk writes)",
+    )
+    parser.add_argument(
+        "--fill-dir",
+        type=Path,
+        default=None,
+        help="Fallback: directory for temporary ~1 GiB filler files (capped at 256 GiB, auto-cleaned on exit)",
+    )
     parser.add_argument("--fill-gib", type=float, default=0.0, help="Target GiB of clean page cache to populate")
+    parser.add_argument(
+        "--fill-file-mib",
+        type=int,
+        default=DEFAULT_FILL_FILE_MIB,
+        help=f"Per-file size in MiB for --fill-dir writes (default: {DEFAULT_FILL_FILE_MIB} MiB = 1 GiB)",
+    )
+    parser.add_argument(
+        "--allow-large-fill",
+        action="store_true",
+        help=f"Override the {MAX_WRITE_FILL_GIB:.0f} GiB safety cap on --fill-dir writes",
+    )
+    parser.add_argument(
+        "--keep-fill",
+        action="store_true",
+        help="Keep --fill-dir temporary files after exit (requires --cleanup-fill-dir afterward)",
+    )
     parser.add_argument("--cleanup-fill-dir", type=Path, default=None, help="Delete temporary cache_fill_*.bin files")
     args = parser.parse_args()
 
     if args.cleanup_fill_dir is not None:
-        removed = 0
-        for p in sorted(args.cleanup_fill_dir.glob("cache_fill_*.bin")):
-            p.unlink(missing_ok=True)
-            removed += 1
+        removed = _cleanup_paths(sorted(args.cleanup_fill_dir.glob("cache_fill_*.bin")))
         print(f"Removed {removed} temporary filler files from {args.cleanup_fill_dir}")
 
     if args.fill_gib > 0:
@@ -167,10 +262,24 @@ def main() -> None:
             read_bytes = fill_cache_from_paths(args.fill_from, args.fill_gib)
             print(f"Populated page cache by reading {read_bytes / GIB:.2f} GiB from unrelated files")
         elif args.fill_dir is not None:
-            read_bytes = fill_cache_from_dir(args.fill_dir, args.fill_gib)
-            print(f"Populated page cache with {read_bytes / GIB:.2f} GiB via {args.fill_dir}")
+            try:
+                written_bytes, files_written, files_removed = fill_cache_from_dir(
+                    args.fill_dir,
+                    args.fill_gib,
+                    file_size_bytes=args.fill_file_mib * MIB,
+                    allow_large_fill=args.allow_large_fill,
+                    keep_fill=args.keep_fill,
+                )
+            except ValueError as exc:
+                parser.error(str(exc))
+            action = (
+                f"kept {files_written} files (--keep-fill)"
+                if args.keep_fill
+                else f"auto-removed {files_removed}/{files_written} files on exit"
+            )
+            print(f"Wrote {written_bytes / GIB:.4f} GiB ({files_written} files) via {args.fill_dir}; {action}")
         else:
-            parser.error("--fill-gib requires either --fill-from or --fill-dir")
+            parser.error("--fill-gib requires --fill-from (preferred) or --fill-dir")
 
     if args.model_dir is not None:
         files = _safetensors_files(args.model_dir)
