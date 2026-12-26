@@ -97,7 +97,11 @@ class DifficultyPoolSampler(TaskSampler):
             trace.reward
             for episode in group
             for trace in episode.traces
-            if episode.ok and not trace.has_error and trace.agent.trainable and trace.num_turns > 0
+            if episode.ok
+            and not trace.has_error
+            and not trace.is_dropped
+            and trace.agent.trainable
+            and trace.num_turns > 0
         ]
         if rewards:
             self.task_rewards[key] = sum(rewards) / len(rewards)
