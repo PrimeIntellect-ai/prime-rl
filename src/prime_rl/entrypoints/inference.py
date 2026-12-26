@@ -46,10 +46,13 @@ def inference_local(config: InferenceConfig):
     if config.dry_run:
         logger.success("Dry run complete. To start inference locally, remove --dry-run from your command.")
         return
-    router = config.components()["router"]
+    components = config.components()
+    endpoint = components.get("router") or components["engine"]
+    ep_host = endpoint.host if hasattr(endpoint, "host") else endpoint.server.host
+    ep_port = endpoint.port if hasattr(endpoint, "port") else endpoint.server.port
     logger.info(format_log_message(log_dir=log_dir, inference=True))
-    host = "localhost" if router.host == "0.0.0.0" else router.host
-    logger.info(f"Serving on http://{host}:{router.port}/v1")
+    host = "localhost" if ep_host == "0.0.0.0" else ep_host
+    logger.info(f"Serving on http://{host}:{ep_port}/v1")
     with local_agent(config_dir) as agent:
         if code := agent.wait():
             raise SystemExit(code)
