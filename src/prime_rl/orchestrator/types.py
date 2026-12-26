@@ -37,15 +37,16 @@ class Progress:
 
 WorkKind = Literal["train", "eval"]
 
-CancelReason = Literal["overload", "superseded", "shutdown", "stale"]
+CancelReason = Literal["overload", "superseded", "shutdown", "stale", "capped_early"]
 
 
 @dataclass
 class GroupCancellation:
-    """Terminal marker for a dropped group: one message covering every episode
-    the group still owed the sink (in-flight and never-dispatched), so
-    count-to-``group_size`` finalization still fires. ``reason`` distinguishes
-    pipeline decisions (overload cut, superseded eval, shutdown, stale) from episode errors."""
+    """Terminal marker for a dropped group or single capped rollout: one message
+    covering every episode it still owed the sink (in-flight and never-dispatched),
+    so count-to-``group_size`` finalization still fires. ``reason`` distinguishes
+    pipeline decisions (overload cut, superseded eval, shutdown, stale, straggler
+    cap) from episode errors."""
 
     kind: WorkKind
     env_name: str
@@ -53,6 +54,10 @@ class GroupCancellation:
     step: int
     count: int
     reason: CancelReason
+    task_key: str | None = None
+    cap_threshold_s: float | None = None
+    elapsed_s: float | None = None
+    policy_version: int | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +118,8 @@ class InflightEpisode:
     client_config: vf.ClientConfig | None = None
     started_at: float = 0.0
     """``time.monotonic()`` at dispatch; feeds episode-duration estimates."""
+    finished_at: float = 0.0
+    """``time.monotonic()`` once ``env.run()`` has returned its episode (before session cleanup)."""
     dispatch_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     """Names the episode on the live view from dispatch until its first trace streams,
     and its run on the env worker pool's wire (the ``request_id``)."""

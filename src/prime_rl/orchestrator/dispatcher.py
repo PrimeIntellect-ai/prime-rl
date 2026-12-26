@@ -818,6 +818,7 @@ class Dispatcher:
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
             finally:
+                meta.finished_at = time.monotonic()
                 cleanup = asyncio.create_task(clients.finish_sessions(sorted(session_ids)))
                 try:
                     await asyncio.shield(cleanup)
@@ -1003,6 +1004,9 @@ class Dispatcher:
                 f"Episode failed in group {meta.group_id} ({meta.env_name})"
                 + (f" — {error.type}: {error.message}" if error is not None else "")
             )
+        if meta.started_at > 0:
+            end = meta.finished_at if meta.finished_at > 0 else time.monotonic()
+            episode._elapsed_s = max(0.0, end - meta.started_at)
         if self.on_episode_complete is not None and meta.started_at > 0:
             self.on_episode_complete(episode.num_total_tokens, meta.calls)
         await self.emit_episode(meta, group, episode)
@@ -1049,6 +1053,59 @@ class Dispatcher:
         if not isinstance(item, (DispatchFailure, GroupCancellation)) and item.run.work.type == "train":
             self.queued_train_rollouts -= len(item.traces)
         return item
+
+    async def cancel_episode(
+        self,
+        task: asyncio.Task,
+        *,
+        reason: CancelReason,
+        cap_threshold_s: float | None = None,
+        elapsed_s: float | None = None,
+    ) -> bool:
+        """Cancel a single in-flight episode without dropping its sibling group members.
+
+        Claims ``task`` synchronously before yielding so a concurrent completion or
+        group drop cannot double-emit it. Returns True when this call claimed and
+        cancelled the episode, False if it had already finished or been claimed.
+        """
+        if task.done():
+            return False
+        meta = self.inflight.get(task)
+        if meta is None or meta.finished_at > 0.0:
+            return False
+        del self.inflight[task]
+        self.retire(meta)
+        self.release()
+        group = self.groups.get(meta.group_id)
+        policy_version = self.complete_group_member(meta, group)
+        self.metrics.record_cancellation(kind=meta.kind, env_name=meta.env_name, n=1)
+        self._wakeup.set()
+        task.cancel()
+        get_logger().debug(
+            f"Cancelled {meta.kind} episode | group={str(meta.group_id)[:8]} env={meta.env_name} "
+            f"task={meta.task.key} reason={reason}"
+            + (
+                f" elapsed={elapsed_s:.1f}s cap={cap_threshold_s:.1f}s"
+                if elapsed_s is not None and cap_threshold_s is not None
+                else ""
+            )
+        )
+        await self.emit(
+            GroupCancellation(
+                kind=meta.kind,
+                env_name=meta.env_name,
+                group_id=str(meta.group_id),
+                step=meta.step,
+                count=1,
+                reason=reason,
+                task_key=meta.task.key,
+                cap_threshold_s=cap_threshold_s,
+                elapsed_s=elapsed_s,
+                policy_version=policy_version,
+            )
+        )
+        await self._cancel_claimed([task])
+        return True
 
     async def drop_group(self, group_id: uuid.UUID, *, reason: CancelReason) -> int:
         """Cancel this group's remaining in-flight tasks and emit one

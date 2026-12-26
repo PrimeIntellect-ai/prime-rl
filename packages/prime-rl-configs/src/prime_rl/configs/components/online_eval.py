@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig, resolve_client_roles
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
@@ -13,6 +13,16 @@ from prime_rl.configs.blocks.run import ControlConfig, HeartbeatConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.configs.components.orchestrator.sources import EvalSourcesConfig, ScheduledEvalConfig
+
+
+class StragglerCapConfig(BaseConfig):
+    """Online causal rollout straggler watchdog and hybrid survival-imputation reporting."""
+
+    enabled: bool = False
+    """Enable causal straggler capping and hybrid score reporting during evaluation."""
+
+    hard_cap_s: float | None = Field(None, gt=0)
+    """Optional hard per-rollout elapsed wall-clock ceiling in seconds (None = no hard ceiling)."""
 
 
 class ServedEvalConfig(EvalSourcesConfig):
@@ -47,6 +57,9 @@ class ServedEvalConfig(EvalSourcesConfig):
     ``heartbeat.min_interval`` seconds. When episodes stop landing, the pings stop
     and the heartbeat goes stale on Better Stack after its grace period. Size that
     period + grace above the longest legitimate gap between episodes."""
+
+    straggler_cap: StragglerCapConfig = Field(default_factory=StragglerCapConfig)
+    """Online causal watchdog that caps straggler eval rollouts and reports hybrid survival-imputed scores."""
 
     @model_validator(mode="after")
     def validate_inference_metrics_roles(self):
