@@ -137,6 +137,10 @@ class NemotronHDecoderLayer(nn.Module):
 
 class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
     config: NemotronHConfig | NemotronHOmniConfig
+    adapter_key_renames = {
+        r"(\.layers\.\d+)\.(?:self_attn|mlp|mamba)\.": r"\1.mixer.",
+        r"\.shared_expert\.": ".shared_experts.",
+    }
 
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
@@ -160,16 +164,6 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2):
             module.reset_parameters()
-
-    @classmethod
-    def convert_adapter_to_hf(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        import re
-
-        for name in list(state_dict):
-            hf_name = re.sub(r"(\.layers\.\d+)\.(?:self_attn|mlp|mamba)\.", r"\1.mixer.", name)
-            if hf_name != name:
-                state_dict[hf_name] = state_dict.pop(name)
-        return state_dict
 
 
 class NemotronHModel(NemotronHPreTrainedModel):

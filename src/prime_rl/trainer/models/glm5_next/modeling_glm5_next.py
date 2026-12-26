@@ -144,6 +144,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextPreTrainedModel(PreTrainedModelPrimeRL):
+    adapter_key_renames = {r"\.shared_expert\.": ".shared_experts."}
+
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
         # KDA, the indexer and sparse MLA all-gather what they need over the CP group themselves.
