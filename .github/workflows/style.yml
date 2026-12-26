@@ -13,23 +13,49 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   ruff:
     name: Ruff
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Submodules are excluded from ruff via pyproject.toml; no need to fetch them.
         with:
+          persist-credentials: false
           submodules: false
+      - name: Check release and image workflow pins
+        run: |
+          invalid=$(yq -N '
+            .. | select(has("uses"))
+            | select(
+                (.uses | test("^\\./|@[0-9a-f]{40}$") | not) or
+                ((.uses | test("^actions/checkout@")) and .with.persist-credentials != false)
+              )
+            | filename + ":" + (line | tostring) + ": " + .uses
+          ' .github/workflows/{prerelease,release,image}.yml)
+          if [[ -n "$invalid" ]]; then
+            echo "::error::Pin external actions to full commit SHAs and disable checkout credential persistence"
+            echo "$invalid"
+            exit 1
+          fi
+
+          builder=$(yq '.jobs.build.steps[] | select(.uses | test("^docker/setup-buildx-action@")) | .with.driver-opts' .github/workflows/image.yml)
+          if [[ ! "$builder" =~ ^image=moby/buildkit:v([0-9]+\.[0-9]+\.[0-9]+)@sha256:[0-9a-f]{64}$ ]] ||
+             ! printf '%s\n' 0.35.2 "${BASH_REMATCH[1]}" | sort -VC; then
+            echo "::error::Pin BuildKit v0.35.2 or newer by digest"
+            exit 1
+          fi
       - name: Run ruff
-        uses: astral-sh/ruff-action@v4.1.0
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
         with:
           version: "0.15.14"
           args: "check --config=pyproject.toml"
       - name: Run ruff format (check)
-        uses: astral-sh/ruff-action@v4.1.0
+        uses: astral-sh/ruff-action@278981a28ce3188b1e39527901f38254bf3aac89 # v4.1.0
         with:
           version: "0.15.14"
           args: "format --check --config=pyproject.toml"
