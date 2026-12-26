@@ -22,6 +22,7 @@ _AVAIL_RE = re.compile(
     r"Available RAM: (?P<avail>[0-9.]+) GiB\."
 )
 _LOAD_TIME_RE = re.compile(r"Loading weights took (?P<secs>[0-9.]+) seconds")
+_MINCORE_RE = re.compile(r"mincore residency: (?P<resident>\d+)/(?P<total>\d+) pages")
 _PREFETCH_START_RE = re.compile(r"Prefetching checkpoint files into page cache started")
 _PREFETCH_SKIP_RE = re.compile(r"Skipping auto-prefetch\.")
 _PREFETCH_DONE_RE = re.compile(r"Prefetching checkpoint files into page cache finished in (?P<secs>[0-9.]+)s")
@@ -122,16 +123,32 @@ def run_mode(
     if model.exists():
         env.setdefault("HF_HUB_OFFLINE", "1")
 
-    # 1. Evict checkpoint pages and confirm cold residency with mincore.
+    # 1. Evict checkpoint pages and refuse to boot unless mincore residency is strictly zero.
     cold_log = output_dir / f"{mode}_cold_check.log"
     rc = _run_and_tee(
-        [sys.executable, str(SCRIPT_DIR / "cold_cache.py"), "--model-dir", str(model), "--evict", "--check"],
+        [
+            sys.executable,
+            str(SCRIPT_DIR / "cold_cache.py"),
+            "--model-dir",
+            str(model),
+            "--evict",
+            "--check",
+            "--require-cold",
+        ],
         env=env,
         log_path=cold_log,
         timeout_s=120,
     )
     if rc != 0:
         raise RuntimeError(f"cold_cache.py failed with exit code {rc}")
+    m = _MINCORE_RE.search(cold_log.read_text())
+    if m is None:
+        raise RuntimeError(f"Could not parse mincore residency from {cold_log}")
+    resident_pages = int(m.group("resident"))
+    if resident_pages != 0:
+        raise RuntimeError(
+            f"Refusing to boot ({mode}): expected 0 resident checkpoint pages, found {resident_pages}/{m.group('total')}"
+        )
 
     # 2. Record cgroup & MemAvailable probe before starting vLLM.
     probe_log = output_dir / f"{mode}_probe.log"

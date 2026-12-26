@@ -144,6 +144,11 @@ def main() -> None:
     parser.add_argument("--model-dir", type=Path, default=None, help="Local model directory containing *.safetensors")
     parser.add_argument("--evict", action="store_true", help="Evict model safetensors pages with POSIX_FADV_DONTNEED")
     parser.add_argument("--check", action="store_true", help="Check model safetensors page residency with mincore")
+    parser.add_argument(
+        "--require-cold",
+        action="store_true",
+        help="Raise an error when --check finds any resident checkpoint pages",
+    )
     parser.add_argument("--fill-dir", type=Path, default=None, help="Directory for temporary local cache-fill files")
     parser.add_argument("--fill-from", type=Path, nargs="*", default=None, help="Unrelated paths to read into cache")
     parser.add_argument("--fill-gib", type=float, default=0.0, help="Target GiB of clean page cache to populate")
@@ -180,6 +185,10 @@ def main() -> None:
                 f"mincore residency: {resident}/{total} pages ({res_mib:.2f} MiB, {pct:.4f}%) "
                 f"across {len(files)} safetensors files"
             )
+            if args.require_cold and resident != 0:
+                raise RuntimeError(
+                    f"Checkpoint is not cold: {resident}/{total} pages ({res_mib:.2f} MiB) remain resident"
+                )
 
 
 if __name__ == "__main__":
