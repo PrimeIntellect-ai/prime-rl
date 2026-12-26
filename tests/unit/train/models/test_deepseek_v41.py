@@ -6,8 +6,9 @@ import torch.distributed as dist
 from torch import nn
 
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
-from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41ForCausalLM, DeepseekV41TextConfig
+from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from prime_rl.trainer.models.deepseek_v41 import attention as dsv41_attention
+from prime_rl.trainer.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.cp import CPContext
 from prime_rl.utils.utils import default_dtype

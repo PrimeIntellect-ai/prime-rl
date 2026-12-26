@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 import httpx
 import verifiers.v1 as vf
@@ -33,10 +33,37 @@ from verifiers.v1.configs.client import (
     resolve_headers,
 )
 
+from prime_rl.configs.base import copy_validated
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
-from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, PolicyClientConfig, has_default_base_url
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints, reachable_host
 from prime_rl.orchestrator.inference_metrics import resolve_client_roles
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.wiring import Wiring
+
+ClientT = TypeVar("ClientT", bound=ClientConfig)
+
+
+def wire_inference_client(
+    client: ClientT, roles: list[str | None] | None, inference: InferenceEndpoints | None, wiring: Wiring
+) -> tuple[ClientT, list[str | None] | None]:
+    """``client`` and its admin URLs' P/D ``roles`` for the run's ``inference`` on the hosts of ``wiring``: a
+    default ``base_url`` points at the router, and unset admin URLs at every engine API server, which admin
+    requests reach without the router."""
+    if inference is None:
+        return client, roles
+    update: dict = {}
+    if has_default_base_url(client):
+        router = reachable_host(wiring.host("router"), inference.router_host)
+        update["base_url"] = f"http://{router}:{inference.router_port}/v1"
+    if client.admin_base_url is None:
+        servers = [
+            (url, engine.role) for engine in inference.engines for url in engine.urls(wiring.nodes(engine.component))
+        ]
+        update["admin_base_url"] = [f"{url}/v1" for url, _ in servers]
+        if roles is None and any(role is not None for _, role in servers):
+            roles = [role for _, role in servers]
+    return copy_validated(client, **update), roles
 
 
 class PrefillScorer:
@@ -703,13 +730,10 @@ async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]
     + ``prompt_logprobs`` (the prime-rl server-side extension in
     ``inference/vllm/serving_tokens.py``). Returns one logprob per token (0.0 for
     the leading token, which has no preceding context)."""
-    from vllm.entrypoints.scale_out.token_in_token_out.protocol import GenerateTokensResponse
-
     # `/inference/v1/generate` is mounted at server root, not under `/v1`: pass an
-    # absolute URL so the SDK skips the base-url merge. vLLM's `GenerateTokensResponse`
-    # isn't an `openai.BaseModel`, so the SDK parse layer rejects it as `cast_to`;
-    # `cast_to=httpx.Response` lets the SDK still build the request (auth, retries,
-    # timeouts) and hand back the raw response for us to validate.
+    # absolute URL so the SDK skips the base-url merge. The SDK has no model for its
+    # response: `cast_to=httpx.Response` lets the SDK still build the request (auth,
+    # retries, timeouts) and hand back the raw response for us to read.
     base = str(openai.base_url).rstrip("/").removesuffix("/v1")
     http_response = await openai.post(
         f"{base}/inference/v1/generate",
@@ -720,15 +744,12 @@ async def prefill_logprobs(openai: AsyncOpenAI, model: str, token_ids: list[int]
             "sampling_params": {"max_tokens": 1, "temperature": 1.0, "top_p": 1.0, "prompt_logprobs": 1},
         },
     )
-    response = GenerateTokensResponse.model_validate_json(http_response.content)
     # `prompt_logprobs[i]` is a `{token_id: Logprob}` dict, or `None` for the
     # leading token (no preceding context). Flatten to `list[float]`.
     flat: list[float] = []
-    for entry in response.prompt_logprobs or []:
+    for entry in http_response.json()["prompt_logprobs"] or []:
         if not entry:
             flat.append(0.0)
             continue
-        first = next(iter(entry.values()))
-        lp = first.logprob if hasattr(first, "logprob") else first.get("logprob")
-        flat.append(float(lp) if lp is not None else 0.0)
+        flat.append(float(next(iter(entry.values()))["logprob"]))
     return flat

@@ -1,24 +1,59 @@
-# H200 overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica. ScaleSWE RL (5
-# steps): steady steps of 4-7.5 min, trainer waiting 73-87% of each step (more inference replicas
-# would help), mismatch KL 0.0055-0.0063, 93.5 GiB peak allocated. Math RL (5 steps): mismatch KL
-# 0.0076-0.0092, 93.5 GiB peak allocated. Trainer fit on fake 256k samples: 1 node, ep 8, cp 8:
-# 18.1k tok/s (2,262 per GPU), 93.4 GiB peak allocated.
+# H200 overlay for rl.toml: 1 trainer node and 1 one-node DEP8 inference replica with Hopper SM90
+# inference optimizations (FI1S + CuteDSL SM90 + FP8 A2A combine + MTP=2 + CUDA GDN + PSI=4) and
+# router replay (R3).
 #
-#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 1
+# Verified on this overlay (1T:1I unless noted):
+#   - Math RL (5 steps, recipes/data/rl/math.toml): 1.82x faster end-to-end vs stock main (17.8 vs
+#     32.5 min; S2-5 mean 186s vs 380s), 54.9k mean / 71.1k p90 active gen tok/s per node (vs
+#     36.9k stock), mismatch KL 0.00066-0.00081 (9.7x lower), 86.8 GiB peak allocated.
+#   - ScaleSWE RL (5 steps, recipes/data/rl/swe.toml): mismatch KL 0.00136-0.00171 (~4x lower),
+#     2.43 MTP acceptance length (71.6% accept rate), 87.0 GiB peak allocated.
+#   - Trainer fit on fake 256k samples (recipes/data/rl/fake.toml): 1 node, ep 8, cp 8: 21.1-21.3k
+#     tok/s (2,631-2,668 per GPU), 77.0 GiB peak allocated.
+#   - TerminalBench 2.1 RL (200 steps, bs=128, g=8): 1T:1I 11.85h ($929 @ $4.90/H200-hr), KL 0.0019;
+#     2T:2I (cp=4, offload=none, s=48) 5.99h (101.5s mean / 86.7s med, $939), KL 0.0018 (~1.8-2.1x
+#     faster than stock main).
+#
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/qwen4-35b-a3b/rl.toml @ recipes/qwen4-35b-a3b/gpu/rl/h200.toml @ recipes/data/rl/math.toml
 
 [deployment]
 type = "multi_node"
 num_train_nodes = 1
 num_infer_nodes = 1
-num_infer_replicas = 1
+
+[trainer]
+enable_router_replay = true
 
 [trainer.model]
 cp = 8
 ep = 8
 
+# Bound adaptive concurrency for one 8x H200 DEP8 inference node (33.7M KV tokens) so fast-climb
+# neither overshoots KV nor collapses inflight below a healthy floor on young-pool maturity.
+[orchestrator.concurrency]
+initial_inflight = 512
+min_inflight = 384
+max_inflight = 960
+
 # One DEP8 replica per node: attention data parallel, experts sharded 8 ways.
 [inference.vllm]
 tensor_parallel_size = 1
 data_parallel_size = 8
-prefill_schedule_interval = 2
+enable_expert_parallel = true
+all2all_backend = "flashinfer_nvlink_one_sided"
+mamba_cache_dtype = "auto"
+mamba_ssm_cache_dtype = "float32"
+prefill_schedule_interval = 4
+gpu_memory_utilization = 0.88
+max_num_seqs = 256
 compilation_config = { max_prefill_cudagraph_capture_tokens = 4096 }
+
+[inference.vllm.speculative_config]
+method = "mtp"
+num_speculative_tokens = 2
+
+[inference.env_vars]
+VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE = "1"
+VLLM_USE_NCCL_SYMM_MEM = "1"
+VLLM_USE_BREAKABLE_CUDAGRAPH = "1"

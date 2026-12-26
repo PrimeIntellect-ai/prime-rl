@@ -40,8 +40,6 @@ pad_to_seq_len = true
 # defaults to high.
 name = "inkling-2"
 reasoning_effort = "low"
-# Envs that pass tools (the SWE bash harness) need a renderer-side tool parser.
-tool_parser = "inkling2"
 
 [inference.vllm]
 # Server window above the trainer seq_len so the harness can compact before the cap.

@@ -1,6 +1,7 @@
 import importlib.metadata
 import importlib.util
 import os
+import re
 import sys
 import time
 import types
@@ -12,7 +13,6 @@ from typing import cast
 # modules with implementations that have incompatible CUDA requirements.
 os.environ.setdefault("USE_HUB_KERNELS", "NO")
 
-import fla.utils
 import torch
 import torch._dynamo
 import torch.distributed as dist
@@ -53,21 +53,27 @@ from prime_rl.trainer.models import (
     get_custom_vlm_cls,
     supports_custom_impl,
 )
-from prime_rl.trainer.models.deepseek_v4.attention import DeepseekV4Indexer
-from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Indexer
 from prime_rl.trainer.models.fusions import (
     apply_model_fusions,
     get_fsdp_shard_placement_fn,
     get_model_packed_parameters,
     write_back_loaded_packed_parameters,
 )
-from prime_rl.trainer.models.glm_moe_dsa.sparse_mla_attention import Indexer
-from prime_rl.trainer.models.layers.fp8_linear import replace_linear_with_fp8_blockwise_linear
+from prime_rl.trainer.models.layers.fp8_linear import (
+    Float8BlockwiseLinear,
+    all_gather_linear_weight_in_fp8,
+    replace_linear_with_fp8_blockwise_linear,
+)
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm_head
 from prime_rl.trainer.models.layers.moe import MoE
-from prime_rl.trainer.models.layers.mxfp8_linear import replace_linear_with_mxfp8_linear
+from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
-from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
+from prime_rl.trainer.models.layers.quantized_weights import (
+    cache_casts_per_optimizer_step,
+    num_masters,
+    state_dict_holds_masters,
+)
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.moe_runtime import configure_moe_runtime
 from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
@@ -82,6 +88,15 @@ DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
     "float32": torch.float32,
 }
+
+KV_ROUNDING_MODEL_TYPES = (
+    "deepseek_v4",
+    "deepseek_v41",
+    "deepseek_v41_text",
+    "glm_moe_dsa",
+    "glm5_next",
+    "glm5_next_text",
+)
 
 # We increase the torch.compile recompile limit and cache size as we found this
 # necessary for training INTELLECT-3 with Muon.
@@ -151,7 +166,7 @@ def freeze_sparse_indexer(model: nn.Module) -> None:
     num_frozen = 0
 
     for module in model.modules():
-        if isinstance(module, (Indexer, DeepseekV4Indexer, DeepseekV41Indexer, SparseAttentionIndexer)):
+        if isinstance(module, SparseIndexer):
             for param in module.parameters():
                 param.requires_grad = False
                 num_frozen += 1
@@ -359,13 +374,21 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         if subconfig is not None and hasattr(subconfig, "use_cache"):
             subconfig.use_cache = False
     model_config.dsa_backend = config.dsa_backend
+    if config.kv_precision == "fp8" and model_config.model_type not in KV_ROUNDING_MODEL_TYPES:
+        raise ValueError(f"model.kv_precision = 'fp8' has no effect on {model_config.model_type!r}; leave it at auto")
     if model_config.model_type == "deepseek_v4":
-        model_config.kv_precision = config.dsv4_kv_precision
+        model_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
     if model_config.model_type in ("deepseek_v41", "deepseek_v41_text"):
         text_config = model_config.get_text_config()
-        text_config.kv_precision = config.dsv4_kv_precision
+        text_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         text_config.dsa_backend = config.dsa_backend
+    if model_config.model_type in ("glm_moe_dsa", "glm5_next", "glm5_next_text"):
+        model_config.kv_precision = config.kv_precision
+        if config.kv_precision == "auto":
+            # vLLM defaults these models to an FP8 KV cache on SM10x only.
+            is_sm10x = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+            model_config.kv_precision = "fp8" if is_sm10x else "bf16"
     # Auto-enable IndexShare from the model's own indexer schedule (e.g. GLM-5.2). The model
     # reads `indexer_types` directly: shared layers reuse cached indices and carry no indexer weights.
     indexer_types = getattr(model_config, "indexer_types", None)
@@ -691,6 +714,11 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         ignored_params=ignored_params or None,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
+    if config.bf16_grad_transport:
+        from prime_rl.trainer.distributed.bf16_grad_transport import use_bf16_grad_transport
+
+        groups = use_bf16_grad_transport(model, ranks_per_node=get_world().local_world_size)
+        get_logger().info(f"FSDP reduce-scatters {len(groups)} parameter groups with BF16 gradient transport")
 
     if not parallel_dims.ep_enabled:
         return
@@ -793,8 +821,6 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
         )
         snapshot_path = Path(config.name)
 
-    if config.conversion_dir is not None:
-        logger.warning("model.conversion_dir is deprecated and ignored; weights convert in memory during load")
     model_state_dict = model.state_dict()
     to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
     state_dict = strip_lora_from_state_dict(model_state_dict)
@@ -843,8 +869,9 @@ def reshard_module(model: nn.Module):
 
 
 def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
-    # FLA's metadata cache must not skip operations during checkpoint replay.
-    fla.utils.FLA_DISABLE_TENSOR_CACHE = True
+    # FLA's metadata cache must not skip operations during checkpoint replay. A model that uses FLA has imported it.
+    if (fla_utils := sys.modules.get("fla.utils")) is not None:
+        fla_utils.FLA_DISABLE_TENSOR_CACHE = True
     language_model = get_language_model(model)
     matched_module_targets: set[str] = set()
     wrap_block = get_activation_checkpoint_wrapper(ac_config, matched_module_targets)
@@ -1037,26 +1064,6 @@ def _is_flash_attn_3_available() -> bool:
     return True
 
 
-def _validate_flash_attn_4_installed() -> None:
-    """Validate that flash-attn-cute is installed and not overwritten by flash-attn.
-
-    Both flash-attn and flash-attn-cute ship a `flash_attn.cute` sub-package.
-    When both extras are installed, the older stub from flash-attn can shadow the
-    real implementation.  We detect this by checking the line count of the interface
-    module (the real one is >1000 lines).
-    """
-    import flash_attn.cute.interface as fa4_interface
-
-    with open(fa4_interface.__file__, "r") as f:
-        num_lines = sum(1 for _ in f)
-
-    if num_lines < 1000:
-        raise ValueError(
-            "flash-attn-cute has probably been overwritten by flash-attn, "
-            "run `scripts/fix-flash-attn-cute.sh` to fix this behaviour."
-        )
-
-
 def resolve_auto_attn(config: TrainerModelConfig) -> None:
     """Resolve ``attn='auto'`` to a concrete flash attention implementation based on GPU architecture.
 
@@ -1078,6 +1085,40 @@ def resolve_auto_attn(config: TrainerModelConfig) -> None:
     config.attn = resolved
 
 
+def apply_quantized_linear_all_gather(
+    model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims
+) -> None:
+    """Make FSDP all-gather the FP8 or MXFP8 linears' weights as their casts where
+    ``model.quantization.quantized_all_gather`` is set. Call before ``fully_shard``."""
+    quant = config.quantization
+    if not (isinstance(quant, (FP8Config, MXFP8Config)) and quant.quantized_all_gather):
+        return
+    num_shards = parallel_dims.dense_fsdp_shards()
+    if isinstance(quant, FP8Config):
+        linear_type, all_gather_in_cast, block = Float8BlockwiseLinear, all_gather_linear_weight_in_fp8, 128
+    elif num_shards > 1:
+        from prime_rl.trainer.models.layers.mxfp8_weights import all_gather_linear_weight_in_mxfp8
+
+        linear_type, all_gather_in_cast, block = MXFP8Linear, all_gather_linear_weight_in_mxfp8, 32
+    else:  # A one-rank mesh copies the weights: nothing to save, and both casts on every copy cost more than the GEMMs'
+        return
+    skipped = []
+    for name, module in model.named_modules():
+        # Fused projections leave their source linears in place with no weight
+        if type(module) is not linear_type or module.weight is None:
+            continue
+        if any(re.search(pattern, name) for pattern in quant.all_gather_ignore_patterns):
+            continue
+        if not all_gather_in_cast(module, num_shards):
+            skipped.append(name)
+    if skipped:
+        get_logger().warning(
+            f"{len(skipped)} {quant.type.upper()} linears keep the bf16 all-gather (their rows are not whole "
+            f"{block}-row blocks over {num_shards} FSDP ranks): {', '.join(skipped[:10])}"
+            f"{', ...' if len(skipped) > 10 else ''}"
+        )
+
+
 def setup_model(
     config: TrainerModelConfig,
     parallel_dims: ParallelDims,
@@ -1089,9 +1130,6 @@ def setup_model(
         raise ValueError(
             "Flash attention 3 is only supported if the flash_attn_3 package is installed. Install with `uv pip install 'flash-attn-3 @ git+https://github.com/Dao-AILab/flash-attention.git@main#subdirectory=hopper' --no-build-isolation`"
         )
-
-    if config.attn == "flash_attention_4":
-        _validate_flash_attn_4_installed()
 
     logger = get_logger()
 
@@ -1143,6 +1181,10 @@ def setup_model(
     for module in get_fp32_modules(model):
         module.to(torch.float32)
 
+    apply_quantized_linear_all_gather(model, config, parallel_dims)
+    # Quantized all-gather masters (the FP8 linears' and experts'), checked after fully_shard
+    num_wrapped = num_masters(model)
+
     # the right order is AC -> Compile -> FSDP
     if config.ac is not None:
         if config.ac.token_chunk_size is not None and parallel_dims.ep not in (1, parallel_dims.cp):
@@ -1156,6 +1198,9 @@ def setup_model(
         apply_compile(model, config.compile)
 
     setup_fsdp(model, config, parallel_dims)
+    state_dict_holds_masters(model, num_wrapped)
+    if config.cache_quantized_casts:
+        cache_casts_per_optimizer_step(model)
 
     if loading_from_checkpoint_later:
         logger.warning(

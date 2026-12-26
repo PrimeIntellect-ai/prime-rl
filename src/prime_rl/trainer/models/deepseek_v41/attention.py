@@ -56,6 +56,7 @@ from prime_rl.trainer.models.kernels.dsv41_indexer_cudnn import (
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
@@ -241,7 +242,7 @@ class DeepseekV41Compressor(nn.Module):
         return latent, rotated
 
 
-class DeepseekV41Indexer(nn.Module):
+class DeepseekV41Indexer(SparseIndexer):
     """Lightning Indexer of an index source layer: picks `index_topk` entries per query.
 
     Only an indexer in a KV source layer owns the index-key projection (`wk`, `k_norm`); the rest
@@ -397,7 +398,7 @@ class DeepseekV41Attention(nn.Module):
         ):
             raise NotImplementedError(
                 "On SM100, vLLM stores V4.1's compressed KV entries as NVFP4 (`nvfp4_ds_mla`), which the trainer "
-                'does not model yet. Set `model.dsv4_kv_precision = "bf16"` to train without KV rounding.'
+                'does not model yet. Set `model.kv_precision = "bf16"` to train without KV rounding.'
             )
         self.compressor = (
             DeepseekV41Compressor(config, self.compress_ratio, rotary_emb)
@@ -411,6 +412,17 @@ class DeepseekV41Attention(nn.Module):
         )
 
         self.cp_context = CPContext()
+
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Same core layout as V4: q_a_proj / o_b_proj are latent, kv_proj is one shared KV head, and the
+        # compressor / indexer are not split by attention head. o_a_proj is grouped along its rows.
+        whole = [self.q_a_proj, self.kv_proj, self.o_b_proj, self.compressor, self.indexer]
+        partitions = {p: None for module in whole if module is not None for p in module.parameters()}
+        o_groups = (self.o_a_proj.out_features // self.o_a_proj.n_groups,) * self.o_a_proj.n_groups
+        return partitions | {
+            self.q_b_proj.weight: (self.head_dim,) * self.num_heads,
+            self.o_a_proj.weight: o_groups,
+        }
 
     def attention_flops(self, seq_len: int) -> int:
         # Each query attends its window plus, on a compressed layer, at most `index_topk` entries. The

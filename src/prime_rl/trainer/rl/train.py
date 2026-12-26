@@ -11,7 +11,8 @@ from typing import NamedTuple
 # Import environment before any other imports
 # ruff: noqa: I001
 
-from prime_rl.transports.weights import latest_finished_broadcast, prune_broadcasts_beyond, setup_weight_sender
+from prime_rl.transports.weights.base import latest_finished_broadcast, prune_broadcasts_beyond
+from prime_rl.transports.weights.sender import setup_weight_sender
 from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch
@@ -74,7 +75,7 @@ from prime_rl.trainer.model import (
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
-from prime_rl.trainer.vlm import setup_processor
+from prime_rl.trainer.vlm import materialize_images, setup_processor
 from prime_rl.trainer.perf import get_perf_counter
 from prime_rl.trainer.utils import (
     GarbageCollection,
@@ -95,7 +96,7 @@ from prime_rl.trainer.utils import (
     setup_torch_distributed,
 )
 from prime_rl.trainer.world import get_world
-from prime_rl.trainer.lora import get_lora_state
+from prime_rl.trainer.lora import get_lora_state, setup_checkpoint_adapter
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl import monitors
 from prime_rl.utils.config import cli
@@ -230,12 +231,16 @@ def train(config: TrainerConfig):
     if config.model.vlm is not None and processor is None:
         raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
+    adapter = setup_checkpoint_adapter(config.model.lora, config.ckpt, source_model_name)
     ckpt_manager = setup_ckpt_manager(
-        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
     )
+    ckpt_manager.finish_on_sigterm()
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
-    controller = Controller(requires_step=False)
+    controller = Controller(
+        requires_step=False, progress=ckpt_manager.live_progress, released_uploads=ckpt_manager.released_uploads
+    )
     control_server = ControlServer(
         controller,
         config.control if world.is_master else None,
@@ -257,25 +262,28 @@ def train(config: TrainerConfig):
         ckpt_manager.prefetch(checkpoint_step)
 
     # Initialize the model
+    controller.progress.report("loading_model")
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
     from_checkpoint = init_ckpt is not None
-    loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
+    # A LoRA run on an HF model loads its base before a resume too, so it can resume from adapter-only checkpoints
+    base_from_model_name = adapter is not None and adapter.base_from_model_name
+    loading_from_ckpt_later = (checkpoint_step is not None and not base_from_model_name) or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
-    materialize_images = None
+    materialize = None
     if config.model.vlm is not None:
         if not getattr(model, "supports_packed_multimodal_training", False):
             raise ValueError("Packed multimodal training requires model support")
-        materialize_images = partial(model.materialize_images, processor=processor)
+        materialize = partial(materialize_images, process_images=partial(model.process_images, processor=processor))
     # A custom loss may put gradient on any token, so only the built-in losses take the sparse head backward
     sparse_backward_allowed = config.loss.type != "custom"
 
     prep_cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0
 
     def prepare(micro_batch: TensorMicroBatch) -> TensorMicroBatch:
-        micro_batch = prepare_micro_batch(micro_batch, materialize_images)
+        micro_batch = prepare_micro_batch(micro_batch, materialize)
         micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(
             micro_batch, prep_cp_rank, parallel_dims.cp
         )
@@ -292,6 +300,7 @@ def train(config: TrainerConfig):
     rl_loss_fn = setup_rl_loss_fn(config.loss)
 
     # Set up the optimizer
+    controller.progress.report("initializing_optimizer")
     logger.info(f"Initializing optimizer ({config.optim})")
     t0 = time.perf_counter()
     optimizer, gradient_manager = setup_optimizer(
@@ -322,6 +331,7 @@ def train(config: TrainerConfig):
     # Optionally, resume training from a checkpoint
     progress = Progress()
     if checkpoint_step is not None:
+        controller.progress.report("restoring_checkpoint", step=checkpoint_step)
         ckpt_manager.load(
             checkpoint_step,
             model,
@@ -335,6 +345,8 @@ def train(config: TrainerConfig):
             f"Resuming from step {checkpoint_step} "
             f"(total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
         )
+    elif config.model.lora is not None and config.model.lora.init_from is not None:
+        ckpt_manager.init_adapter(config.model.lora.init_from, model, [optimizer])
     elif from_checkpoint:
         ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
@@ -733,6 +745,7 @@ def train(config: TrainerConfig):
             startup_version = progress.step - 1
             if world.is_master:
                 prune_broadcasts_beyond(config.output_dir, startup_version)
+            controller.progress.report("broadcasting_weights", step=progress.step)
             logger.info(f"Broadcasting startup policy weights (v{startup_version}) to inference engines")
             t0 = time.perf_counter()
             weight_sender.broadcast(model, startup_version)
@@ -742,11 +755,13 @@ def train(config: TrainerConfig):
 
         # Warm up while the first batch is still being generated
         if progress.step == start_step and config.warmup:
+            controller.progress.report("warming_up", step=progress.step)
             with maybe_record_function("warmup"):
                 warmup_time = warmup(model, optimizer, config, forward_backward)
             asyncio.run(monitors.log({"time/warmup": warmup_time, "step": progress.step}, step=progress.step))
 
         # Wait for the batch to be available
+        controller.progress.report("waiting_for_batch", step=progress.step)
         logger.debug("Waiting for training batch to arrive")
         wait_for_batch_start_time = time.perf_counter()
         dataloader.wait_for_batch()
@@ -754,6 +769,7 @@ def train(config: TrainerConfig):
         logger.debug(f"Waited for batch for {format_time(wait_for_batch_time)}")
 
         # Load the training batch
+        controller.progress.report("training", step=progress.step)
         logger.debug("Loading batch")
         load_data_start_time = time.perf_counter()
         micro_batches = dataloader.get_batch()
@@ -875,6 +891,7 @@ def train(config: TrainerConfig):
         is_ckpt_step = bool(config.ckpt and config.ckpt.interval) and progress.step % config.ckpt.interval == 0
         # The last step is written once after the loop (final ckpt), so skip it here.
         if (is_ckpt_step or step_action == "checkpoint") and not is_last_step:
+            controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
             ckpt_manager.save(progress.step, model, [optimizer], progress)
@@ -1008,6 +1025,7 @@ def train(config: TrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
+        controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
         ckpt_manager.save(progress.step, model, [optimizer], progress)
         ckpt_manager.wait()
@@ -1027,6 +1045,7 @@ def train(config: TrainerConfig):
     asyncio.run(monitors.finalize(paused=paused))
     if paused and world.is_master:
         # The run's owner reads the committed pause from the control API, then stops the run.
+        controller.progress.report("paused", step=progress.step)
         logger.info("Paused, serving the control API until the run is stopped")
         control_server.wait()
 

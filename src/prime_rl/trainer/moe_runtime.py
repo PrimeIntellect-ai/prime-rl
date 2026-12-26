@@ -23,6 +23,7 @@ from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDisp
 from prime_rl.trainer.distributed.per_rank.gathered import GatheredBf16Compute
 from prime_rl.trainer.distributed.per_rank.gathered_dispatcher import GatheredTokenDispatcher
 from prime_rl.trainer.distributed.per_rank.gathered_fp8 import GatheredFp8Compute
+from prime_rl.trainer.distributed.per_rank.llep import LLEPBf16Compute, LLEPState, LLEPTokenDispatcher
 from prime_rl.trainer.distributed.per_rank.transport import local_transport, nccl_transport
 from prime_rl.trainer.distributed.token_dispatcher import (
     FusedTokenDispatcher,
@@ -45,6 +46,7 @@ from prime_rl.trainer.models.layers.mega_moe import (
     reserve_sms_for_comm,
 )
 from prime_rl.trainer.models.layers.moe import MoE
+from prime_rl.trainer.models.layers.quantized_weights import all_gather_expert_weights
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.vlm import get_language_model
 from prime_rl.utils.logger import get_logger
@@ -66,9 +68,9 @@ def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
             return SonicMoEExpertCompute()
         if compute.backend == "gathered":
             capability = torch.cuda.get_device_capability()
-            if capability[0] != 9:
+            if capability[0] not in (9, 10):
                 raise RuntimeError(
-                    f'model.moe.compute.backend = "gathered" runs SM90 GEMM configs, but this device is '
+                    f'model.moe.compute.backend = "gathered" runs SM90 and SM100 GEMM configs, but this device is '
                     f"SM{capability[0]}{capability[1]}."
                 )
             return GatheredBf16Compute()
@@ -135,6 +137,18 @@ def _resolve_mega_moe_compute(
     return MegaMoEExpertCompute(**kwargs, precision=dispatch.precision, four_over_six=dispatch.four_over_six)
 
 
+def _llep_compute(moe: MoE, dispatch: TorchMoEDispatchConfig, ep_mesh) -> LLEPBf16Compute:
+    """The BF16 gathered compute over LLEP's virtual experts, with one planner state and one set of foreign expert
+    slots for every MoE layer of the expert-parallel group."""
+    if ep_mesh is None or ep_mesh.size() > torch.cuda.device_count():
+        raise ValueError(
+            f"model.moe.dispatch.llep needs expert parallelism inside one node (model.ep > 1, at most "
+            f"{torch.cuda.device_count()} GPUs per node)."
+        )
+    num_experts, dim, hidden_dim = moe.experts.down_proj.shape
+    return LLEPBf16Compute(LLEPState(ep_mesh.get_group(), num_experts, dim, hidden_dim, dispatch.llep))
+
+
 def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
     moe_layers = [module for module in model.modules() if isinstance(module, MoE)]
     if not moe_layers:
@@ -168,6 +182,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         selected_compute = _resolve_mega_moe_compute(moe_layers[0], dispatch, ep_mesh.get_group(), config.dp_replicate)
     else:
         selected_compute = _resolve_expert_compute(config) if selected_moes else bf16_compute
+        if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.llep is not None:
+            selected_compute = _llep_compute(moe_layers[0], dispatch, ep_mesh)
 
     for moe in moe_layers:
         if ep_mesh is not None and moe.experts.num_experts % parallel_dims.ep:
@@ -204,7 +220,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                 transport = copy_engine_transport(group)
             else:
                 transport = nccl_transport(group)
-            token_dispatcher = GatheredTokenDispatcher(
+            dispatcher_cls = LLEPTokenDispatcher if isinstance(compute, LLEPBf16Compute) else GatheredTokenDispatcher
+            token_dispatcher = dispatcher_cls(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
                 group=group,
@@ -252,16 +269,11 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
 
         if ep_mesh is not None:
             parallelize_module(moe.experts, device_mesh=ep_mesh, parallelize_plan=ExpertWeightParallel())
-        fp8_compute = (DeepGemmFP8ExpertCompute, GatheredFp8Compute)
-        if isinstance(compute, fp8_compute) and config.moe.compute.fp8_all_gather:
-            from prime_rl.trainer.models.layers.fp8_expert_weights import all_gather_expert_weights_in_fp8
-
-            shard_mesh = "dp_shard_mod_ep" if parallel_dims.ep_enabled else "dp_shard_cp"
-            all_gather_expert_weights_in_fp8(
-                moe.experts,
-                parallel_dims.get_mesh(shard_mesh).size(),
-                interleave_gate_up=isinstance(compute, GatheredFp8Compute),
-            )
+        # Each quantized expert compute names the master its weights are all-gathered as
+        master_cls = getattr(compute, "quantized_master_cls", None)
+        flags = dispatch if is_mega_moe else config.moe.compute
+        if master_cls is not None and flags.quantized_all_gather:
+            all_gather_expert_weights(moe.experts, master_cls, parallel_dims.expert_fsdp_shards())
 
     get_logger().info(
         f"Configured {len(selected_moes)}/{len(moe_layers)} MoE layers with compute={type(selected_compute).__name__}, "

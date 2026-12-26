@@ -375,9 +375,31 @@ The default advantage is per-group reward minus per-group baseline (DR-GRPO with
 
 This is intentionally simple — it does the right thing for most envs. Write a named algorithm class when you need group-aware shaping that depends on trajectory metadata (sub-agent rollouts, relative-rank shaping, …) — see [Authoring an Algorithm](#authoring-an-algorithm).
 
-RL algorithms (`grpo`, `echo`, `max_rl`, `hierarchical_grpo`, `rae`, excluding `debug`) never train on solved-all (every trainable rollout has `reward >= 1`) or solved-none (no rollout has a positive reward) groups; those groups are still observed by the curriculum sampler but are dropped before scoring and training, so length penalties do not apply to them either. Distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of solve outcome.
+Algorithms whose credit is relative to the group (`grpo`, `max_rl`, `hierarchical_grpo`) never train on groups where every trainable rollout has the same reward, since such a group earns no advantage. Those groups are still observed by the curriculum sampler but are dropped before scoring and training. `echo` keeps them for its `ce` term, which needs no reward contrast; their `rl` advantage is 0, and a length penalty does not shape them. Rewards can have any range and sign, so a group of unequal negative rewards trains. `rae` scores against a running per-agent baseline, and distillation algorithms (`opd`, `opsd`, `sft`) and `debug` train on all groups regardless of reward.
 
-A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single `pass_rate`-scaled penalty from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
+Whether a rollout solved its task comes from the env: verifiers stamps `Trace.passed` from `Task.passed`. A task that gives no verdict (`None`, the default) gets one only when every reward in its group is 0 or 1, and then a reward of 1 passes. A group is solved-all when every rollout passed and solved-none when none did. These drive the `solved_all` / `solved_none` metrics, `pass@k`, and the length penalties below. Groups without a verdict are left out of the solve rates and `pass@k`. The length penalty, the pass-rate window and the difficulty pool count `reward >= 1` as passed for them, log a warning once per env, and count them under `train/{agg,<env>}/all/groups_without_verdict`. Define `Task.passed` for tasks with partial-credit or signed rewards.
+
+Use `curriculum.min_pass_rate` and `curriculum.max_pass_rate` to filter training groups and control which tasks the difficulty pool draws again. Set defaults on `[orchestrator.train.curriculum]` or override either bound in a source's `curriculum`. The pass rate is the fraction of trainable traces that passed, as defined above. For example, if four traces survive and two pass, the rate is 0.5 regardless of the requested group size.
+
+The bounds are inclusive and default to `[0, 1]`. All algorithms apply the window, including distillation and `debug`. The curriculum observes groups outside the window. The orchestrator skips scoring and length penalties for those groups and draws replacements to fill the batch.
+
+```toml
+[orchestrator.train]
+group_size = 32
+
+[orchestrator.train.curriculum]
+max_pass_rate = 0.85  # Skip groups with 28 or more passes out of 32.
+```
+
+The orchestrator counts skipped groups under `train/{agg,<env>}/all/skipped_groups/{uniform_reward,below_min_pass_rate,above_max_pass_rate}`. The uniform-reward check takes precedence, so each skipped group counts once. Effective metrics cover only the groups that trained.
+
+The default `difficulty_pool` sampler stops drawing a task when all trainable traces pass or the pass rate falls outside the window. With `min_pass_rate = 0`, a task with zero passes remains eligible. In the example above, the sampler can retry tasks with 0–27 passes out of 32. A group without a verdict leaves the task's rate unchanged.
+
+The sampler keeps the latest trainable pass rate across checkpoints. A group without trainable traces leaves the rate unchanged. Live updates to either bound apply to the next draw. A result from an in-flight group can make a task eligible again. Sampling raises an error if every task has zero weight. The `standard` sampler continues cycling through tasks regardless of their results.
+
+Filtering on a group's own outcome biases the policy gradient because even a group with 14/16 passes carries learning signal. To adjust sampling frequency while retaining that signal, leave the window at `[0, 1]` and tune `curriculum.sampler.pools`.
+
+A **length penalty** (`length_penalty` on the `grpo`-family algorithms) can be layered on top to discourage rambling. The `linear` penalty subtracts a single penalty, scaled by the group's pass rate (the fraction of rollouts that passed), from each reward before the GRPO baseline, combining output tokens (`num_output_tokens_weight`), input / context tokens (`num_input_tokens_weight`), and turns (`num_turns_weight`) — each normalized by the group's own max for that quantity, with `num_input_tokens_weight` and `num_turns_weight` defaulting to `0.1`.
 
 ```toml
 [orchestrator.train.algo]
@@ -398,7 +420,7 @@ num_turns_weight = 0.0
 
 Subagent membership follows harness-declared `subagent_call`, `continuation`, `compaction_attempt`, and `compaction` edges, including nested subagents at the same weight. Return, cancel, message, and unknown edges do not propagate membership. Calls without subagent attribution count fully. Root coordination tokens still count. The multiplier does not change the turns term, training-token weights, or the length-weighted baseline's token counts; set `num_turns_weight = 0` to disable the turns term, as above.
 
-The `cost` penalty charges each rollout for its own cost instead of against its group: its reward becomes $r - \min(1, \lambda C)$, with $C = w_{out} \cdot \text{output} + w_{in} \cdot \text{input}$ in tokens (input is new input, counted once, as the `linear` penalty counts it; subagent tokens count like the main agent's) and $\lambda$ the `weight`, in reward per cost token. This is the $R = S - \lambda_e C$ of Cognition's SWE-2: set $\lambda_e$ per source to the slope of the base model's reward-vs-cost Pareto curve at that source's reasoning effort, so that moving along the curve leaves the objective unchanged to first order and only pushing the curve up raises it. It applies to every rollout in trained groups, solved or not, and does not scale with the group's pass rate; solved-none (no positive reward) and solved-all (every rollout has `reward >= 1`) groups are never trained on or charged. The penalty is linear, so a token budget would only rescale $\lambda$.
+The `cost` penalty charges each rollout for its own cost instead of against its group: its reward becomes $r - \min(1, \lambda C)$, with $C = w_{out} \cdot \text{output} + w_{in} \cdot \text{input}$ in tokens (input is new input, counted once, as the `linear` penalty counts it; subagent tokens count like the main agent's) and $\lambda$ the `weight`, in reward per cost token. This is the $R = S - \lambda_e C$ of Cognition's SWE-2: set $\lambda_e$ per source to the slope of the base model's reward-vs-cost Pareto curve at that source's reasoning effort, so that moving along the curve leaves the objective unchanged to first order and only pushing the curve up raises it. It applies to every rollout in trained groups, solved or not, and does not scale with the group's pass rate; groups where no rollout passed and no reward is above 0 are not charged, since a cost there would teach the policy to give up early. The penalty is linear, so a token budget would only rescale $\lambda$.
 
 A rollout whose stop condition is in `skip_stop_conditions` keeps its reward as is. List a framework limit or a `@vf.stop` name there, and give that stop a fixed reward in the env (`scoring.skip` or `@vf.stop(skip_scoring=...)`). The default is `["max_turn_tokens"]`: a rollout that hits the per-turn cap gets its fixed reward with no cost on top. Run-wide caps such as `max_turns` or the token budgets bound every rollout alike, so they keep the cost by default.
 
@@ -544,29 +566,29 @@ The orchestrator filters samples with no training signal. This includes samples 
 
 Each training source has a `Curriculum` composed from one `TaskSampler` and any number of named `AdmissionGate`s. The sampler chooses tasks and observes every finalized `list[vf.Episode]`; each gate inspects the same native episodes. The group trains only if every gate admits it. Rejected groups remain observable while the orchestrator samples again to fill the batch.
 
+Leave `curriculum.sampler` unset to keep the default sampler below. Setting only gates or the pass-rate window does not change the sampler.
+
 Samplers and gates can be stateful. Their `state_dict`, `load_state_dict`, and `metrics` methods are included in orchestrator checkpoints and logged under `curriculum/<env>/`.
 
 Three small implementations are included:
 
-- `DifficultyPoolSampler` is the default for finite RL sources (excluding `debug`): it samples finite tasksets with replacement and tracks each task's latest valid mean group reward. Each named pool has an inclusive reward threshold and a relative per-task sampling weight; weight `0` disables sampling from that pool. By default, `hard` (`<= 0.25`) and `normal` (`<= 0.75`) have weight `1.0`, and `easy` (`<= 1.0`) has weight `0.0` so easy tasks are never resampled. Unseen tasks use `unseen_weight` (default `1.0`), so pool observations affect sampling immediately without waiting for a full taskset pass; raise it to explore unseen tasks faster.
+- `DifficultyPoolSampler` samples finite tasksets with replacement and is the default for finite RL sources excluding `debug`. Eligible tasks have weight 1. Tasks without a trainable result use `unseen_weight`, which defaults to 1. The sampler reports counts under `sampler/pool/{unseen,eligible,filtered}`. It uses each task's pass rate directly, so rewards `[2, 0]` give a 50% pass rate and `[1, 1]` give 100%.
 - `StandardSampler` advances the task iterator and cycles finite tasksets in source order. It is used by default for streaming tasksets, `debug`, and distillation algorithms (`opd`, `opsd`, `sft`).
 - `AdvRangeGate` rejects a group when every trainable-token advantage falls inside `reject_min` through `reject_max`. Unlike the built-in token filter, it can reject a configurable advantage range. Groups without an advantage stream are admitted.
+
+For custom weights, define `curriculum.sampler.pools`. These pools replace the default weights inside the pass-rate window, including the weight of fully solved tasks. The sampler assigns each observed task to a named pool by its latest mean reward. Each threshold is an inclusive upper bound, and the highest pool also takes larger rewards. Tasks outside the pass-rate window always have zero weight. The example below gives tasks with a mean reward at most 0.5 twice the weight of other tasks inside the window.
 
 ```toml
 [orchestrator.train.source.curriculum.sampler]
 type = "difficulty_pool"
 
 [orchestrator.train.source.curriculum.sampler.pools.hard]
-threshold = 0.25
-weight = 1.0
-
-[orchestrator.train.source.curriculum.sampler.pools.normal]
-threshold = 0.75
-weight = 1.0
+threshold = 0.5
+weight = 2.0
 
 [orchestrator.train.source.curriculum.sampler.pools.easy]
 threshold = 1.0
-weight = 0.0
+weight = 1.0
 
 [orchestrator.train.source.curriculum.gates.low_signal]
 type = "advantage_range"
@@ -614,7 +636,7 @@ Best-effort interleaving works because the renderer guarantees the exact-prefix 
 - `parse_response(completion_ids)` — recover structured `(content, reasoning_content, tool_calls)` from sampled ids.
 - `bridge_to_next_turn(prev_prompt_ids, prev_completion_ids, new_messages)` — extend the previous turn's tokens verbatim with the new environment turn, instead of re-rendering history.
 
-When `bridge_to_next_turn` succeeds, the trainer sees the exact token stream the sampler produced; when it can't be proven safe (e.g. the renderer is `DefaultRenderer` and the template's stop sequence is unknown), it returns `None` and the orchestrator falls back to a full re-render — which triggers the new-sample fallback above.
+When `bridge_to_next_turn` succeeds, the trainer sees the exact token stream the sampler produced; when it can't be proven safe (e.g. the template changes earlier turns when a new one arrives), it returns `None` and the orchestrator falls back to a full re-render — which triggers the new-sample fallback above.
 
 A common source of breakage in the absence of a hand-coded renderer is models like Qwen3 whose chat templates strip past `<think>` blocks across user turns:
 
@@ -635,7 +657,7 @@ tok.apply_chat_template(messages, tokenize=False)
 # (the <think>R1</think> from turn 2 is gone)
 ```
 
-Hand-coded renderers ship for `qwen3`, `qwen3-vl`, `qwen3.5`, `qwen3.8`, `qwen4`, `glm-5`, `glm-4.5`, `minimax-m2`, `deepseek-v3`, `kimi-k2`, `kimi-k2.5`, `nemotron-3`, `gpt-oss`; anything else falls back to `DefaultRenderer` (a generic `apply_chat_template` wrapper). Pick one via:
+The [`renderers` README](https://github.com/PrimeIntellect-ai/renderers#supported-models) lists the supported models. A model without a renderer is rejected at startup, unless you set one whose template is identical or [write your own](training.md#dataset-format). Pick one via:
 
 ```toml
 [orchestrator.renderer]

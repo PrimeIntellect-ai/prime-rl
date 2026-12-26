@@ -81,6 +81,10 @@ class VllmConfig(BaseConfig):
     data_parallel_rpc_port: int = Field(13345, ge=1, le=65535)
     """RPC port for data parallel communication."""
 
+    data_parallel_coordinator_startup_timeout_seconds: int = Field(300, gt=0)
+    """Seconds the API server waits for the DP coordinator to start. vLLM's default (120 s) is too short when every
+    engine rank on the node imports and loads weights at the same time."""
+
     api_server_count: Annotated[int, Field(ge=0)] | Literal["auto"] = "auto"
     """API servers to run. Set to 0 for headless mode. ``auto`` runs one per local data parallel rank, or one with
     LoRA."""
@@ -143,13 +147,13 @@ class VllmConfig(BaseConfig):
     headless: bool = False
     """Run the engine's workers without an API server."""
 
-    data_parallel_start_rank: int | None = None
-    """First data parallel rank on this node. The engine sets it from ``PRL_DP_NODE_RANK`` when a data parallel
-    group spans nodes."""
+    data_parallel_rank: int | None = None
+    """Data parallel rank of this API server in its group. A ``server_per_rank`` engine sets it on each server of a
+    group that spans servers."""
 
     data_parallel_address: str | None = None
-    """Address of the data parallel head node. The engine sets it from ``PRL_DP_BIND_HOST`` or ``PRL_DP_HEAD_HOST``
-    when a data parallel group spans nodes."""
+    """Address of the data parallel group's head node. A ``server_per_rank`` engine sets it on each server of a
+    group that spans servers."""
 
     @model_validator(mode="before")
     @classmethod
