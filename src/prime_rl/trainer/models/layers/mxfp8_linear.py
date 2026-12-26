@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 from torchao.prototype.mx_formats import ScaleCalculationMode
 from torchao.prototype.mx_formats.mx_tensor import MXTensor
@@ -52,6 +53,9 @@ def _mxfp8_mm_wgrad(
     preference, mode = KernelPreference(kernel_preference), ScaleCalculationMode(scaling_mode)
     grad_output_r = grad_output.contiguous().reshape(-1, grad_output.shape[-1])
     x_r = x.contiguous().reshape(-1, x.shape[-1])
+    # The casts take blocks of 32 tokens; a zero row adds nothing to the gradient or to a block's scale
+    if pad := -x_r.shape[0] % BLOCK:
+        grad_output_r, x_r = F.pad(grad_output_r, (0, 0, 0, pad)), F.pad(x_r, (0, 0, 0, pad))
     return torch.mm(mx_columns(grad_output_r, preference, mode), mx_columns(x_r, preference, mode).t())
 
 
