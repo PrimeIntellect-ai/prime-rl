@@ -439,6 +439,7 @@ class TrainSink(Reconfigurable):
             )
             return
 
+        await env.algorithm.prepare_group(group)
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         skipped_outcome: str | None = None
         if survivors:

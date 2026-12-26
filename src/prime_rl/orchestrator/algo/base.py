@@ -139,6 +139,9 @@ class Algorithm:
         """Assign rollout-local, per-token annotations (loss weights) to the nodes of one
         finalized episode, in the env worker that ran it."""
 
+    async def prepare_group(self, episodes: list[EpisodeHead]) -> None:
+        """Apply terminal group rewards before uniform-reward and curriculum admission."""
+
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         """Credit a finalized cohort: one advantage (``assign_reward_advantage`` for a shaped reward
         minus a baseline, else ``assign_advantage``) and optionally one rl weight

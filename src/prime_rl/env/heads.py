@@ -74,6 +74,7 @@ class TraceHead(BaseModel):
     num_output_tokens: int = 0
     num_total_tokens: int = 0
     is_truncated: bool = False
+    is_format_violation: bool = False
     has_sampled_tokens: bool = False
     """Whether any node has trainable (model-sampled) tokens."""
     trainable_tokens: int = 0
@@ -214,6 +215,8 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
 
 def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
     info = {PAYLOAD_INFO_KEY: trace.info[PAYLOAD_INFO_KEY]} if PAYLOAD_INFO_KEY in trace.info else {}
+    if "v9_limit" in trace.info:
+        info["v9_limit"] = trace.info["v9_limit"]
     return TraceHead(
         id=trace.id,
         task=task_head(trace.task),
@@ -237,6 +240,7 @@ def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
         num_output_tokens=trace.num_output_tokens,
         num_total_tokens=trace.num_total_tokens,
         is_truncated=trace.is_truncated,
+        is_format_violation=trace.is_format_violation,
         **(_training_fields(trace) if training else {}),
     )
 

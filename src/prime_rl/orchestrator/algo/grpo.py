@@ -54,6 +54,31 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
     return output, input, subagent_output, subagent_input
 
 
+class _TerminalRankTrace:
+    """Expose only the terminal ranker's scalar Trace contract on a rollout head."""
+
+    def __init__(self, trace: TraceHead):
+        self.trace = trace
+
+    def __getattr__(self, name: str):
+        return getattr(self.trace, name)
+
+    def record_metric(self, name: str, value: float) -> None:
+        self.trace.metrics[name] = float(value)
+
+    def record_reward(self, name: str, value: float) -> None:
+        self.trace.rewards[name] = vf.Reward(score=float(value), weight=1.0)
+        self.trace.reward = sum(reward.value for reward in self.trace.rewards.values() if reward is not None)
+
+
+def _rank_terminal_group(traces: list[TraceHead]) -> None:
+    if not any("v9" in trace.rewards or "v9_limit" in trace.info for trace in traces):
+        return
+    from verifiers.v1.kv.rank import apply
+
+    apply([_TerminalRankTrace(trace) for trace in traces])
+
+
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
@@ -75,6 +100,9 @@ class GRPOAlgorithm(Algorithm):
         """Whether a group pays the length penalty. Not when no rollout passed and none scored above
         0: charging length there would teach the policy to give up early."""
         return any(passed) or any(trace.reward > 0.0 for trace in traces)
+
+    async def prepare_group(self, episodes: list[EpisodeHead]) -> None:
+        _rank_terminal_group([trace for _, trace in iter_trainable_traces(episodes)])
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
