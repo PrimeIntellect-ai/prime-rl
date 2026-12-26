@@ -27,6 +27,7 @@ from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
+from prime_rl.configs.components.orchestrator.security import OrchestratorSecurityConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
 from prime_rl.utils.diff import Live
 
@@ -166,6 +167,9 @@ class OrchestratorSection(BaseConfig):
     monitors: OrchestratorMonitorsSection = OrchestratorMonitorsSection()
     """The monitor settings that only the orchestrator reads."""
 
+    security: OrchestratorSecurityConfig = OrchestratorSecurityConfig()
+    """Opt-in network guardrails and containment security telemetry alerts."""
+
     def dynamo_sampling_conflict(self) -> str | None:
         """Why the policy sampling cannot run on Dynamo engines, or None. Dynamo's sidecar rejects
         prime-rl's request extensions (``extra_args``), which sampling replay and logprob heads use."""
@@ -195,6 +199,12 @@ class OrchestratorSection(BaseConfig):
         """Let each algorithm reject environments it cannot score correctly."""
         for env_cfg in self.train.source:
             env_cfg.algo.validate_env(env_cfg.env)
+        return self
+
+    @model_validator(mode="after")
+    def validate_security_guardrails(self):
+        """Enforce opt-in run-level network policy guardrails across training sources."""
+        self.security.validate_sources(self.train.source)
         return self
 
     @model_validator(mode="after")

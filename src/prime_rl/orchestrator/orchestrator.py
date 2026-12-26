@@ -75,7 +75,7 @@ from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
 from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
-from prime_rl.orchestrator.metrics import TrainEpisodes
+from prime_rl.orchestrator.metrics import TrainEpisodes, check_security_events
 from prime_rl.orchestrator.periodic_logger import PeriodicLogger
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -849,6 +849,7 @@ class Orchestrator:
             # Update arrival totals before checkpointing; publish all and effective
             # statistics together in one scalar record for this training batch.
             rollout_metrics = self.take_rollout_metrics()
+            check_security_events(rollout_metrics, config.security, step=step)
 
             # The effective (clean, trained-on) subset is logged at ship time as annotation
             # records against each trace's arrival record - membership, advantage, the step
