@@ -14,14 +14,14 @@ import asyncio
 import base64
 import time
 from dataclasses import dataclass, field
-from typing import Any, AsyncGenerator
+from typing import TYPE_CHECKING, Any, AsyncGenerator
 
 import numpy as np
-from vllm import SamplingParams
-from vllm.engine.protocol import EngineClient, StreamingInput
-from vllm.inputs import TokensPrompt
-from vllm.outputs import RequestOutput
-from vllm.sampling_params import RequestOutputKind
+
+if TYPE_CHECKING:
+    from vllm import SamplingParams
+    from vllm.engine.protocol import EngineClient, StreamingInput
+    from vllm.outputs import RequestOutput
 
 
 def _encode_routed_experts(arr: np.ndarray, start: int = 0) -> dict[str, Any]:
@@ -73,6 +73,9 @@ def _extract_delta_logprobs(output: Any) -> list[float | None]:
 
 
 def _build_sampling_params(params: dict[str, Any] | None) -> SamplingParams:
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+
     cfg = dict(params or {})
     # StreamingInput requires DELTA (not FINAL_ONLY), n=1, and no string stop sequences
     # (stop_token_ids are supported natively!).
@@ -244,6 +247,9 @@ class KVStreamingSessionManager:
         expected_turn_idx: int | None = None,
     ) -> dict[str, Any]:
         """Run Turn 0 (create parked session, optionally forked from `init_snapshot_id`) or Turn t>0."""
+        from vllm.engine.protocol import StreamingInput
+        from vllm.inputs import TokensPrompt
+
         t0 = time.perf_counter()
         self.start_sweeper()
         sp = _build_sampling_params(sampling_params)

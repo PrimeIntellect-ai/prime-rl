@@ -4,8 +4,9 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
+from prime_rl.trainer.models.kernels.fp8_utils import e4m3_round_trip
 from prime_rl.trainer.models.layers.norms import LayerNorm, RMSNorm, RMSNormConfig
 from prime_rl.utils.cp import CPContext, gather_for_cp
 
@@ -121,13 +122,15 @@ class KPoolIndexer(nn.Module):
 
     def _pool_keys(self, key: torch.Tensor, gate: torch.Tensor, pool_start_tokens: torch.Tensor) -> torch.Tensor:
         # Same accumulation order as vLLM's kpool kernel: max, exp, running sums, then one divide.
-        logits = gate[pool_start_tokens[:, None] + torch.arange(self.pool_size, device=key.device)].float()
+        # Not pool_start_tokens + slot: Inductor drops slot 0's "+ 0" and the checkpointed compile then fails.
+        pool_tokens = pool_start_tokens[:, None] + torch.arange(self.pool_size, device=key.device)
+        logits = gate[pool_tokens].float()
         logits = logits + self.index_kpool_compress_ape.float()
         weights = (logits - logits.amax(dim=1, keepdim=True)).exp()
         pooled = torch.zeros_like(weights[:, 0])
         normalizer = torch.zeros_like(weights[:, 0])
         for slot in range(self.pool_size):
-            pooled = pooled + key[pool_start_tokens + slot].float() * weights[:, slot]
+            pooled = pooled + key[pool_tokens[:, slot]].float() * weights[:, slot]
             normalizer = normalizer + weights[:, slot]
         pooled = (pooled / normalizer).to(key.dtype)
         return hadamard_128(pooled).to(key.dtype)
@@ -167,7 +170,8 @@ class KPoolIndexer(nn.Module):
         # The selected pools' tokens fill the first `token_budget` columns in any order, the incomplete
         # pool's tokens the next ones, and the rest of the row is the sentinel.
         sentinel = total_tokens
-        pool_start_tokens = F.pad(layout.pool_start_tokens, (0, 1), value=sentinel)
+        # cat, not F.pad: pad's scalar value would pin the token count and recompile per length.
+        pool_start_tokens = torch.cat((layout.pool_start_tokens, layout.pool_start_tokens.new_full((1,), sentinel)))
         offsets = torch.arange(self.pool_size, device=device)
         selected_tokens = pool_start_tokens[selected_pools.long()][:, :, None] + offsets
         selected_tokens = selected_tokens.masked_fill((selected_pools == max_pools)[:, :, None], sentinel)
@@ -204,6 +208,7 @@ class SparseMlaAttention(nn.Module):
         index_token_budget: int,
         index_pool_size: int,
         dsa_backend: DSABackend,
+        fp8_kv: bool,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -212,6 +217,7 @@ class SparseMlaAttention(nn.Module):
         self.v_head_dim = v_head_dim
         self.scaling = qk_head_dim**-0.5
         self.dsa_backend = dsa_backend
+        self.fp8_kv = fp8_kv
 
         self.q_a_proj = nn.Linear(hidden_size, q_lora_rank, bias=False)
         self.q_a_layernorm = RMSNorm(RMSNormConfig(hidden_size=q_lora_rank, eps=norm_eps))
@@ -231,6 +237,17 @@ class SparseMlaAttention(nn.Module):
 
         self.cp_context = CPContext()
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Split q_b_proj per head; kv_b_proj, down-projections, indexer, and o_proj stay whole (DeepSeek-V4.1)
+        partitions: dict[nn.Parameter, tuple[int, ...] | None] = {p: None for p in self.indexer.parameters()}
+        return partitions | {
+            self.q_b_proj.weight: (self.qk_head_dim,) * self.num_heads,
+            self.kv_b_proj.weight: None,
+            self.q_a_proj.weight: None,
+            self.kv_a_proj_with_mqa.weight: None,
+            self.o_proj.weight: None,
+        }
+
     def forward(self, hidden_states: torch.Tensor, layout: PoolLayout) -> torch.Tensor:
         batch_size, local_tokens, _ = hidden_states.shape
         q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
@@ -244,6 +261,9 @@ class SparseMlaAttention(nn.Module):
         key_weight, value_weight = kv_b_weight.split((self.qk_head_dim, self.v_head_dim), dim=1)
         query = self.q_b_proj(q_latent).view(batch_size, local_tokens, self.num_heads, self.qk_head_dim)
         query = torch.einsum("bshd,hdk->bshk", query, key_weight).contiguous()
+        if self.fp8_kv:
+            # vLLM's SM10x FP8 cache and attention hold the latents and queries as unscaled e4m3.
+            query, kv_latent = e4m3_round_trip(query, query.dtype), e4m3_round_trip(kv_latent, kv_latent.dtype)
         # The zero row past the last token is the indexer's sentinel.
         kv_latent = F.pad(kv_latent, (0, 0, 0, 1)).unsqueeze(2)
 

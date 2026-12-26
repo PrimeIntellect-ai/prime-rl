@@ -167,6 +167,10 @@ class KVSessionEditor:
     """High-level controller for resumable sessions and batch-safe KV mutations on vLLM v1."""
 
     def __init__(self, llm_engine: Any) -> None:
+        from prime_rl.inference.vllm.routes_in_kv import routes_in_kv_enabled
+
+        if routes_in_kv_enabled():
+            raise ValueError("KV mutations do not support routed_experts_in_kv_cache")
         self.engine = llm_engine
         # Locate in-process EngineCore
         engine_core_client = llm_engine.engine_core

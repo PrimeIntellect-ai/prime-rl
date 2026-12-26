@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
+from pathlib import Path
+
+import msgspec
 import numpy as np
+import pytest
 import verifiers.v1 as vf
 from verifiers.v1.configs.agent import AgentConfig
 from verifiers.v1.harnesses.rlm.harness import RLMHarnessConfig
@@ -15,18 +21,67 @@ from prime_rl.inference.vllm.kv_mutations.mutation_program import (
     MutationProgram,
     TurnSegment,
 )
-from prime_rl.orchestrator.batch import packed_samples_into_micro_bs, pad_micro_batch, prepare_sample
 from prime_rl.orchestrator.trajectories import trace_to_samples
-from prime_rl.trainer.models.inkling2.configuration_inkling2 import Inkling2TextConfig
-from prime_rl.trainer.models.inkling2.mvcc import compile_inkling2_mvcc_plan
 from prime_rl.trainer.rl.data import DataLoader
+from prime_rl.transports.batch.materialize import materialize_bin, pad_micro_batch, prepare_sample
 from prime_rl.transports.batch.types import (
     KV_MUTATION_PROGRAM_INFO_KEY,
     KV_UNIT_BLOCK_SIZE_INFO_KEY,
-    MicroBatch,
-    encode_array,
+    MicroBatchPlan,
+    SampleBody,
+    SampleRef,
 )
-import msgspec
+from prime_rl.transports.payload import build_sample
+from prime_rl.transports.payload_hook import encode_sample
+
+
+def _load_compiler_modules():
+    # Load the CPU compiler without importing the GPU model registry.
+    directory = Path(__file__).resolve().parents[2] / "src/prime_rl/trainer/models/inkling2"
+    modules = []
+    config_name = "prime_rl.trainer.models.inkling2.configuration_inkling2"
+    previous_config = sys.modules.get(config_name)
+    try:
+        for name in ("configuration_inkling2", "mvcc"):
+            spec = importlib.util.spec_from_file_location(f"_kv_test_{name}", directory / f"{name}.py")
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = module
+            spec.loader.exec_module(module)
+            modules.append(module)
+            if name == "configuration_inkling2":
+                sys.modules[config_name] = module
+    finally:
+        if previous_config is None:
+            sys.modules.pop(config_name, None)
+        else:
+            sys.modules[config_name] = previous_config
+    return modules
+
+
+_config, _mvcc = _load_compiler_modules()
+Inkling2TextConfig = _config.Inkling2TextConfig
+compile_inkling2_mvcc_plan = _mvcc.compile_inkling2_mvcc_plan
+
+
+def _training_sample(sample, num_tokens=None):
+    body, summary = encode_sample(sample)
+    body = msgspec.msgpack.decode(msgspec.msgpack.encode(body), type=SampleBody)
+    assert body.mutation_program == sample.mutation_program
+    assert len(np.frombuffer(body.versions, np.int32)) == len(sample.token_ids)
+    assert sum(summary["token_layout"]) == int(np.count_nonzero(sample.mask))
+    ref = SampleRef(
+        url="http://127.0.0.1",
+        id="sample",
+        num_tokens=num_tokens if num_tokens is not None else summary["num_tokens"],
+        env_name="kv_env",
+        trace_id="trace",
+        branch_index=sample.branch.index,
+        temperature=1.0,
+        advantage=1.0,
+        kv_unit_block_size=summary.get("kv_unit_block_size"),
+    )
+    ref = msgspec.msgpack.decode(msgspec.msgpack.encode(ref), type=SampleRef)
+    return build_sample(body, ref, MicroBatchPlan(samples=[ref], trained_version=0, min_version=0))
 
 
 def _build_two_turn_trace_with_mutation_program() -> vf.Trace:
@@ -118,32 +173,31 @@ def _build_two_turn_trace_with_mutation_program() -> vf.Trace:
 
 def test_trace_to_tensor_micro_batch_and_mvcc_compile_with_padding():
     trace = _build_two_turn_trace_with_mutation_program()
-    samples = trace_to_samples(trace, env_name="kv_env")
+    samples = trace_to_samples(trace)
     assert len(samples) == 1
     sample = samples[0]
     assert sample.mutation_program is not None
     assert sample.kv_unit_block_size == 8
     assert len(sample.token_ids) == 16 + 4 + 6 + 4  # 30 tokens
 
-    # Stamp advantages & temperatures just like TrainSink
-    sample.advantages = np.ones(len(sample.token_ids), dtype=np.float32)
-    sample.temperatures = np.ones(len(sample.token_ids), dtype=np.float32)
-
-    mb_single = prepare_sample(sample, seq_len=128)
+    # Keep and fetch the body by reference, applying the sink's credit.
+    training_sample = _training_sample(sample)
+    mb_single = prepare_sample(training_sample)
     assert mb_single.mutation_programs == [sample.mutation_program]
     assert mb_single.kv_unit_block_size == 8
+    truncated = _training_sample(sample, num_tokens=24)
+    truncated_program = MutationProgram.from_json(truncated.mutation_program)
+    assert sum(len(_mvcc.segment_computed_tokens(segment)) for segment in truncated_program.segments) == 24
 
     # Pack into micro-batches + pad to multiple of 16 (adds 2 padding tokens: 30 -> 32)
-    packed = packed_samples_into_micro_bs([mb_single], max_seq_len=128, num_train_workers=1, bin_cost=sum)
-    assert len(packed) == 1
-    padded = pad_micro_batch(packed[0], pad_to_multiple_of=16)
+    packed = materialize_bin([mb_single])
+    padded = pad_micro_batch(packed, padding_size=2)
     assert len(padded.input_ids) == 32
     assert padded.padding == 2
     assert padded.mutation_programs == [sample.mutation_program]
 
-    # Round-trip through msgspec binary wire format!
-    wire = msgspec.msgpack.encode(padded, enc_hook=encode_array)
-    decoded = msgspec.msgpack.decode(wire, type=MicroBatch)
+    # Micro batches stay rank-local; only their bodies cross the wire.
+    decoded = padded
     assert decoded.mutation_programs == [sample.mutation_program]
     assert decoded.kv_unit_block_size == 8
 
@@ -160,8 +214,9 @@ def test_trace_to_tensor_micro_batch_and_mvcc_compile_with_padding():
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=32,
-        layer_types=["hybrid_sliding", "hybrid", "hybrid_sliding", "hybrid"],
-        sliding_window=16,
+        local_layer_ids=[0, 2],
+        n_layers_per_attn_res_block=2,
+        sliding_window_size=16,
     )
     parsed_progs = [MutationProgram.from_json(p) if p else None for p in tmb["mutation_programs"]]
     plan = compile_inkling2_mvcc_plan(
@@ -353,27 +408,26 @@ def test_multiagent_dag_copacking_and_mvcc_compile_both_options():
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=32,
-        layer_types=["hybrid_sliding", "hybrid", "hybrid_sliding", "hybrid"],
-        sliding_window=16,
+        local_layer_ids=[0, 2],
+        n_layers_per_attn_res_block=2,
+        sliding_window_size=16,
     )
 
     # 1. Isolated multi-agent trace -> stays 2 independent TrainingSamples!
-    iso_samples = trace_to_samples(_make_multiagent_trace(detach=False, shared_edge=False), env_name="kv_env")
+    iso_samples = trace_to_samples(_make_multiagent_trace(detach=False, shared_edge=False))
     assert len(iso_samples) == 2
 
     # 2. Shared-DAG multi-agent trace -> co-packed into 1 TrainingSample (30 + 12 = 42 tokens)
     for detach in (False, True):
-        dag_samples = trace_to_samples(_make_multiagent_trace(detach=detach, shared_edge=True), env_name="kv_env")
+        dag_samples = trace_to_samples(_make_multiagent_trace(detach=detach, shared_edge=True))
         assert len(dag_samples) == 1
         s = dag_samples[0]
         assert len(s.token_ids) == 42
         assert s.mutation_program is not None
 
-        s.advantages = np.ones(len(s.token_ids), dtype=np.float32)
-        s.temperatures = np.ones(len(s.token_ids), dtype=np.float32)
-        mb = prepare_sample(s, seq_len=128)
-        packed = packed_samples_into_micro_bs([mb], max_seq_len=128, num_train_workers=1, bin_cost=sum)
-        padded = pad_micro_batch(packed[0], pad_to_multiple_of=16)  # 42 -> 48
+        mb = prepare_sample(_training_sample(s))
+        packed = materialize_bin([mb])
+        padded = pad_micro_batch(packed, padding_size=6)  # 42 -> 48
         tmb = DataLoader._micro_batch_to_tensor(None, padded)  # type: ignore[arg-type]
 
         parsed = [MutationProgram.from_json(p) if p else None for p in tmb["mutation_programs"]]
@@ -399,7 +453,7 @@ def test_looped_inkling2_mvcc_per_visit_and_pass_filtering():
     """Verify `compile_inkling2_mvcc_plan` compiles per-visit `(layer_idx, pass_idx)` plans for `Inkling2LoopTextConfig`
     and applies `passes=[1]` edits ONLY to pass-1 visits while sharing cached plans for untouched visits."""
     from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp, MutationProgram, TurnSegment
-    from prime_rl.trainer.models.inkling2.configuration_inkling2 import Inkling2LoopTextConfig
+    Inkling2LoopTextConfig = _config.Inkling2LoopTextConfig
 
     loop_cfg = Inkling2LoopTextConfig(
         vocab_size=512,
@@ -481,8 +535,9 @@ def test_mvcc_honors_program_metadata_unit_block_size_and_warns_on_noop_evict_bl
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=32,
-        layer_types=["hybrid_sliding", "hybrid"],
-        sliding_window=32,
+        local_layer_ids=[0],
+        n_layers_per_attn_res_block=2,
+        sliding_window_size=32,
     )
     # Turn 0: 48 input + 4 generated (dropped trailing -> 51 computed tokens)
     # Evict block 1 (tokens [16..32) under unit_block_size=16) + 2 remainder tokens [16, 17] -> 51 - 18 = 33 live
@@ -566,9 +621,10 @@ def _dense_mvcc_flex_attention(query, key, value, score_mod, block_mask, scale, 
 def test_mvcc_bucketing_numerical_identity_and_warmup_wiring(monkeypatch):
     """Verify epoch + shadow-KV bucketing matches unbucketed MVCC bit-for-bit in forward+backward,
     and that `warmup.synthetic_micro_batch` attaches valid MVCC programs when `config.kv_programming=True`."""
+    pytest.importorskip("triton", reason="Model forward requires the GPU kernel dependencies")
     import torch
 
-    from prime_rl.configs.trainer import TrainerConfig
+    from prime_rl.configs.components.trainer import TrainerConfig
     from prime_rl.trainer.models.inkling2 import mvcc as mvcc_mod
     from prime_rl.trainer.models.inkling2.modeling_inkling2 import Inkling2ForCausalLM
     from prime_rl.trainer.rl.warmup import synthetic_micro_batch
@@ -637,7 +693,7 @@ def test_mvcc_bucketing_numerical_identity_and_warmup_wiring(monkeypatch):
     plan_raw = compile_inkling2_mvcc_plan([prog], [seq_len], cfg, unit_block_size=8, device="cpu", pad_to_buckets=False)
     plan_bkt = compile_inkling2_mvcc_plan([prog], [seq_len], cfg, unit_block_size=8, device="cpu", pad_to_buckets=True)
 
-    from prime_rl.trainer.models.inkling2.mvcc import MVCC_MIN_EPOCH_BUCKET
+    MVCC_MIN_EPOCH_BUCKET = _mvcc.MVCC_MIN_EPOCH_BUCKET
 
     # Verify bucketed shapes: epochs -> MVCC_MIN_EPOCH_BUCKET (64); layer 0 (sliding, no shadow) -> seq_len; layer 1 (full, +4 shadow) -> seq_len + 512
     assert plan_bkt.layer_plans[0].kv_phys_pos.shape == (1, MVCC_MIN_EPOCH_BUCKET, seq_len)
@@ -675,6 +731,7 @@ def test_mvcc_bucketing_numerical_identity_and_warmup_wiring(monkeypatch):
 def test_mvcc_torch_compile_zero_recompiles_across_varying_epochs_and_shadow_ops(monkeypatch):
     """Verify compiled CheckpointWrapper(Inkling2DecoderLayer) incurs ZERO Dynamo recompiles
     across varying turn/epoch counts (1..12) and varying shadow_steps parameters."""
+    pytest.importorskip("triton", reason="Model forward requires the GPU kernel dependencies")
     import torch
     from torch.distributed.algorithms._checkpoint.checkpoint_wrapper import CheckpointImpl, checkpoint_wrapper
 
@@ -815,7 +872,7 @@ def test_trace_to_samples_guards_mismatched_and_multiagent_fallback_programs():
         ],
     )
     trace_bad.info[KV_MUTATION_PROGRAM_INFO_KEY] = bad_prog.to_json()
-    assert trace_to_samples(trace_bad, env_name="kv_env") == []
+    assert trace_to_samples(trace_bad) == []
 
     # 2. Single-branch trace where default program is multi-agent and by_branch misses "0"
     trace_multi_fallback = _build_two_turn_trace_with_mutation_program()
@@ -853,7 +910,7 @@ def test_trace_to_samples_guards_mismatched_and_multiagent_fallback_programs():
     )
     trace_multi_fallback.info[KV_MUTATION_PROGRAM_INFO_KEY] = multi_prog.to_json()
     trace_multi_fallback.info.pop("kv_mutation_programs", None)
-    assert trace_to_samples(trace_multi_fallback, env_name="kv_env") == []
+    assert trace_to_samples(trace_multi_fallback) == []
 
     # 3. Multi-branch trace with a cross-agent fork whose parent is missing a branch mapping
     trace_incomplete = _build_two_turn_trace_with_mutation_program()
@@ -907,7 +964,7 @@ def test_trace_to_samples_guards_mismatched_and_multiagent_fallback_programs():
         ],
     )
     trace_incomplete.info[KV_MUTATION_PROGRAM_INFO_KEY] = incomplete_dag.to_json()
-    assert trace_to_samples(trace_incomplete, env_name="kv_env") == []
+    assert trace_to_samples(trace_incomplete) == []
 
 
 

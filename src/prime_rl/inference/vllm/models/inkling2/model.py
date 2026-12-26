@@ -685,6 +685,17 @@ class Inkling2ForCausalLM(nn.Module):
             else:
                 loader(param, weight, shard_id)
                 loaded_shards.add((name, shard_id))
+        # When qkvr's rows per TP rank are not a multiple of 8, a padding shard (6) aligns them. No
+        # checkpoint tensor fills it, and vLLM rejects a stacked weight with an unfilled shard.
+        tp_size = get_tensor_model_parallel_world_size()
+        for module in self.modules():
+            if isinstance(module, Inkling2Attention) and len(module.split_sizes) > 6:
+                weight = module.qkvr.weight
+                # The weight is on the meta device during a layerwise reload, so allocate the padding on the host
+                padding = torch.zeros(
+                    module.split_sizes[6] * tp_size, weight.shape[1], dtype=weight.dtype, device="cpu"
+                )
+                weight.weight_loader(weight, padding, 6)
         num_shards = Counter(new for new, _ in self._shards.values())
         for name, count in Counter(name for name, _ in loaded_shards).items():
             fused = next(f for f in num_shards if f in name)
@@ -698,15 +709,6 @@ class Inkling2ForCausalLM(nn.Module):
             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         for moe in expert_modules.values():
             moe.refresh_router_bias()
-        # Zero-initialize cuBLAS alignment padding shard (#6) on `attn.qkvr` when
-        # `num_heads_per_tp` is not divisible by 8 (e.g. Inkling-2-Mini at TP=2 or TP=4).
-        for layer in getattr(self.model, "layers", ()):
-            attn = getattr(layer, "attn", None)
-            if attn is not None and len(getattr(attn, "split_sizes", ())) > 6:
-                qkvr_param = attn.qkvr.weight
-                pad_rows = int(attn.qkvr.output_sizes[6])
-                loader = getattr(qkvr_param, "weight_loader", default_weight_loader)
-                loader(qkvr_param, torch.zeros((pad_rows, qkvr_param.shape[1]), dtype=qkvr_param.dtype), 6)
         return loaded
 
     def _find_module(self, dotted_name: str) -> Inkling2MoE:

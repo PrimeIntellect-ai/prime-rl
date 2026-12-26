@@ -1,31 +1,32 @@
-"""Turn a v1 `Trace` (the env worker's native, typed output) into training data.
+"""Turn a v1 `Trace` into training samples, in the env worker that ran it.
 
-The orchestrator holds a real `vf.Trace` (validated in `envs.py`), so everything here is
-attribute access — no dicts. The trace is a message graph (`trace.nodes`); each `trace.branches`
-entry (a root→leaf path) is first-class and carries its own flat token sequence
-(`branch.token_ids` / `branch.sampled_mask` / `branch.logprobs`), so a branch yields one
-training sample directly. Token-length readers (`completion_len`, `total_tokens`, `num_turns`)
-live on `vf.Trace` itself.
+The trace is a message graph (`trace.nodes`); each `trace.branches` entry (a root→leaf path)
+carries its own flat token sequence (`branch.token_ids` / `branch.sampled_mask` /
+`branch.logprobs`), so a trainable branch yields one training sample directly. The worker keeps
+each sample's columns (`prime_rl.transports.payload`); the orchestrator only ever sees references
+to them, and the trainer fetches them.
 
-Training is renderer-only across every mode (RL/OPD student, SFT teacher), so every node
-always carries its tokens — no backfill needed. Multimodal RL keeps the inline image URLs on
-the messages and pairs them with vLLM's expanded image-token runs here.
+Multimodal RL keeps the inline image URLs on the messages and pairs them with vLLM's expanded
+image-token runs here.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import verifiers.v1 as vf
 
-from prime_rl.transports.batch import MMImageRef, MMRefs, TrainingSample
+from prime_rl.transports.batch import MMImageRef, MMRefs
 from prime_rl.transports.batch.types import (
     KV_MUTATION_PROGRAM_INFO_KEY,
     KV_MUTATION_PROGRAMS_INFO_KEY,
     KV_UNIT_BLOCK_SIZE_INFO_KEY,
     PAYLOAD_INFO_KEY,
-    PayloadSlice,
+    UNLABELED,
+    UNVERSIONED,
 )
 from prime_rl.utils.logger import get_logger
 
@@ -116,6 +117,66 @@ def _loss_weights(branch: vf.Branch, name: str, trained_nodes: set[int]) -> np.n
             trained_nodes.add(id(node))
     weights = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
     return weights if weights.any() else None
+
+
+def token_versions(branch: vf.Branch) -> np.ndarray:
+    """The int32 policy version that sampled each of the branch's tokens, from the engine's
+    ``weight_versions`` labels: ``UNLABELED`` on a sampled token without a step label (engines
+    whose updates bypass ``/update_weights``, e.g. Dynamo), ``UNVERSIONED`` on context."""
+    parts = []
+    for node in branch.nodes:
+        versions = np.full(len(node.token_ids), UNVERSIONED, dtype=np.int32)
+        sampled = int(np.count_nonzero(node.mask)) if node.sampled else 0
+        offset = len(node.mask) - sampled
+        if node.weight_versions:
+            for span in node.weight_versions:
+                version = int(span.version) if span.version.isdigit() else UNLABELED
+                versions[offset + span.start : offset + span.end] = version
+        elif sampled:
+            versions[offset : offset + sampled] = UNLABELED
+        parts.append(versions)
+    return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int32)
+
+
+def trainable_token_layout(trace: vf.Trace) -> dict[int, list[int]]:
+    """The trainable tokens of each of the trace's training samples, by branch index: one
+    count per sampled node of the branch that trains in it, in order. A sampled node shared
+    by several branches trains only in the first."""
+    payload = trace.info.get(PAYLOAD_INFO_KEY)
+    if payload is not None and any("token_layout" in summary for summary in payload["branches"].values()):
+        return {int(index): summary["token_layout"] for index, summary in payload["branches"].items()}
+    layout: dict[int, list[int]] = {}
+    for branch, mask in iter_trainable_branches(trace):
+        counts, offset = [], 0
+        for node in branch.nodes:
+            count = int(np.count_nonzero(mask[offset : offset + len(node.mask)]))
+            offset += len(node.mask)
+            if count:
+                counts.append(count)
+        layout[branch.index] = counts
+    return layout
+
+
+@dataclass
+class BranchSample:
+    """One trainable branch's per-token columns, before the orchestrator's credit and
+    staleness: ``mask`` marks the tokens that train, ``sampled`` every model-sampled token."""
+
+    branch: vf.Branch
+    token_ids: np.ndarray
+    mask: np.ndarray
+    sampled: np.ndarray
+    logprobs: np.ndarray
+    versions: np.ndarray
+    rl_weights: np.ndarray | None
+    ce_weights: np.ndarray | None
+    ref_kl_weights: np.ndarray | None
+    ref_logprobs: np.ndarray | None
+    mm_token_type_ids: np.ndarray | None
+    mm_refs: MMRefs | None
+    mutation_program: str | None = None
+    kv_unit_block_size: int | None = None
+    branches: list[vf.Branch] | None = None
 
 
 def _concat_optional_streams(
@@ -270,13 +331,12 @@ def _validate_mutation_program_for_sample(
 def _copack_dag_samples(
     trace: vf.Trace,
     *,
-    env_name: str,
     branch_entries: list[tuple[vf.Branch, np.ndarray]],
     kv_prog_json: str | dict,
     kv_unit_block_size: int | None,
     trained_loss_nodes: dict[str, set[int]],
-) -> list[TrainingSample] | None:
-    """Co-pack KV-connected multi-agent branches into one `TrainingSample` per connected component.
+) -> list[BranchSample] | None:
+    """Co-pack KV-connected multi-agent branches into one `BranchSample` per connected component.
 
     Returns `None` if `kv_prog_json` has no cross-agent KV edges (caller falls back to
     independent per-branch samples, i.e. Level 1 isolated mode).
@@ -366,7 +426,7 @@ def _copack_dag_samples(
         components.append([x for x in agent_ids if x in comp_set])
 
     agents_by_id = {a.agent_id: a for a in prog.agents}
-    samples: list[TrainingSample] = []
+    samples: list[BranchSample] = []
     for comp in components:
         comp_agents = [agents_by_id[aid] for aid in comp if aid in agent_to_bidx]
         if not comp_agents:
@@ -388,10 +448,14 @@ def _copack_dag_samples(
         ref_lps = _concat_optional_streams(
             [b.reference_logprobs for b, _ in comp_branches], lengths, np.dtype(np.float32)
         )
-        rl_w = _concat_optional_streams(
-            [_loss_weights(b, "rl", trained_loss_nodes["rl"]) for b, _ in comp_branches],
-            lengths,
-            np.dtype(np.float32),
+        rl_streams = [_loss_weights(b, "rl", trained_loss_nodes["rl"]) for b, _ in comp_branches]
+        rl_w = (
+            np.concatenate([
+                stream if stream is not None else member_mask.astype(np.float32)
+                for stream, (_, member_mask) in zip(rl_streams, comp_branches, strict=True)
+            ])
+            if any(stream is not None for stream in rl_streams)
+            else None
         )
         ce_w = _concat_optional_streams(
             [_loss_weights(b, "ce", trained_loss_nodes["ce"]) for b, _ in comp_branches],
@@ -403,10 +467,6 @@ def _copack_dag_samples(
             lengths,
             np.dtype(np.float32),
         )
-        advs = _concat_optional_streams(
-            [b.advantages for b, _ in comp_branches], lengths, np.dtype(np.float32)
-        )
-
         comp_prog = MutationProgram(
             rollout_id=prog.rollout_id,
             agents=comp_agents,
@@ -422,22 +482,20 @@ def _copack_dag_samples(
             )
             continue
         samples.append(
-            TrainingSample(
+            BranchSample(
+                branch=comp_branches[0][0],
+                branches=[b for b, _ in comp_branches],
                 token_ids=tok_ids,
                 mask=mask,
                 logprobs=logprobs,
-                temperatures=np.zeros(0, dtype=np.float32),
-                env_name=env_name,
+                sampled=np.concatenate([b.sampled_mask for b, _ in comp_branches]),
+                versions=np.concatenate([token_versions(b) for b, _ in comp_branches]),
                 ref_logprobs=ref_lps,
                 mm_refs=None,
                 mm_token_type_ids=None,
                 rl_weights=rl_w,
                 ce_weights=ce_w,
                 ref_kl_weights=kl_w,
-                advantages=advs,
-                trace_id=trace.id,
-                branch_index=comp_branches[0][0].index,
-                payload=None,
                 mutation_program=comp_prog.to_json(),
                 kv_unit_block_size=int(kv_unit_block_size) if kv_unit_block_size is not None else None,
             )
@@ -446,21 +504,14 @@ def _copack_dag_samples(
     return samples
 
 
-def trace_to_samples(trace: vf.Trace, *, env_name: str = "") -> list[TrainingSample]:
-    """Convert a v1 `Trace` into `TrainingSample`s — one per branch (or one per KV-connected DAG component).
-
-    Each `trace.branches` entry is already a flat token sequence (`branch.token_ids` /
-    `branch.sampled_mask` / `branch.logprobs`), so a sample carries it directly: `mask` marks
-    the trainable (model-sampled) tokens, the context tokens between completions stay masked
-    out. Errored traces are dropped upstream (`TrainSink.process_episode`), so no error
-    handling happens here. A branch carrying images gets raw image refs paired with expanded
-    placeholder ranges and `mm_token_type_ids`. Branches with no sampled tokens yield nothing.
-    """
+def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
+    """One sample per trainable branch: the branch's flat token sequence, ``mask`` marking the
+    trainable (model-sampled) tokens; the context tokens between completions stay masked out.
+    A branch carrying images gets raw image refs paired with expanded placeholder ranges and
+    ``mm_token_type_ids``. Branches with no sampled tokens yield nothing."""
     import json as _json
 
-    samples: list[TrainingSample] = []
-    # Set by the env worker when it keeps the arrays (`prime_rl.transports.payload`).
-    references = (trace.info.get(PAYLOAD_INFO_KEY) or {}).get("branches", {})
+    samples: list[BranchSample] = []
     kv_progs_by_branch = trace.info.get(KV_MUTATION_PROGRAMS_INFO_KEY) or {}
     kv_prog_default = trace.info.get(KV_MUTATION_PROGRAM_INFO_KEY)
     kv_unit_block_size = trace.info.get(KV_UNIT_BLOCK_SIZE_INFO_KEY)
@@ -470,7 +521,6 @@ def trace_to_samples(trace: vf.Trace, *, env_name: str = "") -> list[TrainingSam
     if kv_prog_default is not None and len(branch_entries) > 1:
         copacked = _copack_dag_samples(
             trace,
-            env_name=env_name,
             branch_entries=branch_entries,
             kv_prog_json=kv_prog_default,
             kv_unit_block_size=int(kv_unit_block_size) if kv_unit_block_size is not None else None,
@@ -556,28 +606,19 @@ def trace_to_samples(trace: vf.Trace, *, env_name: str = "") -> list[TrainingSam
                 continue
 
         samples.append(
-            TrainingSample(
-                token_ids=token_ids,
+            BranchSample(
+                branch=branch,
+                token_ids=branch.token_ids,
                 mask=mask,
+                sampled=branch.sampled_mask,
                 logprobs=branch.logprobs,
-                temperatures=np.zeros(0, dtype=np.float32),  # filled by TrainSink.process_group
-                env_name=env_name,
-                ref_logprobs=branch.reference_logprobs,
-                mm_refs=mm_refs,
-                mm_token_type_ids=mm_token_type_ids,
+                versions=token_versions(branch),
                 rl_weights=_loss_weights(branch, "rl", trained_loss_nodes["rl"]),
                 ce_weights=_loss_weights(branch, "ce", trained_loss_nodes["ce"]),
                 ref_kl_weights=_loss_weights(branch, "ref_kl", trained_loss_nodes["ref_kl"]),
-                advantages=branch.advantages,
-                trace_id=trace.id,
-                branch_index=branch.index,
-                payload=PayloadSlice(
-                    url=trace.info[PAYLOAD_INFO_KEY]["url"],
-                    num_tokens=len(token_ids),
-                    **references[str(branch.index)],
-                )
-                if str(branch.index) in references
-                else None,
+                ref_logprobs=branch.reference_logprobs,
+                mm_token_type_ids=mm_token_type_ids,
+                mm_refs=mm_refs,
                 mutation_program=mutation_program,
                 kv_unit_block_size=int(kv_unit_block_size) if kv_unit_block_size is not None else None,
             )

@@ -15,6 +15,11 @@ Looped checkpoints (Inkling 2 Mini) run the loop core several times with shared
 weights. Every pass restarts from the state that entered the core; after the
 first pass, each core layer also reads the previous pass's blocks (the message)
 and gates it into its attention and MoE inputs.
+
+Context parallelism splits the packed row into equal shards, one per rank. Everything is per token except attention,
+which the ranks compute head-sharded over the whole row (Ulysses), and the short convolutions, which read the tokens
+before a shard from the rank that holds them. The loop messages are per token too, so every layer visit of a looped
+model runs like a layer of its own.
 """
 
 from __future__ import annotations
@@ -25,17 +30,10 @@ from typing import TYPE_CHECKING, Union
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask
+from torch.nn.attention.flex_attention import AuxRequest, BlockMask
 from torch.nn.attention.flex_attention import flex_attention as _flex_attention
-from transformers.cache_utils import Cache
-from transformers.generation import GenerationMixin
-from transformers.modeling_layers import GradientCheckpointingLayer
-from transformers.modeling_outputs import MoeModelOutputWithPast
-from transformers.processing_utils import Unpack
-from transformers.utils import TransformersKwargs, can_return_tuple
 
-from prime_rl.trainer.distributed.collectives import cp_prepend_left_halo
-from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, count_active_params
+from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput, count_active_params
 from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
     Inkling2Config,
     Inkling2LoopConfig,
@@ -44,15 +42,16 @@ from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
 )
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain
 from prime_rl.trainer.models.layers.activations import SoftcappedSwiglu
+from prime_rl.trainer.models.layers.attn import qkv_head_partitions
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE, MoEArgs
-from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
+from prime_rl.trainer.models.layers.norms import Norm, RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.ulysses_attn import (
     _all_to_all_head_to_seq,
     _all_to_all_seq_to_head,
     _replicate_kv_heads,
 )
-from prime_rl.utils.cp import CPContext, gather_for_cp, shard_for_cp
+from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
 if TYPE_CHECKING:
@@ -63,9 +62,11 @@ if TYPE_CHECKING:
 # into the block-sparse loop: measured peak 0.32 GiB at 8K and 0.56 GiB at 16K for a 48-head,
 # 8-KV-head attention with the relative-bias score_mod. Shapes are static (padding to seq_len).
 flex_attention = torch.compile(_flex_attention, dynamic=False)
+# flex_attention's tile: a block mask classifies each tile of this many queries and keys.
+BLOCK_SIZE = 128
 
 
-class Inkling2UnweightedRMSNorm(nn.Module):
+class Inkling2UnweightedRMSNorm(Norm):
     def __init__(self, eps: float = 1e-6):
         super().__init__()
         self.eps = eps
@@ -103,95 +104,41 @@ class Inkling2ScaledL2Clip(nn.Module):
         return (hidden_states * (self.threshold / (norm + 1e-6)).clamp(max=1.0)).to(input_dtype)
 
 
-def _doc_ids_from_cu_seqlens(cu_seqlens: Tensor, seq_len: int) -> Tensor:
-    """Document index of every packed position, shape ``[1, seq_len]``."""
-    lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-    return torch.repeat_interleave(
-        torch.arange(lengths.numel(), device=cu_seqlens.device, dtype=torch.int32), lengths
-    ).unsqueeze(0)
-
-
-def _shifted_within_documents(
-    x: Tensor,
-    doc_ids: Tensor,
-    lag: int,
-    sconv_src_idx: Tensor | None = None,
-) -> Tensor:
-    """``x[t - lag]`` where ``t - lag`` is in the same document, else zeros.
-
-    When ``sconv_src_idx`` is provided (MVCC KV-eviction replay, shape ``[K, B, S]``),
-    gathers the exact surviving pre-eviction source position for every token and lag.
-    """
-    if lag == 0 and sconv_src_idx is None:
-        return x
-    if sconv_src_idx is not None:
-        idx = sconv_src_idx[lag]  # [B, S]
-        valid = idx >= 0
-        safe_idx = idx.clamp(min=0)
-        gathered = torch.gather(x, 1, safe_idx.unsqueeze(-1).expand_as(x))
-        return gathered * valid.unsqueeze(-1)
-    shifted = torch.zeros_like(x)
-    shifted[:, lag:] = x[:, :-lag]
-    same_doc = torch.zeros_like(doc_ids, dtype=torch.bool)
-    same_doc[:, lag:] = doc_ids[:, lag:] == doc_ids[:, :-lag]
-    return shifted * same_doc.unsqueeze(-1)
-
-
-def _prepare_sconv_shifted_taps(
-    x: Tensor,
-    doc_ids: Tensor,
-    kernel_size: int,
-    cp_context: CPContext,
-    sconv_src_idx: Tensor | None = None,
-    comm_dtype: torch.dtype | None = None,
-) -> list[Tensor]:
-    """Return ``[shifted_lag_0, ..., shifted_lag_{K-1}]`` of shape ``[B, S_local, C]``.
-
-    Under CP (``cp_world_size > 1``):
-      * Standard path (``sconv_src_idx is None``): exchanges only a ``kernel_size - 1``
-        token left halo with preceding CP rank(s) and masks against the full ``doc_ids``.
-      * MVCC KV-eviction path (``sconv_src_idx is not None``): gathers ``x`` across CP
-        shards because evictions can jump ``sconv_src_idx`` across arbitrary shard gaps.
-    """
+def _tokens_before(x: Tensor, count: int, cp_context: CPContext) -> Tensor:
+    """The ``count`` tokens before ``x [B, T, ...]`` in the row. Under context parallelism ``x`` is
+    this rank's shard, and they end the previous rank's shard. The row's first tokens get its last
+    ones, the way ``torch.roll`` wraps, and the document mask drops them."""
+    tail = x[:, x.shape[1] - count :]
     if not cp_context.cp_enabled:
-        return [_shifted_within_documents(x, doc_ids, lag, sconv_src_idx) for lag in range(kernel_size)]
+        return tail
+    tails = gather_for_cp(tail, cp_context.cp_group)
+    previous_rank = (cp_context.cp_rank - 1) % cp_context.cp_world_size
+    return tails[:, previous_rank * count : (previous_rank + 1) * count]
 
-    seq_len_local = x.shape[1]
-    start = cp_context.cp_rank * seq_len_local
-    end = start + seq_len_local
 
-    if sconv_src_idx is not None:
-        assert cp_context.cp_group is not None
-        x_comm = x.to(comm_dtype) if (comm_dtype is not None and comm_dtype != x.dtype) else x
-        x_full = gather_for_cp(x_comm, cp_context.cp_group).to(x.dtype)
-        local_src_idx = sconv_src_idx[:, :, start:end]
-        channels = x_full.shape[-1]
-        taps: list[Tensor] = []
-        for lag in range(kernel_size):
-            idx = local_src_idx[lag]
-            valid = idx >= 0
-            safe_idx = idx.clamp(min=0)
-            gathered = torch.gather(x_full, 1, safe_idx.unsqueeze(-1).expand(-1, -1, channels))
-            taps.append(gathered * valid.unsqueeze(-1))
-        return taps
+def _shifted_within_documents(x: Tensor, before: Tensor, lag: int, positions: Tensor) -> Tensor:
+    """``x[t - lag]`` where ``t - lag`` is in the same document, else zeros. ``before`` holds the
+    tokens before ``x`` (``_tokens_before``), and ``positions [T]`` counts tokens inside each document."""
+    if lag == 0:
+        return x
+    shifted = torch.cat([before[:, before.shape[1] - lag :], x[:, : x.shape[1] - lag]], dim=1)
+    return shifted * (positions >= lag).view(1, -1, *([1] * (x.dim() - 2)))
 
-    halo = kernel_size - 1
-    if halo == 0:
-        return [x]
 
-    assert cp_context.cp_group is not None
-    x_ext = cp_prepend_left_halo(x, halo, cp_context.cp_group, cp_context.cp_rank, cp_context.cp_world_size)
-    # Pad unconditionally before slicing so every CP rank traces an identical FX graph
-    # under torch.compile (avoiding rank-0 vs rank>0 graph divergence in AC/Inductor).
-    doc_ext = F.pad(doc_ids, (halo, 0), value=-1)[:, start : end + halo]
-    doc_local = doc_ext[:, halo:]
-
-    taps = [x]
-    for lag in range(1, kernel_size):
-        offset = halo - lag
-        shifted = x_ext[:, offset : offset + seq_len_local]
-        same_doc = doc_local == doc_ext[:, offset : offset + seq_len_local]
-        taps.append(shifted * same_doc.unsqueeze(-1))
+def _mvcc_sconv_taps(
+    x: Tensor, sconv_src_idx: Tensor, kernel_size: int, cp: CPContext, comm_dtype: torch.dtype
+) -> list[Tensor]:
+    """Gather surviving source tokens, including jumps across context-parallel shards."""
+    if cp.cp_enabled:
+        local_tokens = x.shape[1]
+        x = gather_for_cp(x.to(comm_dtype), cp.cp_group).to(x.dtype)
+        start = cp.cp_rank * local_tokens
+        sconv_src_idx = sconv_src_idx[:, :, start : start + local_tokens]
+    taps = []
+    for lag in range(kernel_size):
+        idx = sconv_src_idx[lag]
+        gathered = torch.gather(x, 1, idx.clamp(min=0).unsqueeze(-1).expand(-1, -1, x.shape[-1]))
+        taps.append(gathered * (idx >= 0).unsqueeze(-1))
     return taps
 
 
@@ -203,29 +150,32 @@ class Inkling2ShortConvolution(nn.Module):
     documents. Computed in fp32 like the reference.
     """
 
+    cp_context: CPContext = CPContext()
+
     def __init__(self, hidden_size: int, kernel_size: int):
         super().__init__()
         self.kernel_size = kernel_size
         self.conv1d = nn.Conv1d(hidden_size, hidden_size, kernel_size, groups=hidden_size, bias=False)
         self.scale = 1.0 / math.sqrt(kernel_size + 1)
-        self.cp_context = CPContext()
 
     def forward(
-        self,
-        hidden_states: Tensor,
-        cu_seqlens: Tensor,
-        doc_ids: Tensor,
-        sconv_src_idx: Tensor | None = None,
+        self, hidden_states: Tensor, positions: Tensor, sconv_src_idx: Tensor | None = None
     ) -> Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
-        weight = self.conv1d.weight.float().view(-1, self.kernel_size)
-        shifted_taps = _prepare_sconv_shifted_taps(
-            x, doc_ids, self.kernel_size, self.cp_context, sconv_src_idx, comm_dtype=dtype
+        before = _tokens_before(x, self.kernel_size - 1, self.cp_context) if sconv_src_idx is None else None
+        shifted_taps = (
+            _mvcc_sconv_taps(x, sconv_src_idx, self.kernel_size, self.cp_context, dtype)
+            if sconv_src_idx is not None
+            else None
         )
+        weight = self.conv1d.weight.float().view(-1, self.kernel_size)
         out = torch.zeros_like(x)
-        for lag, shifted in enumerate(shifted_taps):
+        for lag in range(self.kernel_size):
             # PyTorch's conv1d is a cross-correlation: tap `j` weighs lag `K-1-j`.
+            shifted = (
+                shifted_taps[lag] if shifted_taps is not None else _shifted_within_documents(x, before, lag, positions)
+            )
             out = out + shifted * weight[:, self.kernel_size - 1 - lag]
         return ((out + x) * self.scale).to(dtype)
 
@@ -233,6 +183,8 @@ class Inkling2ShortConvolution(nn.Module):
 class Inkling2DynamicShortConvolution(nn.Module):
     """Short causal conv whose taps are static per-channel weights plus per-token
     weights projected from the same hidden states, shared within each KV head."""
+
+    cp_context: CPContext = CPContext()
 
     def __init__(self, hidden_size: int, input_size: int, num_heads: int, kernel_size: int):
         super().__init__()
@@ -242,34 +194,40 @@ class Inkling2DynamicShortConvolution(nn.Module):
         self.static_weight = nn.Parameter(torch.zeros(kernel_size, hidden_size))
         self.weight_proj = nn.Linear(input_size, num_heads * kernel_size, bias=False)
         self.scale = 1.0 / math.sqrt(2 * kernel_size + 1)
-        self.cp_context = CPContext()
 
     def forward(
-        self,
-        hidden_states: Tensor,
-        dynamic_input: Tensor,
-        cu_seqlens: Tensor,
-        doc_ids: Tensor,
-        sconv_src_idx: Tensor | None = None,
+        self, hidden_states: Tensor, dynamic_input: Tensor, positions: Tensor, sconv_src_idx: Tensor | None = None
     ) -> Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
+        before = _tokens_before(x, self.kernel_size - 1, self.cp_context) if sconv_src_idx is None else None
+        shifted_taps = (
+            _mvcc_sconv_taps(x, sconv_src_idx, self.kernel_size, self.cp_context, dtype)
+            if sconv_src_idx is not None
+            else None
+        )
         dynamic = (
             self.weight_proj(dynamic_input).float().view(x.shape[0], x.shape[1], self.num_heads, 1, self.kernel_size)
         )
         static = self.static_weight.float().T.view(self.num_heads, self.head_dim, self.kernel_size)
         taps = (static + dynamic).reshape(x.shape[0], x.shape[1], -1, self.kernel_size)  # [B, S, C, K]
-        shifted_taps = _prepare_sconv_shifted_taps(
-            x, doc_ids, self.kernel_size, self.cp_context, sconv_src_idx, comm_dtype=dtype
-        )
         out = torch.zeros_like(x)
-        for lag, shifted in enumerate(shifted_taps):
+        for lag in range(self.kernel_size):
+            shifted = (
+                shifted_taps[lag] if shifted_taps is not None else _shifted_within_documents(x, before, lag, positions)
+            )
             out = out + shifted * taps[..., lag]
         return ((out + x) * self.scale).to(dtype)
 
 
 class Inkling2Attention(nn.Module):
-    """Sliding-window or global attention with relative bias, sinks and output gate."""
+    """Sliding-window or global attention with relative bias, sinks and output gate.
+
+    Under context parallelism the attention kernel runs head-sharded (Ulysses): an all-to-all gives
+    each rank the whole row for its share of the heads, and a second one returns the outputs to the
+    sequence shards. Everything around the kernel stays per token."""
+
+    cp_context: CPContext = CPContext()
 
     def __init__(self, config: Inkling2TextConfig, layer_idx: int):
         super().__init__()
@@ -307,38 +265,51 @@ class Inkling2Attention(nn.Module):
 
         self.log_scaling_n_floor = config.log_scaling_n_floor
         self.log_scaling_alpha = config.log_scaling_alpha
-        self.cp_context = CPContext()
+
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # q, k, per-channel output gate g_proj, and per-head relative-bias r_proj split along rows by head;
+        # v_proj, o_proj, sink_proj (1 row/head), clip scales, relative logit table, and short convs stay whole.
+        partitions = qkv_head_partitions(self, self.num_kv_heads, self.head_dim)
+        whole = {p: None for p in self.parameters() if p not in partitions}
+        return (
+            whole
+            | partitions
+            | {
+                self.g_proj.weight: (self.head_dim,) * self.num_heads,
+                self.r_proj.weight: (self.d_rel,) * self.num_heads,
+            }
+        )
 
     def forward(
         self,
         hidden_states: Tensor,
         key_hidden_states: Tensor,
         value_hidden_states: Tensor,
-        position_ids: Tensor,
-        cu_seqlens: Tensor,
-        doc_ids: Tensor,
+        positions: Tensor,
         block_mask: BlockMask | None,
         layer_mvcc_plan: LayerMVCCPlan | None = None,
+        mvcc_positions: Tensor | None = None,
         sconv_src_idx: Tensor | None = None,
     ) -> Tensor:
+        """``positions [T]`` counts tokens inside each document. ``block_mask`` covers the whole row,
+        which under context parallelism is longer than this rank's ``T`` tokens."""
         input_shape = hidden_states.shape[:-1]
-        B, S, _ = hidden_states.shape
         hidden_shape = (*input_shape, -1, self.head_dim)
 
         query_states = self.q_proj(hidden_states)
         if self.is_sliding:
-            key_states = self.k_sconv(self.k_proj(key_hidden_states), cu_seqlens, doc_ids, sconv_src_idx)
-            value_states = self.v_sconv(self.v_proj(value_hidden_states), cu_seqlens, doc_ids, sconv_src_idx)
+            key_states = self.k_sconv(self.k_proj(key_hidden_states), positions, sconv_src_idx=sconv_src_idx)
+            value_states = self.v_sconv(self.v_proj(value_hidden_states), positions, sconv_src_idx=sconv_src_idx)
         else:
             key_states = self.k_sconv(
-                self.k_proj(key_hidden_states), key_hidden_states, cu_seqlens, doc_ids, sconv_src_idx
+                self.k_proj(key_hidden_states), key_hidden_states, positions, sconv_src_idx=sconv_src_idx
             )
             value_states = self.v_sconv(
-                self.v_proj(value_hidden_states), value_hidden_states, cu_seqlens, doc_ids, sconv_src_idx
+                self.v_proj(value_hidden_states), value_hidden_states, positions, sconv_src_idx=sconv_src_idx
             )
         relative_states = self.r_proj(hidden_states)
         gate = self.g_proj(hidden_states)
-        sinks_raw = self.sink_proj(hidden_states)  # [B, S, H]
+        sinks = self.sink_proj(hidden_states)  # [B, T, H]
 
         query_states = self.q_l2_clip(query_states.view(hidden_shape))
         key_states = self.k_l2_clip(key_states.view(hidden_shape))
@@ -347,72 +318,42 @@ class Inkling2Attention(nn.Module):
         relative_states = self.rel_l2_clip(relative_states.view(*input_shape, self.num_heads, -1))
 
         if not self.is_sliding:
+            log_positions = mvcc_positions if mvcc_positions is not None else positions
             tau = 1.0 + self.log_scaling_alpha * torch.log(
-                ((position_ids + 1).float() / self.log_scaling_n_floor).clamp(min=1.0)
+                ((log_positions + 1).float() / self.log_scaling_n_floor).clamp(min=1.0)
             )
-            tau = tau[..., None, None]
+            tau = tau.reshape(*tau.shape, 1, 1) if tau.ndim == 2 else tau.view(1, -1, 1, 1)
             query_states = (query_states.float() * tau).to(query_states.dtype)
             relative_states = (relative_states.float() * tau).to(relative_states.dtype)
 
-        cp_enabled = self.cp_context.cp_enabled
-        kv_head_indices: tuple[int, ...] | None = None
-        if cp_enabled:
-            assert B == 1, f"Inkling 2 CP attention requires batch size 1, got B={B}"
-            assert self.cp_context.cp_group is not None
-            cp_size = self.cp_context.cp_world_size
-            cp_rank = self.cp_context.cp_rank
-            cp_group = self.cp_context.cp_group
-
-            # Pack Q (D), relative_states (d_rel), and sinks (1) into a single Ulysses all-to-all
-            # before expanding rel_logits (rel_extent=1024), saving ~64x communication volume.
-            # Pad the last dim to a multiple of 8 elements (16-byte aligned in bf16) so sliced
-            # views and Triton Inductor backward kernels never hit misaligned memory accesses.
-            packed_dim = self.head_dim + self.d_rel + 1
-            sink_pad = (-packed_dim) % 8
-            sinks_packed = sinks_raw[0].unsqueeze(-1)
-            if sink_pad > 0:
-                sinks_packed = F.pad(sinks_packed, (0, sink_pad))
-            q_rel_sink = torch.cat(
-                [query_states[0], relative_states[0], sinks_packed],
-                dim=-1,
+        cp = self.cp_context
+        if cp.cp_enabled:
+            # Query heads are grouped by KV head, so a rank's query heads read its KV heads. With fewer
+            # KV heads than ranks, each KV head is repeated for the ranks whose query heads read it.
+            if self.num_kv_heads < cp.cp_world_size:
+                key_states, value_states = (
+                    _replicate_kv_heads(states[0], cp.cp_world_size).unsqueeze(0)
+                    for states in (key_states, value_states)
+                )
+            query_states, key_states, value_states, relative_states = (
+                _all_to_all_seq_to_head(states[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
+                for states in (query_states, key_states, value_states, relative_states)
             )
-            q_rel_sink = _all_to_all_seq_to_head(q_rel_sink, cp_size, cp_group)
-            if sink_pad > 0:
-                q_local, rel_local, sinks_local, _ = torch.split(
-                    q_rel_sink, [self.head_dim, self.d_rel, 1, sink_pad], dim=-1
-                )
-            else:
-                q_local, rel_local, sinks_local = torch.split(
-                    q_rel_sink, [self.head_dim, self.d_rel, 1], dim=-1
-                )
-            rel_local = rel_local.contiguous()
-            rel_logits = torch.matmul(rel_local.unsqueeze(0), self.rel_logits_proj)
-            sinks = sinks_local.squeeze(-1).transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_q_local, S_global]
-            q = q_local.transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_q_local, S_global, D]
 
-            kv = torch.cat([key_states[0], value_states[0]], dim=-1)  # [S_local, H_kv, 2*D]
-            if self.num_kv_heads < cp_size:
-                kv = _replicate_kv_heads(kv, cp_size)
-                kv_head_indices = (cp_rank // (cp_size // self.num_kv_heads),)
-            else:
-                h_kv_local = self.num_kv_heads // cp_size
-                kv_head_indices = tuple(range(cp_rank * h_kv_local, (cp_rank + 1) * h_kv_local))
-            kv = _all_to_all_seq_to_head(kv, cp_size, cp_group)
-            k_local, v_local = kv.chunk(2, dim=-1)
-            k = k_local.transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_kv_local, S_global, D]
-            v = v_local.transpose(0, 1).unsqueeze(0).contiguous()  # [1, H_kv_local, S_global, D]
-        else:
-            # Hidden-conditioned relative bias: one profile per (query, head, distance).
-            rel_logits = torch.matmul(relative_states, self.rel_logits_proj)  # [B, S, H, rel_extent]
-            sinks = sinks_raw.transpose(1, 2)  # [B, H, S]
-            q = query_states.transpose(1, 2)
-            k = key_states.transpose(1, 2)
-            v = value_states.transpose(1, 2)
+        # Hidden-conditioned relative bias: one profile per (query, head, distance).
+        rel_logits = torch.matmul(relative_states, self.rel_logits_proj)  # [B, S, H, rel_extent]
 
-        enable_gqa = q.shape[1] != k.shape[1]
+        q, k, v = (states.transpose(1, 2) for states in (query_states, key_states, value_states))
         if layer_mvcc_plan is not None:
             from prime_rl.trainer.models.inkling2 import mvcc as mvcc_mod
 
+            kv_head_indices = None
+            if cp.cp_enabled:
+                if self.num_kv_heads < cp.cp_world_size:
+                    kv_head_indices = (cp.cp_rank // (cp.cp_world_size // self.num_kv_heads),)
+                else:
+                    heads = self.num_kv_heads // cp.cp_world_size
+                    kv_head_indices = tuple(range(cp.cp_rank * heads, (cp.cp_rank + 1) * heads))
             if layer_mvcc_plan.has_shadow_steps:
                 k, v = layer_mvcc_plan.materialize_kv(k, v, kv_head_indices=kv_head_indices)
             use_static = (
@@ -421,35 +362,27 @@ class Inkling2Attention(nn.Module):
                 and mvcc_mod.mvcc_flex_attention is mvcc_mod._DEFAULT_MVCC_FLEX_ATTENTION
             )
             attn_fn = mvcc_mod.mvcc_flex_attention_static if use_static else mvcc_mod.mvcc_flex_attention
-            out, aux = attn_fn(
-                q,
-                k,
-                v,
-                score_mod=layer_mvcc_plan.make_score_mod(rel_logits, self.rel_extent),
-                block_mask=layer_mvcc_plan.block_mask,
-                scale=self.scaling,
-                enable_gqa=enable_gqa,
-                return_aux=AuxRequest(lse=True),
-            )
+            score_mod = layer_mvcc_plan.make_score_mod(rel_logits, self.rel_extent)
+            block_mask = layer_mvcc_plan.block_mask
         else:
-            out, aux = flex_attention(
-                q,
-                k,
-                v,
-                score_mod=_relative_bias_score_mod(rel_logits, self.rel_extent),
-                block_mask=block_mask,
-                scale=self.scaling,
-                enable_gqa=enable_gqa,
-                return_aux=AuxRequest(lse=True),
+            attn_fn = flex_attention
+            score_mod = _relative_bias_score_mod(rel_logits, self.rel_extent)
+        out, aux = attn_fn(
+            q, k, v,
+            score_mod=score_mod,
+            block_mask=block_mask,
+            scale=self.scaling,
+            enable_gqa=q.shape[1] != k.shape[1],
+            return_aux=AuxRequest(lse=True),
+        )
+        out, lse = out.transpose(1, 2), aux.lse.transpose(1, 2)  # [B, S, H, D], [B, S, H]
+        if cp.cp_enabled:
+            out = _all_to_all_head_to_seq(out[0], cp.cp_world_size, cp.cp_group).unsqueeze(0)
+            lse = _all_to_all_head_to_seq(lse[0].unsqueeze(-1), cp.cp_world_size, cp.cp_group).view(
+                1, -1, self.num_heads
             )
-        attn_output = (out * torch.sigmoid(aux.lse - sinks.float()).unsqueeze(-1)).to(out.dtype)
-        attn_output = attn_output.transpose(1, 2)
-        if cp_enabled:
-            assert self.cp_context.cp_group is not None
-            attn_output = _all_to_all_head_to_seq(
-                attn_output[0], self.cp_context.cp_world_size, self.cp_context.cp_group
-            ).unsqueeze(0)
-        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = (out * torch.sigmoid(lse - sinks.float()).unsqueeze(-1)).to(out.dtype)
+        attn_output = attn_output.reshape(*input_shape, -1)
         attn_output = (attn_output.float() * torch.sigmoid(gate.float())).to(attn_output.dtype)
         return self.o_proj(attn_output)
 
@@ -475,13 +408,12 @@ class Inkling2BlockAttentionResidual(nn.Module):
         """``query``: ``[num_queries, H]``; returns ``[B, S, num_queries, H]``."""
         stacked = torch.cat([block_states, partial.unsqueeze(-2)], dim=-2).float()
         stacked = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + self.eps)
-        # Keep query 2D and scale before the GEMM so Inductor does not mis-fuse this
-        # tiny [Q x N_blocks] projection into 4D SDPA (which blows up backward workspace
-        # at head_dim = hidden_size on long sequences).
-        q_scaled = query.float().reshape(-1, self.hidden_size) * (self.hidden_size**-0.5)
-        scores = torch.matmul(stacked, q_scaled.T).transpose(-1, -2)
+        q = query.float().reshape(-1, self.hidden_size)
+        # Products and sums, not matmuls: Inductor rewrites matmul-softmax-matmul into SDPA, whose memory-efficient
+        # backward allocates [S, 128, H] fp32 for these at most 3 queries (72 GiB for 32K tokens).
+        scores = (q.unsqueeze(-2) * stacked.unsqueeze(-3)).sum(-1) * self.hidden_size**-0.5
         weights = torch.softmax(scores, dim=-1)
-        return torch.matmul(weights, stacked)
+        return (weights.unsqueeze(-1) * stacked.unsqueeze(-3)).sum(-2)
 
 
 class Inkling2AttnRes(nn.Module):
@@ -526,7 +458,7 @@ class Inkling2LoopController(nn.Module):
         return (1 - forget) * hidden_states + gain * message
 
 
-class Inkling2DecoderLayer(GradientCheckpointingLayer):
+class Inkling2DecoderLayer(nn.Module):
     def __init__(self, config: Inkling2TextConfig, layer_idx: int):
         super().__init__()
         self.layer_idx = layer_idx
@@ -583,14 +515,13 @@ class Inkling2DecoderLayer(GradientCheckpointingLayer):
         block_states: Tensor,
         attn_query: Tensor | None,
         mlp_query: Tensor,
-        position_ids: Tensor,
-        cu_seqlens: Tensor,
-        doc_ids: Tensor,
+        positions: Tensor,
         block_masks: dict[str, BlockMask] | None,
         routed_experts: Tensor | None = None,
         bank: Tensor | None = None,
         message_queries: Tensor | None = None,
         layer_mvcc_plan: LayerMVCCPlan | None = None,
+        mvcc_positions: Tensor | None = None,
         sconv_src_idx: Tensor | None = None,
         **kwargs,
     ) -> tuple[Tensor, Tensor]:
@@ -613,15 +544,9 @@ class Inkling2DecoderLayer(GradientCheckpointingLayer):
         if self.is_sliding and messages is None:
             attn_input = self.input_layernorm(hidden_states).to(dtype)
             attn_out = self.self_attn(
-                attn_input,
-                attn_input,
-                attn_input,
-                position_ids,
-                cu_seqlens,
-                doc_ids,
+                attn_input, attn_input, attn_input, positions,
                 block_masks["sliding"] if block_masks is not None else None,
-                layer_mvcc_plan=layer_mvcc_plan,
-                sconv_src_idx=sconv_src_idx,
+                layer_mvcc_plan=layer_mvcc_plan, mvcc_positions=mvcc_positions, sconv_src_idx=sconv_src_idx,
             )
         else:
             if self.is_sliding:
@@ -638,14 +563,13 @@ class Inkling2DecoderLayer(GradientCheckpointingLayer):
                 q_norm(q_hidden).to(dtype),
                 k_norm(k_hidden).to(dtype),
                 v_norm(v_hidden).to(dtype),
-                position_ids,
-                cu_seqlens,
-                doc_ids,
+                positions,
                 block_masks["sliding" if self.is_sliding else "full"] if block_masks is not None else None,
                 layer_mvcc_plan=layer_mvcc_plan,
+                mvcc_positions=mvcc_positions,
                 sconv_src_idx=sconv_src_idx,
             )
-        attn_out = self.post_attention_convolution(attn_out, cu_seqlens, doc_ids, sconv_src_idx)
+        attn_out = self.post_attention_convolution(attn_out, positions, sconv_src_idx=sconv_src_idx)
 
         if self.is_block_boundary:
             block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
@@ -657,37 +581,49 @@ class Inkling2DecoderLayer(GradientCheckpointingLayer):
         if messages is not None:
             mlp_in = self.controllers["mlp"](mlp_in, messages[3])
         mlp_out = self.mlp(self.post_attention_layernorm(mlp_in).to(dtype), routed_experts=routed_experts)
-        mlp_out = self.post_mlp_convolution(mlp_out, cu_seqlens, doc_ids, sconv_src_idx)
+        mlp_out = self.post_mlp_convolution(mlp_out, positions, sconv_src_idx=sconv_src_idx)
         return ((residual.float() + mlp_out.float()).to(dtype), block_states)
 
 
-def _build_block_masks(
-    doc_ids: Tensor,
-    sliding_window: int | None,
-) -> dict[str, BlockMask]:
-    B, S = doc_ids.shape
+def _block_mask(first_key: Tensor) -> BlockMask:
+    """The flex_attention mask in which token ``q`` of the row attends keys ``first_key[q]`` to ``q``.
 
-    def make(window: int | None):
-        def mask_mod(b, h, q_idx, kv_idx):
-            same_doc = doc_ids[b, q_idx] == doc_ids[b, kv_idx]
-            causal = q_idx >= kv_idx
-            if window is None:
-                return same_doc & causal
-            return same_doc & causal & ((q_idx - kv_idx) < window)
+    ``first_key`` does not decrease along the row, so the tiles of queries and keys are classified
+    from it alone. ``create_block_mask`` would evaluate the mask on every query and key pair: 64 GiB
+    of booleans for a 256K row. The mask is head-independent (the relative bias lives in score_mod),
+    and flex_attention broadcasts it over the query heads.
+    """
+    row = first_key.shape[0]
+    starts = torch.arange(0, row, BLOCK_SIZE, device=first_key.device)
+    ends = (starts + BLOCK_SIZE).clamp(max=row) - 1
+    q_start, q_end, k_start, k_end = starts[:, None], ends[:, None], starts[None], ends[None]
+    # The first query of the tile at or after the key tile's start reaches furthest into the key tile.
+    first_query = torch.maximum(q_start, k_start)
+    visible = (first_query <= q_end) & (first_key[first_query] <= k_end)
+    # Like create_block_mask, a tile that the row's end cuts short is never full.
+    complete = ends - starts == BLOCK_SIZE - 1
+    full = (k_end <= q_start) & (first_key[q_end] <= k_start) & complete[:, None] & complete[None]
 
-        # The mask is head-independent (the head-dependent relative bias lives in
-        # score_mod), so build it once for a single head: the dense [B, S, S]
-        # intermediate and its int64 copy stay O(S^2) instead of O(H * S^2), and
-        # flex_attention broadcasts the BlockMask over the query heads.
-        return create_block_mask(mask_mod, B, None, S, S, device=doc_ids.device)
+    def ordered(tiles: Tensor) -> tuple[Tensor, Tensor]:
+        tiles = tiles.to(torch.int32)
+        num_tiles = tiles.sum(-1, dtype=torch.int32)
+        indices = torch.argsort(tiles, dim=-1, descending=True, stable=True).to(torch.int32)
+        return num_tiles[None, None], indices[None, None]
 
-    return {"sliding": make(sliding_window), "full": make(None)}
+    def mask_mod(b, h, q_idx, kv_idx):
+        return (kv_idx >= first_key[q_idx]) & (kv_idx <= q_idx)
+
+    return BlockMask.from_kv_blocks(
+        *ordered(visible & ~full),
+        *ordered(full),
+        BLOCK_SIZE=BLOCK_SIZE,
+        mask_mod=mask_mod,
+        seq_lengths=(row, row),
+    )
 
 
 class Inkling2PreTrainedModel(PreTrainedModelPrimeRL):
     config: Inkling2Config
-    config_class = Inkling2Config
-    base_model_prefix = "model"
 
     @torch.no_grad()
     def _init_weights(self, module):
@@ -737,15 +673,15 @@ class Inkling2PreTrainedModel(PreTrainedModelPrimeRL):
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
+        # The Ulysses constraint, on the global and the sliding-window attention.
         text_config = getattr(config, "text_config", config)
-        for kind, q_heads, kv_heads in (
-            ("global", text_config.num_attention_heads, text_config.num_key_value_heads),
-            ("sliding-window", text_config.swa_num_attention_heads, text_config.swa_num_key_value_heads),
-        ):
+        for prefix in ("", "swa_"):
+            q_heads = getattr(text_config, f"{prefix}num_attention_heads")
+            kv_heads = getattr(text_config, f"{prefix}num_key_value_heads")
             if q_heads % cp != 0 or (kv_heads % cp != 0 and cp % kv_heads != 0):
                 return (
-                    f"cp={cp} must divide the {q_heads} {kind} attention heads and divide or be a multiple "
-                    f"of the {kv_heads} {kind} KV heads for Ulysses CP"
+                    f"cp={cp} must divide the {q_heads} {prefix}num_attention_heads and divide or be a multiple of "
+                    f"the {kv_heads} {prefix}num_key_value_heads"
                 )
         return None
 
@@ -753,6 +689,11 @@ class Inkling2PreTrainedModel(PreTrainedModelPrimeRL):
 class Inkling2Model(Inkling2PreTrainedModel):
     def __init__(self, config: Inkling2TextConfig):
         super().__init__(config)
+        self.build(config)
+        self.post_init()
+
+    def build(self, config: Inkling2TextConfig) -> None:
+        """Create the modules and parameters; `post_init` initializes them right after."""
         self.vocab_size = config.vocab_size
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.embed_norm = RMSNorm(RMSNormConfig(config.hidden_size, config.rms_norm_eps))
@@ -760,9 +701,6 @@ class Inkling2Model(Inkling2PreTrainedModel):
         self.norm = RMSNorm(RMSNormConfig(config.hidden_size, config.rms_norm_eps))
         self.attn_res = Inkling2AttnRes(config)
         self.final_input = Inkling2BlockAttentionResidual(config.hidden_size, config.rms_norm_eps)
-        self.gradient_checkpointing = False
-        self.cp_context = CPContext()
-        self.post_init()
 
     def forward(
         self,
@@ -775,49 +713,46 @@ class Inkling2Model(Inkling2PreTrainedModel):
         seq_lens: Tensor,
         seq_lens_are_pre_shard: bool = False,
         mvcc_plan: Inkling2MVCCPlan | None = None,
-        **kwargs: Unpack[TransformersKwargs],
-    ) -> MoeModelOutputWithPast:
+    ) -> TextModelOutput:
+        """``seq_lens`` describes the whole packed row. Under context parallelism
+        (``seq_lens_are_pre_shard``) the other inputs are this rank's shard of it. Positions restart at
+        each document and come from ``seq_lens``, so ``position_ids`` is not read."""
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        cp = self.cp_context
+        if seq_lens_are_pre_shard != cp.cp_enabled:
+            raise ValueError(
+                f"seq_lens_are_pre_shard={seq_lens_are_pre_shard} does not match context parallelism "
+                f"(cp={cp.cp_world_size}): the inputs are a shard of the row exactly when it is on"
+            )
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         inputs_embeds = self.embed_norm(inputs_embeds)
 
-        cp_enabled = self.cp_context.cp_enabled
-        if cp_enabled:
-            if not seq_lens_are_pre_shard:
-                raise ValueError(
-                    f"seq_lens_are_pre_shard={seq_lens_are_pre_shard} disagrees with "
-                    f"cp_world_size={self.cp_context.cp_world_size}"
-                )
-            if inputs_embeds.shape[0] != 1:
-                raise ValueError(f"Inkling 2 CP requires batch size 1, got shape={tuple(inputs_embeds.shape)}")
-
-        local_seq_len = inputs_embeds.shape[1]
-        global_seq_len = local_seq_len * self.cp_context.cp_world_size
-
-        if mvcc_plan is not None:
-            position_ids = mvcc_plan.position_ids
-            if cp_enabled:
-                position_ids = shard_for_cp(
-                    position_ids,
-                    cp_rank=self.cp_context.cp_rank,
-                    cp_world_size=self.cp_context.cp_world_size,
-                )
-        elif position_ids is None:
-            start = self.cp_context.cp_rank * local_seq_len
-            position_ids = torch.arange(start, start + local_seq_len, device=inputs_embeds.device).unsqueeze(0)
-
-        cu_seqlens, _ = get_cu_seqlens_from_seq_lens(
-            seq_lens.to(device=inputs_embeds.device),
-            total_tokens=None if seq_lens_are_pre_shard else local_seq_len,
-        )
-        torch._dynamo.mark_dynamic(cu_seqlens, 0)
-
-        doc_ids = _doc_ids_from_cu_seqlens(cu_seqlens, global_seq_len)
-
-        block_masks = None if mvcc_plan is not None else _build_block_masks(doc_ids, self.config.sliding_window_size)
-        sconv_src_idx = mvcc_plan.effective_sconv_src_idx if mvcc_plan is not None else None
+        num_tokens = inputs_embeds.shape[1]
+        reach = self.config.sconv_kernel_size - 1
+        if cp.cp_enabled and num_tokens < reach:
+            raise ValueError(
+                f"A context-parallel shard of {num_tokens} tokens is shorter than the {reach} tokens the short "
+                "convolutions of the next shard read"
+            )
+        # Attention sees the whole row, everything else this rank's tokens of it.
+        row_tokens = num_tokens * cp.cp_world_size
+        device = inputs_embeds.device
+        seq_lens = seq_lens.to(device=device)
+        cu_seqlens, _ = get_cu_seqlens_from_seq_lens(seq_lens, total_tokens=row_tokens)
+        token = torch.arange(row_tokens, device=device)
+        document_start = torch.repeat_interleave(cu_seqlens[:-1].long(), seq_lens.long(), output_size=row_tokens)
+        window_start = token - (self.config.sliding_window_size - 1)
+        # Convolution boundaries use document positions, not compacted KV positions.
+        positions = (token - document_start)[cp.cp_rank * num_tokens : (cp.cp_rank + 1) * num_tokens].clone()
+        if mvcc_plan is None:
+            block_masks = {
+                "full": _block_mask(document_start),
+                "sliding": _block_mask(torch.maximum(document_start, window_start)),
+            }
+        else:
+            block_masks = None
 
         hidden_states = inputs_embeds
         B, S, _ = hidden_states.shape
@@ -829,16 +764,12 @@ class Inkling2Model(Inkling2PreTrainedModel):
                 f"{self.config.num_layer_visits} times per token (once per layer visit)"
             )
         hidden_states, block_states = self._run_layers(
-            hidden_states,
-            block_states,
-            routed_experts,
-            (position_ids, cu_seqlens, doc_ids, block_masks),
-            mvcc_plan=mvcc_plan,
+            hidden_states, block_states, routed_experts, (positions, block_masks), mvcc_plan=mvcc_plan
         )
 
         hidden_states = self.final_input(self.attn_res.output_query, block_states, hidden_states)[..., 0, :]
         hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
-        return MoeModelOutputWithPast(last_hidden_state=hidden_states)
+        return TextModelOutput(last_hidden_state=hidden_states)
 
     def _run_layer(
         self,
@@ -853,6 +784,9 @@ class Inkling2Model(Inkling2PreTrainedModel):
         mvcc_plan: Inkling2MVCCPlan | None = None,
     ) -> tuple[Tensor, Tensor]:
         """Runs one layer. ``visit`` counts the layer calls of a forward and indexes ``routed_experts``."""
+        start = self.cp_context.cp_rank * hidden_states.shape[1]
+        end = start + hidden_states.shape[1]
+        mvcc_positions = mvcc_plan.position_ids[:, start:end].clone() if mvcc_plan is not None else None
         # Every call passes the same positional arguments, so a compiled layer is not guarded on keyword names.
         return self.layers[layer_idx](
             hidden_states,
@@ -864,8 +798,9 @@ class Inkling2Model(Inkling2PreTrainedModel):
             routed_experts[:, :, visit].contiguous() if routed_experts is not None else None,
             bank,
             message_queries,
-            mvcc_plan.for_visit(visit) if mvcc_plan is not None else None,
-            mvcc_plan.effective_sconv_src_idx if mvcc_plan is not None else None,
+            layer_mvcc_plan=mvcc_plan.for_visit(visit) if mvcc_plan is not None else None,
+            mvcc_positions=mvcc_positions,
+            sconv_src_idx=mvcc_plan.effective_sconv_src_idx if mvcc_plan is not None else None,
         )
 
     def _run_layers(
@@ -884,10 +819,10 @@ class Inkling2Model(Inkling2PreTrainedModel):
 
 
 class Inkling2LoopModel(Inkling2Model):
-    def __init__(self, config: Inkling2LoopTextConfig):
+    def build(self, config: Inkling2LoopTextConfig) -> None:
         # The trainer can truncate the layers after the config is built (`debug.num_layers`).
         config.validate_loop()
-        super().__init__(config)
+        super().build(config)
         # Queries of the loop messages, named as in the checkpoint: non-layer weights are broadcast to
         # inference under the trainer's names. Rows 2j and 2j+1 belong to core layer j, as its Q and MoE
         # queries in the first table and its K and V queries in the second. Like the other block-residual
@@ -955,8 +890,7 @@ class SoftcapLinear(nn.Linear):
         self.softcap = softcap
 
 
-class Inkling2ForCausalLM(Inkling2PreTrainedModel, GenerationMixin):
-    _tied_weights_keys = set()
+class Inkling2ForCausalLM(Inkling2PreTrainedModel):
     text_config_class = Inkling2TextConfig
     text_model_class = Inkling2Model
 
@@ -984,32 +918,29 @@ class Inkling2ForCausalLM(Inkling2PreTrainedModel, GenerationMixin):
     def get_decoder(self):
         return self.model
 
-    @can_return_tuple
     def forward(
         self,
         input_ids: Tensor | None = None,
         attention_mask: Tensor | None = None,
         position_ids: Tensor | None = None,
-        past_key_values: Cache | None = None,
         inputs_embeds: Tensor | None = None,
         labels: Tensor | None = None,
-        use_cache: bool | None = None,
-        cache_position: Tensor | None = None,
         logits_to_keep: Union[int, Tensor] = 0,
         temperature: Tensor | None = None,
         routed_experts: Tensor | None = None,
+        *,
+        seq_lens: Tensor,
+        seq_lens_are_pre_shard: bool = False,
         mvcc_plan: Inkling2MVCCPlan | None = None,
-        **kwargs: Unpack[TransformersKwargs],
     ) -> PrimeLmOutput:
-        assert use_cache is None, "use_cache is not supported by the PrimeRL Inkling 2"
-        assert past_key_values is None, "past_key_values is not supported by the PrimeRL Inkling 2"
         outputs = self.model(
             input_ids=input_ids,
             position_ids=position_ids,
             inputs_embeds=inputs_embeds,
             routed_experts=routed_experts,
+            seq_lens=seq_lens,
+            seq_lens_are_pre_shard=seq_lens_are_pre_shard,
             mvcc_plan=mvcc_plan,
-            **kwargs,
         )
         hidden_states = outputs.last_hidden_state
         slice_indices = (
@@ -1033,7 +964,6 @@ class Inkling2ForCausalLM(Inkling2PreTrainedModel, GenerationMixin):
 
 class Inkling2LoopForCausalLM(Inkling2ForCausalLM):
     config: Inkling2LoopConfig
-    config_class = Inkling2LoopConfig
     text_config_class = Inkling2LoopTextConfig
     text_model_class = Inkling2LoopModel
 

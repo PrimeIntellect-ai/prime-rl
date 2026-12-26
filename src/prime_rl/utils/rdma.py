@@ -57,6 +57,28 @@ def active_rdma_ports(link_layer: str = "InfiniBand") -> list[tuple[str, Path]]:
     return ports
 
 
+def infiniband_hcas() -> list[str]:
+    """The HCAs with an InfiniBand port, for ``NCCL_IB_HCA``."""
+    hcas = []
+    for hca_path in sorted(SYSFS_INFINIBAND.glob("*")):
+        for port_path in sorted((hca_path / "ports").glob("*")):
+            try:
+                if (port_path / "link_layer").read_text().strip() == "InfiniBand":
+                    hcas.append(hca_path.name)
+                    break
+            except OSError:
+                continue
+    return hcas
+
+
+def rdma_net_devices() -> str:
+    """Every active RDMA port for UCX (``UCX_NET_DEVICES``): the InfiniBand ports, else the RoCE ports, else ``all``
+    (TCP). ``all`` on a node with RDMA ports also picks devices UCX cannot open, such as an Ethernet bond, which
+    fails NIXL backend creation."""
+    ports = active_rdma_ports("InfiniBand") or active_rdma_ports("Ethernet")
+    return ",".join(port for port, _ in ports) or "all"
+
+
 def pci_distance(a: Path, b: Path) -> int:
     """Hops between two devices in the sysfs PCI tree (through their deepest common bridge)."""
     common = 0

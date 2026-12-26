@@ -10,24 +10,23 @@ from typing import Any
 import numpy as np
 import pytest
 import verifiers.v1 as vf
-from renderers import DefaultRendererConfig
+from renderers import AutoRendererConfig
 
-from prime_rl.configs.inference import (
-    DisaggregatedInferenceDeploymentConfig,
-    InferenceConfig,
-    VllmConfig,
-    VllmRouterConfig,
-)
-from prime_rl.configs.orchestrator import OrchestratorConfig, TrainConfig, TrainSourceConfig
-from prime_rl.configs.rl import RLConfig
-from prime_rl.configs.shared import PolicyClientConfig
+from prime_rl.configs.blocks.client import PolicyClientConfig
+from prime_rl.configs.components.engine.deployment import DisaggregatedInferenceDeploymentConfig
+from prime_rl.configs.components.engine.vllm import VllmConfig
+from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.sources import TrainConfig, TrainSourceConfig
+from prime_rl.configs.components.router import VllmRouterConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.inference.vllm.kv_mutations.session_manager import (
     KVStreamingSessionManager,
     _ManagedKVSession,
     _slice_turn_weight_versions,
 )
 from prime_rl.orchestrator.clients import InferenceClient, setup_client
-from prime_rl.orchestrator.utils import node_policy_versions
+from prime_rl.env.heads import _versions
 
 
 def test_slice_turn_weight_versions_single_multi_and_midturn_swap() -> None:
@@ -132,7 +131,7 @@ def test_inference_config_kv_mutations_validation_and_namespace() -> None:
     )
     assert cfg.vllm.api_server_count == 1
     assert cfg.router is None  # single_node defaults to bare engine when router unset
-    ns = cfg.to_namespace()
+    ns = cfg.engine_config().to_namespace()
     assert ns.enable_kv_mutations is True
     assert ns.kv_session_idle_ttl_s == 120.0
 
@@ -143,6 +142,9 @@ def test_inference_config_kv_mutations_validation_and_namespace() -> None:
         vllm=VllmConfig(model="Qwen/Qwen3-0.6B"),
     )
     assert cfg_routed.router is not None
+
+    with pytest.raises(ValueError, match="routed_experts_in_kv_cache"):
+        InferenceConfig(enable_kv_mutations=True, routed_experts_in_kv_cache=True)
 
     # Disaggregated P/D is rejected
     with pytest.raises(ValueError, match="disaggregated"):
@@ -159,7 +161,7 @@ def test_orchestrator_and_rl_config_auto_setup_kv_programming() -> None:
         agent=vf.AgentConfig(harness={"id": "rlm", "kv_programming": True}),
     )
     orch = OrchestratorConfig(
-        renderer=DefaultRendererConfig(),
+        renderer=AutoRendererConfig(),
         train=TrainConfig(source=[TrainSourceConfig(env=env_cfg)]),
     )
     assert orch.kv_programming is True
@@ -188,7 +190,7 @@ def test_setup_client_forwards_kv_programming_and_engine_urls() -> None:
     tc = setup_client(
         policy_cfg,
         client_type="renderer",
-        renderer_config=DefaultRendererConfig(),
+        renderer_config=AutoRendererConfig(),
         renderer_model_name="test-model",
         kv_programming=True,
     )
@@ -200,7 +202,7 @@ def test_setup_client_forwards_kv_programming_and_engine_urls() -> None:
         policy_cfg,
         model_name="test-model",
         train_client_type="renderer",
-        renderer_config=DefaultRendererConfig(),
+        renderer_config=AutoRendererConfig(),
         kv_programming=True,
     )
     assert isinstance(ic.train_client, vf.TrainClientConfig)
@@ -208,7 +210,7 @@ def test_setup_client_forwards_kv_programming_and_engine_urls() -> None:
     assert ic.train_client.kv_engine_urls == ["http://engine0:8100/v1", "http://engine1:8101/v1"]
 
 
-def test_node_policy_versions_consumes_kv_weight_versions() -> None:
+def test_trace_versions_consumes_kv_weight_versions() -> None:
     from verifiers.v1.types import AssistantMessage, WeightVersionSpan
 
     node = vf.MessageNode(
@@ -220,8 +222,8 @@ def test_node_policy_versions_consumes_kv_weight_versions() -> None:
             WeightVersionSpan(version="4", start=2, end=5),
         ],
     )
-    runs = list(node_policy_versions(node, fallback=0))
-    assert runs == [(2, 4, 3), (4, 7, 4)]
+    counts = _versions(SimpleNamespace(nodes=[node]))
+    assert counts == {3: 2, 4: 3}
 
 
 def _make_real_aux_connector(block_size: int = 16):
@@ -301,6 +303,7 @@ def _run_aux_step(
 
 
 def test_aux_output_async_resumable_rollback_and_kv_eviction() -> None:
+    pytest.importorskip("vllm")
     from vllm.distributed.aux_output_connector.connector import AuxOutputConnectorMetadata
 
     from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import (
@@ -383,9 +386,11 @@ def test_mutation_program_truncate_in_prepare_sample() -> None:
         MutationProgram,
         TurnSegment,
     )
-    from prime_rl.orchestrator.batch import prepare_sample
+    pytest.importorskip("triton")
     from prime_rl.trainer.models.inkling2.mvcc import program_total_computed_tokens
-    from prime_rl.transports.batch.types import TrainingSample
+    from prime_rl.transports.batch.materialize import prepare_sample
+    from prime_rl.transports.batch.types import MicroBatchPlan, SampleBody, SampleRef
+    from prime_rl.transports.payload import build_sample
 
     # Turn 0: 10 + (4-1) = 13 computed tokens, followed by an eviction edit
     # Turn 1: 6 + (5-1) = 10 computed tokens, followed by a scale edit
@@ -441,17 +446,22 @@ def test_mutation_program_truncate_in_prepare_sample() -> None:
     assert len(p5.segments) == 1
     assert p5.segments[0].generated_token_ids == []
 
-    # Verify prepare_sample keeps MutationProgram aligned with truncated seq_len
-    sample = TrainingSample(
-        token_ids=np.arange(30, dtype=np.int64),
-        mask=np.ones(30, dtype=np.bool_),
-        logprobs=np.zeros(30, dtype=np.float32),
-        temperatures=np.ones(30, dtype=np.float32),
-        advantages=np.ones(30, dtype=np.float32),
-        env_name="kv_smoke",
+    # Payload reconstruction truncates the program before micro-batch materialization.
+    body = SampleBody(
+        token_ids=np.arange(30, dtype=np.int32).tobytes(),
+        mask=np.ones(30, dtype=np.bool_).tobytes(),
+        sampled=np.ones(30, dtype=np.bool_).tobytes(),
+        logprobs=np.zeros(30, dtype=np.float32).tobytes(),
+        versions=np.zeros(30, dtype=np.int32).tobytes(),
+        advantages=np.ones(30, dtype=np.float32).tobytes(),
         mutation_program=prog.to_json(),
     )
-    mb = prepare_sample(sample, seq_len=20)
+    ref = SampleRef(
+        url="http://env-worker", id="sample", num_tokens=20, env_name="kv_smoke",
+        trace_id="trace", branch_index=0, temperature=1.0,
+    )
+    plan = MicroBatchPlan(samples=[ref], trained_version=0, min_version=0)
+    mb = prepare_sample(build_sample(body, ref, plan))
     assert len(mb.input_ids) == 20
     assert mb.mutation_programs is not None and len(mb.mutation_programs) == 1
     mb_prog = MutationProgram.from_json(mb.mutation_programs[0])

@@ -6,21 +6,13 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import Any, Literal
 
-import wandb
-from wandb.errors import CommError, UsageError
-from wandb.sdk.mailbox.mailbox_handle import ServerResponseError
-
-from prime_rl.configs.monitors import WandbMonitorConfig
-from prime_rl.monitors.base import Kind, Monitor, Subset
-from prime_rl.monitors.wandb.overview import ensure_overview_view
-from prime_rl.utils.config import BaseConfig
+from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.monitors import WandbMonitorConfig
+from prime_rl.monitors.base import Monitor
 from prime_rl.utils.links import publish_link, register_links
 from prime_rl.utils.logger import format_time
-
-if TYPE_CHECKING:
-    import verifiers.v1 as vf
 
 
 class WandbMonitor(Monitor):
@@ -36,6 +28,10 @@ class WandbMonitor(Monitor):
         eval_env_names: list[str] | None = None,
         overview_flavor: Literal["rl", "sft", "eval"] = "rl",
     ) -> None:
+        import wandb
+        from wandb.errors import CommError, UsageError
+        from wandb.sdk.mailbox.mailbox_handle import ServerResponseError
+
         # W&B reads the start command off sys.argv; the launcher passes the original
         # command to subprocesses via $WANDB_ARGS.
         wandb_args = os.environ.get("WANDB_ARGS")
@@ -48,20 +44,13 @@ class WandbMonitor(Monitor):
 
         # WANDB_MODE=disabled/offline takes precedence over shared mode — shared mode
         # requires a server connection and can't work offline.
-        shared_mode = os.environ.get("WANDB_SHARED_MODE") == "1" and os.environ.get("WANDB_MODE") not in (
-            "disabled",
-            "offline",
-        )
+        shared = self.config.shared
+        shared_mode = shared is not None and os.environ.get("WANDB_MODE") not in ("disabled", "offline")
         if shared_mode:
-            # W&B's native run-id var, set by the launcher to $PRL_RUN_ID.
-            run_id = os.environ.get("WANDB_RUN_ID")
-            label = os.environ.get("WANDB_SHARED_LABEL")
-            primary_label = os.environ.get("WANDB_SHARED_PRIMARY", "orchestrator")
-            primary = label == primary_label
-            # The primary creates the run; the finisher writes its final state. They can
-            # differ when the run's creator is not its last-alive writer (e.g. the SFT
-            # trainer creates the run, the evals process outlives it and finalizes).
-            finisher = label == os.environ.get("WANDB_SHARED_FINISHER", primary_label)
+            run_id = os.environ.get("PRL_RUN_ID")
+            label = shared.label
+            primary = label == shared.primary
+            finisher = label == shared.finisher
             settings = wandb.Settings(
                 mode="shared",
                 x_label=label,
@@ -132,6 +121,8 @@ class WandbMonitor(Monitor):
         # take down training.
         if is_online and (primary if shared_mode else True):
             try:
+                from prime_rl.monitors.wandb.overview import ensure_overview_view
+
                 url = ensure_overview_view(
                     self.wandb.entity,
                     self.wandb.project,
@@ -154,6 +145,8 @@ class WandbMonitor(Monitor):
             publish_link(output_dir, "wandb", "run", url)
 
     async def log_metrics(self, metrics: dict[str, Any], step: int | None) -> None:
+        import wandb
+
         # every log carries the monitor's own wall-time stamp
         if step is None:
             # time-keyed rows chart against wall time; whichever key prefixes show
@@ -166,10 +159,9 @@ class WandbMonitor(Monitor):
         else:
             wandb.log({**metrics, "step": step, "_timestamp": time.time()})
 
-    async def log_episodes(self, episodes: list[vf.Episode], step: int, kind: Kind, subset: Subset) -> None:
-        pass
-
     async def finalize(self, paused: bool = False) -> None:
+        import wandb
+
         self.logger.info(f"Finalizing W&B run {self.wandb.id}")
         t0 = time.perf_counter()
         # Explicit finish: in (experimental) shared mode the SDK's atexit finish does

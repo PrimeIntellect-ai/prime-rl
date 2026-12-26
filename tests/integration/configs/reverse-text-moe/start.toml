@@ -1,0 +1,40 @@
+max_steps = 20
+seq_len = 2048
+
+[weight_broadcast]
+# TEMP: NCCL weight broadcast currently crashes the trainer on CI GPU runners
+# (trainer exits during NCCL init). Use filesystem transport until the NCCL
+# path is fixed. See CI RL integration test failures on main.
+type = "filesystem"
+
+[ckpt]
+
+[model]
+name = "samsja/mini-glm-moe"
+
+[trainer.optim]
+lr = 3e-6
+
+[orchestrator]
+batch_size = 128
+
+[orchestrator.train]
+group_size = 16
+
+[orchestrator.concurrency]
+max_inflight = 128
+
+[orchestrator.train.sampling]
+max_completion_tokens = 128
+
+[[orchestrator.train.source]]
+name = "reverse-text"
+env.taskset.id = "reverse-text"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+
+[inference]
+
+[orchestrator.renderer]
+name = "custom"
+import_path = "tests/integration/configs/reverse-text-moe/renderer.py:GLM4Renderer"

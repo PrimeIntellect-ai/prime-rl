@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-import orjson
+import msgspec
 
 from prime_rl.utils.logger import get_logger
 
@@ -16,7 +16,7 @@ RECORD_LOCK_POLL = 0.05
 
 
 def read_record(path: Path) -> dict[str, Any] | None:
-    return orjson.loads(path.read_bytes()) if path.is_file() else None
+    return msgspec.json.decode(path.read_bytes()) if path.is_file() else None
 
 
 def write_record(path: Path, record: dict[str, Any]) -> None:
@@ -26,7 +26,7 @@ def write_record(path: Path, record: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(f"{path.suffix}.tmp.{os.getpid()}")
     try:
-        tmp.write_bytes(orjson.dumps(record, option=orjson.OPT_INDENT_2))
+        tmp.write_bytes(msgspec.json.format(msgspec.json.encode(record), indent=2))
         tmp.replace(path)
     finally:
         tmp.unlink(missing_ok=True)

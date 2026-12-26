@@ -17,8 +17,8 @@ from vllm.entrypoints.serve.lora.protocol import LoadLoRAAdapterRequest
 from vllm.logger import init_logger
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-from prime_rl.configs.inference import InferenceConfig
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
+from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.inference.server import setup_model_source
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
@@ -53,7 +53,6 @@ API_SERVER_GC_THRESHOLDS = (50_000, 20, 100)
 WORKER_EXTENSION_CLS = {
     "nccl": "prime_rl.inference.vllm.worker.nccl.NCCLWeightUpdateWorker",
     "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
-    "nixl": "prime_rl.inference.vllm.worker.nixl.NIXLWeightUpdateWorker",
     "modelexpress": "prime_rl.inference.vllm.worker.modelexpress.ModelExpressWeightUpdateWorker",
 }
 
@@ -71,7 +70,13 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
+def require_kv_mutations(request: Request) -> None:
+    if not getattr(request.app.state, "enable_kv_mutations", False):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "KV mutations are disabled")
+
+
 def _kv_session_manager(request: Request):
+    require_kv_mutations(request)
     mgr = getattr(request.app.state, "kv_session_manager", None)
     if mgr is None:
         from prime_rl.inference.vllm.kv_mutations.session_manager import KVStreamingSessionManager
@@ -83,7 +88,7 @@ def _kv_session_manager(request: Request):
     return mgr
 
 
-@router.post("/kv_lab_rpc")
+@router.post("/kv_lab_rpc", dependencies=[Depends(require_kv_mutations)])
 async def kv_lab_rpc(request: Request):
     data = await request.json()
     op = data["op"]
@@ -92,7 +97,7 @@ async def kv_lab_rpc(request: Request):
     return {"status": "ok", "result": result}
 
 
-@router.post("/kv_lab/session/turn")
+@router.post("/kv_lab/session/turn", dependencies=[Depends(require_kv_mutations)])
 async def kv_lab_session_turn(request: Request):
     from prime_rl.inference.vllm.kv_mutations.session_manager import (
         ContextLengthExceededError,
@@ -117,14 +122,14 @@ async def kv_lab_session_turn(request: Request):
     return {"status": "ok", "result": result}
 
 
-@router.post("/kv_lab/session/close")
+@router.post("/kv_lab/session/close", dependencies=[Depends(require_kv_mutations)])
 async def kv_lab_session_close(request: Request):
     data = await request.json()
     result = await _kv_session_manager(request).close_session(str(data["session_id"]))
     return {"status": "ok", "result": result}
 
 
-@router.get("/kv_lab/sessions")
+@router.get("/kv_lab/sessions", dependencies=[Depends(require_kv_mutations)])
 async def kv_lab_sessions(request: Request):
     result = await _kv_session_manager(request).list_sessions()
     return {"status": "ok", "result": result}
@@ -183,7 +188,7 @@ async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: R
     prime-rl reloads a fixed-name adapter with fresh weights every step (the path
     changes per policy version; the name is constant — the model name every client
     sends. vLLM rejects an adapter named like a served base model, so with LoRA on
-    the base model is served as ``<model>-base``; see ``InferenceConfig.to_namespace``.)
+    the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.)
     vLLM's native loader rejects a same-name reload unless ``load_inplace=True``, so
     we force it here — that makes the worker re-read the new weights during
     ``add_lora``, reusing the existing ``lora_int_id``. vLLM resets the stored
@@ -214,17 +219,9 @@ async def liveness(raw_request: Request):
 
 @admin_router.post("/init_broadcaster")
 async def init_broadcaster(request: Request):
-    data = await request.json()
-    host = data.get("host")
-    port = data.get("port")
-    timeout = data.get("timeout")
-    rank_offset = data.get("rank_offset")
-    inference_world_size = data.get("inference_world_size")
-    session_id = data.get("session_id", "default")
-    args = (host, port, rank_offset, inference_world_size, timeout, session_id)
-    if "staging_buffer_bytes" in data:
-        args += (data["staging_buffer_bytes"], data["staging_buffers_count"])
-    await engine_client(request).collective_rpc("init_broadcaster", args=args)
+    # The body holds the keyword arguments of the loaded worker extension's `init_broadcaster`; each weight transport
+    # takes its own.
+    await engine_client(request).collective_rpc("init_broadcaster", kwargs=await request.json())
     return {"status": "ok"}
 
 
@@ -350,7 +347,7 @@ vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 # Adapted from vllm/entrypoints/cli/serve.py
 # Only difference we do some config translation (i.e. pass populated namespace
 # to `parse_args`) and additional arg validation
-def server(config: InferenceConfig):
+def server(config: EngineConfig):
     from vllm.entrypoints.cli.serve import run_headless, run_multi_api_server
     from vllm.entrypoints.launchers.api_server.entry import run_server
 

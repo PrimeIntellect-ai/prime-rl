@@ -2,7 +2,7 @@ import torch
 from torch.distributed.tensor import DTensor
 
 from prime_rl.trainer.models.layers.expert_compute import broadcast_expert_bias
-from prime_rl.trainer.models.layers.lora.base import LoRAModule, lora_parameter
+from prime_rl.trainer.models.layers.lora.base import LoRAModule, lora_parameter, merge_lora_weight
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 
 
@@ -56,6 +56,17 @@ class LoRAGroupedExperts(LoRAModule):
             for name, weight in weights.items()
         }
 
+    def merged_weights(self) -> dict[str, torch.Tensor]:
+        return {
+            proj: merge_lora_weight(
+                getattr(self.base_layer, proj),
+                getattr(self, f"{proj}_lora_A"),
+                getattr(self, f"{proj}_lora_B"),
+                self.scaling,
+            )
+            for proj in self.projections
+        }
+
     def _project(self, proj: str, x: torch.Tensor, lora_x: torch.Tensor, offsets: torch.Tensor) -> torch.Tensor:
         base = _grouped_mm(x, getattr(self.base_layer, proj), offsets)
         lora = _grouped_mm(
@@ -63,7 +74,12 @@ class LoRAGroupedExperts(LoRAModule):
         )
         return base + self.scaling * lora
 
-    def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        num_tokens_per_expert: torch.Tensor,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
         lora_x = self.lora_dropout(x)
         gate = self._project("gate_proj", x, lora_x, offsets) if "gate_proj" in self.projections else None
@@ -113,7 +129,21 @@ class LoRAGptOssGroupedExperts(LoRAModule):
             "lora_B.weight": flat_b(_full(self.down_lora_B)),
         }
 
-    def forward(self, x: torch.Tensor, num_tokens_per_expert: torch.Tensor) -> torch.Tensor:
+    def merged_weights(self) -> dict[str, torch.Tensor]:
+        base, gate_up_A, gate_up_B = self.base_layer, _full(self.gate_up_lora_A), _full(self.gate_up_lora_B)
+        # The adapter's gate and up rows are interleaved, as in ``forward``
+        return {
+            "gate_proj": merge_lora_weight(base.gate_proj, gate_up_A, gate_up_B[:, ::2], self.scaling),
+            "up_proj": merge_lora_weight(base.up_proj, gate_up_A, gate_up_B[:, 1::2], self.scaling),
+            "down_proj": merge_lora_weight(base.down_proj, self.down_lora_A, self.down_lora_B, self.scaling),
+        }
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        num_tokens_per_expert: torch.Tensor,
+        host_aligned_rows_per_expert: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         base = self.base_layer
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
 

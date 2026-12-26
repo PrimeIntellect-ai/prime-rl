@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
+from prime_rl.trainer.models.layers.attn import qkv_head_partitions, quadratic_attention_flops
 from prime_rl.trainer.models.layers.norms import ZeroCenteredRMSNorm
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
 from prime_rl.trainer.models.qwen3_8_flash_next.rotary_embedding import apply_rotary_embedding
@@ -50,6 +50,11 @@ class IndexedGatedAttention(nn.Module):
 
             self.indexed_attention = prime_kernels.load("indexed_attention").indexed_attention
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # The sparse indexer stays whole (and is frozen during training)
+        partitions: dict[nn.Parameter, tuple[int, ...] | None] = {p: None for p in self.indexer.parameters()}
+        return partitions | qkv_head_partitions(self, self.num_key_value_heads, self.head_dim)
+
     def attention_flops(self, seq_len: int) -> int:
         # The indexer scores every compressed block, forward only (no_grad); attention reads `token_budget` tokens.
         indexer = self.indexer
@@ -67,7 +72,8 @@ class IndexedGatedAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cu_seqlens: torch.LongTensor,
+        document_starts: torch.Tensor,
+        document_ends: torch.Tensor,
     ) -> torch.Tensor:
         batch_size, sequence_length, _ = hidden_states.shape
         cos, sin = position_embeddings
@@ -77,7 +83,7 @@ class IndexedGatedAttention(nn.Module):
             full_cos_sin = gather_for_cp(torch.cat((cos, sin), dim=-1), self.cp_context.cp_group)
             full_position_embeddings = full_cos_sin.chunk(2, dim=-1)
 
-        indices = self.indexer(hidden_states, full_position_embeddings, cu_seqlens)
+        indices = self.indexer(hidden_states, full_position_embeddings, document_starts, document_ends)
         query_and_gate = self.q_proj(hidden_states).view(
             batch_size,
             sequence_length,

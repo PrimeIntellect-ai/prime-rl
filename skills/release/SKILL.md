@@ -24,7 +24,17 @@ gh release list --repo PrimeIntellect-ai/prime-rl --limit 5
 
 SemVer (`MAJOR.MINOR.PATCH`). Confirm with the user before continuing.
 
-## 2. Draft the notes
+## 2. Remove the due back-compat shims
+
+Checkpoint shims live for three release cycles (see the back-compat rules in `AGENTS.md`). Each one has a `TODO(<version>)` note that names the release three minor versions after the first release that ships it. List the notes:
+
+```bash
+grep -rnE 'TODO\([0-9]+\.[0-9]+\.[0-9]+\)' src packages tools scripts tests
+```
+
+Remove each shim whose version is the new version or older, with its tests and docs mentions, before the release. List each checkpoint format that no longer resumes under `# Breaking Changes`. Also list there every config field and CLI flag that changed since the last release, with its migration.
+
+## 3. Draft the notes
 
 Match the prior release's structure: numbered highlights (`# 1.`, ...), then `# Breaking Changes`, `# Bug Fixes`, `# Misc`, `# Contributors`. Use `##` subsections inside a highlight when it bundles multiple items.
 
@@ -42,7 +52,7 @@ Tips:
 - Contributors: order by commit count, use the GH `@username` from the API (not git author names).
 - Verify any TOML field names against the actual config classes.
 
-## 3. Create the draft release
+## 4. Create the draft release
 
 ```bash
 NEW=v0.6.0
@@ -52,7 +62,7 @@ gh release view "$NEW" --json isDraft,tagName --jq '{tagName, isDraft}'   # expe
 
 Iterate with `gh release edit "$NEW" --notes-file /tmp/release-notes-$NEW.md`.
 
-## 4. Open the version-bump PR
+## 5. Open the version-bump PR
 
 ```bash
 git switch -c chore/release-$NEW

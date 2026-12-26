@@ -103,8 +103,9 @@ jobs:
           esac
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ env.BUILD_REF }}
           fetch-depth: 0
 
@@ -170,8 +171,9 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ needs.prepare.outputs.full_sha }}
           fetch-depth: 0
           submodules: false
@@ -193,11 +195,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
-          # CVE-2026-93318: pin the BuildKit builder to the patched release so
-          # the version is deterministic on the self-hosted runners (otherwise
-          # the rolling moby/buildkit:buildx-stable-1 tag is used, and a
-          # persistent runner may keep a stale local copy of it).
-          driver-opts: image=moby/buildkit:v0.33.1@sha256:cec9f139f45e93c5c69c60f8b07cfad9f43f4ef6b6a6cd917527fea5ff2e3dea
+          # Pin the multi-platform index for both amd64 and arm64 builders.
+          driver-opts: image=moby/buildkit:v0.35.2@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
 
       - name: Set up uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
@@ -213,11 +212,7 @@ jobs:
         run: |
           set -euo pipefail
           key=$(uv run --no-project --python 3.12 scripts/docker_dependencies.py fingerprint .)
-          # deps-v2: remediation epoch for CVE-2026-93318 — the fingerprint
-          # hashes only Dockerfile/lock inputs, not the workflow or BuildKit
-          # version, so pre-fix deps-${key} images would otherwise be reused
-          # as the runtime base instead of being rebuilt by the pinned v0.33.1
-          # builder.
+          # Keep the v2 cache namespace separate from pre-CVE-2026-93318 images.
           image="${REGISTRY}/${IMAGE_NAME}:deps-${key}-v2-${SUFFIX}"
           digest=$(uv run --no-project --python 3.12 scripts/docker_dependencies.py resolve "$image")
           echo "image=${image}" >> "$GITHUB_OUTPUT"

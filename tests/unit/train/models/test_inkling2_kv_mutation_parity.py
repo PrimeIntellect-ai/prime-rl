@@ -38,7 +38,7 @@ from vllm import LLM, ModelRegistry, SamplingParams
 from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
 from vllm.plugins import load_general_plugins
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.inference.vllm.kv_mutations.editor import KVSessionEditor
 from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp, MutationProgram, TurnSegment
 from prime_rl.inference.vllm.models.inkling2.configs import Inkling2MMConfig
@@ -107,9 +107,9 @@ def randomize_and_shape_inkling2(model: torch.nn.Module, seed: int = 42) -> None
 
 
 def build_trainer_inkling2(model_dir: Path, seed: int = 42) -> torch.nn.Module:
-    config = ModelConfig(name=model_dir.as_posix(), compile=None, ac=None)
+    config = TrainerModelConfig(name=model_dir.as_posix(), compile=None, ac=None)
     resolve_auto_attn(config)
-    model = get_model(config, device=torch.device("meta"), dtype=torch.float32)
+    model = get_model(config, dtype=torch.float32)
     apply_model_fusions(model, config.fusions.enabled)
     inject_prime_lm_head(model, chunk_size=config.fused_lm_head_token_chunk_size)
     model.to_empty(device="cuda")
@@ -697,6 +697,7 @@ def run_step_a_parity(report_path: str | None = None) -> dict[str, Any]:
                 model=model_dir.as_posix(),
                 load_format="dummy",
                 skip_tokenizer_init=True,
+                tokenizer_mode="hf",
                 dtype="bfloat16",
                 block_size=64,
                 max_model_len=1024,

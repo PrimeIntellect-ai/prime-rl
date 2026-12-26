@@ -1,0 +1,101 @@
+{
+  "date": "2026-12-17",
+  "source": "https://github.com/PrimeIntellect-ai/prime-rl/actions/runs/49962552369",
+  "commit": "6e7f2ec9e1de7977e6f1ccf7b7ec8af3d26dbf49",
+  "results": [
+    {
+      "repeat": 1,
+      "env": "pi-automationbench",
+      "model": "internal/deepseek-v4.1-flash-1017-ci",
+      "episodes": 600,
+      "tasks": 600,
+      "accuracy": 0.8074517156816502,
+      "accuracy_sem": 0.011213598451092939,
+      "error_rate": 0.0,
+      "truncation_rate": 0.051666666666666666,
+      "output_tokens_mean": 5914.15,
+      "episode_p50_s": 178.18863689899445,
+      "episode_p90_s": 336.21001665592195,
+      "eval_window_s": 1618.2414181232452,
+      "wall_s": 1644.0,
+      "errors": {}
+    },
+    {
+      "repeat": 2,
+      "env": "pi-automationbench",
+      "model": "internal/deepseek-v4.1-flash-1017-ci",
+      "episodes": 600,
+      "tasks": 600,
+      "accuracy": 0.8115447244890178,
+      "accuracy_sem": 0.01072328057954865,
+      "error_rate": 0.0016666666666666668,
+      "truncation_rate": 0.05333333333333334,
+      "output_tokens_mean": 6328.298333333333,
+      "episode_p50_s": 167.40158033370972,
+      "episode_p90_s": 317.974177312851,
+      "eval_window_s": 1261.0903239250183,
+      "wall_s": 1284.0,
+      "errors": {
+        "ProviderError: upstream stream ended before its terminal event": 1
+      }
+    },
+    {
+      "repeat": 3,
+      "env": "pi-automationbench",
+      "model": "internal/deepseek-v4.1-flash-1017-ci",
+      "episodes": 600,
+      "tasks": 600,
+      "accuracy": 0.796571770679328,
+      "accuracy_sem": 0.011510825153689033,
+      "error_rate": 0.0016666666666666668,
+      "truncation_rate": 0.051666666666666666,
+      "output_tokens_mean": 6053.238333333334,
+      "episode_p50_s": 169.4054524898529,
+      "episode_p90_s": 308.9659368038178,
+      "eval_window_s": 1564.9584419727325,
+      "wall_s": 1586.0,
+      "errors": {
+        "ProviderError: peer closed connection without sending complete message body (incomplete chunked read)": 1
+      }
+    },
+    {
+      "repeat": 4,
+      "env": "pi-automationbench",
+      "model": "internal/deepseek-v4.1-flash-1017-ci",
+      "episodes": 600,
+      "tasks": 600,
+      "accuracy": 0.816293094010734,
+      "accuracy_sem": 0.010690596153281308,
+      "error_rate": 0.0033333333333333335,
+      "truncation_rate": 0.04666666666666667,
+      "output_tokens_mean": 6049.605,
+      "episode_p50_s": 219.48766887187958,
+      "episode_p90_s": 398.00039279460907,
+      "eval_window_s": 1261.2369031906128,
+      "wall_s": 1281.0,
+      "errors": {
+        "ProviderError: upstream stream ended before its terminal event": 2
+      }
+    },
+    {
+      "repeat": 5,
+      "env": "pi-automationbench",
+      "model": "internal/deepseek-v4.1-flash-1017-ci",
+      "episodes": 600,
+      "tasks": 600,
+      "accuracy": 0.774488087438709,
+      "accuracy_sem": 0.012481994177442132,
+      "error_rate": 0.028333333333333332,
+      "truncation_rate": 0.04666666666666667,
+      "output_tokens_mean": 5988.993333333333,
+      "episode_p50_s": 213.00246381759644,
+      "episode_p90_s": 434.1727433919907,
+      "eval_window_s": 1557.8297941684723,
+      "wall_s": 1580.0,
+      "errors": {
+        "ProviderError: upstream 503": 15,
+        "ProviderError: upstream stream ended before its terminal event": 2
+      }
+    }
+  ]
+}

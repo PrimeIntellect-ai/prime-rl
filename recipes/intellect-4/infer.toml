@@ -1,0 +1,22 @@
+# INTELLECT-4 inference at 256k context with the DeepSeek V4 Flash GPU overlays.
+#
+#   uv run inference @ recipes/intellect-4/infer.toml @ recipes/intellect-4/gpu/infer/h200.toml
+#   uv run inference @ recipes/intellect-4/infer.toml @ recipes/intellect-4/gpu/infer/b200.toml
+#   uv run inference @ recipes/intellect-4/infer.toml @ recipes/intellect-4/gpu/infer/b300.toml
+
+[slurm]
+
+[vllm]
+model = "PrimeIntellect/INTELLECT-4-bf16"
+served_model_name = ["INTELLECT-4"]
+dtype = "bfloat16"
+max_model_len = 262144
+kv_cache_dtype = "fp8"
+block_size = 256
+
+# Stop on EOS or the end of an agent turn (<｜return｜>).
+[vllm.override_generation_config]
+eos_token_id = [1, 128016]
+
+[env_vars]
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"

@@ -8,9 +8,10 @@ verifies KL mismatch through the loss pipeline.
 import pytest
 import torch
 
-from prime_rl.configs.trainer import IPOLossConfig
+from prime_rl.configs.components.trainer.loss import IPOLossConfig
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
-from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHForCausalLM
+from prime_rl.trainer.models.nemotron_h import NemotronHConfig
+from prime_rl.trainer.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
 from prime_rl.trainer.rl.loss import (
     IPOLoss,
     LossInputs,

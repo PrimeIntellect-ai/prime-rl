@@ -5,8 +5,16 @@ from types import SimpleNamespace
 import pytest
 import verifiers.v1 as vf
 
-from prime_rl.orchestrator.metrics import EvalEpisodes, MetricWindow, Stat, TrainEpisodes
-from prime_rl.orchestrator.utils import compute_pass_metrics
+from prime_rl.orchestrator.credit import SHAPED_REWARD_KEY
+from prime_rl.orchestrator.metrics import (
+    EvalAccumulator,
+    EvalEpisodes,
+    MetricWindow,
+    RolloutWindow,
+    Stat,
+    TrainEpisodes,
+)
+from prime_rl.orchestrator.utils import compute_pass_metrics, group_passed
 
 _ids = count()
 
@@ -14,6 +22,7 @@ _ids = count()
 def mk(
     reward: float = 0.0,
     *,
+    passed: bool | None = None,
     episode_id: str = "",
     agent_name: str = "agent",
     num_total_tokens: int = 10,
@@ -35,6 +44,7 @@ def mk(
     trainable: bool = True,
     is_trainable: bool = True,
     is_admitted: bool = True,
+    shaped_reward: float | None = None,
     setup: float = 0.0,
     agent: float = 0.0,
     agent_model: float = 0.0,
@@ -46,6 +56,7 @@ def mk(
     trace = SimpleNamespace(
         id=f"t{next(_ids)}",
         reward=reward,
+        passed=passed,
         rewards=rewards or {},
         num_total_tokens=num_total_tokens,
         num_input_tokens=num_input_tokens,
@@ -62,7 +73,10 @@ def mk(
         stop_condition=stop_condition,
         metrics=metrics or {},
         agent=SimpleNamespace(trainable=trainable, name=agent_name),
-        nodes=[SimpleNamespace(advantages=[1.0] if is_trainable else [0.0], sampler_support=None)],
+        info={"advantage": 1.0 if is_trainable else 0.0}
+        | ({SHAPED_REWARD_KEY: shaped_reward} if shaped_reward is not None else {}),
+        nodes=[SimpleNamespace(advantages=None, sampler_support=None)],
+        branch_advantages={},
         calls=[],
         timing=SimpleNamespace(
             setup=SimpleNamespace(duration=setup),
@@ -295,6 +309,34 @@ def test_nested_timing():
     assert out["train/agg/all/agent/timing/agent/harness/mean"] == 0.5
 
 
+def test_shaped_reward_in_all_and_effective_views():
+    """Shaped reward aggregates like reward, per agent, over the rollouts that carry one."""
+    rollouts = [
+        mk(reward=1.0, shaped_reward=0.9, env_name="a"),
+        mk(reward=0.0, shaped_reward=-0.4, env_name="a"),
+        mk(reward=0.0, has_error=True, env_name="a"),  # never scored
+        mk(reward=1.0, shaped_reward=0.7, env_name="b", is_admitted=False),
+        mk(reward=1.0, agent_name="judge", trainable=False, env_name="b"),
+    ]
+    episodes = train_episodes(rollouts)
+    window = RolloutWindow()
+    for env_name, env_episodes in episodes.by_env().items():
+        window.observe(env_episodes, [], None, env_name=env_name, queued_trace_ids=set())
+    out = window.metrics.to_dict()
+    assert out["train/agg/all/agent/shaped_reward/mean"] == pytest.approx(0.4)
+    assert out["train/agg/all/agent/reward/mean"] == 0.5
+    assert out["train/a/all/agent/shaped_reward/mean"] == pytest.approx(0.25)
+    assert out["train/b/all/agent/shaped_reward/max"] == pytest.approx(0.7)
+    effective = episodes.effective
+    out = effective.metrics.to_wandb(prefix="train/agg", subset="effective")
+    assert out["train/agg/effective/agent/shaped_reward/mean"] == pytest.approx(0.25)
+    assert out["train/agg/effective/agent/shaped_reward/min"] == -0.4
+    assert out["train/agg/effective/agent/shaped_reward/max"] == 0.9
+    out = effective.by_env()["a"].metrics.to_wandb(prefix="train/a", subset="effective")
+    assert out["train/a/effective/agent/shaped_reward/p90"] == pytest.approx(0.77)
+    assert not any("judge/shaped_reward" in key for key in train_wandb(rollouts))
+
+
 def test_train_only_metrics_absent_from_eval():
     rollouts = [
         mk(is_trainable=True, is_admitted=False),
@@ -317,8 +359,12 @@ def test_eval_avg_at_k_and_pass_k():
     all_out = binary.metrics.to_wandb(prefix="eval/x", subset="all")
     assert all_out["eval/x/all/agent/avg@2"] == 0.5
     assert not any("pass@" in k or "pass^" in k for k in all_out)  # pass@k effective-only
-    non_binary = EvalEpisodes([mk(reward=0.5, group_id="g0"), mk(reward=1.0, group_id="g0")], group_size=2)
-    assert not any("pass@" in k for k in non_binary.effective.metrics.to_wandb(prefix="eval/x", subset="effective"))
+    signed = EvalEpisodes(
+        [mk(reward=-0.3, passed=True, group_id="g0"), mk(reward=2.0, passed=True, group_id="g0")], group_size=2
+    )
+    assert (
+        signed.effective.metrics.to_wandb(prefix="eval/x", subset="effective")["eval/x/effective/agent/pass^2"] == 1.0
+    )
 
     multi_agent = EvalEpisodes(
         [
@@ -334,8 +380,108 @@ def test_eval_avg_at_k_and_pass_k():
 
 
 def test_compute_pass_metrics_matches_closed_form():
-    out = compute_pass_metrics([1.0, 1.0, 0.0, 0.0])  # n=4, c=2
+    out = compute_pass_metrics([True, True, False, False])  # n=4, c=2
     assert out["pass@1"] == 1.0 - math.comb(2, 1) / math.comb(4, 1)
     assert out["pass@2"] == 1.0 - math.comb(2, 2) / math.comb(4, 2)
     assert out["pass^2"] == math.comb(2, 2) / math.comb(4, 2)
     assert set(out) == {"pass@1", "pass@2", "pass@4", "pass^1", "pass^2", "pass^4"}
+
+
+def test_eval_accumulator_matches_eval_episodes():
+    import prime_runs as pr
+    from verifiers.v1.trace import EvalWorkInfo, PolicySpan, TrainRunInfo
+
+    from prime_rl.orchestrator.metrics import dispatch_failure_metrics
+    from prime_rl.orchestrator.types import DispatchFailure
+
+    episodes = [
+        mk(reward=1.0, group_id="g0", metrics={"acc": 1.0}, rewards={"correct": vf.Reward(score=1.0)}),
+        mk(reward=0.0, group_id="g0", is_truncated=True, stop_condition="length", metrics={"acc": 0.0}),
+        mk(reward=0.0, group_id="g1", has_error=True, error_type="TimeoutError", is_timeout=True),
+        mk(reward=1.0, group_id="g1", dropped="task_defect"),
+        combine(
+            mk(reward=1.0, group_id="g2", agent_name="solver"),
+            mk(reward=0.0, group_id="g2", agent_name="judge", trainable=False),
+        ),
+    ]
+    for ep in episodes:
+        ep.run = TrainRunInfo(id="r", work=EvalWorkInfo(step=0, policy=PolicySpan(start=2, end=2)))
+
+    failures = [
+        DispatchFailure(
+            kind="eval",
+            env_name="x",
+            group_id="gf",
+            step=0,
+            policy_version=1,
+            task_type="Task",
+            task_key="k",
+            task_hash="h",
+            error=vf.Error(type="RuntimeError", message="boom"),
+        )
+    ]
+
+    acc = EvalAccumulator("x", group_size=2)
+    for ep in episodes:
+        acc.add_episode(ep)
+    for failure in failures:
+        acc.add_failure(failure)
+    acc.add_cancellation(1)
+
+    ref = EvalEpisodes(episodes, group_size=2)
+    ref_eff = ref.effective
+    total = len(episodes) + len(failures) + 1
+    expected = (
+        ref.metrics.to_wandb(prefix="eval/x", subset="all")
+        | ref_eff.metrics.to_wandb(prefix="eval/x", subset="effective")
+        | dispatch_failure_metrics(failures, prefix="eval/x/all", total_attempts=total)
+        | {"eval/x/all/cancelled/count": 1.0, "eval/x/all/cancelled/mean": 1 / total}
+    )
+
+    got = acc.to_wandb()
+    assert set(got) == set(expected)
+    for key, value in expected.items():
+        assert got[key] == pytest.approx(value)
+
+    assert acc.prime_summary() == pr.metrics.from_episodes(episodes)
+    assert acc.policy_versions == {1, 2}
+    assert acc.effective_trace_ids == [record.trace.id for record in ref_eff.records]
+
+
+def test_solve_rates_and_pass_at_k_follow_passed_for_any_reward_range():
+    groups = {"A": [(2.0, True), (-1.0, True)], "B": [(-0.5, False), (-0.1, False)], "C": [(3.0, True), (0.0, False)]}
+    out = train_wandb([mk(reward=r, passed=p, group_id=g) for g, rs in groups.items() for r, p in rs])
+    rates = (
+        out["train/agg/all/agent/solved_all"],
+        out["train/agg/all/agent/solved_none"],
+        out["train/agg/all/agent/solved_some"],
+    )
+    assert rates == pytest.approx((1 / 3, 1 / 3, 1 / 3))
+    assert compute_pass_metrics([True, False]) == {"pass@1": 0.5, "pass^1": 0.5, "pass@2": 1.0, "pass^2": 0.0}
+
+
+def test_groups_without_a_verdict_are_inferred_only_from_binary_rewards():
+    binary = [mk(reward=1.0, group_id="A"), mk(reward=0.0, group_id="A")]  # inferred: solved some
+    unknown = [mk(reward=0.7, group_id="B"), mk(reward=0.2, group_id="B")]  # no verdict: skipped
+    out = train_wandb(binary + unknown)
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+    assert group_passed([None, None], [1.0, 0.0]) == [True, False]
+    assert group_passed([None, True], [0.7, 0.2]) is None
+    assert group_passed([False, True], [0.7, 0.2]) == [False, True]
+
+
+def test_an_errored_trace_does_not_hide_its_siblings_verdicts():
+    group = [
+        mk(reward=0.7, passed=True, group_id="A"),
+        mk(reward=0.4, passed=False, group_id="A"),
+        mk(reward=0.0, has_error=True, group_id="A"),  # failed before the env judged it
+    ]
+    out = train_wandb(group)
+    assert out["train/agg/all/agent/solved_some"] == 1.0
+
+
+def test_an_errored_trace_keeps_the_verdict_the_env_gave_it():
+    # e.g. a rollout the env scored as solved, then marked errored by a later timeout
+    group = [mk(reward=0.7, passed=True, group_id="A"), mk(reward=0.8, passed=True, has_error=True, group_id="A")]
+    out = train_wandb(group)
+    assert out["train/agg/all/agent/solved_all"] == 1.0

@@ -11,8 +11,9 @@ Annotation streams keep their float32 values in ``.bin`` chunks beside the lines
 and sealed the same way.
 """
 
+import logging
 import shutil
-import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import BinaryIO
 
@@ -60,6 +61,9 @@ def seal(path: Path) -> None:
     path.unlink()
 
 
+_MAX_CONCURRENT_SEALS = 2
+
+
 class ChunkedJsonl:
     """Appends records to the live chunk of a stream and reports where each one landed:
     JSONL lines by default, raw bytes in ``.bin`` chunks."""
@@ -70,7 +74,9 @@ class ChunkedJsonl:
         self.max_bytes = max_bytes
         self.compress = compress
         self.suffix = suffix
-        self._sealing: list[threading.Thread] = []
+        self._sealing = (
+            ThreadPoolExecutor(max_workers=_MAX_CONCURRENT_SEALS, thread_name_prefix="chunk-seal") if compress else None
+        )
         numbers = chunk_numbers(directory, suffix)
         last = max(numbers, default=-1)
         # A relaunch appends to the live chunk it finds and starts a new one after a sealed
@@ -99,13 +105,17 @@ class ChunkedJsonl:
 
     def close(self) -> None:
         """Seal the live chunk too, so a finished run keeps nothing plain."""
-        self.file.close()
-        if not self.size:
-            chunk_path(self.directory, self.number, self.suffix).unlink()
-        elif self.compress:
-            self._seal(self.number)
-        for thread in self._sealing:
-            thread.join()
+        try:
+            if self.file.closed:
+                return
+            self.file.close()
+            if not self.size:
+                chunk_path(self.directory, self.number, self.suffix).unlink()
+            elif self.compress:
+                self._seal(self.number)
+        finally:
+            if self._sealing is not None:
+                self._sealing.shutdown()
 
     def _roll(self) -> None:
         self.file.close()
@@ -116,7 +126,13 @@ class ChunkedJsonl:
         self.size = 0
 
     def _seal(self, number: int) -> None:
-        # not a daemon: a process that exits mid-seal waits for it rather than leaving a torn twin
-        thread = threading.Thread(target=seal, args=(chunk_path(self.directory, number, self.suffix),))
-        thread.start()
-        self._sealing.append(thread)
+        assert self._sealing is not None
+        self._sealing.submit(_seal_or_keep_plain, chunk_path(self.directory, number, self.suffix))
+
+
+def _seal_or_keep_plain(path: Path) -> None:
+    try:
+        seal(path)
+    except Exception:
+        # The plain file is still readable and will be retried on relaunch.
+        logging.getLogger(__name__).exception("Failed to seal %s", path)

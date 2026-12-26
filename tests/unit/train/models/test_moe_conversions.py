@@ -131,3 +131,149 @@ def test_view_mapping_matches_prime_to_hf(operations, hf_state_dict, singleton_s
         rtol=0,
         atol=0,
     )
+
+
+def test_view_mapping_supports_lora_merges_and_concatenations():
+    from prime_rl.trainer.models.conversion_ops import SplitConcat
+
+    ops = [
+        SplitConcat(
+            combined="model.layers.0.mlp.experts.gate_up_proj",
+            parts=[
+                ("model.layers.0.mlp.experts.gate_proj", None),
+                ("model.layers.0.mlp.experts.up_proj", None),
+            ],
+            dim=1,
+        )
+    ]
+    shapes = {
+        "model.layers.0.self_attn.q_proj.weight": torch.Size([4, 3]),
+        "model.layers.0.self_attn.q_proj.lora_A": torch.Size([2, 3]),
+        "model.layers.0.self_attn.q_proj.lora_B": torch.Size([4, 2]),
+        "model.layers.0.mlp.experts.gate_proj": torch.Size([2, 4, 3]),
+        "model.layers.0.mlp.experts.gate_proj_lora_A": torch.Size([2, 2, 3]),
+        "model.layers.0.mlp.experts.gate_proj_lora_B": torch.Size([2, 4, 2]),
+        "model.layers.0.mlp.experts.up_proj": torch.Size([2, 4, 3]),
+        "model.layers.0.mlp.experts.up_proj_lora_A": torch.Size([2, 2, 3]),
+        "model.layers.0.mlp.experts.up_proj_lora_B": torch.Size([2, 4, 2]),
+    }
+    loras = {
+        "model.layers.0.self_attn.q_proj.weight": (
+            "model.layers.0.self_attn.q_proj.lora_A",
+            "model.layers.0.self_attn.q_proj.lora_B",
+            2.0,
+        ),
+        "model.layers.0.mlp.experts.gate_proj": (
+            "model.layers.0.mlp.experts.gate_proj_lora_A",
+            "model.layers.0.mlp.experts.gate_proj_lora_B",
+            1.5,
+        ),
+        "model.layers.0.mlp.experts.up_proj": (
+            "model.layers.0.mlp.experts.up_proj_lora_A",
+            "model.layers.0.mlp.experts.up_proj_lora_B",
+            1.5,
+        ),
+    }
+
+    mapping = view_mapping(ops, shapes, loras=loras)
+
+    assert mapping == {
+        "model.layers.0.self_attn.q_proj.weight": {
+            "base": {"from": "model.layers.0.self_attn.q_proj.weight", "index": []},
+            "lora_a": {"from": "model.layers.0.self_attn.q_proj.lora_A", "index": []},
+            "lora_b": {"from": "model.layers.0.self_attn.q_proj.lora_B", "index": []},
+            "scale": 2.0,
+        },
+        "model.layers.0.mlp.experts.gate_up_proj": {
+            "concat": [
+                {
+                    "base": {"from": "model.layers.0.mlp.experts.gate_proj", "index": []},
+                    "lora_a": {"from": "model.layers.0.mlp.experts.gate_proj_lora_A", "index": []},
+                    "lora_b": {"from": "model.layers.0.mlp.experts.gate_proj_lora_B", "index": []},
+                    "scale": 1.5,
+                },
+                {
+                    "base": {"from": "model.layers.0.mlp.experts.up_proj", "index": []},
+                    "lora_a": {"from": "model.layers.0.mlp.experts.up_proj_lora_A", "index": []},
+                    "lora_b": {"from": "model.layers.0.mlp.experts.up_proj_lora_B", "index": []},
+                    "scale": 1.5,
+                },
+            ],
+            "dim": 1,
+        },
+    }
+
+
+def test_view_mapping_returns_none_for_unregistered_lora_keys():
+    from prime_rl.trainer.models.conversion_ops import Drop
+
+    shapes = {
+        "model.layers.0.self_attn.q_proj.weight": torch.Size([4, 3]),
+        "model.layers.0.self_attn.q_proj.lora_A": torch.Size([2, 3]),
+        "model.layers.0.self_attn.q_proj.lora_B": torch.Size([4, 2]),
+    }
+
+    assert view_mapping([], shapes) is None
+    # Dropping a LoRA-adapted base weight must fail closed rather than silently losing the adapter.
+    loras = {
+        "model.layers.0.self_attn.q_proj.weight": (
+            "model.layers.0.self_attn.q_proj.lora_A",
+            "model.layers.0.self_attn.q_proj.lora_B",
+            2.0,
+        )
+    }
+    assert view_mapping([Drop("model.layers.0.self_attn.q_proj.weight")], shapes, loras=loras) is None
+
+
+def test_view_mapping_supports_per_expert_stack_with_lora():
+    from prime_rl.trainer.models.conversion_ops import Stack
+
+    ops = [
+        Stack(
+            stacked="model.layers.0.mlp.experts.down_proj",
+            item="model.layers.0.mlp.experts.{e}.down_proj.weight",
+        )
+    ]
+    shapes = {
+        "model.layers.0.mlp.experts.down_proj": torch.Size([2, 3, 4]),
+        "model.layers.0.mlp.experts.down_proj_lora_A": torch.Size([2, 2, 4]),
+        "model.layers.0.mlp.experts.down_proj_lora_B": torch.Size([2, 3, 2]),
+    }
+    loras = {
+        "model.layers.0.mlp.experts.down_proj": (
+            "model.layers.0.mlp.experts.down_proj_lora_A",
+            "model.layers.0.mlp.experts.down_proj_lora_B",
+            0.5,
+        )
+    }
+    mapping = view_mapping(ops, shapes, loras=loras)
+    assert mapping == {
+        f"model.layers.0.mlp.experts.{e}.down_proj.weight": {
+            "base": {"from": "model.layers.0.mlp.experts.down_proj", "index": [e]},
+            "lora_a": {"from": "model.layers.0.mlp.experts.down_proj_lora_A", "index": [e]},
+            "lora_b": {"from": "model.layers.0.mlp.experts.down_proj_lora_B", "index": [e]},
+            "scale": 0.5,
+        }
+        for e in range(2)
+    }
+
+
+def test_lora_adapters_extracts_linear_and_rejects_gpt_oss():
+    from torch import nn
+
+    from prime_rl.trainer.ckpt import _lora_adapters
+    from prime_rl.trainer.models.layers.lora import LoRAGptOssGroupedExperts, LoRALinear
+
+    class _Toy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = LoRALinear(nn.Linear(8, 16, bias=False), rank=4, alpha=16.0)
+
+    toy = _Toy()
+    shapes = {k: v.shape for k, v in toy.state_dict().items()}
+    adapters = _lora_adapters(toy, shapes)
+    assert adapters == {"proj.weight": ("proj.lora_A", "proj.lora_B", 4.0)}
+
+    toy.bad = LoRAGptOssGroupedExperts.__new__(LoRAGptOssGroupedExperts)
+    nn.Module.__init__(toy.bad)
+    assert _lora_adapters(toy, shapes) is None

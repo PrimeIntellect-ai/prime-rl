@@ -1,7 +1,7 @@
 import torch
 from torch import nn
 
-from prime_rl.trainer.models.layers.lora.base import LoRAModule, lora_parameter
+from prime_rl.trainer.models.layers.lora.base import LoRAModule, lora_parameter, merge_lora_weight
 
 
 class LoRALinear(LoRAModule):
@@ -15,6 +15,9 @@ class LoRALinear(LoRAModule):
 
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
         return {"lora_A.weight": self.lora_A.detach(), "lora_B.weight": self.lora_B.detach()}
+
+    def merged_weights(self) -> dict[str, torch.Tensor]:
+        return {"weight": merge_lora_weight(self.base_layer.weight, self.lora_A, self.lora_B, self.scaling)}
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x2d = x.view(-1, x.shape[-1])
