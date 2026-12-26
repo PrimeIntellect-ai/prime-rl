@@ -158,8 +158,8 @@ class BaseAlgoConfig(BaseConfig):
 
 
 class GRPOAlgoConfig(BaseAlgoConfig):
-    """GRPO: scalar advantage = reward minus the per-group mean baseline,
-    consumed by the ``rl`` loss component on the rollout's action tokens."""
+    """GRPO: center each rollout's shaped reward on the group baseline
+    and use the resulting advantage in the ``rl`` loss on its action tokens."""
 
     type: Literal["grpo"] = "grpo"
 
@@ -178,8 +178,19 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""
 
-    loss_aggregation: Literal["token", "prompt"] = "token"
-    """How the rl loss weights tokens across prompt groups. ``token``: every loss token in the batch weighs the same, so groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), and the trainer divides the rl loss by the summed weights, i.e. the number of groups. All rl envs of a run must use the same value."""
+    loss_aggregation: Literal["token", "prompt", "prompt_loo"] = "token"
+    """``token`` weights every rl token equally. ``prompt`` (MiMo-V2.6 Eq. 1) gives each token
+    weight 1 / group trainable tokens. ``prompt_loo`` keeps those weights but rescales each
+    advantage so its effective divisor uses only the other rollouts' lengths. All rl envs
+    in a run must use the same value."""
+
+    @model_validator(mode="after")
+    def validate_prompt_loo(self):
+        if self.loss_aggregation == "prompt_loo" and self.length_weighted_baseline:
+            raise ValueError(
+                "prompt_loo requires length_weighted_baseline=false to keep own length out of the baseline"
+            )
+        return self
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):

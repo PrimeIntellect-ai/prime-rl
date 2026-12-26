@@ -208,9 +208,12 @@ def test_grpo_plain_mean():
     assert sum(advs) == pytest.approx(0.0, abs=1e-6)
 
 
-def test_grpo_singleton_group_is_zero():
+@pytest.mark.parametrize("aggregation", ["token", "prompt_loo"])
+def test_grpo_singleton_group_is_zero(aggregation):
     # A group of size 1 has reward == mean, so its advantage is 0.
-    assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
+    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation=aggregation), clients=None)
+    (head,) = _score(algo, [_build_episode(0.7, sampled_lengths=[2])])
+    assert _scalar(head) == 0.0
 
 
 def test_grpo_length_weighted_baseline():
@@ -232,6 +235,9 @@ def test_grpo_length_weighted_baseline():
     ]
     advs = _grpo(group, length_penalty=cfg, length_weighted_baseline=True)
     assert advs == pytest.approx([0.75 - 65 / 120, -1 / 12 - 65 / 120])
+
+    with pytest.raises(ValueError, match="prompt_loo requires length_weighted_baseline=false"):
+        GRPOAlgoConfig(loss_aggregation="prompt_loo", length_weighted_baseline=True)
 
 
 def _cost_shaped(group: list[vf.Episode], weight: float, w_out: float, w_in: float) -> list[float]:
@@ -313,15 +319,40 @@ def test_max_rl_mean_normalized():
     assert _max_rl(_make_group(rewards=[1.0, 1.0])) == pytest.approx([0.0, 0.0])
 
 
-def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
+@pytest.mark.parametrize("aggregation", ["prompt", "prompt_loo"])
+def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group(aggregation):
     """Each group's rl weights total 1, spread as 1/T_q over its trainable tokens, whatever its length."""
-    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=None)
+    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation=aggregation), clients=None)
     for lengths in ([10, 30], [100, 300]):
         group = [received(episode) for episode in _make_group(rewards=[1.0, 0.0], completion_lengths=lengths)]
         asyncio.run(algo.score_group(group))
         weights = [w for episode in group for sample in train_trace(episode.traces[0]) for w in sample.rl_weights]
         assert sorted(set(weights)) == pytest.approx([0.0, 1.0 / sum(lengths)])
         assert sum(weights) == pytest.approx(1.0)
+
+
+def test_grpo_prompt_loo_cannot_dilute_a_failure_by_extending_it():
+    """Only the final rollout changes. Compare the coefficient at the decision to continue."""
+    penalty = CostLengthPenaltyConfig(weight=1 / 64, num_input_tokens_weight=0)
+
+    def credit(length, *, aggregation="prompt_loo", capped=False, cost=penalty):
+        algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation=aggregation, length_penalty=cost), clients=None)
+        group = _make_group([1, 1, 0, -1 if capped else 0], [2, 2, 2, length])
+        if capped:
+            group[-1].traces[0].stop("max_turn_tokens")
+        heads = [received(episode) for episode in group]
+        asyncio.run(algo.score_group(heads))
+        trace = heads[-1].traces[0]
+        (sample,) = train_trace(trace)
+        return trace_shaped_reward(trace), sample.advantages[1] * sample.rl_weights[1]
+
+    # Prompt mean spreads the worse advantage over twelve tokens instead of eight.
+    assert credit(6, aggregation="prompt") == pytest.approx((-3 / 32, -0.546875 / 12))
+    # The three peers average two trainable tokens, so the effective divisor stays eight.
+    assert credit(2) == pytest.approx((-1 / 32, -0.5 / 8))
+    assert credit(6) == pytest.approx((-3 / 32, -0.546875 / 8))
+    assert credit(16, capped=True) == pytest.approx((-1, -1.2265625 / 8))
+    assert credit(6, cost=None) == pytest.approx(credit(2, cost=None))
 
 
 # --------------------------------------------------------------------------

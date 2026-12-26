@@ -28,13 +28,11 @@ def assign_advantage(trace: TraceHead, value: float) -> None:
         trace.info[ADVANTAGE_KEY] = float(value)
 
 
-def assign_reward_advantage(trace: TraceHead, shaped_reward: float, baseline: float) -> None:
-    """Credit the trace with ``shaped_reward - baseline``, where ``shaped_reward`` is its reward
-    after all of the algorithm's shaping, and keep ``shaped_reward`` with the advantage, so the
-    logged value is always the one the advantage derives from."""
+def assign_reward_advantage(trace: TraceHead, shaped_reward: float, baseline: float, *, scale: float = 1.0) -> None:
+    """Scale the centered advantage for training, keeping the shaped reward in its original units."""
     if trace.trainable_tokens:
         trace.info[SHAPED_REWARD_KEY] = float(shaped_reward)
-    assign_advantage(trace, shaped_reward - baseline)
+    assign_advantage(trace, (shaped_reward - baseline) * scale)
 
 
 def token_layout(trace: TraceHead) -> dict[int, list[int]]:
