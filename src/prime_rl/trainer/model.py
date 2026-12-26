@@ -376,6 +376,8 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
     model_config.dsa_backend = config.dsa_backend
     if config.kv_precision == "fp8" and model_config.model_type not in KV_ROUNDING_MODEL_TYPES:
         raise ValueError(f"model.kv_precision = 'fp8' has no effect on {model_config.model_type!r}; leave it at auto")
+    if config.kv_precision == "nvfp4" and model_config.model_type != "deepseek_v4":
+        raise ValueError(f"model.kv_precision = 'nvfp4' matches DeepSeek V4's NVFP4 KV cache only, not {model_config.model_type!r}")
     if model_config.model_type == "deepseek_v4":
         model_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         model_config.compressor_backend = config.dsv4_compressor_backend
