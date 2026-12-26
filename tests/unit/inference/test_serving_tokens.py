@@ -40,6 +40,7 @@ from vllm.entrypoints.scale_out.token_in_token_out.protocol import (
     RenderedGenerateResponse,
 )
 from vllm.entrypoints.serve.engine.protocol import UsageInfo
+from vllm.exceptions import GenerationError
 from vllm.logprobs import FlatLogprobs, Logprob
 from vllm.outputs import CompletionOutput, RequestOutput
 
@@ -143,6 +144,25 @@ def test_generate_response_post_process_preserves_prompt_metadata():
     }
     assert placeholders == {"image": [{"offset": 1, "length": 2}]}
     assert payload["usage"]["total_tokens"] == 7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_args", [{"prl_paired_capture": True}, {"prl_sampler_rows": 2}])
+async def test_missing_mask_preserves_generation_errors(extra_args):
+    serving = _serving(routed=False)
+    request = GenerateRequest(model="test", token_ids=[10], sampling_params=SamplingParams(extra_args=extra_args))
+
+    async def outputs(reason, tokens):
+        output = CompletionOutput(0, "", tokens, None, None, finish_reason=reason)
+        yield RequestOutput("test", None, [10], None, [output], True)
+
+    metadata = RequestResponseMetadata(request_id="test")
+    with pytest.raises(GenerationError) as exc:
+        await serving.serve_tokens_full_generator(request, outputs("error", []), "test", "test", metadata)
+    assert 500 <= exc.value.status_code < 600
+
+    with pytest.raises(ValueError, match="Missing paired sampling-support evidence"):
+        await serving.serve_tokens_full_generator(request, outputs("length", [1]), "test", "test", metadata)
 
 
 @pytest.mark.asyncio
