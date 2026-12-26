@@ -3,7 +3,8 @@
 Rows have the SFT format: ``messages`` (OpenAI content parts; image parts hold bytes, a path or a data URL), and
 optionally ``message_loss_mask`` (which messages are targets, e.g. a captioned user turn) and ``tools``. Image tokens
 are never targets. With ``--raw-document``, a row is a document instead (an interleaved web page or a PDF): its
-messages' text and image parts in order, without a chat template, all text a target. Each row is rendered as SFT renders it, with the renderer and the stitched model's processor, so
+messages' text and image parts in order, without a chat template, all text a target; ``--split-documents`` cuts a
+document longer than ``--max-tokens`` into documents that fit, never through an image. Each row is rendered as SFT renders it, with the renderer and the stitched model's processor, so
 its tokens and targets are the ones SFT and serving see; it becomes one document,
 starting with BOS and ending with the separator as the documents of ``--like`` (a folder of text shards) do. The
 images keep their original bytes and are resized at train time to the size chosen here. Rows that do not fit
@@ -84,15 +85,46 @@ def render_document(messages: list[dict]) -> tuple[list[int], list[int], list[tu
     return tokens, flags, images
 
 
-def render_row(row: dict) -> tuple[list[int], list[int], list[tuple[int, bytes, int, int]]] | str:
-    """A row's tokens, loss flags and images (offset, bytes, resized width and height), or why it is dropped."""
+def split_document(
+    tokens: list[int], flags: list[int], images: list[tuple[int, bytes, int, int]], budget: int
+) -> list[tuple[list[int], list[int], list[tuple[int, bytes, int, int]]]] | str:
+    """A raw document cut into pieces of at most ``budget`` positions, in order: text at token boundaries, every image
+    whole with its delimiters (one that does not fit the current piece starts the next), or why it is dropped."""
+    # Each image's span, from its start delimiter to past its end delimiter.
+    spans = {offset - 1: offset + FORMAT.num_tokens(w, h) + 1 for offset, _, w, h in images}
+    pieces, start, position = [], 0, 0
+    while position < len(tokens):
+        end = spans.get(position, position + 1)
+        if end - position > budget:
+            return "image_too_long"
+        if end - start > budget:
+            pieces.append((start, position))
+            start = position
+        position = end
+    pieces.append((start, len(tokens)))
+    return [
+        (
+            tokens[a:b],
+            flags[a:b],
+            [(offset - a, data, w, h) for offset, data, w, h in images if a < offset < b],
+        )
+        for a, b in pieces
+    ]
+
+
+def render_row(row: dict) -> list[tuple[list[int], list[int], list[tuple[int, bytes, int, int]]]] | str:
+    """A row's documents (tokens, loss flags and images: offset, bytes, resized width and height), or why it is
+    dropped."""
     messages = _drop_null_fields(row["messages"])
     if ARGS.raw_document:
         rendered = render_document(messages)
         if isinstance(rendered, str):
             return rendered
-        tokens, flags, images = rendered
-        return finish(tokens, flags, images)
+        if not ARGS.split_documents:
+            return [finish(*rendered)]
+        framing = (BOS is not None) + (SEPARATOR is not None)
+        pieces = split_document(*rendered, ARGS.max_tokens - framing)
+        return pieces if isinstance(pieces, str) else [finish(*piece) for piece in pieces]
     if ARGS.drop_reasoning:
         for message in messages:
             message.pop("reasoning_content", None)
@@ -133,7 +165,7 @@ def render_row(row: dict) -> tuple[list[int], list[int], list[tuple[int, bytes, 
     # Image tokens and their delimiters are never targets, also in a scored message (e.g. a scored user turn).
     for placeholder in placeholders:
         flags[placeholder.offset - 1 : placeholder.offset + placeholder.length + 1] = [0] * (placeholder.length + 2)
-    return finish(tokens, flags, [(p.offset, data, w, h) for p, (data, w, h) in zip(placeholders, images)])
+    return [finish(tokens, flags, [(p.offset, data, w, h) for p, (data, w, h) in zip(placeholders, images)])]
 
 
 def finish(
@@ -159,18 +191,20 @@ def write_chunk(chunk: int) -> Counter:
         if isinstance(rendered, str):
             stats[f"dropped/{rendered}"] += 1
             continue
-        tokens, flags, images = rendered
-        try:
-            writer.add(np.array(tokens), np.array(flags), images)
-        except Rejected as rejected:
-            stats[f"dropped/{rejected.reason}"] += 1
-            continue
-        stats["docs"] += 1
-        stats["positions"] += len(tokens)
-        stats["image_positions"] += sum(FORMAT.num_tokens(w, h) for _, _, w, h in images)
-        stats["labels"] += sum(flag > 0 for flag in flags[1:])
-        stats["images"] += len(images)
-        stats["max_doc_positions"] = max(stats["max_doc_positions"], len(tokens))
+        if len(rendered) > 1:
+            stats["split_rows"] += 1
+        for tokens, flags, images in rendered:
+            try:
+                writer.add(np.array(tokens), np.array(flags), images)
+            except Rejected as rejected:
+                stats[f"dropped/{rejected.reason}"] += 1
+                continue
+            stats["docs"] += 1
+            stats["positions"] += len(tokens)
+            stats["image_positions"] += sum(FORMAT.num_tokens(w, h) for _, _, w, h in images)
+            stats["labels"] += sum(flag > 0 for flag in flags[1:])
+            stats["images"] += len(images)
+            stats["max_doc_positions"] = max(stats["max_doc_positions"], len(tokens))
     writer.close()
     return stats
 
@@ -207,11 +241,19 @@ def main() -> None:
         "text a target (interleaved web pages, PDFs)",
     )
     parser.add_argument(
+        "--split-documents",
+        action="store_true",
+        help="with --raw-document, cut a document longer than --max-tokens into documents that fit: text at token "
+        "boundaries, every image whole with its delimiters (a piece without an image is dropped as no_image)",
+    )
+    parser.add_argument(
         "--loss-roles",
         default="assistant",
         help="comma-separated roles whose messages are targets, as SFT's [data.loss_mask] (e.g. user,assistant)",
     )
     ARGS = parser.parse_args()
+    if ARGS.split_documents and not ARGS.raw_document:
+        parser.error("--split-documents cuts raw documents: add --raw-document")
 
     if ARGS.dataset.endswith(".parquet"):
         DATASET = load_dataset("parquet", data_files=ARGS.dataset, split="train")
