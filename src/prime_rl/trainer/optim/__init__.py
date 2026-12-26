@@ -111,6 +111,7 @@ def _create_optimizer(
     masters."""
     if lr is None:
         lr = config.lr
+    assert isinstance(lr, float)
     # Only hand trainable params to the optimizer. Frozen params (e.g. the DSA sparse
     # indexer, which runs under no_grad) carry no optimizer state, and including them
     # breaks strict checkpoint resume (DCP materializes state for every requires_grad
@@ -129,6 +130,7 @@ def _create_optimizer(
         case "muon" | "dimuon":
             return _create_muon_optimizer(config, named_params, model, lr, cpu_masters)
         case "sign_sgd":
+            assert isinstance(config.weight_decay, float)
             return SignSGD(
                 params=trainable_params,
                 lr=lr,
@@ -254,10 +256,13 @@ def _create_muon_optimizer(
         dtype=config.newton_schulz.dtype,
     )
 
+    resolved_lr = lr if lr is not None else config.lr
+    assert isinstance(resolved_lr, float)
+    assert isinstance(config.weight_decay, float)
     # The offloaded step partitions the model parameters (see FullCPUOffloadOptimizer).
     return (CPUMasterMuon if cpu_masters else Muon)(
         param_groups,
-        lr=lr if lr is not None else config.lr,
+        lr=resolved_lr,
         mu=config.mu,
         betas=(config.betas1, config.betas2),
         weight_decay=config.weight_decay,

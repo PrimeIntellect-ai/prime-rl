@@ -1,11 +1,12 @@
 import asyncio
 import inspect
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import httpx
 import pytest
-from verifiers.v1.configs.client import EvalClientConfig
+from verifiers.v1.configs.client import EvalClientConfig, TrainClientConfig
 
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
@@ -99,16 +100,17 @@ def test_admin_plane_initializes_modelexpress_without_the_inference_layout():
     from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
 
     admin_plane = AdminPlane(ClientConfig())
-    admin_plane.clients = [AsyncMock(), AsyncMock()]
-    for client in admin_plane.clients:
+    mocks = [AsyncMock(), AsyncMock()]
+    for client in mocks:
         client.post.return_value = MagicMock()
+    admin_plane.clients = cast(Any, mocks)
 
     asyncio.run(
         admin_plane.initialize_modelexpress("trainer", 8001, 1200, staging_buffer_bytes=None, staging_buffers_count=2)
     )
 
     # Every engine gets the same request: each worker derives its own MX id.
-    payloads = [client.post.await_args.kwargs["json"] for client in admin_plane.clients]
+    payloads = [client.post.await_args.kwargs["json"] for client in mocks]
     assert (
         payloads[0]
         == payloads[1]
@@ -267,6 +269,7 @@ def test_setup_client_assigns_renderer_model_name():
         renderer_model_name="Qwen/Qwen3-VL-4B-Instruct",
     )
 
+    assert isinstance(client, TrainClientConfig)
     assert client.renderer_model_name == "Qwen/Qwen3-VL-4B-Instruct"
 
 

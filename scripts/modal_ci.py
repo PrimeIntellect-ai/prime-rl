@@ -195,6 +195,7 @@ def run_job(job: Job, gpus: list[int], port_offset: int, env: dict[str, str]) ->
         )
         timer = threading.Timer(job.timeout, os.killpg, (process.pid, signal.SIGKILL))
         timer.start()
+        assert process.stdout is not None
         for line in process.stdout:
             print(f"[{job.name}] {line}", end="", flush=True)
             log.write(line)

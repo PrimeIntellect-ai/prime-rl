@@ -68,8 +68,10 @@ def test_ranks_score_every_token_once_in_equal_rows(data_world_size: int, cp_siz
 
 def test_token_byte_lengths_add_up_to_the_text_bytes():
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    assert tokenizer is not None
     # Tokens holding part of a multi-byte character count their own bytes; <think> is added but not special.
     text = "<think>Grüße aus Zürich!</think> 東京で会いましょう 🙂👍🏽 naïve façade"
     byte_lengths = token_byte_lengths(tokenizer)
+    assert byte_lengths is not None
     assert byte_lengths[tokenizer.encode(text)].sum() == len(text.encode())
     assert byte_lengths[tokenizer.eos_token_id] == 0

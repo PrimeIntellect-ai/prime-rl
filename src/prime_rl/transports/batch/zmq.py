@@ -246,7 +246,7 @@ class BatchReceiver:
             kind, step, payload = self.socket.recv_multipart(copy=False)
             # Anything else is a late reply to a request for a step that was then read from the log.
             if kind.bytes == OFFER and int.from_bytes(step.bytes, "big") == self.current_step:
-                self.payload = payload
+                self.payload = payload.buffer
         return self.payload is not None
 
     def wait(self) -> None:
@@ -270,10 +270,10 @@ class BatchReceiver:
                 if kind.bytes == OFFER:
                     # Offered after this rank asked without it: the step itself follows.
                     if self.payload is None:
-                        self.payload = payload
+                        self.payload = payload.buffer
                     continue
-                if len(payload):
-                    self.payload = payload
+                if len(payload.buffer):
+                    self.payload = payload.buffer
                 if self.payload is not None:
                     return
 

@@ -478,8 +478,10 @@ class GradientOffloadManager:
                 for position, index in enumerate(momentum_indices):
                     if write_updates is not None and write_updates[position]:
                         # The slot holds the input now: it returns to the free slots once copied to the GPU.
+                        assert self._input_stager is not None
                         staged_slots[index] = self._input_stager.stage(batch[index].request.param_id, sources[index])
                 if final:
+                    assert squared_norms is not None
                     for position, index in enumerate(momentum_indices):
                         if batch[index].request.final_backward:
                             buffers[index].final_squared_norm = squared_norms[position].item()
@@ -913,9 +915,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         )
 
     def _muon_param_ready(self, param_id: int) -> None:
+        assert self._offloaded_muon is not None
         self._offloaded_muon.param_ready(param_id, self._gradient_manager)
 
     def _muon_progress(self, param_id: int | None) -> None:
+        assert self._offloaded_muon is not None
         self._offloaded_muon.progress(param_id, self._gradient_manager)
 
     def _muon_momentum_targets(self) -> dict[int, tuple[torch.Tensor, float]]:
@@ -1119,6 +1123,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         step_start = time.perf_counter()
         if manager.optimizer_overlapped:
             manager.wait_for_optimizer()
+        assert self._offloaded_muon is not None
         if self._offloaded_muon.hidden:
             self._offloaded_muon.finish_hidden(
                 gradients, gradient_scale=manager.gradient_scale, accumulation_scale=manager.accumulation_scale

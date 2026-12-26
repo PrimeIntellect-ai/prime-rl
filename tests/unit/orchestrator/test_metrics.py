@@ -1,6 +1,7 @@
 import math
 from itertools import count
 from types import SimpleNamespace
+from typing import Literal
 
 import pytest
 import verifiers.v1 as vf
@@ -116,7 +117,7 @@ def train_episodes(episodes) -> TrainEpisodes:
     return TrainEpisodes(episodes, sampled_trace_ids, admitted)
 
 
-def train_wandb(episodes, subset: str = "all") -> dict:
+def train_wandb(episodes, subset: Literal["all", "effective"] = "all") -> dict:
     return train_episodes(episodes).metrics.to_wandb(prefix="train/agg", subset=subset)
 
 

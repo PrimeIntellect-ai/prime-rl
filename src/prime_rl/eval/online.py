@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from typing import cast
 
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
@@ -58,6 +59,8 @@ class OnlineEval:
         await self.runner.setup(skip_first_step=config.skip_first_step, is_resumed=config.resume_step is not None)
 
         assert config.broadcasts_dir is not None  # resolved by the config validator
+        assert config.model is not None
+        assert self.runner.admin_plane is not None
         # A hand-written config may omit the transport; broadcasts are then plain
         # filesystem checkpoints.
         weight_broadcast = config.weight_broadcast or FileSystemWeightBroadcastConfig()
@@ -183,6 +186,8 @@ class OnlineEval:
         self.last_step = max(self.last_step, step)
 
         if reload_weights:
+            assert runner.dispatcher is not None
+            assert self.receiver is not None
             # Every offered version must be received: the trainer blocks inside
             # the handshake, so a failed receive fails the run loudly.
             get_logger().info(f"Updating inference weights to broadcast step {step} ({broadcast_dir})")
@@ -212,7 +217,9 @@ async def run_online_eval(config: SFTOnlineEvalConfig) -> None:
 
 def wire_online_eval(config: SFTOnlineEvalConfig, wiring: Wiring) -> SFTOnlineEvalConfig:
     """``config`` with its client pointed at the run's inference on the hosts of ``wiring``."""
-    client, roles = wire_inference_client(config.client, config.inference_metrics_roles, config.inference, wiring)
+    client, roles = wire_inference_client(
+        config.client, cast(list[str | None] | None, config.inference_metrics_roles), config.inference, wiring
+    )
     return copy_validated(config, client=dump_resolved_config(client), inference_metrics_roles=roles)
 
 

@@ -145,6 +145,7 @@ dev = [
     "pytest>=8.4.1",
     "pytest-asyncio>=0.23",
     "ruff>=0.12.1",
+    "ty>=1.5.0",
 ]
 
 [tool.uv]
@@ -405,6 +406,51 @@ known-third-party = ["verifiers", "renderers", "pydantic_config"]
 [tool.ruff]
 line-length = 120
 extend-exclude = ["deps"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.terminal]
+error-on-warning = false
+
+[tool.ty.rules]
+unknown-argument = "warn"
+redundant-cast = "ignore"
+
+[tool.ty.analysis]
+# Optional GPU/CUDA extras and runtime-only packages not installed in the CPU CI environment.
+allowed-unresolved-imports = [
+    "torch.**",
+    "functorch.**",
+    "torchdata.**",
+    "torchtitan.**",
+    "torchao.**",
+    "vllm.**",
+    "triton.**",
+    "deep_gemm.**",
+    "cudnn.**",
+    "quack.**",
+    "fla.**",
+    "tilelang.**",
+    "prime_kernels.**",
+    "flashinfer.**",
+    "pynvml.**",
+    "modelexpress_rl.**",
+    "flash_attn.**",
+    "flash_attn_interface.**",
+    "sonicmoe.**",
+    "mamba_ssm.**",
+    "deep_select.**",
+    "deep_ep.**",
+    "cutlass.**",
+    "wandb_gql.**",
+    "proposer_solver.**",
+    "gradio.**",
+    "modal.**",
+]
+
+[tool.ty.src]
+exclude = ["deps"]
 
 [tool.pytest.ini_options]
 addopts = "--strict-markers"

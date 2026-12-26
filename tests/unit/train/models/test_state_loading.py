@@ -1,7 +1,9 @@
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -491,7 +493,7 @@ def truncate(path):
     path.write_bytes(data[:-4])
 
 
-def _inkling2_text_config() -> dict:
+def _inkling2_text_config(**overrides: Any) -> dict[str, Any]:
     return dict(
         vocab_size=160,
         unpadded_vocab_size=150,
@@ -514,10 +516,11 @@ def _inkling2_text_config() -> dict:
         n_routed_experts=4,
         num_experts_per_tok=2,
         intermediate_size=32,
+        **overrides,
     )
 
 
-SUPPORTED_MODEL_CONFIGS = {
+SUPPORTED_MODEL_CONFIGS: dict[str, Callable[[], Any]] = {
     "llama": lambda: LlamaConfig(
         vocab_size=64,
         hidden_size=32,
@@ -864,7 +867,7 @@ SUPPORTED_MODEL_CONFIGS = {
     ),
     "inkling2_text": lambda: Inkling2TextConfig(**_inkling2_text_config()),
     "inkling2_loop_text": lambda: Inkling2LoopTextConfig(
-        **(_inkling2_text_config() | {"loop_config": dict(core_start=2, core_end=6, num_passes=3, gate_rank=4)})
+        **_inkling2_text_config(loop_config=dict(core_start=2, core_end=6, num_passes=3, gate_rank=4))
     ),
 }
 
@@ -950,7 +953,7 @@ def test_empty_expert_shard_skips_expert_reads(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
 def test_custom_expert_stack_template_reads_only_local_experts(mesh, tmp_path, monkeypatch):
-    ops = [
+    ops: list[ConvOp] = [
         Stack(
             stacked="model.layers.0.mlp.experts.gate_proj",
             item="model.layers.0.mlp.expert_{e}.gate_proj.weight",

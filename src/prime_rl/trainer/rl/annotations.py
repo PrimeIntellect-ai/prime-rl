@@ -78,7 +78,10 @@ class AnnotationWriter:
                 return
             streams = gathered
         records = [
-            make_update(trace_id, branches={branch_index: {"trainer_logprobs": logprobs, "entropies": entropies}})
+            make_update(
+                trace_id,
+                branches={branch_index: {"trainer_logprobs": logprobs.tolist(), "entropies": entropies.tolist()}},
+            )
             for trace_id, branch_index, logprobs, entropies in streams
         ]
         asyncio.run(monitors.log_annotations(records))

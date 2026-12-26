@@ -20,7 +20,7 @@ from rich import print as rich_print
 from rich.text import Text
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import PreTrainedTokenizerBase
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.control.controller import Controller
@@ -306,7 +306,7 @@ def get_dcp_group() -> dist.ProcessGroup:
     return dist.new_group(backend="gloo", timeout=DCP_TIMEOUT)
 
 
-def run_on_local_master(fn: Callable[..., None], *args: Any, error_context: str) -> None:
+def run_on_local_master(fn: Callable[..., Any], *args: Any, error_context: str) -> None:
     """Run ``fn(*args)`` on each node's local rank 0, and fail every rank if any of them raised."""
     error: BaseException | None = None
     if get_world().local_rank == 0:
@@ -363,7 +363,7 @@ def get_peak_memory_across_ranks() -> tuple[float, float, float]:
     return peak_memory, non_torch_memory, peak_allocated_memory
 
 
-def print_sample(input_ids: list[int], loss_mask: list[bool], tokenizer: PreTrainedTokenizer):
+def print_sample(input_ids: list[int], loss_mask: list[bool], tokenizer: PreTrainedTokenizerBase):
     """
     Visualize the loss mask of a tokenized sample using rich.
     Reference: https://huggingface.co/Qwen/Qwen3-8B/discussions/14
@@ -413,6 +413,7 @@ class TensorStats:
         if env_ids is None:
             self._fold(key, _moments(values, mask[:, None])[0])
             return
+        assert env_names is not None
         env_ids = env_ids.reshape(-1).to(values.device)
         members = (env_ids[:, None] == torch.arange(len(env_names), device=values.device)) & mask[:, None]
         rows = _moments(values, members)

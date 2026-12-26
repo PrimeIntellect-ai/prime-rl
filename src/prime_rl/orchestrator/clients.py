@@ -6,7 +6,7 @@ import json
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Literal, TypeVar
 
@@ -45,13 +45,14 @@ ClientT = TypeVar("ClientT", bound=ClientConfig)
 
 
 def wire_inference_client(
-    client: ClientT, roles: list[str | None] | None, inference: InferenceEndpoints | None, wiring: Wiring
+    client: ClientT, roles: Sequence[str | None] | None, inference: InferenceEndpoints | None, wiring: Wiring
 ) -> tuple[ClientT, list[str | None] | None]:
     """``client`` and its admin URLs' P/D ``roles`` for the run's ``inference`` on the hosts of ``wiring``: a
     default ``base_url`` points at the router, and unset admin URLs at every engine API server, which admin
     requests reach without the router."""
+    resolved_roles: list[str | None] | None = list(roles) if roles is not None else None
     if inference is None:
-        return client, roles
+        return client, resolved_roles
     update: dict = {}
     if has_default_base_url(client):
         router = reachable_host(wiring.host("router"), inference.router_host)
@@ -61,9 +62,9 @@ def wire_inference_client(
             (url, engine.role) for engine in inference.engines for url in engine.urls(wiring.nodes(engine.component))
         ]
         update["admin_base_url"] = [f"{url}/v1" for url, _ in servers]
-        if roles is None and any(role is not None for _, role in servers):
-            roles = [role for _, role in servers]
-    return copy_validated(client, **update), roles
+        if resolved_roles is None and any(role is not None for _, role in servers):
+            resolved_roles = [role for _, role in servers]
+    return copy_validated(client, **update), resolved_roles
 
 
 class PrefillScorer:
@@ -164,6 +165,9 @@ class InferenceClient:
             except TimeoutError as error:
                 return error
             client = self._session_client
+            if client is None:
+                self._session_release_slots.release()
+                return None
             try:
                 await _admin_post(
                     client,
@@ -174,7 +178,7 @@ class InferenceClient:
             except httpx.PoolTimeout as error:
                 # Releases never outnumber the pool's connections, so a pool timeout means httpcore
                 # leaked connections some other way. Only a new client recovers.
-                if client is self._session_client:
+                if client is self._session_client and self._session_client_config is not None:
                     get_logger().warning(f"Replacing the inference session release client after {error!r}")
                     self._session_client = _setup_session_client(self._session_client_config)
                     await client.aclose()
@@ -371,13 +375,15 @@ class AdminPlane:
                 return time.perf_counter() - start
 
             results = await asyncio.gather(*(install(client) for client in self.clients), return_exceptions=True)
+            transfer_times: list[float] = []
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
+                transfer_times.append(result)
             if self.after_transfer is not None:
                 await self.after_transfer()
             resume_times = await _resume_engines(self.clients)
-            self.update_times = {"pause": pause_times, "transfer": results, "resume": resume_times}
+            self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def initialize_modelexpress(
         self,
@@ -409,14 +415,14 @@ class AdminPlane:
 
 
 def setup_admin_plane(
-    client_config: PolicyClientConfig, model_name: str, roles: list[str | None] | None = None
+    client_config: PolicyClientConfig, model_name: str, roles: Sequence[str | None] | None = None
 ) -> AdminPlane:
     dynamo = client_config.dynamo
     if dynamo is not None and dynamo.enabled:
         from prime_rl.inference.dynamo import DynamoAdminPlane
 
         return DynamoAdminPlane(client_config, model_name)
-    return AdminPlane(client_config, roles)
+    return AdminPlane(client_config, list(roles) if roles is not None else None)
 
 
 async def check_inference_ready(client_config: ClientConfig, model_name: str) -> None:
@@ -544,7 +550,7 @@ async def check_health(
     admin_clients: list[AsyncClient],
     interval: int = 1,
     log_interval: int = 30,
-    timeout: int = 3600,
+    timeout: float = 3600,
     quiet: bool = False,
 ) -> None:
     """Wait until every client's /health responds. With ``quiet``, the periodic

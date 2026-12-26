@@ -332,8 +332,9 @@ def test_fused_vs_vanilla_integration():
     vanilla_lm.weight = torch.nn.Parameter(weight.clone())
     vanilla_out = cast_float_and_contiguous(vanilla_lm(hidden, labels=None, temperature=None))
 
-    assert vanilla_out.get("logits") is not None
-    logits = vanilla_out["logits"] / temp_value
+    vanilla_logits = vanilla_out["logits"]
+    assert vanilla_logits is not None
+    logits = vanilla_logits / temp_value
     vanilla_logprobs = torch.log_softmax(logits, dim=-1).gather(dim=-1, index=labels.unsqueeze(-1)).squeeze(-1)
     vanilla_entropy = compute_entropy(logits)
 
@@ -414,7 +415,7 @@ def test_inject_prime_lm_head_vanilla():
         num_hidden_layers=2,
         vocab_size=1000,
         rms_norm_eps=1e-5,
-        rope_theta=10000.0,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
         attention_bias=False,
     )
 
@@ -467,7 +468,7 @@ def test_inject_prime_lm_head_fused():
         num_hidden_layers=2,
         vocab_size=1000,
         rms_norm_eps=1e-5,
-        rope_theta=10000.0,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
         attention_bias=False,
     )
 

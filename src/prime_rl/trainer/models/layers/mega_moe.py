@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
 import torch
 from torch.distributed import ProcessGroup
@@ -128,8 +128,8 @@ def _deep_gemm_num_sms(num_sms: int):
 class MegaMoeBuffers:
     """Symmetric buffers the forward and backward kernels stage their inputs into."""
 
-    forward: object
-    backward: object
+    forward: Any
+    backward: Any
 
 
 # Staging layout of each direction's symmetric buffer
@@ -168,7 +168,7 @@ def build_mega_moe_buffers(
             mma_type: deep_gemm.SymmBuffer.num_bytes(*args, mma_type=mma_type)
             for mma_type in (forward_mma_type, backward_mma_type)
         }
-        larger, smaller = sorted((forward_mma_type, backward_mma_type), key=sizes.get, reverse=True)
+        larger, smaller = sorted((forward_mma_type, backward_mma_type), key=lambda k: sizes[k], reverse=True)
     base = deep_gemm.SymmBuffer(*args, mma_type=larger)
     buffers = {larger: base, smaller: deep_gemm.SymmBuffer(*args, mma_type=smaller, base=base)}
     return MegaMoeBuffers(forward=buffers[forward_mma_type], backward=buffers[backward_mma_type])
@@ -320,6 +320,7 @@ def mxfp8_decoded_weights(weights: MegaMoeMXFP8ExpertWeights) -> tuple[torch.Ten
     rows, ``[E, H, I]``) by a kernel, without fp32 temporaries: LLEP decodes the copies it holds."""
     from deep_gemm.llep import dequant_mxfp8
 
+    assert weights.l2 is not None
     (l1, l1_sf), (l2, l2_sf) = weights.l1, weights.l2
     gate_up = torch.empty(l1.shape, dtype=torch.bfloat16, device=l1.device)
     down = torch.empty(l2.shape, dtype=torch.bfloat16, device=l2.device)
@@ -333,6 +334,7 @@ def mega_moe_backward_mxfp8(dy, x, topk_idx, topk_weights, gate_up_proj, down_pr
     import deep_gemm
 
     weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
+    assert weights.l2_t is not None
     _stage_routing(buffer, x.shape[0], topk_idx, topk_weights)
     # The kernel writes dW1 in the natural [gate | up] row order, undoing the L1 interleave
     dx, dw1, dw2, dtopk = _grad_buffers(x, buffer, weights.l1[0].shape, weights.l2_t[0].shape, dw_dtype)
@@ -425,6 +427,7 @@ def mega_moe_backward_fp8(dy, x, topk_idx, topk_weights, gate_up_proj, down_proj
     import deep_gemm
 
     weights = MegaMoeFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
+    assert weights.l1_t is not None and weights.l2_t is not None
     _stage_inputs(buffer, x, topk_idx, topk_weights)
     l2_t = weights.l2_t[0]
     dx, dw1, dw2, dtopk = _grad_buffers(
@@ -670,6 +673,8 @@ class MegaMoEExpertCompute:
     """One instance serves every MoE layer: the symmetric buffers are sized once from the shared
     expert shapes and routing, and ``validate`` checks each layer against them. Its kernels run on
     ``num_sms`` SMs (see ``reserve_sms_for_comm``)."""
+
+    token_group_alignment = 1
 
     def __init__(
         self,

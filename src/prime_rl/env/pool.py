@@ -111,7 +111,7 @@ class EnvWorkerPool:
         self.health = msgpack.packb(HealthResponse(owner=owner).model_dump(mode="json"), use_bin_type=True)
         self.pool = pool
         self.elastic = isinstance(pool, ElasticPoolConfig)
-        self.max_workers = pool.max_workers if self.elastic else pool.num_workers
+        self.max_workers = pool.max_workers if isinstance(pool, ElasticPoolConfig) else pool.num_workers
         self.config_data = config_data
         self.max_concurrent = max_concurrent
         self.worker_setup = worker_setup
@@ -170,7 +170,7 @@ class EnvWorkerPool:
         A new worker starts at `active=0`, so least-busy dispatch funnels the backlog to
         it as it comes online (a few seconds to load the env) — fine, since we only scale
         up once already saturated. `max_workers=None` scales without a cap."""
-        if self.pool.should_grow(len(self.workers), in_flight):
+        if isinstance(self.pool, ElasticPoolConfig) and self.pool.should_grow(len(self.workers), in_flight):
             self._spawn_worker()
             get_logger().info(
                 f"Grew env worker pool to {len(self.workers)} worker(s) max_workers={self._cap_str} in_flight={in_flight}"
@@ -184,7 +184,8 @@ class EnvWorkerPool:
         self._poller = zmq.asyncio.Poller()
         self._poller.register(self.frontend, zmq.POLLIN)
         # Elastic: start with one and scale up on demand. Static: pre-spawn the lot.
-        for _ in range(1 if self.elastic else self.max_workers):
+        initial_workers = 1 if isinstance(self.pool, ElasticPoolConfig) else self.pool.num_workers
+        for _ in range(initial_workers):
             self._spawn_worker()
         # request_id -> {client_id, worker}
         pending: dict[bytes, dict] = {}
@@ -196,7 +197,7 @@ class EnvWorkerPool:
         broadcasts: dict[bytes, dict] = {}
         sizing = (
             f"max_workers={self._cap_str} multiplex={self.pool.multiplex}"
-            if self.elastic
+            if isinstance(self.pool, ElasticPoolConfig)
             else f"num_workers={self.max_workers}"
         )
         get_logger().info(

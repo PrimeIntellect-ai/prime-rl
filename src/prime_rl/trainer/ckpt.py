@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import obstore
 import torch
@@ -968,6 +968,7 @@ class CheckpointManager:
         if self.sync is None:
             return
         self._send("exit")
+        assert self.sync.stdin is not None
         self.sync.stdin.close()
         exit_code = self.sync.wait()
         if self._reply_thread is not None:
@@ -996,6 +997,7 @@ class CheckpointManager:
         """Register a remote-only step to be streamed directly from object storage during ``load``."""
         if self.remote is None or step not in self.remote_steps or self._all_ranks_have_local_step(step):
             return
+        assert self.config.remote is not None
         self._remote_source = _RemoteCheckpointSource(
             remote=self.remote,
             step=step,
@@ -1033,6 +1035,7 @@ class CheckpointManager:
                 return None
             return self._remote_source
         if self.remote is not None and step in self.remote_steps and not self._all_ranks_have_local_step(step):
+            assert self.config.remote is not None
             return _RemoteCheckpointSource(
                 remote=self.remote,
                 step=step,
@@ -1153,6 +1156,7 @@ class CheckpointManager:
                 # Another timeline's trainer files of the step would pass for this save's in the remote; delete
                 # non-orchestrator keys plus any untouched old-timeline orchestrator checkpoint so a rewind never
                 # leaves a committed step mixing a new trainer with an old orchestrator.
+                assert self.remote is not None
                 step, orchestrator_version = stale_remote
                 remove_remote_trainer_step(self.remote, step)
                 if orchestrator_version:
@@ -1193,6 +1197,7 @@ class CheckpointManager:
             )
             self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
             register_exit_callback(self.wait_before_exit)
+        assert self.writer is not None
         staging = self.stager.stage({"app": app_state.async_state_dict()})
         write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote, write_adapter)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
@@ -1506,6 +1511,7 @@ class CheckpointManager:
             raw = read_manifest()
             if raw is None:
                 return False
+            assert self.adapter is not None
             check_adapter_base(json.loads(raw), self.adapter.base_model, label)
             return True
 
@@ -1522,6 +1528,7 @@ class CheckpointManager:
                     f"{step_dir} has no {ADAPTER_DIR}/{ADAPTER_MANIFEST}, so its base and LoRA settings are unknown: "
                     "only a step saved with the adapter manifest can start an adapter"
                 )
+            assert self.adapter is not None
             check_adapter_init(json.loads(raw), model, self.adapter, step_dir)
 
         master_value(check, error_context=f"checking the adapter of {step_dir}")
@@ -1610,6 +1617,7 @@ class CheckpointManager:
 
     def _wait(self, timeout: float | None) -> None:
         pending = self.pending
+        assert pending is not None
         wait_start_time = time.perf_counter()
         try:
             try:
@@ -1679,7 +1687,9 @@ class CheckpointManager:
         remote = self.config.remote
         steps_to_keep = kept_ckpt_steps(self.ckpt_steps, self.config.keep_last, self.config.keep_interval)
         remote_steps_to_keep = kept_ckpt_steps(
-            self.remote_steps, remote and remote.keep_last, remote and remote.keep_interval
+            self.remote_steps,
+            remote.keep_last if remote is not None else None,
+            remote.keep_interval if remote is not None else None,
         )
         # Only the master deletes, so ranks never race on a shared disk. Without a remote, removing a large checkpoint
         # can take minutes on a parallel FS, so it runs in the background; with one, node 0's sync process (the
@@ -1710,6 +1720,7 @@ class CheckpointManager:
         return self.replies.released() if self.replies is not None else set()
 
     def _check_sync(self) -> None:
+        assert self.sync is not None
         if (exit_code := self.sync.poll()) is not None:
             raise RuntimeError(f"The checkpoint sync process exited with code {exit_code}, see its error above")
 
@@ -1728,10 +1739,12 @@ class CheckpointManager:
         if self.sync is None:
             return
         self._check_sync()
+        assert self.sync.stdin is not None
         self.sync.stdin.write(f"{command}\n")
         self.sync.stdin.flush()
 
     def _start_sync(self) -> subprocess.Popen:
+        assert self.config.remote is not None
         args = [
             sys.executable,
             "-m",
@@ -1797,8 +1810,8 @@ def prepare_resumed_model_files(
             if master_error is not None:
                 raise master_error
             raise RuntimeError("Rank 0 failed while listing remote checkpoints; see rank 0 logs")
-        remote_steps = payload[0]  # type: ignore[assignment]
-        checkpoint_step = payload[1]  # type: ignore[assignment]
+        remote_steps = cast(RemoteSteps | None, payload[0])
+        checkpoint_step = cast(int | None, payload[1])
     else:
         checkpoint_step = master_value(lambda: checkpoint_step, error_context="resolving the resume step")
 

@@ -129,7 +129,7 @@ def monkey_patch_nixl_bidirectional_single_pull():
             return 0, False
         return original(self, request, num_computed_tokens)
 
-    get_num_new_matched_tokens._prime_rl_single_pull = True
+    setattr(get_num_new_matched_tokens, "_prime_rl_single_pull", True)
     cls.get_num_new_matched_tokens = get_num_new_matched_tokens
 
 
@@ -159,7 +159,7 @@ def monkey_patch_nixl_sliding_window_backoff():
             self._prime_rl_has_sliding_window = has_sliding_window
         return max(original(self), 1 if has_sliding_window else 0)
 
-    _prefill_backoff._prime_rl_sliding_window = True
+    setattr(_prefill_backoff, "_prime_rl_sliding_window", True)
     cls._prefill_backoff = _prefill_backoff
 
 
@@ -225,7 +225,7 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
                 request.num_computed_tokens = computed
         return original(self, request, block_ids)
 
-    request_finished._prime_rl_spec_decode_coverage = True
+    setattr(request_finished, "_prime_rl_spec_decode_coverage", True)
     cls.request_finished = request_finished
 
 
@@ -256,7 +256,7 @@ def monkey_patch_keep_pause_ignores_held_kv():
             return bool(self.finished_req_ids)
         return original(self)
 
-    has_finished_requests._prime_rl_keep_pause = True
+    setattr(has_finished_requests, "_prime_rl_keep_pause", True)
     Scheduler.has_finished_requests = has_finished_requests
 
 
@@ -332,7 +332,7 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
                 self._prime_rl_leases_frozen = True
             return result
 
-        pause_scheduler._prime_rl_freeze_leases = True
+        setattr(pause_scheduler, "_prime_rl_freeze_leases", True)
         cls.pause_scheduler = pause_scheduler
 
     original_resume = EngineCore.resume_scheduler
@@ -345,7 +345,7 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
             self.collective_rpc(_thaw_nixl_send_leases)
             self._prime_rl_leases_frozen = False
 
-    resume_scheduler._prime_rl_freeze_leases = True
+    setattr(resume_scheduler, "_prime_rl_freeze_leases", True)
     EngineCore.resume_scheduler = resume_scheduler
 
 
@@ -395,9 +395,13 @@ def monkey_patch_release_failed_kv_loads():
             # `prepend_requests` reverses its argument; this keeps the requests in their queue order.
             self.waiting.prepend_requests(reversed(released))
 
-    _update_from_kv_xfer_finished._prime_rl_releases_failed_loads = True
+    setattr(_update_from_kv_xfer_finished, "_prime_rl_releases_failed_loads", True)
     # Carry the marker of the patch underneath, if it is there, so that one is neither applied twice nor skipped.
-    _update_from_kv_xfer_finished._prime_rl_tolerates_freed = getattr(original, "_prime_rl_tolerates_freed", False)
+    setattr(
+        _update_from_kv_xfer_finished,
+        "_prime_rl_tolerates_freed",
+        getattr(original, "_prime_rl_tolerates_freed", False),
+    )
     Scheduler._update_from_kv_xfer_finished = _update_from_kv_xfer_finished
 
 
@@ -426,7 +430,7 @@ def monkey_patch_drop_reservation_of_failed_kv_load():
             return
         original(self, request)
 
-    _reserve_parked._prime_rl_drops_failed_load = True
+    setattr(_reserve_parked, "_prime_rl_drops_failed_load", True)
     Scheduler._reserve_parked = _reserve_parked
 
 
@@ -472,7 +476,7 @@ def monkey_patch_skip_store_lookup_after_match():
                 to_return = (tokens, load_async)
         return to_return
 
-    get_num_new_matched_tokens._prime_rl_skip_store_lookup = True
+    setattr(get_num_new_matched_tokens, "_prime_rl_skip_store_lookup", True)
     cls.get_num_new_matched_tokens = get_num_new_matched_tokens
 
     original_prefetch = MooncakeStoreScheduler.start_lookup_prefetch
@@ -528,7 +532,7 @@ def monkey_patch_block_outermost_mla_stride():
         )
         return bytes_per_block
 
-    _get_kv_cache_bytes_per_block._prime_rl_aligns_mla_stride = True
+    setattr(_get_kv_cache_bytes_per_block, "_prime_rl_aligns_mla_stride", True)
     kv_cache_planning._get_kv_cache_bytes_per_block = _get_kv_cache_bytes_per_block
 
 
@@ -575,7 +579,7 @@ def monkey_patch_fit_sliding_window_pages():
             fitted.append(group)
         return fitted
 
-    _get_packed_kv_cache_groups._prime_rl_fits_sliding_window_pages = True
+    setattr(_get_packed_kv_cache_groups, "_prime_rl_fits_sliding_window_pages", True)
     kv_cache_planning._get_packed_kv_cache_groups = _get_packed_kv_cache_groups
 
 
@@ -596,7 +600,7 @@ def monkey_patch_flashinfer_fp8_ds_mla_draft():
     def get_dtype_for_flashinfer(kv_cache_dtype: str) -> torch.dtype:
         return original("fp8" if kv_cache_dtype == "fp8_ds_mla" else kv_cache_dtype)
 
-    get_dtype_for_flashinfer._prime_rl_maps_fp8_ds_mla = True
+    setattr(get_dtype_for_flashinfer, "_prime_rl_maps_fp8_ds_mla", True)
     FlashInferBackend.get_dtype_for_flashinfer = staticmethod(get_dtype_for_flashinfer)
 
 
@@ -626,7 +630,7 @@ def monkey_patch_flashinfer_autotune_cache_per_environment():
         environment = json.dumps(_collect_metadata(), sort_keys=True).encode()
         return original() / f"env-{hashlib.sha256(environment).hexdigest()[:16]}"
 
-    flashinfer_autotune_root._prime_rl_keyed_by_environment = True
+    setattr(flashinfer_autotune_root, "_prime_rl_keyed_by_environment", True)
     flashinfer_autotune_cache.flashinfer_autotune_root = flashinfer_autotune_root
 
 
@@ -647,7 +651,7 @@ def monkey_patch_dspark_dp_compile_cache():
         draft.data_parallel_index = parallel_config.data_parallel_index
         return draft
 
-    _get_dspark_parallel_config._prime_rl_preserves_dp_cache_index = True
+    setattr(_get_dspark_parallel_config, "_prime_rl_preserves_dp_cache_index", True)
     utils._get_dspark_parallel_config = _get_dspark_parallel_config
 
 
@@ -824,7 +828,7 @@ def monkey_patch_kv_xfer_finished_tolerate_freed():
                 continue
             self._free_blocks(self.requests[req_id])
 
-    _update_from_kv_xfer_finished._prime_rl_tolerates_freed = True
+    setattr(_update_from_kv_xfer_finished, "_prime_rl_tolerates_freed", True)
     Scheduler._update_from_kv_xfer_finished = _update_from_kv_xfer_finished
     logger.warning("Patched Scheduler._update_from_kv_xfer_finished to tolerate freed (aborted) KV-transfer reqs.")
 
@@ -891,7 +895,7 @@ def monkey_patch_warn_pd_decode_load_refused():
             _warn_pd_decode_load_refused(request, num_local + num_external)
         return num_admitted
 
-    cap_external_hit._prime_rl_warns_pd_decode = True
+    setattr(cap_external_hit, "_prime_rl_warns_pd_decode", True)
     AuxOutputSchedulerConnector.cap_external_hit = cap_external_hit
 
 
@@ -993,7 +997,7 @@ def monkey_patch_clamp_kv_offload_loads_for_routed_experts():
         load_spec.tail_key_boundaries = ()
         return limit, load_async
 
-    _max_loadable_tokens._prime_rl_routed_experts_clamp = True
+    setattr(_max_loadable_tokens, "_prime_rl_routed_experts_clamp", True)
     OffloadingConnector._max_loadable_tokens = _max_loadable_tokens
     MooncakeStoreConnector.get_num_new_matched_tokens = _get_num_new_matched_tokens
 
@@ -1029,7 +1033,7 @@ def monkey_patch_strip_routed_experts_from_chat():
     async def _patched(self, request, result_generator, *args, **kwargs):
         return await _original(self, request, _strip(result_generator), *args, **kwargs)
 
-    _patched._prime_rl_strips_routed_experts = True
+    setattr(_patched, "_prime_rl_strips_routed_experts", True)
     OpenAIServingChat.chat_completion_full_generator = _patched
     logger.info(
         "Stripped routed_experts from chat-completions responses (PD router merges only the /generate object form)."
@@ -1061,7 +1065,7 @@ def monkey_patch_skip_prompt_routing_for_chat():
                 params.routed_experts_prompt_start = len(prompt_ids)
         return original_log_inputs(self, request_id, inputs, params, lora_request)
 
-    _log_inputs._prime_rl_skips_prompt_routing = True
+    setattr(_log_inputs, "_prime_rl_skips_prompt_routing", True)
     OpenAIServingChat._log_inputs = _log_inputs
     init_logger("vllm.prime_rl.routed_experts").info("Chat requests return routed experts only for their completions.")
 
@@ -1114,7 +1118,7 @@ def _patch_lora_key_prefix():
         rest = [name for name in module_names if not bare_expert(name)]
         return original(cls, rest, expected_lora_modules, peft_helper, weights_mapper, *args)
 
-    _validate_lora_modules._prime_rl_bare_expert_names = True
+    setattr(_validate_lora_modules, "_prime_rl_bare_expert_names", True)
     LoRAModel._validate_lora_modules = classmethod(_validate_lora_modules)
 
 
@@ -1227,7 +1231,7 @@ def monkey_patch_minimax_m2_named_norm_loaders():
         if loader is not None and not hasattr(loader, "__name__"):
             loader.__name__ = getattr(getattr(loader, "func", None), "__name__", "weight_loader")
 
-    __init__._prime_named_loader = True
+    setattr(__init__, "_prime_named_loader", True)
     MiniMaxText01RMSNormTP.__init__ = __init__
 
 
@@ -1266,7 +1270,7 @@ def monkey_patch_moe_runner_loads_score_correction_bias():
         if loaded:
             yield f"routed_experts.{name}"
 
-    load_weights._prime_loads_bias = True
+    setattr(load_weights, "_prime_loads_bias", True)
     MoERunner.load_weights = load_weights
 
 
@@ -1301,7 +1305,7 @@ def monkey_patch_flashinfer_allreduce_trtllm_fallback():
                 allow_trtllm_fallback = False
             return backend, allow_trtllm_fallback
 
-        _resolve_fi_ar_backend._prime_rl_trtllm_guard = True
+        setattr(_resolve_fi_ar_backend, "_prime_rl_trtllm_guard", True)
         flashinfer_all_reduce._resolve_fi_ar_backend = _resolve_fi_ar_backend
 
     cls = flashinfer_all_reduce.FlashInferAllReduce
@@ -1327,7 +1331,7 @@ def monkey_patch_flashinfer_allreduce_trtllm_fallback():
                 or num_tokens > flashinfer_all_reduce.PDL_ADVANCE_LAUNCH_TOKENS,
             )
 
-        all_reduce._prime_rl_trtllm_guard = True
+        setattr(all_reduce, "_prime_rl_trtllm_guard", True)
         cls.all_reduce = all_reduce
 
 
@@ -1370,7 +1374,7 @@ def _patch_qwen4_mtp_aux_output() -> None:
             vllm_config = vllm_replace(vllm_config, aux_output_config=AuxOutputConfig())
         return orig(vllm_config, *args, **kwargs)
 
-    _patched._prime_rl_aux_patched = True
+    setattr(_patched, "_prime_rl_aux_patched", True)
     q4_mtp._make_draft_vllm_config = _patched
 
 
@@ -1402,7 +1406,7 @@ def monkey_patch_trtllm_bf16_swiglu_clamp():
                 device=moe_config.device,
             )
 
-    __init__._prime_rl_swiglu_clamp = True
+    setattr(__init__, "_prime_rl_swiglu_clamp", True)
     TrtLlmBf16ExpertsBase.__init__ = __init__
 
     original_lora_init = TrtLlmBf16LoRAExperts.__init__

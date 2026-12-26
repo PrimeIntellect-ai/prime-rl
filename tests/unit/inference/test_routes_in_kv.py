@@ -26,10 +26,11 @@ def _kv_cache_config(num_blocks=16):
 
 
 def _kv_cache_manager(block_ids=None, partial_hash_hits=False, hit_alignment=BLOCK):
+    blocks = block_ids if block_ids is not None else {}
     group_manager = SimpleNamespace(block_size=BLOCK, cache_hit_alignment_tokens=hit_alignment)
     return SimpleNamespace(
         kv_cache_config=_kv_cache_config(),
-        get_block_ids=lambda request_id: (block_ids[request_id],),
+        get_block_ids=lambda request_id: (blocks[request_id],),
         enable_caching=True,
         coordinator=SimpleNamespace(enable_partial_hash_hits=partial_hash_hits, single_type_managers=(group_manager,)),
     )

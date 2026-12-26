@@ -1,5 +1,7 @@
 import asyncio
 import inspect
+from collections.abc import Collection
+from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import httpx
@@ -312,7 +314,7 @@ class FakeEngine:
         call = path if json is None else json["method"]
         self.log.append((self.base_url.port, call, json["args"] if json else None))
         request = httpx.Request("POST", self.base_url.join(path))
-        if call == "init_broadcaster" and self.client_id != json["args"][3]:
+        if call == "init_broadcaster" and json is not None and self.client_id != json["args"][3]:
             self.client_id = json["args"][3]
             self.inits += 1
         if call == "update_weights_from_modelexpress" and (self.fail_install or self.client_id is None):
@@ -323,7 +325,7 @@ class FakeEngine:
         self.closed = True
 
 
-def modelexpress_admin(log: list, *workers: dict, failing: set[int] = frozenset()):
+def modelexpress_admin(log: list, *workers: dict, failing: Collection[int] = frozenset()):
     """A Dynamo admin plane whose discovery reports ``workers`` until the test changes ``discovered``."""
     admin = unbound_admin()
     discovered = list(workers)
@@ -339,7 +341,7 @@ def modelexpress_admin(log: list, *workers: dict, failing: set[int] = frozenset(
         return engines.setdefault(port, FakeEngine(dynamo_worker.admin_base_url, log, dynamo_worker.world_size))
 
     admin._discover = AsyncMock(side_effect=lambda: parsed(*discovered))
-    admin._make_worker_client = make_worker_client
+    admin._make_worker_client = cast(Any, make_worker_client)
     return admin, discovered, engines
 
 

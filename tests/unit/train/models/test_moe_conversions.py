@@ -5,7 +5,7 @@ import torch
 
 from prime_rl.trainer.models.afmoe.converting_afmoe import conversion_chain as afmoe_conversion_chain
 from prime_rl.trainer.models.afmoe.modeling_afmoe import AfmoePreTrainedModel
-from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime, apply_prime_to_hf, view_mapping
+from prime_rl.trainer.models.conversion_ops import ConvOp, apply_hf_to_prime, apply_prime_to_hf, view_mapping
 from prime_rl.trainer.models.glm4_moe.converting_glm4_moe import conversion_chain as glm4_moe_conversion_chain
 from prime_rl.trainer.models.laguna.converting_laguna import conversion_chain as laguna_conversion_chain
 from prime_rl.trainer.models.laguna.modeling_laguna import LagunaPreTrainedModel
@@ -124,6 +124,7 @@ def test_view_mapping_matches_prime_to_hf(operations, hf_state_dict, singleton_s
         prime_state_dict[name] = prime_state_dict[name].unsqueeze(0)
 
     views = view_mapping(operations, {name: tensor.shape for name, tensor in prime_state_dict.items()})
+    assert views is not None
 
     torch.testing.assert_close(
         {name: prime_state_dict[view["from"]][tuple(view["index"])] for name, view in views.items()},
@@ -136,7 +137,7 @@ def test_view_mapping_matches_prime_to_hf(operations, hf_state_dict, singleton_s
 def test_view_mapping_supports_lora_merges_and_concatenations():
     from prime_rl.trainer.models.conversion_ops import SplitConcat
 
-    ops = [
+    ops: list[ConvOp] = [
         SplitConcat(
             combined="model.layers.0.mlp.experts.gate_up_proj",
             parts=[
@@ -228,7 +229,7 @@ def test_view_mapping_returns_none_for_unregistered_lora_keys():
 def test_view_mapping_supports_per_expert_stack_with_lora():
     from prime_rl.trainer.models.conversion_ops import Stack
 
-    ops = [
+    ops: list[ConvOp] = [
         Stack(
             stacked="model.layers.0.mlp.experts.down_proj",
             item="model.layers.0.mlp.experts.{e}.down_proj.weight",

@@ -1,3 +1,5 @@
+from typing import Any, cast
+
 import verifiers.v1 as vf
 
 from prime_rl.dashboard.server import project_episode_timeline
@@ -74,7 +76,7 @@ def test_episode_summary_excludes_copied_assistant_context_from_turns() -> None:
     )
 
     assert summarize_episode(1, episode.to_record())["turns"] == 3
-    assert index_row(1, index_record(episode), chunk=0, offset=0)["turns"] == 3
+    assert index_row(1, index_record(cast(Any, episode)), chunk=0, offset=0)["turns"] == 3
 
 
 def test_semantic_timeline_projects_concurrent_fork_join() -> None:

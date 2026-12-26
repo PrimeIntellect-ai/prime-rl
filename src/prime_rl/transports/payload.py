@@ -48,7 +48,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlparse
 
 import msgspec
@@ -205,7 +205,7 @@ class PayloadServer:
                 self.end_headers()
                 self.wfile.write(body.encode())
 
-            def log_message(self, *args: Any) -> None:
+            def log_message(self, format: str, *args: Any) -> None:
                 pass
 
         self.http = _HTTPServer((bind_host, 0), Handler)
@@ -413,7 +413,11 @@ def persist_payloads(url: str, directory: Path, keys: list[str]) -> list[str]:
         return []
 
 
-def trace_payload_urls(trace: vf.Trace) -> list[str]:
+if TYPE_CHECKING:
+    from prime_rl.env.heads import TraceHead
+
+
+def trace_payload_urls(trace: vf.Trace | TraceHead) -> list[str]:
     """URLs of every sample an env worker kept for the trace."""
     payload = trace.info.get(PAYLOAD_INFO_KEY)
     return [f"{payload['url']}/{reference['id']}" for reference in payload["branches"].values()] if payload else []
@@ -652,6 +656,8 @@ def _multimodal_placeholder(ref: SampleRef, donors: list[TrainingSample]) -> Tra
     step. None if no fetched sample keeps an image within that length."""
     n = ref.num_tokens
     for donor in donors:
+        if donor.mm_refs is None or donor.mm_token_type_ids is None:
+            continue
         images = [[image.offset, image.length] for image in donor.mm_refs.images]
         cut = mm_cut(images, len(donor.token_ids), n)
         mm_refs = truncate_mm_refs(donor.mm_refs, cut)
@@ -678,6 +684,7 @@ def _fill_missing_routing(samples: list[TrainingSample], refs: list[SampleRef]) 
     routed = next((ref for ref in refs if "routed_experts" in ref.fields), None)
     if routed is None:
         return
+    assert routed.routed_shape is not None and routed.routed_dtype is not None
     rows = b"".join(sample.routed_experts.data for sample in samples if sample.routed_experts is not None)
     for sample in samples:
         if sample.routed_experts is None:
@@ -744,15 +751,21 @@ def map_micro_batches[T](
             donors = [sample for samples in built for sample in samples if sample is not None and sample.mm_refs]
         batches = drain(built)
     for index, (plan, samples) in enumerate(zip(plans, batches, strict=True)):
+        filled: list[TrainingSample]
         if any(sample is None for sample in samples):
             result.failed.append(index)
             token_ids = np.concatenate([s.token_ids for s in samples if s is not None] or [np.zeros(0, np.int32)])
-            for position, ref in enumerate(plan.samples):
-                if samples[position] is None:
+            filled = []
+            for sample, ref in zip(samples, plan.samples, strict=True):
+                if sample is None:
                     placeholder = _multimodal_placeholder(ref, donors) if ref.images else None
-                    samples[position] = placeholder or _placeholder(ref, token_ids)
-            _fill_missing_routing(samples, plan.samples)
-        micro_batch = pad_micro_batch(materialize_bin([prepare_sample(sample) for sample in samples]), plan.padding)
+                    filled.append(placeholder or _placeholder(ref, token_ids))
+                else:
+                    filled.append(sample)
+            _fill_missing_routing(filled, plan.samples)
+        else:
+            filled = [sample for sample in samples if sample is not None]
+        micro_batch = pad_micro_batch(materialize_bin([prepare_sample(sample) for sample in filled]), plan.padding)
         if any(ref.images for ref in plan.samples) and micro_batch.mm_refs is None:
             result.unbuildable.append(index)
         if plan.dummy:

@@ -21,7 +21,7 @@ gradient's transfer between the two, and the up-projection's weight gradient run
 import itertools
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import torch
 from torch import Tensor
@@ -200,7 +200,7 @@ def hand_over(value: object) -> Tensor:
     return torch.tensor(float(key), dtype=torch.float64)
 
 
-def take_over(link: Tensor) -> object:
+def take_over(link: Tensor) -> Any:
     return _HANDED_OVER.pop(int(link.item()))
 
 

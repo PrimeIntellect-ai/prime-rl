@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 
@@ -10,10 +12,10 @@ from prime_rl.trainer.models import (
 from prime_rl.trainer.perf import FlopCounter
 
 N = 256  # document length; sparse attention reads 32 tokens
-DIMS = dict(
+DIMS: dict[str, Any] = dict(
     hidden_size=64, intermediate_size=128, vocab_size=128, num_attention_heads=4, num_key_value_heads=2, pad_token_id=0
 )
-MOE = dict(moe_intermediate_size=32, num_experts_per_tok=2)
+MOE: dict[str, Any] = dict(moe_intermediate_size=32, num_experts_per_tok=2)
 # Softmax attention of 4 heads of qk/v dim 16 over all N keys per query, 6 FLOPs per multiply-add.
 FULL = 6 * 4 * (16 + 16) * N * N
 

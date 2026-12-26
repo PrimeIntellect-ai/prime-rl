@@ -147,7 +147,9 @@ def check_final_eval_reward_above(lines: list[str], env_name: str, min_threshold
     pattern = rf"Evaluated {re.escape(env_name)} .*Reward:?\s+(\d+\.\d{{4}})"
     eval_lines = [line for line in lines if "SUCCESS" in line and re.search(pattern, line)]
     assert len(eval_lines) >= 2, f"Need at least 2 eval lines for {env_name!r}, found {len(eval_lines)}"
-    final = float(re.search(pattern, eval_lines[-1]).group(1))
+    match = re.search(pattern, eval_lines[-1])
+    assert match is not None
+    final = float(match.group(1))
     assert final >= min_threshold, (
         f"Final eval reward for {env_name!r} below threshold: {final} < {min_threshold}\nlast line: {eval_lines[-1]}"
     )

@@ -1,3 +1,5 @@
+from collections.abc import Sequence
+
 from pydantic import Field
 from verifiers.v1.configs.client import BaseClientConfig
 
@@ -61,7 +63,9 @@ def has_default_base_url(client: BaseClientConfig) -> bool:
     return client.base_url == type(client).model_fields["base_url"].default
 
 
-def reject_derived_endpoints(client: ClientConfig, roles: list[str] | None, client_path: str, roles_path: str) -> None:
+def reject_derived_endpoints(
+    client: ClientConfig, roles: Sequence[str] | None, client_path: str, roles_path: str
+) -> None:
     """Reject the endpoints that a user set while the run starts its own inference: its processes derive the URLs
     of ``client`` and the P/D ``roles`` of its admin URLs from the run's hosts (``PRL_HOSTS``). The paths name
     the fields in the error."""
@@ -82,7 +86,7 @@ def reject_derived_endpoints(client: ClientConfig, roles: list[str] | None, clie
         )
 
 
-def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
+def resolve_client_roles(num_clients: int, roles: Sequence[str | None] | None) -> list[str | None]:
     """Collapse uniform per-rank P/D role blocks when one admin client fronts all ranks of a pod."""
     if roles is None:
         return [None] * num_clients

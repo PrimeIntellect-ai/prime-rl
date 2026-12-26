@@ -532,7 +532,7 @@ def write_quantized_release(release: Path) -> dict[str, torch.Tensor]:
 
 def test_convert_release_to_bf16(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[4] / "tools"))
-    import convert_inkling2_to_bf16
+    import convert_inkling2_to_bf16  # ty: ignore[import-not-found]
 
     def convert(*args: Path):
         monkeypatch.setattr(sys, "argv", ["convert_inkling2_to_bf16.py", *map(str, args)])

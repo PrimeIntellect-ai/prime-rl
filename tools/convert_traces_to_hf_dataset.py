@@ -43,7 +43,7 @@ def as_json(value: Any) -> str:
     return json.dumps(jsonable(value))
 
 
-def trace_rows(episode: WireEpisode, trace: Trace) -> list[dict]:
+def trace_rows(episode: WireEpisode, trace: Trace[Any, Any, Any]) -> list[dict]:
     """Convert each branch of one trace without selecting or filtering it."""
     last_error = trace.last_error
     run = episode.run
@@ -130,14 +130,15 @@ def register_in_dataset_card(root: Path, subset: str, split: str, rel_path: str)
             meta = yaml.safe_load(header) or {}
         else:
             body = text
-    configs = meta.setdefault("configs", [])
+    configs: list[dict[str, Any]] = meta.setdefault("configs", [])
     config = next((c for c in configs if c["config_name"] == subset), None)
     if config is None:
         config = {"config_name": subset, "data_files": []}
         configs.append(config)
-    entry = next((e for e in config["data_files"] if e["split"] == split), None)
+    data_files: Any = config["data_files"]
+    entry = next((e for e in data_files if e["split"] == split), None)
     if entry is None:
-        config["data_files"].append({"split": split, "path": rel_path})
+        data_files.append({"split": split, "path": rel_path})
     else:
         entry["path"] = rel_path
     text = f"---\n{yaml.safe_dump(meta, sort_keys=False)}---\n{body}"

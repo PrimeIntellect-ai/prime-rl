@@ -5,7 +5,7 @@ from __future__ import annotations
 import random
 import uuid
 from collections import Counter, defaultdict, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
@@ -150,7 +150,7 @@ class TrainSource(Reconfigurable):
         self.open_groups = {group_id: group for group_id, group in open_groups.items() if group[0] in self.curricula}
         self._reopen(reopened)
 
-    def _reopen(self, open_groups: list[tuple[str, str] | tuple[str, str, int]]) -> None:
+    def _reopen(self, open_groups: Sequence[tuple[str, str] | tuple[str, str, int]]) -> None:
         removed_env: Counter[str] = Counter()
         removed_task: Counter[str] = Counter()
         for group in open_groups:

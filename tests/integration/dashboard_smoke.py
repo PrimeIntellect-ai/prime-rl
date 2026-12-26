@@ -207,9 +207,9 @@ def check_dashboard_smoke(output_dir: Path, run_name: str) -> None:
                 page.keyboard.press("t")
                 assert not page.locator("#replay-show-thinking").is_checked()
                 page.keyboard.press("Home")
-                assert page.locator("#replay-top").get_attribute("class").find("active") >= 0
+                assert "active" in (page.locator("#replay-top").get_attribute("class") or "")
                 page.keyboard.press("End")
-                assert page.locator("#replay-live").get_attribute("class").find("active") >= 0
+                assert "active" in (page.locator("#replay-live").get_attribute("class") or "")
                 page.keyboard.press("Escape")
                 assert page.evaluate("new URLSearchParams(location.hash.slice(1)).get('trace')") is None
 

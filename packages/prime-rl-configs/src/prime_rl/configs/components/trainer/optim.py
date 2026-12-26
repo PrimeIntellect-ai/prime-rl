@@ -187,7 +187,7 @@ class DimuonConfig(MuonConfig):
     conditioning from the previous momentum around Newton-Schulz orthogonalization, and a fixed per-matrix Frobenius
     update norm (RMS 0.18)."""
 
-    type: Literal["dimuon"] = "dimuon"
+    type: Literal["dimuon"] = "dimuon"  # ty: ignore[incompatible-attribute-override]
 
     mu: float = Field(0.9, ge=0)
     """EMA momentum factor (Tinker uses 0.9)."""

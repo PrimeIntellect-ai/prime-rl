@@ -208,6 +208,7 @@ def source_groups(checkpoint: Checkpoint) -> list[list[str]]:
     passthrough = [op for op in chain if isinstance(op, Passthrough)]
     if not frozen and not passthrough:
         return []
+    assert checkpoint.source is not None
     weight_map = source_weight_map(checkpoint.source)
     groups = []
     for key in frozen:
@@ -313,10 +314,13 @@ def write_weights(
         return write_shard(index, load_layer(checkpoint, keys))
 
     def write_source(index: int, keys: list[str]) -> tuple[str, dict[str, int]]:
+        assert checkpoint.source is not None
         weight_map = source_weight_map(checkpoint.source)
         shard = {}
         for file in sorted({weight_map[key] for key in keys}):
-            with safe_open(cached_file(checkpoint.source, file), framework="pt") as source:
+            path = cached_file(checkpoint.source, file)
+            assert path is not None
+            with safe_open(path, framework="pt") as source:
                 shard.update({key: source.get_tensor(key) for key in keys if weight_map[key] == file})
         return write_shard(index, shard)
 
@@ -342,6 +346,7 @@ def write_weights(
 
         shards = []
         for offset, packet in enumerate(op.iter_prime_to_hf(skeleton[key], resolve_rows)):
+            assert packet is not None
             shards.append(write_shard(index + offset, packet))
             del packet  # a view of its chunk, which must be free before the next chunk loads
         return shards
@@ -379,7 +384,9 @@ def save_model_assets(
     """Save model config, generation config, processor and tokenizer next to the weights."""
     # The source's own config: the trainer's config class drops what it does not model (DeepSeek-V4.1's
     # vision_config) and rewrites what it does (rope_scaling).
-    config = json.loads(Path(cached_file(source, CONFIG_NAME)).read_text())
+    config_path = cached_file(source, CONFIG_NAME)
+    assert config_path is not None
+    config = json.loads(Path(config_path).read_text())
     _export_config(config)
     if model_config.debug.num_layers is not None:
         text_config = config.get("text_config", config)
@@ -475,6 +482,7 @@ def convert(
             write_peft_adapter(checkpoint.model, load_adapter(checkpoint), staging_dir, lora)
         else:
             logger.info(f"Saving model assets to {staging_dir}")
+            assert checkpoint.source is not None
             save_model_assets(checkpoint.source, checkpoint.model_config, checkpoint.tokenizer_config, staging_dir)
             logger.info(f"Reading model tensors from {checkpoint.dcp_dir} on CPU")
             write_weights(checkpoint, staging_dir, workers)

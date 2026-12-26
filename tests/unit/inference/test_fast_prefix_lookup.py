@@ -98,14 +98,16 @@ def test_inactive_and_verify_use_original():
     args = (hashes, 2000, [0], pool, 64, stm.FullAttentionManager.config(), 4)
     ref = _ids(stm.FullAttentionManager.find_longest_cache_hit.__wrapped__(stm.FullAttentionManager, *args))
     try:
-        fpl.ACTIVE = False
+        setattr(fpl, "ACTIVE", False)
         assert _ids(stm.FullAttentionManager.find_longest_cache_hit(*args)) == ref
-        fpl.ACTIVE, fpl.VERIFY = True, True
+        setattr(fpl, "ACTIVE", True)
+        setattr(fpl, "VERIFY", True)
         before = dict(fpl._STATS)
         assert _ids(stm.FullAttentionManager.find_longest_cache_hit(*args)) == ref
         assert fpl._STATS["verified"] > before["verified"] and fpl._STATS["mismatch"] == before["mismatch"]
     finally:
-        fpl.ACTIVE, fpl.VERIFY = True, False
+        setattr(fpl, "ACTIVE", True)
+        setattr(fpl, "VERIFY", False)
 
 
 def test_faster_on_long_prompt():

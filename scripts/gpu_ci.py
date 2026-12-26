@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatch
 from functools import cache
 from pathlib import Path
+from typing import Any
 
 REPO = Path(__file__).resolve().parent.parent
 SOURCE_ROOTS = ("src", "packages/prime-rl-configs/src", "")
@@ -91,7 +92,7 @@ class Suite:
 
 
 UNIT_MODELS = "tests/unit/train/models"
-RL = dict(gpus=2, timeout=30, vram=14, models=("qwen3",))
+RL: dict[str, Any] = dict(gpus=2, timeout=30, vram=14, models=("qwen3",))
 SUITES = {
     "tiny": Suite(
         marker="tiny",
@@ -129,13 +130,18 @@ SUITES = {
             ),
             # These also serve a frozen reference model on the inference GPU
             *(
-                Group(test, paths=(f"tests/integration/test_{test}.py",), **{**RL, "vram": 20})
+                Group(
+                    test, paths=(f"tests/integration/test_{test}.py",), gpus=2, timeout=30, vram=20, models=("qwen3",)
+                )
                 for test in ("reverse_text_rl_opd", "reverse_text_rl_sft")
             ),
             Group(
                 "reverse_text_moe",
                 paths=("tests/integration/test_reverse_text_moe.py",),
-                **{**RL, "models": ("glm4_moe",)},
+                gpus=2,
+                timeout=30,
+                vram=14,
+                models=("glm4_moe",),
             ),
             Group("offload", gpus=2, paths=("tests/unit/train/test_offload_checkpoint.py",)),
             Group("vllm-parity", gpus=1, shards=2, timeout=40, paths=(f"{UNIT_MODELS}/test_vllm_parity.py",)),
@@ -211,12 +217,14 @@ def tracked_files() -> list[str]:
 @cache
 def modules() -> dict[str, str]:
     """The repo's modules and their files."""
-    files = {}
+    files: dict[str, str] = {}
     for root in SOURCE_ROOTS:
         for pattern in ("tests/**/*.py", "tools/**/*.py") if not root else ("**/*.py",):
             for path in (REPO / root).glob(pattern):
                 file = path.relative_to(REPO).as_posix()
-                files.setdefault(module_name(file), file)
+                name = module_name(file)
+                if name is not None:
+                    files.setdefault(name, file)
     return files
 
 
@@ -248,14 +256,15 @@ def imports(tree: ast.AST, lazy: bool) -> Iterator[ast.Import | ast.ImportFrom]:
 
 
 @cache
-def uses(module: str) -> tuple[frozenset[str], frozenset[str], frozenset[str], bool]:
+def uses(module: str) -> tuple[frozenset[str], frozenset[str | re.Pattern[str]], frozenset[str], bool]:
     """The repo's modules that `module` imports or launches, and the other things it names: files, third-party
     packages, and modules that do not exist, such as one a change deletes. Then the modules of the `python -m`
     commands it holds, such as a component config's, and whether it starts a run with one of the repo's scripts."""
     path = REPO / modules()[module]
     tree = ast.parse(path.read_text())
     package = module if path.name == "__init__.py" else module.rpartition(".")[0]
-    found, other = {package}, set()
+    found: set[str] = {package}
+    other: set[str | re.Pattern[str]] = set()
     for node in imports(tree, lazy=True):
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
@@ -269,34 +278,42 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str], frozenset[str], b
     scripts, plugins = entry_points()
     if "vllm.plugins" in other:
         found |= plugins
-    launched, starts_run, commands = set(), False, set()
+    launched: set[str] = set()
+    starts_run = False
+    commands: set[int] = set()
     for node in ast.walk(tree):
-        head = [getattr(item, "value", None) for item in node.elts[:2]] if isinstance(node, ast.List) else []
-        if head == ["uv", "run"]:
-            # A test's command: its script starts the component processes, and vLLM loads the plugins
-            script = scripts.get(getattr(node.elts[2], "value", None))
-            if script is not None:
-                found |= {script, *plugins, *(name for name in scripts.values() if is_under(name, (COMPONENTS,)))}
-                starts_run = True
-        elif head == ["python", "-m"]:
-            # A process a run starts. Only the tests that start a run use its modules.
-            commands |= {id(item) for item in node.elts}
-            launched |= {item.value for item in node.elts if isinstance(item, ast.Constant)}
+        if isinstance(node, ast.List):
+            head = [getattr(item, "value", None) for item in node.elts[:2]]
+            if head == ["uv", "run"]:
+                # A test's command: its script starts the component processes, and vLLM loads the plugins
+                script = scripts.get(getattr(node.elts[2], "value", None))
+                if script is not None:
+                    found |= {script, *plugins, *(name for name in scripts.values() if is_under(name, (COMPONENTS,)))}
+                    starts_run = True
+            elif head == ["python", "-m"]:
+                # A process a run starts. Only the tests that start a run use its modules.
+                commands |= {id(item) for item in node.elts}
+                launched |= {
+                    item.value for item in node.elts if isinstance(item, ast.Constant) and isinstance(item.value, str)
+                }
         elif id(node) in commands:
             continue
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             # A module or a class by its path, or a file of the repo, such as a script a test runs
-            found |= {node.value, node.value.rpartition(".")[0], module_name(node.value)} - {None}
+            found.update(
+                n for n in (node.value, node.value.rpartition(".")[0], module_name(node.value)) if n is not None
+            )
             if "/" in node.value and len(node.value) < 200 and "\n" not in node.value:
                 other.add(node.value)
         elif isinstance(node, ast.JoinedStr):
             # A module or a file named at run time: f"prime_rl.trainer.{entrypoint}.train", f"configs/{name}.toml"
-            is_path = isinstance(node.values[0], ast.Constant) and "/" in node.values[0].value
+            first = node.values[0]
+            is_path = isinstance(first, ast.Constant) and isinstance(first.value, str) and "/" in first.value
             parts = [
                 re.escape(part.value)
-                if isinstance(part, ast.Constant)
+                if isinstance(part, ast.Constant) and isinstance(part.value, str)
                 else re.escape(module)
-                if ast.unparse(part.value) == "__name__"
+                if isinstance(part, ast.FormattedValue) and ast.unparse(part.value) == "__name__"
                 else r"[^/]+"
                 if is_path
                 else r"\w+"
@@ -316,7 +333,7 @@ def uses(module: str) -> tuple[frozenset[str], frozenset[str], frozenset[str], b
     return frozenset(found & modules().keys()), frozenset(other), frozenset(launched & modules().keys()), starts_run
 
 
-def used_by(test_files: set[str], models: tuple[str, ...] | None) -> tuple[set[str], set[str]]:
+def used_by(test_files: set[str], models: tuple[str, ...] | None) -> tuple[set[str], set[str | re.Pattern[str]]]:
     """The files of the repo's modules the tests use, and the other things those modules name."""
     names = {file: module for module, file in modules().items()}
     conftests = {
@@ -342,7 +359,7 @@ def used_by(test_files: set[str], models: tuple[str, ...] | None) -> tuple[set[s
     return {modules()[module] for module in seen}, other
 
 
-def affects(changed: str, files: set[str], other: set[str]) -> bool:
+def affects(changed: str, files: set[str], other: set[str | re.Pattern[str]]) -> bool:
     if any(fnmatch(changed, pattern) for pattern in COMMON_FILES):
         return True
     if any(fnmatch(changed, pattern) for pattern in IGNORED_FILES):
@@ -350,7 +367,7 @@ def affects(changed: str, files: set[str], other: set[str]) -> bool:
     if changed in files or changed in other or (module_name(changed) or "") in other.difference(modules()):
         return True
     if not (REPO / changed).exists():
-        names = {changed, module_name(changed)} - {None}
+        names = [n for n in (changed, module_name(changed)) if n is not None]
         if any(isinstance(item, re.Pattern) and any(item.fullmatch(name) for name in names) for item in other):
             return True
     for submodule, package in SUBMODULES.items():

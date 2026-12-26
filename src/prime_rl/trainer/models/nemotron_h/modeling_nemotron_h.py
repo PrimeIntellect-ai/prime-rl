@@ -31,11 +31,11 @@ class NemotronHMoE(MoE):
         self.fc1_latent_proj = nn.Linear(hidden_size, latent_size, bias=projection_bias)
         self.fc2_latent_proj = nn.Linear(latent_size, hidden_size, bias=projection_bias)
 
-    def prepare_expert_input(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.fc1_latent_proj(hidden_states)
+    def prepare_expert_input(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc1_latent_proj(x)
 
-    def prepare_expert_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.fc2_latent_proj(hidden_states)
+    def prepare_expert_output(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2_latent_proj(x)
 
 
 class NemotronHDecoderLayer(nn.Module):
@@ -214,7 +214,8 @@ class NemotronHModel(NemotronHPreTrainedModel):
 class NemotronHForCausalLM(NemotronHPreTrainedModel):
     def __init__(self, config: NemotronHConfig | NemotronHOmniConfig) -> None:
         super().__init__(config)
-        text_config = getattr(config, "text_config", config)
+        text_config = config.text_config if isinstance(config, NemotronHOmniConfig) else config
+        assert isinstance(text_config, NemotronHConfig)
         self.model = NemotronHModel(text_config)
         self.lm_head = VanillaOutputLinear(text_config.hidden_size, text_config.vocab_size)
 

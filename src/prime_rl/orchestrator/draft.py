@@ -24,6 +24,7 @@ class DraftLoader(Reconfigurable):
         self.load_time = 0.0
 
     def reconfigure(self, update: ConfigUpdate) -> None:
+        assert update.config.speculative_decoding is not None
         self.draft = update.config.speculative_decoding.draft
 
     async def sync(self) -> None:

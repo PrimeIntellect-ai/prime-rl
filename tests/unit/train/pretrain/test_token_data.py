@@ -2,6 +2,7 @@ import shutil
 from collections import Counter, defaultdict
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -36,11 +37,12 @@ def consecutive_documents(lengths: list[int], first: int = 0) -> list[list[int]]
     return [list(range(start, start + length)) for start, length in zip(starts, lengths)]
 
 
-def data_config(tmp_path: Path, sources: dict[str, dict], **data) -> PretrainDataConfig:
+def data_config(tmp_path: Path, sources: dict[str, dict], **data: Any) -> PretrainDataConfig:
     """Sources of the folders ``tmp_path / name``, with their settings (weight, repetitions)."""
+    kwargs: dict[str, Any] = {"seq_len": 16, "batch_size": 4, **data}
     return PretrainDataConfig(
         source=[{"name": name, "path": tmp_path / name, **settings} for name, settings in sources.items()],
-        **{"seq_len": 16, "batch_size": 4, **data},
+        **kwargs,
     )
 
 
@@ -134,7 +136,7 @@ def test_repetitions_read_a_subset_that_many_times(tmp_path):
     write_shard(tmp_path / "b" / "00.ds", consecutive_documents([8] * 200, 10**6))
     sources = {"a": {"weight": 0.5, "repetitions": 2.5}, "b": {"weight": 0.5}}
 
-    def read(max_steps: int) -> tuple[Counter, object, dict]:
+    def read(max_steps: int) -> tuple[Counter, Any, dict]:
         sampler = setup_token_dataset(
             data_config(tmp_path, sources, batch_size=8), max_steps=max_steps, dp_rank=0, dp_size=1
         ).sampler
@@ -448,7 +450,9 @@ def test_separator_check_skips_empty_files_and_documents(tmp_path: Path, monkeyp
             write_shard(tmp_path / name / file, documents)
     warnings = []
     monkeypatch.setattr(pretrain_data, "get_logger", lambda: SimpleNamespace(warning=warnings.append))
-    tokenizer = SimpleNamespace(all_special_ids=[eos], added_tokens_decoder={}, bos_token_id=None, decode=str)
+    tokenizer = cast(
+        Any, SimpleNamespace(all_special_ids=[eos], added_tokens_decoder={}, bos_token_id=None, decode=str)
+    )
     shards = TokenShards([tmp_path / "separated", tmp_path / "run-together"])
     warn_if_no_document_separator(shards, tokenizer)
     assert len(warnings) == 1
@@ -469,8 +473,11 @@ def test_eod_mask_loss_detects_the_shared_separator(tmp_path):
         write_shard(tmp_path / name / "00.ds", documents)
     # EOS + 1 is special only as an added token, like Qwen's <|endoftext|> once the trainer sets pad to EOS.
     added_tokens_decoder = {EOS + 1: SimpleNamespace(special=True)}
-    tokenizer = SimpleNamespace(
-        all_special_ids=[EOS], added_tokens_decoder=added_tokens_decoder, bos_token_id=None, decode=str
+    tokenizer = cast(
+        Any,
+        SimpleNamespace(
+            all_special_ids=[EOS], added_tokens_decoder=added_tokens_decoder, bos_token_id=None, decode=str
+        ),
     )
     assert detect_separator(TokenShards([tmp_path / "a", tmp_path / "b"]), tokenizer) == EOS
     assert detect_separator(TokenShards([tmp_path / "c"]), tokenizer) == EOS + 1
@@ -483,7 +490,7 @@ def test_eod_mask_loss_masks_nothing_on_bos_separated_shards(tmp_path, monkeypat
     first token."""
     bos = 1
     write_shard(tmp_path / "a" / "00.ds", [[bos, *document] for document in consecutive_documents([3, 5, 2] * 8)])
-    tokenizer = SimpleNamespace(all_special_ids=[bos], added_tokens_decoder={}, bos_token_id=bos, decode=str)
+    tokenizer = cast(Any, SimpleNamespace(all_special_ids=[bos], added_tokens_decoder={}, bos_token_id=bos, decode=str))
     infos = []
     monkeypatch.setattr(pretrain_data, "get_logger", lambda: SimpleNamespace(info=infos.append))
     assert detect_separator(TokenShards([tmp_path / "a"]), tokenizer) is None

@@ -4,6 +4,7 @@ import os
 import pickle
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 import torch
@@ -69,7 +70,7 @@ def save_checkpoint(path: Path, state: dict[str, torch.Tensor], row_chunks: int)
 @pytest.mark.parametrize("ngram_parts", [None, 3, 128])
 @pytest.mark.parametrize("frozen", [False, True])
 def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatch, tied, fp8, ngram_parts, frozen):
-    config_kwargs = dict(
+    config_kwargs: dict[str, Any] = dict(
         hidden_size=16,
         intermediate_size=16,
         num_attention_heads=2,
@@ -103,7 +104,7 @@ def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatc
             make_ngram_vocab_size_divisible_by=8,
             split_ngram_parts=ngram_parts,
         )
-        model = Qwen3_8FlashNextForCausalLM(config)
+        model = Qwen3_8FlashNextForCausalLM(cast(Any, config))
     if frozen:
         freeze_engram_tables(model)
 
@@ -177,7 +178,7 @@ def test_layer_export_matches_original_hf_weights(tmp_path, exporter, monkeypatc
 
 # A published DeepSeek-V4.1 layout at tiny widths: FP8 engram tables with scales, and the vision tower, aligner, image
 # vectors, vision routing bias and draft head that training drops. The tables train frozen.
-DSV41_SOURCE_CONFIG = {
+DSV41_SOURCE_CONFIG: dict[str, Any] = {
     "architectures": ["DeepseekV41ForCausalLM"],
     "model_type": "deepseek_v41",
     "image_token_id": 7,
@@ -528,7 +529,7 @@ def test_convert_exports_a_run_checkpoint_end_to_end(tmp_path, exporter, monkeyp
     run_config = {"model": {"name": str(model_dir)}, "tokenizer": {}}
     (config_dir / "trainer.json").write_text(json.dumps(run_config))
     # The run config keeps attn=auto, which the exporter must resolve without a GPU.
-    model_config = TrainerModelConfig(**run_config["model"], attn="flash_attention_2")
+    model_config = TrainerModelConfig(name=str(model_dir), attn="flash_attention_2")
     model = get_model(model_config, dtype=torch.float32)
     state = {
         name: torch.randn(tensor.shape) if tensor.is_floating_point() else torch.zeros(tensor.shape, dtype=tensor.dtype)
@@ -586,7 +587,7 @@ def test_convert_exports_a_lora_checkpoint_as_the_trainers_adapter(tmp_path, exp
     step_dir = run_dir / "checkpoints" / "step_1"
     config_dir = run_dir / "configs" / "latest" / "resolved"
     config_dir.mkdir(parents=True)
-    lora = {"rank": 8, "alpha": 16.0, "target_modules": ["q_proj", "experts"]}
+    lora: dict[str, Any] = {"rank": 8, "alpha": 16.0, "target_modules": ["q_proj", "experts"]}
     run_config = {"model": {"name": str(model_dir), "lora": lora}, "tokenizer": {}}
     (config_dir / "trainer.json").write_text(json.dumps(run_config))
     model = get_model(TrainerModelConfig(name=str(model_dir), attn="flash_attention_2"), dtype=torch.float32)

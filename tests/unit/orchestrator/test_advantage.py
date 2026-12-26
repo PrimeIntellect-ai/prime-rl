@@ -1,4 +1,5 @@
 import asyncio
+from typing import Any
 
 import numpy as np
 import pytest
@@ -157,14 +158,14 @@ def _make_group(rewards, completion_lengths=None, num_turns=None) -> list[vf.Epi
     return episodes
 
 
-def _scalar(episode: vf.Episode) -> float:
+def _scalar(episode: EpisodeHead) -> float:
     """The per-rollout advantage an algorithm assigned."""
     advantage = trace_advantage(episode.traces[0])
     assert advantage is not None, "episode has no trainable token"
     return advantage
 
 
-def _length_penalty_tokens(trace: vf.Trace, subagent_token_weight: float) -> tuple[float, float]:
+def _length_penalty_tokens(trace: vf.Trace[Any, Any, Any], subagent_token_weight: float) -> tuple[float, float]:
     """The output and new input tokens GRPO's length penalty weighs."""
     output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
     return output + subagent_token_weight * subagent_output, input + subagent_token_weight * subagent_input
@@ -177,9 +178,12 @@ def _score(algo, group: list[vf.Episode]) -> list[EpisodeHead]:
     return heads
 
 
+_NO_CLIENTS: Any = None
+
+
 def _grpo_heads(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[EpisodeHead]:
     config = GRPOAlgoConfig(length_penalty=length_penalty, length_weighted_baseline=length_weighted_baseline)
-    return _score(GRPOAlgorithm(config, clients=None), group)
+    return _score(GRPOAlgorithm(config, clients=_NO_CLIENTS), group)
 
 
 def _grpo(group: list[vf.Episode], length_penalty=None, length_weighted_baseline=False) -> list[float]:
@@ -189,7 +193,7 @@ def _grpo(group: list[vf.Episode], length_penalty=None, length_weighted_baseline
 
 def _max_rl(group: list[vf.Episode]) -> list[float]:
     """Drive ``MaxRLAlgorithm.score_group`` over the group's heads and read back each per-rollout scalar."""
-    return [_scalar(head) for head in _score(MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None), group)]
+    return [_scalar(head) for head in _score(MaxRLAlgorithm(MaxRLAlgoConfig(), clients=_NO_CLIENTS), group)]
 
 
 def _shaped(heads: list[EpisodeHead]) -> list[float | None]:
@@ -315,11 +319,17 @@ def test_max_rl_mean_normalized():
 
 def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
     """Each group's rl weights total 1, spread as 1/T_q over its trainable tokens, whatever its length."""
-    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=None)
+    algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=_NO_CLIENTS)
     for lengths in ([10, 30], [100, 300]):
         group = [received(episode) for episode in _make_group(rewards=[1.0, 0.0], completion_lengths=lengths)]
         asyncio.run(algo.score_group(group))
-        weights = [w for episode in group for sample in train_trace(episode.traces[0]) for w in sample.rl_weights]
+        weights = [
+            w
+            for episode in group
+            for sample in train_trace(episode.traces[0])
+            if sample.rl_weights is not None
+            for w in sample.rl_weights
+        ]
         assert sorted(set(weights)) == pytest.approx([0.0, 1.0 / sum(lengths)])
         assert sum(weights) == pytest.approx(1.0)
 
@@ -343,7 +353,7 @@ def test_linear_equal_lengths_reduce_to_plain_grpo():
 def test_grpo_reconfigure_applies_new_length_penalty():
     """A live update swaps the penalty for groups scored afterwards."""
     cfg = LinearLengthPenaltyConfig(num_output_tokens_weight=0.25, num_input_tokens_weight=0.0, num_turns_weight=0.0)
-    algo = GRPOAlgorithm(GRPOAlgoConfig(), clients=None)
+    algo = GRPOAlgorithm(GRPOAlgoConfig(), clients=_NO_CLIENTS)
     algo.reconfigure(GRPOAlgoConfig(length_penalty=cfg))
     group = [episode_head(episode) for episode in _make_group(rewards=[1.0, 1.0, 0.0], completion_lengths=[10, 20, 30])]
 
@@ -540,7 +550,7 @@ def test_length_penalty_ignores_discarded_compactions(penalty_type, term):
 # Shaped reward: the reward each advantage derives from, recorded with it.
 # --------------------------------------------------------------------------
 
-OUTPUT_ONLY = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
+OUTPUT_ONLY: dict[str, Any] = dict(num_output_tokens_weight=0.5, num_input_tokens_weight=0.0, num_turns_weight=0.0)
 
 
 @pytest.mark.parametrize(
@@ -601,17 +611,17 @@ def test_grpo_advantage_is_shaped_reward_minus_baseline(length_penalty, length_w
 @pytest.mark.parametrize(
     "algo,shaped,advantages",
     [
-        (GRPOAlgorithm(GRPOAlgoConfig(), clients=None), [1.0, 0.0], [0.5, -0.5]),
+        (GRPOAlgorithm(GRPOAlgoConfig(), clients=_NO_CLIENTS), [1.0, 0.0], [0.5, -0.5]),
         (
-            HierarchicalGRPOAlgorithm(HierarchicalGRPOAlgoConfig(episode_agents=["solver"]), clients=None),
+            HierarchicalGRPOAlgorithm(HierarchicalGRPOAlgoConfig(episode_agents=["solver"]), clients=_NO_CLIENTS),
             [1.0, 0.0],
             [0.5, -0.5],
         ),
         # baseline: the agent's reward EMA from 0, updated after each trace
-        (RAEAlgorithm(RAEAlgoConfig(decay=0.9), clients=None), [1.0, 0.0], [1.0, -0.1]),
+        (RAEAlgorithm(RAEAlgoConfig(decay=0.9), clients=_NO_CLIENTS), [1.0, 0.0], [1.0, -0.1]),
         # advantages that are not a reward minus a baseline record no shaped reward
-        (MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None), [None, None], [1.0, -1.0]),
-        (DebugAlgorithm(DebugAlgoConfig(), clients=None), [None, None], [1.0, 1.0]),
+        (MaxRLAlgorithm(MaxRLAlgoConfig(), clients=_NO_CLIENTS), [None, None], [1.0, -1.0]),
+        (DebugAlgorithm(DebugAlgoConfig(), clients=_NO_CLIENTS), [None, None], [1.0, 1.0]),
     ],
 )
 def test_shaped_reward_by_algorithm(algo, shaped, advantages):
@@ -686,7 +696,7 @@ def test_length_penalty_without_a_verdict_counts_reward_at_least_one(cfg, reward
 def test_echo_gives_a_uniform_reward_group_no_length_credit(length_penalty):
     """ECHO admits uniform-reward groups for its ce term; their rl advantage stays 0 under a length penalty."""
     group = _make_group([1.0, 1.0], completion_lengths=[10, 40])
-    echo = EchoAlgorithm(EchoAlgoConfig(length_penalty=length_penalty), clients=None)
+    echo = EchoAlgorithm(EchoAlgoConfig(length_penalty=length_penalty), clients=_NO_CLIENTS)
     assert [_scalar(head) for head in _score(echo, group)] == [0.0, 0.0]
     # GRPO shapes the same group by length; the sink never admits it for GRPO.
     assert _grpo(_make_group([1.0, 1.0], completion_lengths=[10, 40]), length_penalty=length_penalty)[0] > 0.0

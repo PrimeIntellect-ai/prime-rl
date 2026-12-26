@@ -26,7 +26,7 @@ def setup_model_source(config: EngineConfig) -> None:
     if is_remote_url(model):
         local_dir = str(fetch_remote_model_files(model))
         if getattr(config.vllm, "served_model_name", None) is None:
-            config.vllm.served_model_name = [model]
+            setattr(config.vllm, "served_model_name", [model])
         if config.vllm.tokenizer in (None, model):
             config.vllm.tokenizer = local_dir
         config.vllm.model = local_dir

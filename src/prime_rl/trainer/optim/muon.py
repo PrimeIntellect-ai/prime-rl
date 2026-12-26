@@ -224,8 +224,9 @@ def orthogonalize(
             # Equal partitions are a reshape: [B, P·r, n] -> [B·P, r, n]
             classes[parts[0], n].append((i, None, x.reshape(-1, parts[0], n)))
             continue
-        outputs[i] = torch.empty(matrices[i].shape, dtype=schedule.dtype, device=x.device)
-        output = outputs[i].view(x.shape)
+        out = torch.empty(matrices[i].shape, dtype=schedule.dtype, device=x.device)
+        outputs[i] = out
+        output = out.view(x.shape)
         for start, pattern, repeats in _segments(tuple(parts)):
             # [B, repeats, sum(pattern), n]: each position of the pattern is one batch [B·repeats, rows, n]
             source, target = (
@@ -482,12 +483,14 @@ class _Matrix:
 
     def local_shape(self, rank: int) -> list[int]:
         """The shape of ``rank``'s shard."""
+        assert self.sharding is not None
         shape = list(_local(self.param).shape)
         shape[self.sharding.dim] = self.sharding.sizes[rank]
         return shape
 
     def whole_shape(self) -> list[int]:
         """The shape of the gathered matrices: whole along the sharded dim, local along batch dims."""
+        assert self.sharding is not None
         shape = list(_local(self.param).shape)
         shape[self.sharding.dim] = sum(self.sharding.sizes)
         return shape
@@ -663,9 +666,10 @@ class Muon(Optimizer):
             if algorithm in ("muon", "dimuon"):
                 for param in group["params"]:
                     matrix = self._matrix(param, partitions.pop(param, (param.size(-2),)))
-                    self._matrices[param] = matrix
-                    if algorithm == "dimuon" and matrix is not None:
-                        self._dimuon[param] = _DimuonShard(param, matrix.partitions)
+                    if matrix is not None:
+                        self._matrices[param] = matrix
+                        if algorithm == "dimuon":
+                            self._dimuon[param] = _DimuonShard(param, matrix.partitions)
             elif algorithm == "sinkhorn":
                 for param in group["params"]:
                     if param.ndim != 2:
@@ -674,7 +678,7 @@ class Muon(Optimizer):
         if partitions:
             raise ValueError("matrix_partitions has parameters that are not Muon/Dimuon parameters of this optimizer")
 
-    def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> _Matrix:
+    def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> _Matrix | None:
         if param.ndim < 2:
             raise ValueError(f"Muon parameters must be matrices, got shape {tuple(param.shape)}")
         if sum(partitions) != param.size(-2) or min(partitions) <= 0:
@@ -784,6 +788,7 @@ class Muon(Optimizer):
         gathering = self._gather(plan.buckets[0], hyperparameters, grads) if plan.buckets else None
         scattering = None
         for i, bucket in enumerate(plan.buckets):
+            assert gathering is not None
             work, recv, send, conditioners = gathering
             if i + 1 < len(plan.buckets):
                 gathering = self._gather(plan.buckets[i + 1], hyperparameters, grads)
@@ -919,13 +924,14 @@ class Muon(Optimizer):
         buffer = recv.new_empty(sum(math.prod(shape) for shape in shapes))
         matrices = [piece.view(shape) for piece, shape in zip(buffer.split([math.prod(s) for s in shapes]), shapes)]
         for j, (m, matrix) in enumerate(zip(bucket.owned, matrices)):
+            assert m.sharding is not None
             torch.cat([shards[q][j].view(m.local_shape(q)) for q in range(world_size)], dim=m.sharding.dim, out=matrix)
         outputs = orthogonalize(matrices, [m.partitions for m in bucket.owned], self.schedule)
-        scattered = [
-            output.narrow(m.sharding.dim, m.sharding.offsets[q], m.sharding.sizes[q]).reshape(-1)
-            for q in range(world_size)
-            for output, m in zip(outputs, bucket.owned)
-        ]
+        scattered = []
+        for q in range(world_size):
+            for output, m in zip(outputs, bucket.owned):
+                assert m.sharding is not None
+                scattered.append(output.narrow(m.sharding.dim, m.sharding.offsets[q], m.sharding.sizes[q]).reshape(-1))
         send = torch.cat(scattered) if scattered else recv.new_empty(0, dtype=self.schedule.dtype)
         recv = send.new_empty(sum(bucket.send_splits))
         work = dist.all_to_all_single(

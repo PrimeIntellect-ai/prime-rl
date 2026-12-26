@@ -2,6 +2,7 @@
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 from prime_rl.env.types import RestoreRef, SaveResponse
 from prime_rl.orchestrator import envs
@@ -20,20 +21,21 @@ class FakeClient:
 
 def test_runs_go_to_the_least_loaded_replica():
     async def run():
-        env = Env(SimpleNamespace(resolved_name="env"), [])
-        env._env_clients = [FakeClient(), FakeClient()]
+        env = Env(cast(Any, SimpleNamespace(resolved_name="env")), [])
+        fake_clients = [FakeClient(), FakeClient()]
+        env._env_clients = cast(Any, fake_clients)
         env._in_flight = [0, 0]
-        client = None
+        client: Any = None
         tasks = [asyncio.create_task(env.run(client, "m", env.sampling, None, {})) for _ in range(4)]
         await asyncio.sleep(0)
-        assert [c.runs for c in env._env_clients] == [2, 2]
-        env._env_clients[0].release.set()
+        assert [c.runs for c in fake_clients] == [2, 2]
+        fake_clients[0].release.set()
         await asyncio.sleep(0)
         assert env._in_flight == [0, 2]
         tasks.append(asyncio.create_task(env.run(client, "m", env.sampling, None, {})))
         await asyncio.sleep(0)
-        assert env._env_clients[0].runs == 3
-        env._env_clients[1].release.set()
+        assert fake_clients[0].runs == 3
+        fake_clients[1].release.set()
         await asyncio.gather(*tasks)
         assert env._in_flight == [0, 0]
 
@@ -60,9 +62,9 @@ def test_save_merges_the_replicas_that_answer_in_time(monkeypatch):
     monkeypatch.setattr(envs, "SAVE_REPLY_SECONDS", 0.0)
 
     async def run():
-        env = Env(SimpleNamespace(resolved_name="test"), [])
+        env = Env(cast(Any, SimpleNamespace(resolved_name="test")), [])
         fast, failing, slow = SaveClient("r1"), SaveClient("r2", fails=True), SaveClient("r3", waits=True)
-        env._env_clients = [fast, failing, slow]
+        env._env_clients = cast(Any, [fast, failing, slow])
         restores = await env.save("/ckpt", timeout=0.05)
         assert restores == {"r1": fast.restore}
         assert env.orphan_snapshots == [{"id": "unused-r1"}]

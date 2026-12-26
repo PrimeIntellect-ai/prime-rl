@@ -2,6 +2,7 @@ import asyncio
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -80,4 +81,4 @@ def test_eval_prime_monitor_without_credentials_fails_at_launch(tmp_path, monkey
     monitor.output_dir, monitor.mode, monitor.runs = tmp_path, "online", {}
     eval_config = SimpleNamespace(model="m", source=[])
     with pytest.raises(RuntimeError, match=r"prime login.*--no-monitors\.prime"):
-        asyncio.run(monitor._init_evaluations(eval_config))
+        asyncio.run(monitor._init_evaluations(cast(Any, eval_config)))

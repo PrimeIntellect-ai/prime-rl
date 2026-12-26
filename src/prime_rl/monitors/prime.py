@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 import atexit
 import os
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import msgspec
 import prime_runs as pr
@@ -56,7 +56,7 @@ def _base_url() -> str | None:
 def register(
     config: RLConfig | OrchestratorConfig | SupervisedTrainerSection | None,
     name: str | None,
-    mode: str,
+    mode: Literal["online", "disabled"],
     id: str | None = None,
 ) -> pr.Run:
     """Attach to the platform run ``id``, or register ``config``'s training run with the
@@ -114,7 +114,7 @@ def register(
 
 
 @contextmanager
-def launch_run(config: RLConfig | SupervisedTrainerSection, prime: PrimeMonitorConfig | None) -> Iterator[None]:
+def launch_run(config: RLConfig | SupervisedTrainerSection, prime: PrimeMonitorConfig | None) -> Generator[None]:
     """Register the launch's Prime run around starting its components, which attach to
     it: its id becomes ``$PRL_RUN_ID``. A launch that fails marks the run failed, and one
     that ends cleanly finishes it once every component exited - the components only flush
@@ -167,7 +167,7 @@ class PrimeMonitor(Monitor):
     async def init(self, config: BaseConfig | None, output_dir: Path, producer: str | None = None) -> None:
         self.output_dir = output_dir
         self.producer = producer
-        self.mode = mode = os.getenv(pr.MODE_ENV) or "online"
+        self.mode = mode = cast(Literal["online", "disabled"], os.getenv(pr.MODE_ENV) or "online")
         self.run: pr.Run | None = None
         # (env, step) -> its open evaluation; None once opening it failed, so the epoch's
         # episodes do not retry the platform on every arrival
@@ -185,7 +185,11 @@ class PrimeMonitor(Monitor):
         # The launcher registered the run (or a managed launch pre-created it) - attach
         # instead of registering a duplicate. The registering process owns the attached
         # run's failure marking; a clean finish() completes it.
-        train_config = None if attaches else config
+        train_config = (
+            config
+            if not attaches and isinstance(config, (RLConfig, OrchestratorConfig, SupervisedTrainerSection))
+            else None
+        )
         self.run = await asyncio.to_thread(register, train_config, self.config.name, mode, run_id)
         if self.run.url:
             attached = " (attached via $PRL_RUN_ID)" if self.run.attached else ""
@@ -197,6 +201,7 @@ class PrimeMonitor(Monitor):
             await asyncio.to_thread(self._record_run)
 
     def _record_run(self) -> None:
+        assert self.run is not None
         register_links(self.output_dir, "prime", 1 if self.run.url else 0)
         if self.run.url:
             record = {"kind": "train", "id": self.run.id, "url": self.run.url}

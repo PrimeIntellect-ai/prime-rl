@@ -156,11 +156,14 @@ class EngineConfig(EngineSection, ComponentConfig):
         return (
             self.server_per_rank
             and vllm.enable_expert_parallel
+            and isinstance(vllm.data_parallel_size, int)
+            and vllm.data_parallel_size_local is not None
             and vllm.data_parallel_size > vllm.data_parallel_size_local
         )
 
     def ports(self, placement: Placement) -> list[LaunchPort]:
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        assert servers is not None
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
         if self.pd_sidecar is not None:
             port = self.server.port + self.pd_sidecar.port_offset
@@ -193,6 +196,7 @@ class EngineConfig(EngineSection, ComponentConfig):
     def endpoints(self, component: str, role: Literal["prefill", "decode"] | None = None) -> EngineEndpoints:
         """The API servers that the engine ``component`` runs on each of its nodes."""
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
+        assert servers is not None
         return EngineEndpoints(
             component=component, role=role, port=self.server.port, servers_per_node=servers, host=self.server.host
         )
@@ -217,6 +221,7 @@ class EngineConfig(EngineSection, ComponentConfig):
         server, a vLLM limit."""
         vllm = self.vllm
         local_ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
+        assert isinstance(local_ranks, int) and isinstance(vllm.api_server_count, int)
         if self.weight_broadcast.type != "filesystem" and not vllm.enable_lora and vllm.api_server_count < local_ranks:
             raise ValueError(
                 f"inference.vllm.api_server_count ({vllm.api_server_count}) is below the engine's {local_ranks} "
@@ -421,7 +426,7 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
         return
     # These settings are for reading a checkpoint; vLLM rejects them with placeholder weights
     if "model_loader_extra_config" in (engine.vllm.model_extra or {}):
-        engine.vllm.model_loader_extra_config = None
+        setattr(engine.vllm, "model_loader_extra_config", None)
     for draft in engine.speculative_configs:
         draft_keys = {key.replace("-", "_") for key in draft}
         # vLLM treats a draft with a model but no method as a draft_model draft

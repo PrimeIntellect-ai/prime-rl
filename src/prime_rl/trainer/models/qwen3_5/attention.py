@@ -40,10 +40,11 @@ class Qwen3_5Attention(FlashAttention):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cu_seqlens: torch.LongTensor,
-        max_seqlen: int,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        cu_seqlens: torch.LongTensor | None = None,
+        max_seqlen: int | None = None,
     ) -> tuple[torch.Tensor, None]:
+        assert position_embeddings is not None and cu_seqlens is not None and max_seqlen is not None
         batch_size, sequence_length, _ = hidden_states.shape
 
         query_states, key_states, value_states = self.project_qkv(hidden_states)

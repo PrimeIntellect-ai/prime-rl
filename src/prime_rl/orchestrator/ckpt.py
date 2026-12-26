@@ -33,7 +33,7 @@ from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, overload
 
 import msgspec
 import numpy as np
@@ -322,13 +322,16 @@ def is_episode(result: DispatchResult) -> bool:
 
 
 def is_train_result(result: DispatchResult) -> bool:
-    if is_episode(result):
-        return result.run is not None and result.run.work.type == "train"
-    return result.kind == "train"
+    if isinstance(result, DispatchFailure | GroupCancellation):
+        return result.kind == "train"
+    work = getattr(result.run, "work", None)
+    return work is not None and work.type == "train"
 
 
 def result_env_name(result: DispatchResult) -> str:
-    return result.env.name if is_episode(result) else result.env_name
+    if isinstance(result, DispatchFailure | GroupCancellation):
+        return result.env_name
+    return result.env.name or result.env.id
 
 
 def count_open_work(work: dict) -> dict[str, int]:
@@ -430,6 +433,14 @@ def _dump_episode(episode: EpisodeHead) -> dict:
     return dumped
 
 
+@overload
+def _dump_sample(sample: QueuedSample) -> QueuedSample: ...
+
+
+@overload
+def _dump_sample(sample: SampleRef) -> SampleRef: ...
+
+
 def _dump_sample(sample: QueuedSample | SampleRef) -> QueuedSample | SampleRef:
     if isinstance(sample, QueuedSample):
         return dataclasses.replace(sample, ref=_dump_sample(sample.ref))
@@ -442,6 +453,14 @@ def _load_episode(dumped: dict, arrays_url: str) -> EpisodeHead:
         if payload and payload["url"] == PERSISTED_URL:
             payload["url"] = arrays_url
     return EpisodeHead.from_checkpoint(dumped)
+
+
+@overload
+def _load_sample(sample: QueuedSample, arrays_url: str) -> QueuedSample: ...
+
+
+@overload
+def _load_sample(sample: SampleRef, arrays_url: str) -> SampleRef: ...
 
 
 def _load_sample(sample: QueuedSample | SampleRef, arrays_url: str) -> QueuedSample | SampleRef:
@@ -538,7 +557,7 @@ def read_open_work(directory: Path, arrays_url: str) -> dict:
         episodes = [_load_episode(episode, arrays_url) for episode in batch["episodes"]]
         return TrainBatch(
             cohort=TrainEpisodes(episodes, sampled_trace_ids=set(batch["sampled_trace_ids"])),
-            samples=[_load_sample(sample, arrays_url) for sample in batch["samples"]],
+            samples=[_load_sample(sample, arrays_url) for sample in batch["samples"] if isinstance(sample, SampleRef)],
         )
 
     return _map_open_work(

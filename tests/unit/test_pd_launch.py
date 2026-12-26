@@ -5,6 +5,7 @@ import sys
 import threading
 import types
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -25,7 +26,7 @@ from prime_rl.utils.config import cli
 from prime_rl.utils.pathing import write_component_configs
 from prime_rl.utils.wiring import Wiring
 
-MULTI_NODE_RL = {
+MULTI_NODE_RL: dict[str, Any] = {
     "deployment": {"type": "multi_node", "num_train_nodes": 2, "num_infer_nodes": 2},
     "inference": {},
     "trainer": {},
@@ -173,6 +174,7 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
     ]
 
     local = InferenceConfig(vllm={"data_parallel_size": 2}).components()["router"]
+    assert isinstance(local, RouterConfig)
     cmd = router_command(wire_router(local, Wiring()))
     assert cmd[cmd.index("--intra-node-data-parallel-size") + 1] == "2"
     assert cmd[cmd.index("--worker-urls") + 1 :] == ["http://localhost:8100"]
@@ -180,7 +182,9 @@ def test_router_entrypoint_builds_pd_and_colocated_commands(tmp_path: Path):
     assert cmd[cmd.index("--request-timeout-secs") + 1] == "14400"
 
     llmd = InferenceConfig(router={"type": "llm-d"}, deployment={"type": "multi_node"}, slurm={})
-    assert llmd.components()["router"].router.type == "llm-d"
+    llmd_router = llmd.components()["router"]
+    assert isinstance(llmd_router, RouterConfig)
+    assert llmd_router.router.type == "llm-d"
 
 
 def test_a_group_spanning_nodes_runs_a_server_per_rank_rooted_on_its_first_node():
@@ -246,11 +250,12 @@ def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path:
     for components in (inference.components(), rl.components()):
         for key in ("engine-prefill", "engine-decode"):
             engine = components[key]
+            assert isinstance(engine, EngineConfig)
             assert engine.vllm.enable_expert_parallel is expert_parallel
             servers = rank_servers(engine, Wiring({key: ["node-0"]}, key, 0), list(range(8)))
             sizes = {server.config.vllm.data_parallel_size for server in servers}
             assert sizes == ({engine.vllm.data_parallel_size} if expert_parallel else {1})
-            assert engine.vllm.data_parallel_size > 1
+            assert isinstance(engine.vllm.data_parallel_size, int) and engine.vllm.data_parallel_size > 1
 
 
 def test_each_inference_replica_roots_its_expert_group_on_its_own_node(tmp_path: Path):
@@ -262,7 +267,9 @@ def test_each_inference_replica_roots_its_expert_group_on_its_own_node(tmp_path:
         output_dir=tmp_path,
     )
     hosts = {"engine": ["node-0", "node-1"]}
-    servers = rank_servers(config.components()["engine"], Wiring(hosts, "engine", 1), list(range(8)))
+    engine = config.components()["engine"]
+    assert isinstance(engine, EngineConfig)
+    servers = rank_servers(engine, Wiring(hosts, "engine", 1), list(range(8)))
     assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8))
     assert "node-0" not in {server.config.vllm.data_parallel_address for server in servers}
     assert {server.config.vllm.data_parallel_size for server in servers} == {8}
@@ -275,7 +282,9 @@ def test_an_expert_parallel_inference_engine_roots_its_group_on_the_first_node()
         deployment={"type": "multi_node", "num_nodes": 2}, vllm={"enable_expert_parallel": True}, slurm={}
     )
     hosts = {"engine": ["node-0", "node-1"]}
-    servers = rank_servers(config.components()["engine"], Wiring(hosts, "engine", 1), list(range(8)))
+    engine = config.components()["engine"]
+    assert isinstance(engine, EngineConfig)
+    servers = rank_servers(engine, Wiring(hosts, "engine", 1), list(range(8)))
     assert [server.config.vllm.data_parallel_rank for server in servers] == list(range(8, 16))
     assert {server.config.vllm.data_parallel_address for server in servers} == {"node-0"}
     assert {server.config.vllm.data_parallel_size for server in servers} == {16}
@@ -477,7 +486,9 @@ def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path
     )
     assert pd_inf.components()["mooncake"] == MooncakeMasterConfig(lease_ttl_s=60.0, disk_path=Path("/mnt/kv"))
     assert pd_inf.placement()["mooncake"] == Placement(colocate=["engine-prefill"])
-    assert build_mooncake_master_cmd(pd_inf.mooncake_master_config()) == [
+    master_cfg = pd_inf.mooncake_master_config()
+    assert master_cfg is not None
+    assert build_mooncake_master_cmd(master_cfg) == [
         "mooncake_master",
         "-rpc_port=50051",
         "-enable_http_metadata_server",
@@ -716,12 +727,13 @@ def test_slurm_mooncake_master_is_a_launch_service_and_engines_join_it(tmp_path:
         ({"type": "multi_node", "num_nodes": 2}, "engine"),
         ({"type": "disaggregated"}, "engine-prefill"),
     ):
+        dep_type = str(deployment["type"])
         config = InferenceConfig(
-            deployment=deployment, slurm={}, output_dir=tmp_path / deployment["type"], kv_cache_offload=offload
+            deployment=deployment, slurm={}, output_dir=tmp_path / dep_type, kv_cache_offload=offload
         )
         script = write_slurm_script(config).read_text()
         assert "mooncake_client @" not in script and "mooncake @" not in script
-        [launch_path] = (tmp_path / deployment["type"]).glob("launcher/bundles/*/resolved/launch.json")
+        [launch_path] = (tmp_path / dep_type).glob("launcher/bundles/*/resolved/launch.json")
         launch = json.loads(launch_path.read_text())
         master = launch["components"]["mooncake"]
         assert (master["command"], master["kind"], master["colocate"]) == (["mooncake"], "service", [engine_key])

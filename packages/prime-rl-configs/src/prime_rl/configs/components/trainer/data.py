@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -79,15 +80,15 @@ class BaseSourceConfig(BaseConfig):
     (tokens in pretraining, rows in SFT)."""
 
 
-def check_sources(sources: list[BaseSourceConfig]) -> None:
+def check_sources(sources: Sequence[BaseSourceConfig]) -> None:
     """Raise if two sources share a name, or the weights are set on only some sources or sum to 0."""
     names = [source.name for source in sources]
     if len(set(names)) < len(names):
         raise ValueError(f"data.source: the names must be unique, got {names}")
-    weights = [source.weight for source in sources]
-    if None in weights and any(weight is not None for weight in weights):
+    set_weights = [source.weight for source in sources if source.weight is not None]
+    if set_weights and len(set_weights) < len(sources):
         raise ValueError("data.source: set weight on every source or on none (natural shares)")
-    if None not in weights and sum(weights) <= 0:
+    if len(set_weights) == len(sources) and sum(set_weights) <= 0:
         raise ValueError("data.source: the weights must sum to more than 0")
 
 
@@ -262,7 +263,7 @@ class SFTDataConfig(BaseDataConfig):
 class SFTValConfig(BaseValConfig):
     """SFT validation: the loss on the rows of held-out sources."""
 
-    data: SFTDataConfig
+    data: SFTDataConfig  # ty: ignore[incompatible-mutable-override]
     """The held-out sources to validate on. Fake data is not allowed."""
 
     @model_validator(mode="after")

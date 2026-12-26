@@ -146,6 +146,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return 1
+        assert isinstance(inference.vllm.data_parallel_size, int)
         return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
 
     def resolved_inference(self) -> InferenceSection | None:
@@ -176,7 +177,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
         )
 
-    def trainer_config(self) -> SupervisedTrainerSection:
+    def trainer_config(self) -> ComponentConfig:
         """The trainer process's config: the trainer fields at the top level."""
         raise NotImplementedError
 
@@ -218,6 +219,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return {}
+        assert self.weight_broadcast is not None
         # The launcher gives the engine the run's admin token, so it may not serve its admin routes open. Each node
         # of a multi-node run starts its own engine, with a server per rank.
         engine = inference.engine_config(
@@ -271,7 +273,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         # The trainer opens the shared W&B run; the online evals, which drain after it exits, finish it.
         components: dict[str, ComponentConfig] = {
             "trainer": trainer.model_copy(
-                update={"monitors": trainer.monitors.share_wandb("trainer", "trainer", "online-eval")}
+                update={"monitors": self.monitors.share_wandb("trainer", "trainer", "online-eval")}
             ),
             "online-eval": online_eval.model_copy(
                 update={"monitors": online_eval.monitors.share_wandb("online-eval", "trainer", "online-eval")}

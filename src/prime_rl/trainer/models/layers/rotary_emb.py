@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 from torch import nn
@@ -14,6 +14,7 @@ def _compute_default_rope_parameters(
     layer_type: str | None = None,
 ) -> tuple["torch.Tensor", float]:
     """Computes standard RoPE inverse frequencies without any scaling (factor=1.0)."""
+    assert config is not None
     config.standardize_rope_params()
     rope_parameters_dict = config.rope_parameters[layer_type] if layer_type is not None else config.rope_parameters
 
@@ -34,7 +35,7 @@ if "default" not in ROPE_INIT_FUNCTIONS:
 class RotaryEmbeddingConfig:
     max_position_embeddings: int
     rope_type: str
-    model_config: any
+    model_config: Any
 
 
 class RotaryEmbedding(nn.Module):

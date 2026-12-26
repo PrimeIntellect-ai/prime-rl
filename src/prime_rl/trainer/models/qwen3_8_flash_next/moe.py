@@ -1,4 +1,3 @@
-from prime_rl.trainer.models.layers.activations import ActivationType
 from prime_rl.trainer.models.layers.mlp import SigmoidGatedFeedForward
 from prime_rl.trainer.models.layers.moe import GroupedExperts, MoE, TokenChoiceTopKRouter
 
@@ -14,7 +13,7 @@ class SigmoidOutputGatedMoE(MoE):
         shared_expert_hidden_dim: int,
         num_experts: int,
         top_k: int,
-        activation: ActivationType,
+        activation: str,
         init_std: float,
         load_balance_coeff: float | None = None,
     ) -> None:

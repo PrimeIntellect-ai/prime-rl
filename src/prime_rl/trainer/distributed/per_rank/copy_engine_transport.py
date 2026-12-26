@@ -51,6 +51,7 @@ class CopyEngineTransport(Transport):
         """Write this rank's rows into its next slot and start pulling every peer's rows here, one group after the
         other. Slots too small for any sender's regions grow, to at least ``reserve`` (`CopyEngineAllToAll.fit`):
         every rank computes the same regions, from the split matrix."""
+        assert splits is not None
         payloads = [p for group in groups for p in group]
         row_bytes = [p.shape[1] * p.element_size() for p in payloads]
         layouts = [_regions(row_bytes, rows) for rows in splits.peer_send_rows]

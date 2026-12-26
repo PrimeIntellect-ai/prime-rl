@@ -59,7 +59,8 @@ def parse_dynamo_workers(
             raise DynamoDiscoveryPending("Dynamo worker is not ready")
         if raw_worker.get("admin_base_url") is None:
             raise DynamoDiscoveryPending("Dynamo worker is missing admin_base_url")
-        if type(raw_worker.get("world_size")) is not int or raw_worker["world_size"] < 1:
+        world_size = raw_worker.get("world_size")
+        if type(world_size) is not int or world_size < 1:
             raise ValueError("Dynamo worker must report a positive world_size")
         worker = DynamoWorker.model_validate(raw_worker)
         try:
@@ -553,13 +554,15 @@ class DynamoAdminPlane(AdminPlane):
                 return time.perf_counter() - start
 
             results = await asyncio.gather(*map(install, clients), return_exceptions=True)
+            transfer_times: list[float] = []
             for result in results:
                 if isinstance(result, BaseException):
                     raise result
+                transfer_times.append(result)
             if self.after_transfer is not None:
                 await self.after_transfer()
             resume_times = await _resume_engines(clients)
-            self.update_times = {"pause": pause_times, "transfer": results, "resume": resume_times}
+            self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
         get_logger().info(f"Installed policy v{step} on {len(clients)} Dynamo worker(s) through ModelExpress")
 
     async def aclose(self) -> None:

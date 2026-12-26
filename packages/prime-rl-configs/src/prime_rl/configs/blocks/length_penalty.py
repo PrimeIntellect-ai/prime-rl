@@ -25,7 +25,7 @@ class LinearLengthPenaltyConfig(BaseConfig):
 class LinearSubagentLengthPenaltyConfig(LinearLengthPenaltyConfig):
     """Linear penalty using per-call output and new input tokens, weighted by semantic subagent membership before group normalization. Assumes branches do not share physical prefixes."""
 
-    type: Literal["linear-subagent"] = "linear-subagent"  # type: ignore[assignment]
+    type: Literal["linear-subagent"] = "linear-subagent"  # ty: ignore[incompatible-attribute-override]
 
     subagent_token_weight: float = Field(0.0, ge=0, le=1, allow_inf_nan=False)
     """Multiplier on subagent input and output tokens before group normalization. Uses harness-declared ``subagent_call`` edges and their continuations, compaction attempts, and compacted contexts; unlabelled calls count at full weight. Nested subagents use the same multiplier. 0 excludes subagent tokens, 1 counts them fully. Does not change the turns term or training-token weights."""

@@ -299,7 +299,7 @@ class Glm5NextForCausalLM(Glm5NextPreTrainedModel):
         fp8_kv = getattr(config, "kv_precision", "bf16") == "fp8"
         self.model = (
             Glm5NextModel(config, dsa_backend, fp8_kv)
-            if hasattr(config, "text_config")
+            if isinstance(config, Glm5NextConfig)
             else Glm5NextTextModel(config, dsa_backend, fp8_kv)
         )
         self.vocab_size = text_config.vocab_size

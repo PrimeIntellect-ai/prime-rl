@@ -435,6 +435,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 dist.all_reduce(has_data, op=dist.ReduceOp.MIN)
                 if has_data.item() == 0:
                     break
+                assert micro_batch is not None
                 loss_sum, token_count = compute_loss(micro_batch)
                 if not torch.isnan(loss_sum.detach()):
                     total_loss_sum += loss_sum.detach()
@@ -450,6 +451,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         return mean_loss, nan_count.item()
 
     def run_sft_validation(step: int) -> dict[str, float]:
+        assert isinstance(config, SFTTrainerConfig)
+        assert config.val is not None
         val_dataset = setup_sft_dataset(
             tokenizer,
             config.val.data,

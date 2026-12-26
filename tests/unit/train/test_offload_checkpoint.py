@@ -30,12 +30,12 @@ import shutil
 import sys
 import time
 import traceback
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from itertools import permutations
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal, cast
 
 import pytest
 import torch
@@ -331,7 +331,7 @@ class Env:
         self.output_dir = output_dir
         self.models_dir = output_dir / "models"
         self.tokenizer = setup_tokenizer(TokenizerConfig(name=TOKENIZER), model_name=TOKENIZER)
-        self.layouts: dict[tuple[int, int], ParallelDims] = {}
+        self.layouts: dict[tuple[int, int | Literal["auto"]], ParallelDims] = {}
         self.rows: dict[str, list[dict]] = {}
         self.initial_weights: dict[str, dict] = {}
         self.hashes: dict[Setup, dict] = {}
@@ -390,6 +390,7 @@ class Env:
         which is also written next to it for later loads."""
         manager = self.ckpt_manager(run.setup)
         saved = run.train(until, manager)
+        assert saved is not None
         manager.wait()
         if get_world().is_master:
             (self.ckpt_dir(run.setup) / "saved.json").write_text(json.dumps(saved))
@@ -483,7 +484,7 @@ class Run:
             summed_loss,
             len(micro_batches),
             parallel_dims,
-            self.perf_counter,
+            cast(Any, self.perf_counter),
             self.gradient_manager,
             sums={"loss_tokens": loss_tokens},
         )
@@ -707,7 +708,7 @@ def run_reconfigure(case: Reconfigure, env: Env) -> dict:
     }
 
 
-RUNNERS = {
+RUNNERS: dict[type, Callable[..., dict]] = {
     Offload: run_offload,
     Partitions: run_partitions,
     Fusions: run_fusions,

@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from statistics import mean, median
 
@@ -132,10 +132,10 @@ def parse_prometheus_text(text: str) -> dict[str, EngineSnapshot]:
 
 
 def build_metrics_endpoints(
-    admin_clients: list[AsyncClient], roles: list[str | None] | None = None
+    admin_clients: list[AsyncClient], roles: Sequence[str | None] | None = None
 ) -> list[MetricsEndpoint]:
     """Attach optional P/D roles and stable display names to admin clients."""
-    resolved_roles = resolve_client_roles(len(admin_clients), roles)
+    resolved_roles = resolve_client_roles(len(admin_clients), list(roles) if roles is not None else None)
 
     endpoints: list[MetricsEndpoint] = []
     counts: dict[str, int] = {}
@@ -315,7 +315,7 @@ class InferenceMetricsCollector:
     def __init__(
         self,
         admin_clients: list[AsyncClient],
-        roles: list[str | None] | None = None,
+        roles: Sequence[str | None] | None = None,
         on_load: Callable[[list[EngineLoadSample]], None] | None = None,
         log_metrics: bool = True,
     ):

@@ -3,6 +3,7 @@ the trace the worker finished with, for whoever shows it live."""
 
 import asyncio
 import copy
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -88,7 +89,7 @@ async def test_failed_send_is_diffed_again():
         traces = [trace]
     assembly = EpisodeAssembly()
     for frame in frames:
-        assembly.apply(unpack(frame))
+        assembly.apply(cast(dict[str, Any], unpack(frame)))
     assert len(assembly.traces[trace.id]["nodes"]) == 3
     assert len(assembly.traces[trace.id]["calls"]) == 2
 
@@ -121,7 +122,7 @@ async def test_deltas_stream_once_and_reassemble_the_episode():
         episode = Episode(env=EnvInfo(id="my-env"), task=trace.task, ok=True, traces=[trace])
         traces = list(episode.traces)
     # The exit flushed the tail (reward, stop, ok) without re-sending any node.
-    deltas = [unpack(frame) for frame in frames]
+    deltas: list[dict[str, Any]] = [cast(dict[str, Any], unpack(frame)) for frame in frames]
     sent_nodes = sum(len(delta.get("nodes", [])) for delta in deltas)
     sent_calls = sum(len(delta.get("calls", [])) for delta in deltas)
     assert (sent_nodes, sent_calls) == (3, 2)
@@ -135,14 +136,15 @@ async def test_deltas_stream_once_and_reassemble_the_episode():
         assembly.apply(delta)
     assert deltas == handed, "assembling never mutates a delta the caller holds"
     head = dump(episode, exclude={"traces"})
-    traces = [{key: value for key, value in assembly.traces[trace.id].items() if key != "pending"}]
-    rebuilt = WireEpisode.model_validate(unpack(pack({**head, "traces": traces})))
+    assembled_traces = [{key: value for key, value in assembly.traces[trace.id].items() if key != "pending"}]
+    rebuilt = WireEpisode.model_validate(unpack(pack({**head, "traces": assembled_traces})))
     assert rebuilt.ok and rebuilt.traces[0].id == trace.id
     assert rebuilt.traces[0].messages == trace.messages
     # Training arrays stay in the worker.
     assert rebuilt.traces[0].nodes[1].routed_experts is None
     assert rebuilt.traces[0].nodes[0].semantic_parents == trace.nodes[0].semantic_parents
-    assert rebuilt.traces[0].rewards["match"].value == 1.0
+    reward = rebuilt.traces[0].rewards["match"]
+    assert reward is not None and reward.value == 1.0
     assert rebuilt.traces[0].stop_condition == "agent_completed"
     assert len(rebuilt.traces[0].calls) == 2
 
@@ -171,7 +173,7 @@ async def test_discarded_attempt_drops_its_trace():
         traces.append(second)
         streamer.watch(second)
         await settle()
-    deltas = [unpack(frame) for frame in frames]
+    deltas = [cast(dict[str, Any], unpack(frame)) for frame in frames]
     assert {"trace": first.id, "discard": True} in deltas
     assembly = EpisodeAssembly()
     for delta in deltas:

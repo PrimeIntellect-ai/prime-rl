@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 from verifiers.v1.runtimes import set_base_sandbox_labels
 
 if TYPE_CHECKING:
@@ -295,6 +295,7 @@ class Orchestrator:
         )
         if config.speculative_decoding is not None:
             # A draft restored from live updates loads with the startup policy.
+            assert self.launch_draft is not None
             self.draft_loader = DraftLoader(self.admin_plane, self.launch_draft, config.speculative_decoding.draft)
             self.admin_plane.after_transfer = self.draft_loader.sync
 
@@ -545,9 +546,13 @@ class Orchestrator:
         ]
         if config.control is not None:
             loop = asyncio.get_running_loop()
+
+            def wake_control() -> None:
+                loop.call_soon_threadsafe(self.control_requested.set)
+
             self.controller = Controller(
                 requires_step=True,
-                on_submit=lambda: loop.call_soon_threadsafe(self.control_requested.set),
+                on_submit=wake_control,
                 read_config=lambda: (self.config_revision, self.config),
                 check_config=self.check_config,
             )
@@ -556,6 +561,7 @@ class Orchestrator:
         # A failed component (e.g. the watcher after a weight update fails) cancels the step loop
         # wherever it waits, instead of relying on the loop to poll for it.
         main_task = asyncio.current_task()
+        assert main_task is not None
 
         def on_component_done(task: asyncio.Task) -> None:
             self._on_component_done(task, main_task)
@@ -665,6 +671,7 @@ class Orchestrator:
                 case Phase.COLLECTING | Phase.DRAINING:
                     await self.collect()
                 case Phase.SHIPPING:
+                    assert self.step_loop.batch is not None
                     await self.ship(self.step_loop.batch)
                 case Phase.FINISHING:
                     await self.finish()
@@ -869,12 +876,17 @@ class Orchestrator:
         # it only after the orchestrator applied the previous policy, so a rollout checkpoint
         # written before that finds the batch here, unshipped.
         send_start_time = time.perf_counter()
+        assert self.sender is not None
         send_batch_time = await self.sender.send(step_batch)
         shipped_at = time.perf_counter()
         # The trainer's first step in a process includes its warmup, so its pace counts from the second one
         self.ships += 1
         trainer_bound = self.ships > 2 and self.sender.last_wait_s >= TRAINER_BOUND_WAIT_S
-        self.trainer_rate = batch.cohort.num_traces / (shipped_at - self.shipped_at) if trainer_bound else None
+        self.trainer_rate = (
+            batch.cohort.num_traces / (shipped_at - self.shipped_at)
+            if trainer_bound and self.shipped_at is not None
+            else None
+        )
         self.shipped_at = shipped_at
         self.trainer_capacity.shipped(batch.cohort.num_traces, self.sender.last_requested_at)
         self.concurrency.trainer_shipped()
@@ -1070,6 +1082,7 @@ class Orchestrator:
         )
         body = phase_part + " | " + train_batch_part + eval_batch_part + "; " + inflight_part
 
+        assert self.clients is not None
         payload: dict[str, float] = {
             **disp_gauges,
             **disp_drain,
@@ -1197,7 +1210,7 @@ class Orchestrator:
         With ``ckpt.rollouts`` the step is saved with its rollouts at the publish barrier of its
         weights (``checkpoint_rollouts``). A request that arrives after that barrier saves the
         state as of shipping, without rollouts, unless the barrier already saved the step."""
-        if self.shipped_state is None:
+        if self.shipped_state is None or self.controller is None:
             return
         step, state = self.shipped_state
         action_type = self.controller.update(step)
@@ -1221,13 +1234,16 @@ class Orchestrator:
 
     def _mark_control_saved(self, step: int) -> None:
         """Mark a control checkpoint/pause saved once its remote upload (if any) has completed."""
+        controller = self.controller
+        if controller is None:
+            return
         if self.ckpt_manager.remote is None:
-            self.controller.mark_saved(step)
+            controller.mark_saved(step)
             return
 
         async def wait_and_mark() -> None:
             await self.ckpt_manager.flush_remote()
-            self.controller.mark_saved(step)
+            controller.mark_saved(step)
 
         task = asyncio.create_task(wait_and_mark(), name=f"control-flush-{step}")
         self._flush_tasks.add(task)
@@ -1240,7 +1256,11 @@ class Orchestrator:
     def rollout_ckpt_due(self, step: int) -> bool:
         """Whether the publish barrier of v{step} saves ``step``. The final step never
         does: its checkpoint is written once the pipeline has drained."""
-        if self.step_loop.draining or (self.config.max_steps is not None and step >= self.config.max_steps):
+        if (
+            self.config.ckpt is None
+            or self.step_loop.draining
+            or (self.config.max_steps is not None and step >= self.config.max_steps)
+        ):
             return False
         interval = self.config.ckpt.interval
         return bool(interval and step % interval == 0) or step in self.control_steps
@@ -1349,6 +1369,7 @@ class Orchestrator:
         was too slow has none and starts over."""
         if not self.dispatcher.inflight_train_count:
             return {}
+        assert self.config.ckpt is not None
         timeout = self.config.ckpt.rollouts_save_timeout
         replies = await asyncio.gather(*(env.save(str(directory), timeout) for env in self.train_envs))
         for env in self.train_envs:
@@ -1444,7 +1465,7 @@ class Orchestrator:
                 f"{counts['restart']} in-flight rollouts of step {step} have no restore point and start over on "
                 f"resume: {reasons or 'they were dispatched after the env workers saved, or their worker did not reply'}"
             )
-        if step in self.control_steps:
+        if step in self.control_steps and self.controller is not None:
             await self.ckpt_manager.flush_remote()
             self.controller.mark_saved(step)
         await self.sweep_snapshots()
@@ -1497,13 +1518,22 @@ class Orchestrator:
         """Apply a queued config update from the step about to be collected. Runs right after
         shipping, before anything is dispatched for that step; running episodes keep their
         settings and nothing is cancelled."""
-        self.controller.apply_update(self.progress.step, self.apply_config)
+        assert self.controller is not None
+
+        def apply(config: BaseModel, changes: list[ConfigChange]) -> None:
+            assert isinstance(config, OrchestratorConfig)
+            self.apply_config(config, changes)
+
+        self.controller.apply_update(self.progress.step, apply)
 
     def check_config(self, raw: dict) -> tuple[OrchestratorConfig, list[ConfigChange]]:
         """Validate a submitted config; a new draft must be able to replace the served one in place."""
         config, changes = validate_update(self.config, raw)
+        assert isinstance(config, OrchestratorConfig)
         if (
             self.draft_loader is not None
+            and config.speculative_decoding is not None
+            and self.config.speculative_decoding is not None
             and config.speculative_decoding.draft != self.config.speculative_decoding.draft
         ):
             try:
@@ -1517,10 +1547,13 @@ class Orchestrator:
     def revert_rejected_draft(self) -> None:
         """Revert a draft that failed to load as a new config revision, so the live config, its records
         and checkpoints name the draft the engines serve."""
-        rejected = self.draft_loader.take_rejected() if self.draft_loader is not None else None
+        if self.draft_loader is None or self.config.speculative_decoding is None:
+            return
+        rejected = self.draft_loader.take_rejected()
         if rejected is None or self.config.speculative_decoding.draft != rejected:
             return
         config = self.config.model_copy(deep=True)
+        assert config.speculative_decoding is not None
         config.speculative_decoding.draft = self.draft_loader.good
         change = ConfigChange(path="speculative_decoding.draft", old=str(rejected), new=str(self.draft_loader.good))
         if self.controller is None:
@@ -1545,6 +1578,7 @@ class Orchestrator:
         """Resume the live updates checkpointed at the resume step: each value the launch config
         left as the checkpointed run was launched with resumes from the checkpoint, and every
         value it changed wins. Checkpoints without configs resume with the launch config."""
+        assert self.resume_step is not None
         state = self.ckpt_manager.read_config_state(self.resume_step, self._resume_ckpt_path)
         if state is None:
             return launch
@@ -1654,8 +1688,9 @@ class Orchestrator:
                 self.ckpt_task = None
 
         async def teardown() -> None:
-            get_logger().debug("Closing batch sender")
-            self.sender.close()
+            if self.sender is not None:
+                get_logger().debug("Closing batch sender")
+                self.sender.close()
             await finish_ckpt()
             if self.release_future is not None:
                 await self.release_future

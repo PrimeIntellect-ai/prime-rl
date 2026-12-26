@@ -309,7 +309,7 @@ class EvalEnv(Env):
 
     async def start(self) -> None:
         await super().start()
-        if self.num_tasks is None:
+        if self.num_tasks is None or self.tasks is None:
             raise ValueError(f"Eval env {self.name} has an infinite taskset — set select.limit to bound it")
         # A fixed eval set, pulled off the tasks once and reused every epoch.
         self.examples = list(self.tasks)

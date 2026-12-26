@@ -1,4 +1,5 @@
 import os
+from typing import Any
 
 import pytest
 import torch
@@ -32,7 +33,7 @@ pytestmark = [
 # front of it, a ratio-2 consumer, a ratio-1 source that also ranks candidate blocks, a second
 # engram, and a ratio-1 index source scoring inside those candidates. The window is narrow and the
 # candidate blocks few, so the long-range paths and the candidate filter all bind at `SEQ` tokens.
-MODEL = dict(
+MODEL: dict[str, Any] = dict(
     vocab_size=64,
     hidden_size=128,
     moe_intermediate_size=64,

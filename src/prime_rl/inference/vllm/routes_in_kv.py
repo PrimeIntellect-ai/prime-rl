@@ -43,6 +43,7 @@ from __future__ import annotations
 import copy
 import os
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 import torch
@@ -168,7 +169,7 @@ class RoutesKVSchedulerConnector:
         # Finished request id -> (snapshot slices, key of its final gather or None) of its final output.
         self._finishing: dict[str, tuple[list, int | None]] = {}
         # Gather key -> outputs waiting for its rows, in emission order, with their snapshot slices and fresh gather.
-        self.held: dict[int, list[tuple[int, object, list, int | None]]] = {}
+        self.held: dict[int, list[tuple[int, Any, list, int | None]]] = {}
         # Requests with stop strings: request id -> next row to stream (-1 before the first).
         self._streamed: dict[str, int] = {}
         # Request id -> key of its newest held output, which its later outputs follow.
@@ -421,8 +422,9 @@ class _PinnedH2D:
     def put(self, arr: np.ndarray, device) -> torch.Tensor:
         i = self.i
         self.i = (i + 1) % len(self.bufs)
-        if self.events[i] is not None:
-            self.events[i].synchronize()  # the copy that used this buffer (normally long done)
+        event = self.events[i]
+        if event is not None:
+            event.synchronize()  # the copy that used this buffer (normally long done)
         nbytes = arr.nbytes
         b = self.bufs[i]
         if b is None or b.numel() < nbytes:
@@ -482,6 +484,7 @@ class RoutesKVPending:
         return PackedAuxOutputs(index, self.offsets[:-1].copy(), self.offsets, rows)
 
     def process_output(self):
+        assert self.rows_cpu is not None
         return self._pack(self.rows_cpu.numpy())
 
     def sync_output(self):
@@ -548,6 +551,7 @@ class RoutesKVWorkerConnector:
 
     def _ensure_slot_buffers(self, runner):
         if self.slots is None:
+            assert self.capturer.safe_slots is not None
             n = runner.block_tables.slot_mappings.shape[1]
             dev = runner.block_tables.slot_mappings.device
             if n > self.capturer.safe_slots.shape[0]:
@@ -560,6 +564,7 @@ class RoutesKVWorkerConnector:
         from vllm.v1.worker.gpu.block_table import _compute_slot_mappings_kernel
 
         self._ensure_slot_buffers(runner)
+        assert self.slots is not None and self.group is not None
         bt = runner.block_tables
         g = self.group
         num_reqs = input_batch.idx_mapping.shape[0]
@@ -584,6 +589,7 @@ class RoutesKVWorkerConnector:
 
     def dummy_slots(self, runner):
         self._ensure_slot_buffers(runner)
+        assert self.capturer.safe_slots is not None
         self.capturer.safe_slots.fill_(self.sink)
 
     def begin_step(self, metadata):
@@ -591,6 +597,7 @@ class RoutesKVWorkerConnector:
             self._gather(metadata)
 
     def _gather(self, metadata):
+        assert self.block_size is not None and self.capturer.routes is not None
         index, offsets = gather_slot_index(metadata.gathers, self.block_size)
         index_gpu = self.h2d.put(index.astype(np.int32), self.capturer.routes.device)
         rows = self.capturer.routes.index_select(0, index_gpu)
@@ -661,7 +668,7 @@ def patch_model_runner():
             out.aux_output_connector_output = c.take_stash_sync()
         return out
 
-    execute_model._prime_rl_routes_in_kv = True
+    setattr(execute_model, "_prime_rl_routes_in_kv", True)
     R.prepare_attn, R.prepare_dummy_attn, R.execute_model = prepare_attn, prepare_dummy_attn, execute_model
 
 
@@ -701,7 +708,7 @@ def patch_scheduler():
         # Held final outputs wait for their gather in a later step.
         return o_hfr(self) or (isinstance(c, RoutesKVSchedulerConnector) and c.pending())
 
-    update_from_output._prime_rl_routes_in_kv = True
+    setattr(update_from_output, "_prime_rl_routes_in_kv", True)
     S.__init__, S.update_from_output, S.has_finished_requests = __init__, update_from_output, has_finished_requests
     S.add_request = add_request
 
