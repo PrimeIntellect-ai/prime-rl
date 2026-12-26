@@ -442,7 +442,13 @@ function rowsChartHere() {
 
 const COMMON_METRICS = ["effective/num_turns/mean", "effective/num_total_tokens/mean", "effective/num_branches/mean"];
 const COMMON_REGEXES = ["effective/[^/]+/is_truncated/mean", "all/[^/]+/is_timeout/mean", "all/[^/]+/has_error/mean"];
-const STABILITY_METRICS = ["optim/grad_norm", "entropy/all/mean", "mismatch_kl/all/mean", "kl_ent_ratio/mean"];
+const STABILITY_METRICS = [
+  "optim/grad_norm",
+  "entropy/all/mean",
+  "mismatch_kl/all/mean",
+  "mismatch_drift/kl",
+  "kl_ent_ratio/mean",
+];
 const PERFORMANCE_METRICS = ["perf/mfu", "time/step", "time/wait_for_batch", "time/wait_for_policy"];
 const SFT_TRAIN_METRICS = ["loss/mean", "loss/perplexity", "val/loss", "val/perplexity", "progress/epoch"];
 // pretraining's validation logs val/<set>/<metric>@<seq_len>: a panel draws one line per set
@@ -1427,7 +1433,12 @@ const PANEL_INFO = [
   ["optim/lr", "learning rate", "learning rate of the optimizer step"],
   ["entropy/all/mean", "entropy", "mean token entropy of the policy over the batch"],
   ["mismatch_kl/all/mean", "mismatch KL", "KL between the trainer's logprobs and the sampling logprobs of the same tokens"],
+  ["mismatch_drift/kl", "mismatch drift", "forward KL (-mean log importance ratio) divided by the run's post-warmup median (1x = baseline, >2x = diverging)"],
+  ["mismatch_drift/std", "mismatch std drift", "std of log importance ratio divided by the run's post-warmup median"],
+  ["mismatch_drift/on_policy_kl", "on-policy drift", "staleness-0 mismatch KL divided by the run's post-warmup median (flags backend/R3 bugs vs staleness)"],
   ["kl_ent_ratio/mean", "KL / entropy", "mismatch KL over entropy"],
+  ["staleness/rollout/queue_share", "queue share", "fraction of rollout staleness spent waiting in the buffer queue rather than in flight"],
+  ["staleness/rollout/inflight_floor", "in-flight floor", "in-flight train rollouts divided by batch size (theoretical pre-queue staleness floor)"],
   ["max_vio/mean", "max vio", "expert load imbalance: the busiest expert's tokens over the balanced load, minus one; mean over layers, the worst layer dashed"],
   ["loss/mean", "loss", "mean training loss of the step"],
   ["loss/perplexity", "perplexity", "perplexity of the training loss"],

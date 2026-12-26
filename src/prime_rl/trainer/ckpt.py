@@ -120,6 +120,7 @@ class Progress:
     step: int = 1
     total_tokens: int = 0
     total_samples: int = 0
+    mismatch_baseline: str = ""
 
 
 @dataclass
@@ -667,6 +668,8 @@ class AppState(Stateful):
             state_dict["optimizers"] = optimizer_state_dict
         if self.progress is not None:
             progress_state_dict = asdict(self.progress)
+            if self.saved_keys is not None:
+                progress_state_dict = _filter_saved_state(progress_state_dict, self.saved_keys, "app.progress")
             state_dict["progress"] = progress_state_dict
         if (
             self.optimizer_state
@@ -1959,16 +1962,15 @@ def _load_app_state(
             "model, not a checkpoint step"
         )
     frozen_params = not (lora and base_loaded)
-    saved_keys = None if model_only else checkpoint_keys
-    if saved_keys is not None:
-        _check_param_group_count(saved_keys, optimizers)
+    if not model_only:
+        _check_param_group_count(checkpoint_keys, optimizers)
     app_state = AppState(
         model,
         optimizers,
         progress,
         optimizer_state=not model_only,
-        masters_in_optimizer_state=saved_keys is not None and _saved_masters_in_optimizer_state(saved_keys, optimizers),
-        saved_keys=saved_keys,
+        masters_in_optimizer_state=not model_only and _saved_masters_in_optimizer_state(checkpoint_keys, optimizers),
+        saved_keys=checkpoint_keys,
         frozen_params=frozen_params,
         moe_balancer=moe_balancer,
     )
