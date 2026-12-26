@@ -155,6 +155,7 @@ def patch_nvfp4_per_token_dispatch():
         backend,
         routing_tables=None,
         per_token_activation=False,
+        csf_scales=False,
     ):
         if not (
             per_token_activation
@@ -163,7 +164,7 @@ def patch_nvfp4_per_token_dispatch():
             and issubclass(experts_cls, TrtLlmNvFp4ExpertsModular)
         ):
             return original_make_kernel(
-                moe_quant_config, moe_config, experts_cls, backend, routing_tables, per_token_activation
+                moe_quant_config, moe_config, experts_cls, backend, routing_tables, per_token_activation, csf_scales
             )
         from flashinfer.fused_moe import QuantFormat
 
