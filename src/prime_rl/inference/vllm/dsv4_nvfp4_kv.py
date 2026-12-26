@@ -1,6 +1,6 @@
 """DeepSeek V4 with an NVFP4 compressed KV cache: ``[inference.vllm] kv_cache_dtype = "nvfp4_ds_mla"``.
 
-vLLM 0.33 stores DeepSeek V4's KV only as fp8 records (584 B per token). With ``nvfp4_ds_mla`` the
+vLLM 0.35 stores DeepSeek V4's KV only as fp8 records (584 B per token). With ``nvfp4_ds_mla`` the
 compressed KV of the compress-ratio-4 layers, which holds nearly all of the per-token KV, is stored
 as 320 B NVFP4 records instead. The sliding-window, ratio-128 and indexer caches keep their fp8
 records, so the rest of the model runs vLLM's ``fp8_ds_mla`` path unchanged.
@@ -56,21 +56,23 @@ def _patch_deepseek_v4():
     _resolve_dsv4_kv_cache_dtype._prime_rl_nvfp4 = True
     attention._resolve_dsv4_kv_cache_dtype = _resolve_dsv4_kv_cache_dtype
 
-    get_kv_cache_spec = attention.DeepseekV4Attention.get_kv_cache_spec
+    get_kv_cache_config = attention.DeepseekV4Attention.get_kv_cache_config
 
-    def get_kv_cache_spec_nvfp4(self, vllm_config):
-        spec = get_kv_cache_spec(self, vllm_config)
+    def get_kv_cache_config_nvfp4(self, vllm_config):
+        layer_config = get_kv_cache_config(self, vllm_config)
         if not _nvfp4_compressed_kv or self.compress_ratio != 4:
-            return spec
-        return replace(
+            return layer_config
+        spec = layer_config.spec
+        spec = replace(
             spec,
             state_content_bytes=kernels.NVFP4_RECORD_BYTES,
             page_size_padded=None,
             # Whole records of both kinds in the shared block stride.
             block_stride_alignment=math.lcm(spec.alignment, kernels.NVFP4_RECORD_BYTES),
         )
+        return replace(layer_config, spec=spec)
 
-    attention.DeepseekV4Attention.get_kv_cache_spec = get_kv_cache_spec_nvfp4
+    attention.DeepseekV4Attention.get_kv_cache_config = get_kv_cache_config_nvfp4
 
     compress_norm_rope_store = compressor.DeepseekCompressor._compress_norm_rope_store
 
@@ -161,35 +163,28 @@ def _patch_kv_cache_groups():
     state groups would keep the block, and thus the per-token cost, nearly as wide as before.
     """
     from vllm.v1.core import kv_cache_planning
-    from vllm.v1.kv_cache_interface import (
-        KVCacheGroupSpec,
-        MLAAttentionSpec,
-        SlidingWindowSpec,
-        UniformTypeKVCacheSpecs,
-    )
+    from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheLayerConfig, MLAAttentionSpec
 
     original = kv_cache_planning._get_packed_kv_cache_groups
     if getattr(original, "_prime_rl_nvfp4", False):
         return
 
-    def layer_specs(group):
-        return dict(group.kv_cache_spec.kv_cache_specs)
-
-    def group_bytes(group):
-        return sum(spec.page_size_bytes for spec in layer_specs(group).values())
+    def layer_configs_of(group):
+        return {name: KVCacheLayerConfig(group.manager_config, spec) for name, spec in group.kv_cache_specs.items()}
 
     def is_window(group):
-        return isinstance(group.kv_cache_spec.first_spec, SlidingWindowSpec)
+        return issubclass(group.manager_cls, SlidingWindowManager)
 
-    def _get_packed_kv_cache_groups(vllm_config, kv_cache_spec):
-        groups = original(vllm_config, kv_cache_spec)
+    def _get_packed_kv_cache_groups(vllm_config, layer_configs):
+        groups = original(vllm_config, layer_configs)
         has_nvfp4 = any(
-            isinstance(spec, MLAAttentionSpec) and spec.state_content_bytes == kernels.NVFP4_RECORD_BYTES
-            for spec in kv_cache_spec.values()
+            isinstance(lc.spec, MLAAttentionSpec) and lc.spec.state_content_bytes == kernels.NVFP4_RECORD_BYTES
+            for lc in layer_configs.values()
         )
-        if not groups or not has_nvfp4 or not all(isinstance(g.kv_cache_spec, UniformTypeKVCacheSpecs) for g in groups):
+        if not groups or not has_nvfp4:
             return groups
-        limit = max(group_bytes(group) for group in groups if not is_window(group))
+        limit = max(group.page_size_bytes for group in groups if not is_window(group))
 
         # Re-merge the window groups vLLM split by its repeat pattern, then split each bucket into the
         # fewest groups that fit under the compressed group, in the place of the bucket's first group.
@@ -199,18 +194,18 @@ def _patch_kv_cache_groups():
             if not is_window(group):
                 continue
             for b, bucket in enumerate(buckets):
-                if UniformTypeKVCacheSpecs.is_uniform_type({**bucket, **layer_specs(group)}):
-                    bucket.update(layer_specs(group))
+                if kv_cache_planning.can_share_block_table({**bucket, **layer_configs_of(group)}):
+                    bucket.update(layer_configs_of(group))
                     bucket_of[i] = b
                     break
             else:
                 bucket_of[i] = len(buckets)
-                buckets.append(layer_specs(group))
+                buckets.append(layer_configs_of(group))
 
         def split(bucket):
             page_size_layers = defaultdict(list)
-            for name, spec in bucket.items():
-                page_size_layers[spec.page_size_bytes].append(name)
+            for name, layer_config in bucket.items():
+                page_size_layers[layer_config.spec.page_size_bytes].append(name)
             # vLLM packs window buckets as 1:1 repeats of their page sizes.
             repeats = list(zip(*page_size_layers.values()))
             assert sum(map(len, repeats)) == len(bucket), "window bucket is not a 1:1 page-size pattern"
@@ -221,7 +216,7 @@ def _patch_kv_cache_groups():
                 num_groups = cdiv(len(repeats), max(limit // repeat_bytes, 1))
             for i in range(num_groups):
                 names = [name for repeat in repeats[i::num_groups] for name in repeat]
-                yield KVCacheGroupSpec(names, UniformTypeKVCacheSpecs.from_specs({n: bucket[n] for n in names}))
+                yield KVCacheGroup.from_layers({name: bucket[name] for name in names})
 
         regrouped = []
         emitted = set()
