@@ -76,8 +76,25 @@ class DifficultyPoolSampler(TaskSampler):
     def __next__(self) -> vf.Task:
         weights = [self._weight(key) for key in self.keys]
         if not any(weights):
-            raise RuntimeError("DifficultyPoolSampler has no tasks with positive weight after pass-rate filtering")
+            raise RuntimeError(self._exhaustion_message())
         return self.rng.choices(self.tasks, weights=weights, k=1)[0]
+
+    def _exhaustion_message(self) -> str:
+        filtered = 0
+        occupancy: Counter[str | None] = Counter()
+        for key in self.keys:
+            # As in _weight, pass-rate filtering takes precedence over custom pool weights.
+            rate = self.task_pass_rates.get(key)
+            if rate is not None and self._filtered(rate):
+                filtered += 1
+            else:
+                occupancy[self.task_pool(key)] += 1
+        unseen = occupancy.pop(None, 0)
+        return (
+            "DifficultyPoolSampler has no tasks with positive weight after pass-rate filtering "
+            f"(filtered={filtered}, zero_weight_pools={dict(occupancy)}, unseen={unseen}). "
+            "Check the pass-rate window, pool weights and unseen_weight."
+        )
 
     def find_task(self, key: str) -> vf.Task | None:
         return self.tasks_by_key.get(key)
