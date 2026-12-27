@@ -239,10 +239,12 @@ class KVSessionEditor:
             )
         return req
 
-    def get_block_table_snapshot(self, req_id: str) -> dict[int, list[dict[str, Any]]]:
+    def get_block_table_snapshot(self, req_id: str, *, group_id: int | None = None) -> dict[int, list[dict[str, Any]]]:
         """Return current logical->physical block mapping & ref_cnt/hash state for all HMA groups."""
         snap: dict[int, list[dict[str, Any]]] = {}
         for gid, mgr in enumerate(self.coordinator.single_type_managers):
+            if group_id is not None and group_id != gid:
+                continue
             blocks = mgr.req_to_blocks.get(req_id, [])
             snap[gid] = [
                 {

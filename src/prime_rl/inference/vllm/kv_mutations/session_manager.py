@@ -27,11 +27,47 @@ if TYPE_CHECKING:
 def _encode_routed_experts(arr: np.ndarray, start: int = 0) -> dict[str, Any]:
     arr = np.ascontiguousarray(arr)
     return {
-        "data": base64.b64encode(arr.tobytes()).decode("ascii"),
+        "data": base64.b64encode(arr).decode("ascii"),
         "shape": list(arr.shape),
         "dtype": arr.dtype.name,
         "start": int(start),
     }
+
+
+def _encode_turn_routes(
+    routes: np.ndarray,
+    *,
+    computed_end: int,
+    turn_rows: int,
+    per_turn: bool,
+) -> dict[str, Any]:
+    """Slice *before* base64 encoding, even if vLLM concatenated prior turns.
+
+    The parked cursor excludes the last, not-yet-computed sample. The previous
+    logical length may differ from this physical cursor after a cache edit.
+    """
+    if per_turn and len(routes) > turn_rows:
+        routes = routes[len(routes) - turn_rows :]
+    return _encode_routed_experts(routes, start=max(computed_end - len(routes), 0))
+
+
+def _release_turn_routes(engine_client: Any, session_id: str, internal_id: str | None) -> None:
+    """Drop only a completed, opted-in session's cumulative frontend history.
+
+    AsyncLLM v0.35 retains every chunk even after delivery of a streaming
+    completion. Run on its event loop under the session lock before any next
+    input. Other engines can omit this optimization and still send the tail.
+    """
+    processor = getattr(engine_client, "output_processor", None)
+    states = getattr(processor, "request_states", None)
+    if not internal_id or not isinstance(states, dict):
+        return
+    state = states.get(internal_id)
+    if getattr(state, "external_req_id", None) != session_id or not getattr(state, "streaming_input", False):
+        return
+    chunks = getattr(state, "routed_experts_chunks", None)
+    if isinstance(chunks, list):
+        chunks.clear()
 
 
 def _extract_delta_logprobs(output: Any) -> list[float | None]:
@@ -243,6 +279,7 @@ class KVStreamingSessionManager:
         *,
         return_routed_experts: bool = True,
         snapshot_routed_experts_start: int | None = None,
+        routed_experts_per_turn: bool = False,
         init_snapshot_id: str | None = None,
         expected_turn_idx: int | None = None,
     ) -> dict[str, Any]:
@@ -321,7 +358,7 @@ class KVStreamingSessionManager:
                         pre_info = await self.engine_client.engine_core.call_utility_async(
                             "kv_lab_rpc",
                             "inspect_request",
-                            {"req_id": session_id, "include_tokens": False},
+                            {"req_id": session_id, "include_tokens": False, "include_blocks": False},
                         )
                         cur_live = int(pre_info.get("num_computed_tokens") or 0)
                     except Exception:
@@ -362,7 +399,6 @@ class KVStreamingSessionManager:
                     prompt_len_reported = len(out.prompt_token_ids)
                 if want_prompt_lps and prompt_token_logprobs is None and getattr(out, "prompt_logprobs", None):
                     raw_plps = out.prompt_logprobs
-                    p_toks = list(out.prompt_token_ids) if out.prompt_token_ids is not None else [int(t) for t in token_ids]
                     # On resumed turns vLLM may return prompt_logprobs only for the newly appended chunk
                     # or for the whole prefix; align from the right against `token_ids`.
                     n_chunk = len(token_ids)
@@ -441,19 +477,27 @@ class KVStreamingSessionManager:
                     inspect_info = await self.engine_client.engine_core.call_utility_async(
                         "kv_lab_rpc",
                         "inspect_request",
-                        {"req_id": session_id, "include_tokens": False},
+                        {"req_id": session_id, "include_tokens": False, "include_blocks": False},
                     )
                 except Exception:
                     inspect_info = {}
 
             if return_routed_experts:
                 if routed_experts_arr is not None:
-                    total_toks = int(
-                        inspect_info.get("num_computed_tokens")
-                        or ((prompt_len_reported or 0) + len(gen_tokens))
+                    turn_rows = len(token_ids) + max(len(gen_tokens) - 1, 0)
+                    default_end = (
+                        int(snapshot_routed_experts_start) + turn_rows
+                        if snapshot_routed_experts_start is not None
+                        else (prompt_len_reported or len(token_ids)) + max(len(gen_tokens) - 1, 0)
                     )
-                    re_start = max(total_toks - 1 - len(routed_experts_arr), 0)
-                    routed_experts_wire = _encode_routed_experts(routed_experts_arr, start=re_start)
+                    routed_experts_wire = _encode_turn_routes(
+                        routed_experts_arr,
+                        computed_end=int(inspect_info.get("num_computed_tokens") or default_end),
+                        turn_rows=turn_rows,
+                        per_turn=routed_experts_per_turn,
+                    )
+                    if routed_experts_per_turn:
+                        _release_turn_routes(self.engine_client, session_id, inspect_info.get("internal_req_id"))
                 elif not sess.closed:
                     start_pos = (
                         int(snapshot_routed_experts_start)

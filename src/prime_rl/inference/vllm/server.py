@@ -111,6 +111,7 @@ async def kv_lab_session_turn(request: Request):
             token_ids=data["token_ids"],
             sampling_params=data.get("sampling_params"),
             return_routed_experts=bool(data.get("return_routed_experts", True)),
+            routed_experts_per_turn=bool(data.get("routed_experts_per_turn", False)),
             snapshot_routed_experts_start=data.get("snapshot_routed_experts_start"),
             init_snapshot_id=data.get("init_snapshot_id"),
             expected_turn_idx=data.get("expected_turn_idx"),

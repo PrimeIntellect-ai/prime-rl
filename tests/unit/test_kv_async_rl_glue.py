@@ -470,3 +470,46 @@ def test_mutation_program_truncate_in_prepare_sample() -> None:
     assert len(mb_prog.segments[1].edits_after_turn) == 0
 
 
+
+
+def test_scoped_route_history_release_and_physical_start() -> None:
+    import base64
+
+    from prime_rl.inference.vllm.kv_mutations.session_manager import _encode_turn_routes, _release_turn_routes
+
+    # A prior turn generated 13 rows, then evicted seven. The physical start
+    # of this turn is six, regardless of the length of the previous journal.
+    routes = np.arange(17 * 3 * 5, dtype=np.int32).reshape(17, 3, 5)[:, ::-1]
+    wire = _encode_turn_routes(routes, computed_end=10, turn_rows=4, per_turn=True)
+    assert wire["start"] == 6
+    assert wire["shape"] == [4, 3, 5]
+    assert base64.b64decode(wire["data"]) == routes[-4:].tobytes()
+    full = _encode_turn_routes(routes, computed_end=17, turn_rows=4, per_turn=False)
+    assert full["start"] == 0 and base64.b64decode(full["data"]) == routes.tobytes()
+    empty = _encode_turn_routes(routes, computed_end=10, turn_rows=0, per_turn=True)
+    assert not empty["data"] and empty["shape"][0] == 0
+    state = SimpleNamespace(external_req_id="owner", streaming_input=True, routed_experts_chunks=[routes])
+    engine = SimpleNamespace(output_processor=SimpleNamespace(request_states={"internal": state}))
+    _release_turn_routes(engine, "sibling", "internal")
+    _release_turn_routes(engine, "owner", "stale")
+    state.streaming_input = False
+    _release_turn_routes(engine, "owner", "internal")
+    assert len(state.routed_experts_chunks) == 1
+    state.streaming_input = True
+    _release_turn_routes(engine, "owner", "internal")
+    assert not state.routed_experts_chunks
+    assert base64.b64decode(wire["data"]) == routes[-4:].tobytes()
+
+
+def test_inspect_counts_avoids_materializing_block_tables():
+    from prime_rl.inference.vllm.kv_mutations.rpc_handler import EngineCoreKVAdapter
+
+    adapter = object.__new__(EngineCoreKVAdapter)
+    request = SimpleNamespace(status="parked", num_computed_tokens=65535, num_tokens=65536)
+    adapter.scheduler = SimpleNamespace(requests={"r": request})
+    adapter.editor = SimpleNamespace(
+        _snapshot_reqs={}, sessions={}, get_scheduler_request=lambda rid: request, get_free_block_count=lambda: 109
+    )
+    result = adapter.dispatch("inspect_request", {"req_id": "r", "include_tokens": False, "include_blocks": False})
+    assert result["num_computed_tokens"] == 65535 and result["free_blocks"] == 109
+    assert result["computed_token_ids"] is None and result["full_attn_blocks"] is None

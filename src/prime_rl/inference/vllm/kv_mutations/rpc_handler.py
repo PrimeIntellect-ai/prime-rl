@@ -16,7 +16,6 @@ from typing import Any
 
 import torch
 
-from .anatomy import ModelKVAnatomy, inspect_kv_anatomy
 from .editor import KVSession, KVSessionEditor
 from .mutation_program import MutationOp
 
@@ -116,8 +115,12 @@ class EngineCoreKVAdapter:
             rid = self._resolve_req_id(payload["req_id"])
             req = self.editor.get_scheduler_request(rid)
             include_tokens = bool(payload.get("include_tokens", True))
-            full_gid = self.editor.anatomy.select_layers(scope="full_attn")[0].group_id
-            snap = self.editor.get_block_table_snapshot(rid)
+            full_gid, blocks = None, None
+            if payload.get("include_blocks", True):
+                full = self.editor.anatomy.select_layers(scope="full_attn")
+                if full:
+                    full_gid = full[0].group_id
+                    blocks = self.editor.get_block_table_snapshot(rid, group_id=full_gid)[full_gid]
             return {
                 "internal_req_id": rid,
                 "status": str(req.status),
@@ -129,7 +132,7 @@ class EngineCoreKVAdapter:
                     else None
                 ),
                 "full_attn_group_id": full_gid,
-                "full_attn_blocks": snap[full_gid],
+                "full_attn_blocks": blocks,
                 "free_blocks": self.editor.get_free_block_count(),
             }
 
@@ -160,7 +163,7 @@ class EngineCoreKVAdapter:
             return {
                 "shape": list(arr.shape),
                 "dtype": str(arr.dtype),
-                "data_b64": base64.b64encode(arr.tobytes()).decode("ascii"),
+                "data_b64": base64.b64encode(arr if arr.flags.c_contiguous else arr.tobytes()).decode("ascii"),
             }
 
         if op == "kv_stats":
