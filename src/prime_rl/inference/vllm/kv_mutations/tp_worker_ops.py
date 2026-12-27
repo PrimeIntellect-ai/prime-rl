@@ -506,7 +506,22 @@ def worker_copy_span(
     newly appended slots (e.g. recycled GPU blocks or slots whose source was evicted
     from an SWA/sconv sliding window) BEFORE copying any live source entries.
     """
-    tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    return worker_copy_spans(worker, [(group_payloads, alpha, global_heads)])[0]
+
+
+def worker_copy_spans(worker: Any, edits: list[tuple]) -> list[dict[str, Any]]:
+    """Execute ordered blends in one stream. Each gather observes prior writes."""
+    rank, size = _get_tp_rank_and_size(worker)
+    selectors = {}
+    rows = [
+        _copy_span(worker, rank, size, selectors, payloads, alpha, heads)
+        for payloads, alpha, heads in edits
+    ]
+    torch.cuda.synchronize()
+    return rows
+
+
+def _copy_span(worker, tp_rank, tp_size, selectors, group_payloads, alpha, global_heads):
     layers_mutated = 0
 
     for gp in group_payloads:
@@ -517,7 +532,8 @@ def worker_copy_span(
         # An append must clear every head even on ranks that own no
         # selected source head. Never broaden the selection of a copy.
         selected = None if zero and not copy and gp.get("clear_all_heads") else global_heads
-        layers = list(_edit_layers(worker, gp["layers"], selected, tp_rank, tp_size))
+        key = tuple(selected) if selected is not None else None
+        layers = list(_edit_layers(worker, gp["layers"], selected, tp_rank, tp_size, selectors.setdefault(key, {})))
         if not layers:
             continue
         coords = clear = None
@@ -550,7 +566,6 @@ def worker_copy_span(
                     cache[dst] = values
             layers_mutated += count
 
-    torch.cuda.synchronize()
     return {"tp_rank": tp_rank, "layers_mutated": layers_mutated}
 
 

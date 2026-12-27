@@ -50,6 +50,7 @@ from .tp_worker_ops import (
     worker_apply_affines,
     worker_compact_groups,
     worker_copy_span,
+    worker_copy_spans,
     worker_cow_copy_blocks,
     worker_kv_stats,
     worker_probe_attention,
@@ -2273,7 +2274,7 @@ class KVSessionEditor:
             rec.details["sconv_tp_layout"] = [self.tp_size, self.tp_size if sharded_hidden else 1]
         op.record_layout(rec.details)
 
-    def _apply_affine_run(self, req_id: str, ops: Sequence[MutationOp]) -> list[MutationRecord]:
+    def _apply_value_run(self, req_id: str, ops: Sequence[MutationOp]) -> list[MutationRecord]:
         """Share CoW, position mapping, one ordered worker request and one hash refresh."""
         start = time.perf_counter()
         req = self._assert_parked(req_id)
@@ -2288,17 +2289,28 @@ class KVSessionEditor:
             union.update((layer.layer_name, layer) for layer in layers)
         targets = list(union.values())
         clones = self._isolate_positions(req_id, positions, targets)
-        payloads = self._build_group_layer_payloads(req_id, positions, targets, include_indices=False)
-        edits = []
-        for op, (names, _) in zip(ops, groups, strict=True):
-            selected = []
-            for group in payloads:
-                metas = [meta for meta in group["layers"] if meta["layer_name"] in names]
-                if metas:
-                    selected.append({**group, "layers": metas})
-            kb, vb = (float(op.k_bias), float(op.v_bias)) if op.op == "affine_kv" else (0.0, 0.0)
-            edits.append((selected, float(op.k_scale), float(op.v_scale), kb, vb, op.heads))
-        results = self._run_edit(worker_apply_affines, edits)
+        if ops[0].op == "copy_span_kv":
+            # Map after isolating the destination, including when an
+            # overlapping source now lives on the private page.
+            copies = []
+            for op, (names, _) in zip(ops, groups, strict=True):
+                source = self._edit_positions(req, op.src_positions)
+                layers = [layer for layer in targets if layer.layer_name in names]
+                groups_to_copy = self._copy_payloads(req_id, req_id, source, positions, layers)
+                copies.append((groups_to_copy, float(op.alpha), op.heads))
+            results = self._run_edit(worker_copy_spans, copies)
+        else:
+            payloads = self._build_group_layer_payloads(req_id, positions, targets, include_indices=False)
+            edits = []
+            for op, (names, _) in zip(ops, groups, strict=True):
+                selected = []
+                for group in payloads:
+                    metas = [meta for meta in group["layers"] if meta["layer_name"] in names]
+                    if metas:
+                        selected.append({**group, "layers": metas})
+                kb, vb = (float(op.k_bias), float(op.v_bias)) if op.op == "affine_kv" else (0.0, 0.0)
+                edits.append((selected, float(op.k_scale), float(op.v_scale), kb, vb, op.heads))
+            results = self._run_edit(worker_apply_affines, edits)
         min_pos, max_pos = int(positions.min()), int(positions.max())
         # Sequential edits here all invalidate the same suffix. Preserve the
         # final lineage counter without hashing intermediate versions.
@@ -2309,6 +2321,7 @@ class KVSessionEditor:
         for idx, (op, (_, gids)) in enumerate(zip(ops, groups, strict=True)):
             ranks = [rank[idx] for rank in results]
             name = (
+                f"copy_span_kv(alpha={op.alpha})" if op.op == "copy_span_kv" else
                 f"scale_kv(k={op.k_scale},v={op.v_scale})" if op.op == "scale_kv" else
                 f"affine_kv(ks={op.k_scale},kb={op.k_bias},vs={op.v_scale},vb={op.v_bias})"
             )
@@ -2394,11 +2407,12 @@ class KVSessionEditor:
         while idx < len(ops):
             op = ops[idx]
             end = idx + 1
-            if op.op in affine and op.positions:
-                while end < len(ops) and ops[end].op in affine and ops[end].positions == op.positions:
+            compatible = affine if op.op in affine else ("copy_span_kv",) if op.op == "copy_span_kv" else ()
+            if compatible and op.positions:
+                while end < len(ops) and ops[end].op in compatible and ops[end].positions == op.positions:
                     end += 1
             if end > idx + 1:
-                records.extend(self._apply_affine_run(req_id, ops[idx:end]))
+                records.extend(self._apply_value_run(req_id, ops[idx:end]))
             else:
                 records.append(self.apply_mutation_op(req_id, op, resolve_req_fn=resolved.__getitem__))
             idx = end

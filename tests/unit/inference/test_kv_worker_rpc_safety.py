@@ -1004,6 +1004,8 @@ def test_affine_batch_keeps_sequential_rounding_and_respects_copy_barriers(monke
             MutationOp("affine_kv", positions=positions, k_scale=1.312, v_bias=0.941),
             MutationOp("scale_kv", positions=positions, heads=[0], k_scale=0.126, v_scale=1.455),
             MutationOp("copy_span_kv", src_positions=[4, 8], positions=[8, 4], alpha=0.49),
+            MutationOp("copy_span_kv", src_positions=[4, 9], positions=[8, 4], alpha=0.76, heads=[1]),
+            MutationOp("copy_span_kv", src_positions=[2, 8], positions=[8, 4], alpha=0.15, heads=[0]),
             MutationOp("scale_kv", positions=positions, heads=[1], k_scale=0.88),
             MutationOp("affine_kv", positions=positions, k_bias=-0.733, v_scale=0.32),
         ]
