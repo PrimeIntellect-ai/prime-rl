@@ -180,6 +180,7 @@ class EngineCoreKVAdapter:
                 passes=payload.get("passes", None),
                 heads=payload.get("heads", None),
                 reduce=str(payload.get("reduce", "summary")),
+                norms_only=bool(payload.get("norms_only", False)),
             )
 
         if op == "probe_attention":

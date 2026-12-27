@@ -954,3 +954,22 @@ def test_eviction_reopens_retired_pages_as_private_zeros(monkeypatch, fast, fail
     assert torch.equal(cache[:, kept[1].block_id, :3], before[:, 2, :3])
     assert torch.equal(cache[:, 0], before[:, 0])  # never write the shared sentinel
     assert {b.block_id for b in released} == ({1} if fast else {1, 2})
+
+
+@pytest.mark.parametrize("heads", [None, [1]])
+def test_norm_only_reply_matches_the_merge_inputs_with_missing_pages(monkeypatch, heads):
+    import json
+
+    editor, _ = _parked_editor(monkeypatch, distributed=True)
+    # Reversed positions, two retired inputs and repeated queries. Zeros for
+    # missing positions participate in the same denominator as the old API.
+    positions = [10, 1, 7, 7, 2, 5]
+    full = editor.kv_stats("r", positions, heads=heads)
+    compact = editor.kv_stats("r", positions, heads=heads, norms_only=True)
+    assert set(compact) == {"layers"}
+    assert compact["layers"] == [
+        {key: layer[key] for key in ("layer_name", "layer_id", "pass_idx", "kind", "k_norm_mean", "v_norm_mean")}
+        for layer in full["layers"]
+    ]
+    assert full["per_position_k_norm"][1] == full["per_position_k_norm"][4] == 0
+    assert len(json.dumps(compact)) < len(json.dumps(full))

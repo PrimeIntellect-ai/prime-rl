@@ -123,7 +123,8 @@ def _permute_to_bnhd(t: torch.Tensor, axes: tuple[int, int, int, int]) -> torch.
 class _HostRows:
     """Collect FP32 results with one device synchronization per bounded chunk."""
 
-    def __init__(self) -> None:
+    def __init__(self, arrays: bool = False) -> None:
+        self.arrays = arrays
         self.rows: list[dict[str, Any]] = []
         self.pending: list[tuple[dict[str, Any], str, torch.Tensor]] = []
         self.count = 0
@@ -143,7 +144,8 @@ class _HostRows:
             start = 0
             for row, key, t in self.pending:
                 end = start + t.numel()
-                row[key] = values[start:end].reshape(t.shape).tolist()
+                view = values[start:end].reshape(t.shape)
+                row[key] = view if self.arrays and t.ndim else view.tolist()
                 start = end
             self.pending.clear()
             self.count = 0
@@ -835,6 +837,7 @@ def worker_kv_stats(
     group_payloads: list[dict[str, Any]],
     global_heads: list[int] | None = None,
     reduce: str = "none",
+    arrays: bool = False,
 ) -> dict[str, Any]:
     """Compute per-(layer, position, head) K/V L2 norm, mean, and std on GPU.
 
@@ -845,7 +848,7 @@ def worker_kv_stats(
     """
     tp_rank, tp_size = _get_tp_rank_and_size(worker)
     reduce_heads = reduce in ("summary", "mean_heads")
-    layer_stats = _HostRows()
+    layer_stats = _HostRows(arrays)
     selectors = {}
 
     for gp in group_payloads:
@@ -854,7 +857,9 @@ def worker_kv_stats(
         if not len(b_ids):
             continue
         b_t = s_t = None
-        valid_indices = list(gp.get("valid_indices", range(len(b_ids))))
+        valid_indices = gp.get("valid_indices", range(len(b_ids)))
+        if not arrays:
+            valid_indices = list(valid_indices)
         for meta in gp["layers"]:
             local_num_heads = int(meta["num_kv_heads"])
             should_run, local_heads = _filter_local_heads(
@@ -879,14 +884,16 @@ def worker_kv_stats(
             selected = _read_heads(selectors, local_heads, k_view.device)
             kf = _select_slots_bnhd(k_view, axes, b_t, s_t, selected).float()  # [T, H_sel, D]
             k_norm = kf.norm(dim=-1)  # [T, H_sel]
-            k_mean = kf.mean(dim=-1)
-            k_std = kf.std(dim=-1, unbiased=False)
+            if reduce != "norms":
+                k_mean = kf.mean(dim=-1)
+                k_std = kf.std(dim=-1, unbiased=False)
 
             if v_view is not None:
                 vf = _select_slots_bnhd(v_view, axes, b_t, s_t, selected).float()
                 v_norm = vf.norm(dim=-1)
-                v_mean = vf.mean(dim=-1)
-                v_std = vf.std(dim=-1, unbiased=False)
+                if reduce != "norms":
+                    v_mean = vf.mean(dim=-1)
+                    v_std = vf.std(dim=-1, unbiased=False)
             else:
                 v_norm = v_mean = v_std = None
 
@@ -896,45 +903,33 @@ def worker_kv_stats(
             else:
                 owned_global_heads = [head_offset + int(h) for h in local_heads]
 
-            if reduce_heads:
-                item: dict[str, Any] = {
-                    "layer_name": meta["layer_name"],
-                    "layer_id": int(meta["layer_id"]),
-                    "pass_idx": int(meta["pass_idx"]),
-                    "kind": meta["kind"],
-                    "valid_indices": valid_indices,
-                    "global_head_ids": owned_global_heads,
-                    "reduced": True,
-                    "k_norm_sum": k_norm.sum(dim=-1),
-                    "k_norm_min": k_norm.min(),
-                    "k_norm_max": k_norm.max(),
-                    "k_mean_sum": k_mean.sum(),
-                    "k_std_sum": k_std.sum(),
-                    "v_norm_sum": v_norm.sum(dim=-1) if v_norm is not None else None,
-                    "v_norm_min": v_norm.min() if v_norm is not None else None,
-                    "v_norm_max": v_norm.max() if v_norm is not None else None,
-                    "v_mean_sum": v_mean.sum() if v_mean is not None else None,
-                    "v_std_sum": v_std.sum() if v_std is not None else None,
-                }
-                layer_stats.append(item)
+            item = {
+                "layer_name": meta["layer_name"],
+                "layer_id": int(meta["layer_id"]),
+                "pass_idx": int(meta["pass_idx"]),
+                "kind": meta["kind"],
+                "valid_indices": valid_indices,
+                "global_head_ids": owned_global_heads,
+                "reduced": reduce_heads or reduce == "norms",
+            }
+            if reduce_heads or reduce == "norms":
+                item["k_norm_sum"] = k_norm.sum(dim=-1)
+                item["v_norm_sum"] = v_norm.sum(dim=-1) if v_norm is not None else None
+                # The internal merge path consumes only the two norms.
+                if reduce_heads:
+                    item.update(
+                        k_norm_min=k_norm.min(),
+                        k_norm_max=k_norm.max(),
+                        k_mean_sum=k_mean.sum(),
+                        k_std_sum=k_std.sum(),
+                        v_norm_min=v_norm.min() if v_norm is not None else None,
+                        v_norm_max=v_norm.max() if v_norm is not None else None,
+                        v_mean_sum=v_mean.sum() if v_mean is not None else None,
+                        v_std_sum=v_std.sum() if v_std is not None else None,
+                    )
             else:
-                layer_stats.append(
-                    {
-                        "layer_name": meta["layer_name"],
-                        "layer_id": int(meta["layer_id"]),
-                        "pass_idx": int(meta["pass_idx"]),
-                        "kind": meta["kind"],
-                        "valid_indices": valid_indices,
-                        "global_head_ids": owned_global_heads,
-                        "reduced": False,
-                        "k_norm": k_norm,
-                        "k_mean": k_mean,
-                        "k_std": k_std,
-                        "v_norm": v_norm if v_norm is not None else None,
-                        "v_mean": v_mean if v_mean is not None else None,
-                        "v_std": v_std if v_std is not None else None,
-                    }
-                )
+                item.update(k_norm=k_norm, k_mean=k_mean, k_std=k_std, v_norm=v_norm, v_mean=v_mean, v_std=v_std)
+            layer_stats.append(item)
 
     return {
         "tp_rank": tp_rank,
@@ -952,6 +947,7 @@ def worker_probe_attention(
     temperature: float = 1.0,
     value_weighted: bool = False,
     reduce: str = "none",
+    arrays: bool = False,
 ) -> dict[str, Any]:
     """Compute GPU attention affinity between `query_positions` and `key_positions` in KV space.
 
@@ -969,7 +965,7 @@ def worker_probe_attention(
     tp_rank, tp_size = _get_tp_rank_and_size(worker)
     reduce_heads = reduce in ("summary", "mean_heads")
     key_by_group = {gp["group_id"]: gp for gp in key_group_payloads}
-    layer_out = _HostRows()
+    layer_out = _HostRows(arrays)
     selectors = {}
     temp = max(float(temperature), 1e-6)
 
@@ -980,7 +976,9 @@ def worker_probe_attention(
             continue
 
         qb_t = qs_t = kb_t = ks_t = None
-        valid_indices = list(k_gp.get("valid_indices", range(len(k_gp["block_ids"]))))
+        valid_indices = k_gp.get("valid_indices", range(len(k_gp["block_ids"])))
+        if not arrays:
+            valid_indices = list(valid_indices)
         for meta in q_gp["layers"]:
             if meta["kind"] == "sconv":
                 continue

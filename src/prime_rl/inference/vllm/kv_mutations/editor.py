@@ -153,6 +153,22 @@ def _wire_ids(ids: np.ndarray) -> np.ndarray | list[int]:
     return ids.astype(np.min_scalar_type(int(ids.max(initial=0))), copy=False)
 
 
+def _rank_values(
+    slices: list[dict[str, Any]], key: str, valid: Sequence[int], size: int, *, maximum: bool = False
+) -> np.ndarray:
+    """Merge rank-local head reductions in the same FP64 order as the list implementation."""
+    values = np.array(slices[0][key], dtype=np.float64)
+    merge = np.maximum if maximum else np.add
+    for item in slices[1:]:
+        merge(values, item[key], out=values)
+    if len(valid) == size:
+        # The editor emits increasing offsets, not absolute token IDs.
+        return values
+    full = np.zeros(size, dtype=np.float64)
+    full[valid] = values
+    return full
+
+
 class KVSessionEditor:
     """High-level controller for resumable sessions and batch-safe KV mutations on vLLM v1."""
 
@@ -991,6 +1007,7 @@ class KVSessionEditor:
         passes: Sequence[int] | None = None,
         heads: Sequence[int] | None = None,
         reduce: str = "summary",
+        norms_only: bool = False,
     ) -> dict[str, Any]:
         """Compute GPU-side K/V L2 norm, mean, and std statistics.
 
@@ -1020,7 +1037,7 @@ class KVSessionEditor:
             }
 
         res_list = self._collective_rpc_checked(
-            worker_kv_stats, args=(payloads, heads_list, reduce)
+            worker_kv_stats, args=(payloads, heads_list, "norms" if norms_only else reduce, norms_only or reduce != "none")
         )
         if not isinstance(res_list, list):
             res_list = [res_list]
@@ -1044,8 +1061,8 @@ class KVSessionEditor:
 
         layers_out: list[dict[str, Any]] = []
         n_pos = len(pos_list)
-        pos_k_accum = [0.0] * n_pos
-        pos_v_accum = [0.0] * n_pos
+        pos_k_accum = np.zeros(n_pos, dtype=np.float64)
+        pos_v_accum = np.zeros(n_pos, dtype=np.float64)
         v_layer_count = 0
 
         for key in sorted(merged.keys()):
@@ -1057,17 +1074,21 @@ class KVSessionEditor:
 
             n_h = max(len(head_ids), 1)
             if slices[0].get("reduced", False):
-                valid_idx = slices[0].get("valid_indices", list(range(len(slices[0]["k_norm_sum"]))))
-                k_sum_t = [0.0] * n_pos
-                for s in slices:
-                    vals = s["k_norm_sum"]
-                    for local_i, target_i in enumerate(valid_idx):
-                        if 0 <= target_i < n_pos:
-                            k_sum_t[target_i] += float(vals[local_i])
-                k_norm_mean_h = [v / n_h for v in k_sum_t]
-                for i, val in enumerate(k_norm_mean_h):
-                    pos_k_accum[i] += val
+                valid_idx = slices[0].get("valid_indices", range(len(slices[0]["k_norm_sum"])))
+                k_vals = _rank_values(slices, "k_norm_sum", valid_idx, n_pos) / n_h
+                has_v = all(s.get("v_norm_sum") is not None for s in slices)
+                v_vals = _rank_values(slices, "v_norm_sum", valid_idx, n_pos) / n_h if has_v else None
+                k_norm_mean_h = k_vals.tolist()
+                v_norm_mean_h = v_vals.tolist() if v_vals is not None else None
+                if norms_only:
+                    layers_out.append({
+                        **entry,
+                        "k_norm_mean": round(sum(k_norm_mean_h) / n_pos, 4),
+                        "v_norm_mean": round(sum(v_norm_mean_h) / n_pos, 4) if v_norm_mean_h is not None else None,
+                    })
+                    continue
 
+                pos_k_accum += k_vals
                 n_valid = max(len(valid_idx), 1)
                 denom = float(n_valid * n_h)
                 k_norm_min = min(float(s["k_norm_min"]) for s in slices)
@@ -1075,18 +1096,8 @@ class KVSessionEditor:
                 k_mean_scalar = sum(float(s["k_mean_sum"]) for s in slices) / denom
                 k_std_scalar = sum(float(s["k_std_sum"]) for s in slices) / denom
 
-                has_v = all(s.get("v_norm_sum") is not None for s in slices)
-                v_norm_mean_h: list[float] | None = None
-                if has_v:
-                    v_sum_t = [0.0] * n_pos
-                    for s in slices:
-                        vals = s["v_norm_sum"]
-                        for local_i, target_i in enumerate(valid_idx):
-                            if 0 <= target_i < n_pos:
-                                v_sum_t[target_i] += float(vals[local_i])
-                    v_norm_mean_h = [v / n_h for v in v_sum_t]
-                    for i, val in enumerate(v_norm_mean_h):
-                        pos_v_accum[i] += val
+                if v_vals is not None:
+                    pos_v_accum += v_vals
                     v_layer_count += 1
                     v_norm_min = min(float(s["v_norm_min"]) for s in slices)
                     v_norm_max = max(float(s["v_norm_max"]) for s in slices)
@@ -1164,6 +1175,8 @@ class KVSessionEditor:
                 }
             )
 
+        if norms_only:
+            return {"layers": layers_out}
         n_layers = max(len(layers_out), 1)
         round_pos = reduce != "none"
         return {
@@ -1171,10 +1184,10 @@ class KVSessionEditor:
             "reduce": reduce,
             "layers": layers_out,
             "per_position_k_norm": [
-                round(v / n_layers, 4) if round_pos else (v / n_layers) for v in pos_k_accum
+                round(v / n_layers, 4) if round_pos else (v / n_layers) for v in pos_k_accum.tolist()
             ],
             "per_position_v_norm": (
-                [round(v / v_layer_count, 4) if round_pos else (v / v_layer_count) for v in pos_v_accum]
+                [round(v / v_layer_count, 4) if round_pos else (v / v_layer_count) for v in pos_v_accum.tolist()]
                 if v_layer_count > 0
                 else []
             ),
@@ -1244,7 +1257,7 @@ class KVSessionEditor:
 
         res_list = self._collective_rpc_checked(
             worker_probe_attention,
-            args=(q_payloads, k_payloads, heads_list, metric, float(temperature), bool(value_weighted), eff_reduce),
+            args=(q_payloads, k_payloads, heads_list, metric, float(temperature), bool(value_weighted), eff_reduce, eff_reduce != "none"),
         )
         if not isinstance(res_list, list):
             res_list = [res_list]
@@ -1267,7 +1280,7 @@ class KVSessionEditor:
 
         layers_out: list[dict[str, Any]] = []
         n_k = len(k_pos)
-        layer_accum = [0.0] * n_k
+        layer_accum = np.zeros(n_k, dtype=np.float64)
 
         for key in sorted(merged.keys()):
             entry = merged[key]
@@ -1277,26 +1290,13 @@ class KVSessionEditor:
                 head_ids.extend(int(h) for h in s["global_head_ids"])
 
             if slices[0].get("reduced", False):
-                valid_k_idx = slices[0].get(
-                    "valid_key_indices",
-                    list(range(len(slices[0]["sum_over_heads"]))),
-                )
+                valid_k_idx = slices[0].get("valid_key_indices", range(len(slices[0]["sum_over_heads"])))
                 n_h = max(len(head_ids), 1)
-                sum_h = [0.0] * n_k
-                max_h: list[float | None] = [None] * n_k
-                for s in slices:
-                    s_sum = s["sum_over_heads"]
-                    s_max = s["max_over_heads"]
-                    for local_i, target_i in enumerate(valid_k_idx):
-                        if 0 <= target_i < n_k:
-                            sum_h[target_i] += float(s_sum[local_i])
-                            mv = float(s_max[local_i])
-                            cur = max_h[target_i]
-                            max_h[target_i] = mv if (cur is None or mv > cur) else cur
-                mean_over_heads = [v / n_h for v in sum_h]
-                max_over_heads = [0.0 if v is None else v for v in max_h]
-                for k in range(n_k):
-                    layer_accum[k] += mean_over_heads[k]
+                means = _rank_values(slices, "sum_over_heads", valid_k_idx, n_k) / n_h
+                maxima = _rank_values(slices, "max_over_heads", valid_k_idx, n_k, maximum=True)
+                mean_over_heads = means.tolist()
+                max_over_heads = maxima.tolist()
+                layer_accum += means
                 layer_entry = {
                     **entry,
                     "heads": head_ids,
@@ -1358,7 +1358,7 @@ class KVSessionEditor:
             "reduce": eff_reduce,
             "layers": layers_out,
             "mean_over_layers": [
-                round(v / n_l, 5) if round_pos else (v / n_l) for v in layer_accum
+                round(v / n_l, 5) if round_pos else (v / n_l) for v in layer_accum.tolist()
             ],
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
