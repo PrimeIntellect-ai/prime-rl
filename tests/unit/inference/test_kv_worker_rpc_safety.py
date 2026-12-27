@@ -501,3 +501,34 @@ def test_mutated_partial_tail_cannot_publish_under_clean_hash_even_after_resume(
         return req.block_hashes[-1]
 
     assert mutate() != mutate()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="Inkling-2 convolution requires a CUDA GPU")
+@pytest.mark.parametrize("prefix_len", [16, 4096])
+def test_same_step_prefix_consumer_reads_published_conv_inputs(prefix_len):
+    """A hit can consume a prefix written by a different request in the same forward."""
+    import math
+    from prime_rl.inference.vllm.models.inkling2.ops.sconv import short_conv
+
+    device = "cuda"
+    heads, width, offset = 2, 128, 64
+    channels = heads * width
+    page = 4
+    positions = torch.arange(prefix_len + 1, device=device, dtype=torch.int64).roll(1)
+    req = torch.ones_like(positions, dtype=torch.int32)
+    req[0] = 0
+    table = torch.arange(prefix_len // page + 1, device=device, dtype=torch.int32)
+    table = torch.stack([table, table])
+    cache = torch.full(
+        (table.shape[1], heads, page, width + 2 * offset), -4, device=device, dtype=torch.bfloat16
+    )
+    x = torch.ones(prefix_len + 1, channels + 32, device=device, dtype=torch.bfloat16)[:, :channels]
+    x[0].fill_(2)
+    weight = torch.ones(channels, 4, device=device, dtype=torch.bfloat16)
+    out = short_conv(x, weight, cache, positions, table, req, positions, req, offset, width)
+    expected = torch.full_like(out[0], 7 / math.sqrt(5))
+    assert torch.equal(out[0], expected)
+    assert torch.all(cache[-2, :, :, offset : offset + width] == 1)
+    assert torch.all(cache[-1, :, 0, offset : offset + width] == 2)
+    assert torch.all(cache[:, :, :, :offset] == -4)
+    assert torch.all(cache[:, :, :, offset + width :] == -4)
