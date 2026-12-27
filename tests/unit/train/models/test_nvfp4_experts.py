@@ -18,23 +18,52 @@ pytestmark = [
 ]
 
 DIM, HIDDEN = 256, 512
-COUNTS = [40, 0, 7, 128, 1, 64, 33, 15]  # tokens per expert, an empty group included
+COUNTS = [40, 0, 7, 300, 1, 64, 33, 15]  # tokens per expert, an empty group and a group over two blocks included
+TAIL = 24  # rows past the last group, which the experts zero
+E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
+
+
+def dequantize(packed: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor:
+    """NVFP4 values in float64: E2M1 codes packed low nibble first times their E4M3 block scales."""
+    table = torch.tensor(E2M1, dtype=torch.float64, device=packed.device)
+    values = torch.stack((table[(packed & 0xF).long()], table[(packed >> 4).long()]), dim=-1)
+    values = values.view(*block_scales.shape, 16) * block_scales.double().unsqueeze(-1)
+    return values.view(*packed.shape[:-1], 2 * packed.shape[-1])
 
 
 def reference(x: torch.Tensor, weight: torch.Tensor, bounds: list[int]) -> torch.Tensor:
     """``x @ weight[e].T`` per expert group in float64 on the NVFP4 operands the experts multiply, with their per-token
-    and per-expert scales."""
+    and per-expert scales; zero past the groups."""
     from prime_rl.trainer.models.layers.nvfp4_experts import quantize_activations
-    from prime_rl.trainer.models.layers.nvfp4_weights import dequantize, quantize_weights
+    from prime_rl.trainer.models.layers.nvfp4_weights import quantize_weights
 
     packed, block_scales, token_scales = quantize_activations(x, four_over_six=True)
     w_packed, w_block_scales, expert_scales = quantize_weights(weight)
-    x_values = dequantize(packed, block_scales, torch.float64) * token_scales.double().unsqueeze(-1)
-    w_values = dequantize(w_packed, w_block_scales, torch.float64) * expert_scales.double().view(-1, 1, 1)
+    x_values = dequantize(packed, block_scales) * token_scales.double().unsqueeze(-1)
+    w_values = dequantize(w_packed, w_block_scales) * expert_scales.double().view(-1, 1, 1)
     out = x_values.new_zeros(x.shape[0], weight.shape[1])
     for expert, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
         out[start:end] = x_values[start:end] @ w_values[expert].T
     return out
+
+
+def straight_through(grad: torch.Tensor, x: torch.Tensor, weight: torch.Tensor, bounds: list[int]):
+    """float64 dgrad of ``x @ weight[e].T`` on the weights the forward computed with, rounded once to BF16, and wgrad
+    on the BF16 input."""
+    from prime_rl.trainer.models.layers.nvfp4_weights import quantize_weights
+
+    w_packed, w_block_scales, expert_scales = quantize_weights(weight)
+    forward_weight = (dequantize(w_packed, w_block_scales).float() * expert_scales.view(-1, 1, 1)).bfloat16().double()
+    grad_x = torch.zeros(x.shape, dtype=torch.float64, device=x.device)
+    grad_w = torch.zeros(weight.shape, dtype=torch.float64, device=x.device)
+    for expert, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+        grad_x[start:end] = grad[start:end] @ forward_weight[expert]
+        grad_w[expert] = grad[start:end].T @ x[start:end].double()
+    return grad_x, grad_w
+
+
+def relative_error(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return ((actual.double() - expected).norm() / expected.norm()).item()
 
 
 def test_sm90_nvfp4_experts_match_float64():
@@ -43,7 +72,6 @@ def test_sm90_nvfp4_experts_match_float64():
     the BF16 input."""
     from prime_rl.trainer.models.layers.activations import Silu
     from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute, _NVFP4GatedLinear, _NVFP4GroupedLinear
-    from prime_rl.trainer.models.layers.nvfp4_weights import dequantize, quantize_weights
 
     torch.manual_seed(0)
     compute = NVFP4ExpertCompute(
@@ -52,31 +80,40 @@ def test_sm90_nvfp4_experts_match_float64():
     counts = torch.tensor(COUNTS, dtype=torch.int32, device="cuda")
     offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
     bounds = [0, *offsets.tolist()]
-    tokens, experts = bounds[-1], len(COUNTS)
+    tokens, experts = bounds[-1] + TAIL, len(COUNTS)
+    routing = compute.routing(offsets, tokens)
     x = torch.randn(tokens, DIM, device="cuda", dtype=torch.bfloat16)
     x[:4] *= 30  # tokens with far larger scales than the rest
+    x[bounds[1] - 3 : bounds[1]] = 0  # padding rows, as the token dispatcher fills each group with
+    x[bounds[-1] :] = 0
     gate_up = (torch.randn(experts, 2 * HIDDEN, DIM, device="cuda") * 0.05).bfloat16()
     down = (torch.randn(experts, DIM, HIDDEN, device="cuda") * 0.05).bfloat16()
 
     # GEMM1 and its SwiGLU on the FP32 result
-    hidden = _NVFP4GatedLinear.apply(x, gate_up, offsets, bounds, compute, Silu)
+    x1, w1 = x.clone().requires_grad_(), gate_up.clone().requires_grad_()
+    hidden = _NVFP4GatedLinear.apply(x1, w1, offsets, routing, compute, Silu)
     preact = reference(x, gate_up, bounds)
     gate, up = preact.chunk(2, dim=-1)
     torch.testing.assert_close(hidden, (torch.nn.functional.silu(gate) * up).bfloat16(), rtol=2**-7, atol=1e-6)
 
+    # GEMM1's BF16 backward through the SwiGLU, on its BF16 gate/up
+    grad_hidden = torch.randn_like(hidden)
+    grad_hidden[bounds[-1] :] = 0
+    hidden.backward(grad_hidden)
+    sigmoid, g = torch.sigmoid(gate), grad_hidden.double()
+    grad_preact = torch.cat((g * up * sigmoid * (1 + gate * (1 - sigmoid)), g * gate * sigmoid), dim=-1)
+    grad_x, grad_gate_up = straight_through(grad_preact, x, gate_up, bounds)
+    assert relative_error(x1.grad, grad_x) < 2**-8
+    assert relative_error(w1.grad, grad_gate_up) < 2**-8
+
     # GEMM2 and its BF16 backward
     h = hidden.detach().requires_grad_()
     w = down.clone().requires_grad_()
-    out = _NVFP4GroupedLinear.apply(h, w, offsets, bounds, compute)
+    out = _NVFP4GroupedLinear.apply(h, w, offsets, routing, compute)
     torch.testing.assert_close(out, reference(h.detach(), down, bounds).bfloat16(), rtol=2**-7, atol=1e-6)
     grad = torch.randn_like(out)
+    grad[bounds[-1] :] = 0  # the tail's outputs are dropped
     out.backward(grad)
-    w_packed, w_block_scales, expert_scales = quantize_weights(down)
-    forward_weight = (dequantize(w_packed, w_block_scales, torch.float32) * expert_scales.view(-1, 1, 1)).bfloat16()
-    grad_h = torch.zeros(tokens, HIDDEN, dtype=torch.float64, device="cuda")
-    grad_w = torch.zeros(experts, DIM, HIDDEN, dtype=torch.float64, device="cuda")
-    for expert, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
-        grad_h[start:end] = grad[start:end].double() @ forward_weight[expert].double()
-        grad_w[expert] = grad[start:end].double().T @ h.detach()[start:end].double()
+    grad_h, grad_w = straight_through(grad.double(), h.detach(), down, bounds)
     torch.testing.assert_close(h.grad, grad_h.bfloat16(), rtol=2**-7, atol=1e-6)
     torch.testing.assert_close(w.grad, grad_w.bfloat16(), rtol=2**-7, atol=1e-6)

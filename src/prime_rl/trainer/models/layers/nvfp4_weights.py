@@ -13,9 +13,6 @@ from torch import Tensor, nn
 
 from prime_rl.trainer.models.layers.quantized_weights import QuantizedMaster, QuantizedWeight
 
-# E2M1 code (sign bit 3) -> value
-_E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
-
 
 def hopper_kernels():
     """prime-kernels' sm90 NVFP4 kernels: the engines' quantizers, bit-exact with Blackwell's."""
@@ -48,15 +45,6 @@ def quantize_weights(weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         block_scales.view(torch.float8_e4m3fn).view(num_experts, n, k // 16),
         expert_scales,
     )
-
-
-def dequantize(packed: Tensor, block_scales: Tensor, dtype: torch.dtype) -> Tensor:
-    """NVFP4 values ``[..., K]`` from packed E2M1 ``[..., K / 2]`` (the even element in the low nibble) and E4M3 block
-    scales ``[..., K / 16]``: E2M1 times E4M3 is exact in BF16, so a BF16 GEMM multiplies the NVFP4 values exactly."""
-    table = torch.tensor(_E2M1_VALUES, dtype=torch.float32, device=packed.device)
-    values = torch.stack((table[(packed & 0xF).long()], table[(packed >> 4).long()]), dim=-1)
-    values = values.view(*block_scales.shape, 16) * block_scales.float().unsqueeze(-1)
-    return values.view(*packed.shape[:-1], 2 * packed.shape[-1]).to(dtype)
 
 
 class NVFP4ExpertWeight(QuantizedWeight):

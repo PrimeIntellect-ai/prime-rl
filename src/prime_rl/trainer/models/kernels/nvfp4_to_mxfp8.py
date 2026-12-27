@@ -1,10 +1,23 @@
-"""NVFP4 operands requantized to MXFP8 for the gradient GEMMs, straight from their packed form."""
+"""NVFP4 operands requantized to MXFP8, or dequantized to BF16, for the gradient GEMMs, straight from their packed
+form."""
 
 import torch
 import triton
 import triton.language as tl
 
 _BLOCK_COLS = 64
+
+
+@triton.jit
+def _e2m1_values(packed_ptr, r, c, cols):
+    """The E2M1 values of columns ``c`` of rows ``r``, packed low nibble first."""
+    byte = tl.load(packed_ptr + r[:, None] * (cols // 2) + c[None, :] // 2)
+    nibble = (byte.to(tl.int32) >> ((c[None, :] & 1) * 4).to(tl.int32)) & 0xF
+    exponent = (nibble >> 1) & 3
+    mantissa = (nibble & 1).to(tl.float32)
+    power = tl.where(exponent == 1, 1.0, tl.where(exponent == 2, 2.0, 4.0))
+    magnitude = tl.where(exponent == 0, mantissa * 0.5, (1.0 + mantissa * 0.5) * power)
+    return tl.where((nibble & 8) != 0, -magnitude, magnitude)
 
 
 @triton.jit
@@ -27,13 +40,7 @@ def _nvfp4_to_mxfp8_kernel(
     r = row_block.to(tl.int64) * 32 + tl.arange(0, 32)
     c = tl.program_id(1).to(tl.int64) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
 
-    byte = tl.load(packed_ptr + batch * packed_batch_stride + r[:, None] * (cols // 2) + c[None, :] // 2)
-    nibble = (byte.to(tl.int32) >> ((c[None, :] & 1) * 4).to(tl.int32)) & 0xF
-    exponent = (nibble >> 1) & 3
-    mantissa = (nibble & 1).to(tl.float32)
-    power = tl.where(exponent == 1, 1.0, tl.where(exponent == 2, 2.0, 4.0))
-    magnitude = tl.where(exponent == 0, mantissa * 0.5, (1.0 + mantissa * 0.5) * power)
-    value = tl.where((nibble & 8) != 0, -magnitude, magnitude)
+    value = _e2m1_values(packed_ptr + batch * packed_batch_stride, r, c, cols)
     block_scale = tl.load(
         block_scale_ptr + batch * block_scale_batch_stride + r[:, None] * (cols // 16) + c[None, :] // 16
     ).to(tl.float32)
@@ -84,3 +91,34 @@ def nvfp4_to_mxfp8_columns(
         BLOCK_COLS=_BLOCK_COLS,
     )
     return data, scales.view(torch.float8_e8m0fnu)
+
+
+@triton.jit
+def _nvfp4_to_bf16_kernel(packed_ptr, block_scale_ptr, expert_scale_ptr, out_ptr, rows, cols, BLOCK_COLS: tl.constexpr):
+    expert = tl.program_id(2).to(tl.int64)
+    r = expert * rows + tl.program_id(0).to(tl.int64) * 32 + tl.arange(0, 32)
+    c = tl.program_id(1).to(tl.int64) * BLOCK_COLS + tl.arange(0, BLOCK_COLS)
+    value = _e2m1_values(packed_ptr, r, c, cols)
+    block_scale = tl.load(block_scale_ptr + r[:, None] * (cols // 16) + c[None, :] // 16).to(tl.float32)
+    x = value * block_scale * tl.load(expert_scale_ptr + expert)
+    tl.store(out_ptr + r[:, None] * cols + c[None, :], x.to(tl.bfloat16))
+
+
+def nvfp4_to_bf16(packed: torch.Tensor, block_scales: torch.Tensor, expert_scales: torch.Tensor) -> torch.Tensor:
+    """``[E, N, K]`` NVFP4 expert weights (packed E2M1 ``[E, N, K // 2]``, E4M3 block scales ``[E, N, K // 16]``, FP32
+    expert scales ``[E]``) as the BF16 rounding of their FP32 values."""
+    experts, rows, half_cols = packed.shape
+    cols = half_cols * 2
+    if rows % 32 or cols % _BLOCK_COLS:
+        raise ValueError(f"NVFP4 to BF16 needs rows divisible by 32 and columns by {_BLOCK_COLS}, got {rows}x{cols}")
+    out = torch.empty(experts, rows, cols, dtype=torch.bfloat16, device=packed.device)
+    _nvfp4_to_bf16_kernel[(rows // 32, cols // _BLOCK_COLS, experts)](
+        packed.view(torch.uint8).contiguous(),
+        block_scales.view(torch.float8_e4m3fn).contiguous(),
+        expert_scales.contiguous(),
+        out,
+        rows,
+        cols,
+        BLOCK_COLS=_BLOCK_COLS,
+    )
+    return out
