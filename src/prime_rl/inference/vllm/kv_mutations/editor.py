@@ -633,17 +633,23 @@ class KVSessionEditor:
     ) -> None:
         """Prevent Turn 2's `cache_blocks()` from caching mutated blocks under unmodified prefix hashes.
 
-        Blocks strictly before `first_mutated_token` keep their original hashes and stay 100%
-        shared in the global prefix cache. Blocks at/after `first_mutated_token` receive unique
-        salted hashes so they can never collide with or poison unmodified prompts.
+        Published blocks are immutable. A request-private anchor in the last
+        complete hash block also protects edits to the still-partial tail.
         """
         sess = self.sessions[req.request_id]
         sess.mutation_seq += 1
         mut_seq = sess.mutation_seq
 
         hash_bs = self.anatomy.hash_block_size
-        first_hash_blk = max(0, first_mutated_token // hash_bs)
+        # vLLM drops the unprocessed sample and truncates block_hashes to
+        # the computed prefix on resume. It uses cache_salt only for block 0.
+        # Without a surviving private parent, a partial edited tail would
+        # become a *clean* global cache entry as soon as new tokens fill it.
+        retained = int(req.num_computed_tokens) // hash_bs
+        first_hash_blk = max(0, min(first_mutated_token // hash_bs, retained - 1))
         num_full_hash_blks = req.num_tokens // hash_bs
+        # External IDs can be reused after close. Cache entries outlive sessions.
+        lineage = os.urandom(16).hex()
 
         # Set `num_cached_block` per manager to the number of already-full blocks in the
         # current post-mutation sequence, so Turn 2's `cache_blocks()` only inserts brand-new
@@ -656,14 +662,14 @@ class KVSessionEditor:
         keep_hashes = list(req.block_hashes[:first_hash_blk])
         prev = keep_hashes[-1] if keep_hashes else None
         for bidx in range(first_hash_blk, num_full_hash_blks):
-            nxt = _make_mutated_block_hash(prev, req.request_id, mut_seq, bidx)
+            nxt = _make_mutated_block_hash(prev, lineage, mut_seq, bidx)
             keep_hashes.append(nxt)
             prev = nxt
 
         req.block_hashes[:] = keep_hashes
         # Also salt cache_salt so any *future* blocks added on Turn 2+ chain off our mutated lineage
         base_salt = (req.cache_salt or "").split("::kv_lab_mut::")[0]
-        req.cache_salt = f"{base_salt}::kv_lab_mut::{req.request_id}::{mut_seq}"
+        req.cache_salt = f"{base_salt}::kv_lab_mut::{lineage}::{mut_seq}"
 
         # Keep AuxOutputConnector (enable_return_routed_experts) coherent across mutations & evictions!
         aux_sched = getattr(self.scheduler, "aux_output_connector", None)

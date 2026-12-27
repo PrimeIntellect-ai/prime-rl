@@ -469,3 +469,35 @@ def test_aux_output_reanchor_updates_vllm035_buffer_start_and_head_rows():
         assert skip == 0, f"stale buffer_start={state.buffer_start} caused non-zero skip={skip} for target={target}"
         assert req_id not in aux._prime_rl_head_rows
         buf.capture(req_id, target + skip, np.ones((bs * 2, 2), dtype=np.int32))
+
+
+@pytest.mark.parametrize("n", [1, 3, 4, 5, 6, 7, 8, 9, 63, 64, 65, 66, 67])
+def test_mutated_partial_tail_cannot_publish_under_clean_hash_even_after_resume(n):
+    from types import SimpleNamespace
+    from prime_rl.inference.vllm.kv_mutations.editor import KVSession, KVSessionEditor
+
+    editor = object.__new__(KVSessionEditor)
+    editor.scheduler = SimpleNamespace(aux_output_connector=None)
+    editor.anatomy = SimpleNamespace(hash_block_size=4)
+    managers = [SimpleNamespace(block_size=size, num_cached_block={}) for size in (4, 64)]
+    editor.coordinator = SimpleNamespace(single_type_managers=managers)
+    clean = [i.to_bytes(32, "big") for i in range((n + 1) // 4)]
+
+    def mutate():
+        editor.sessions = {"repeat": KVSession("repeat")}
+        req = SimpleNamespace(
+            request_id="repeat", num_computed_tokens=n, num_tokens=n + 1, block_hashes=clean.copy(), cache_salt="user"
+        )
+        editor._invalidate_prefix_hashes_from_token(req, n - 1)
+        assert len(req.block_hashes) == len(clean)
+        assert req.cache_salt.startswith("user::kv_lab_mut::")
+        assert [m.num_cached_block["repeat"] for m in managers] == [n // 4, n // 64]
+        # Scheduler._update_request_as_session discards the trailing sample.
+        del req.block_hashes[n // 4:]
+        if n < 4:
+            return req.cache_salt
+        assert req.block_hashes[:-1] == clean[:n // 4 - 1]
+        assert req.block_hashes[-1] != clean[n // 4 - 1]
+        return req.block_hashes[-1]
+
+    assert mutate() != mutate()
