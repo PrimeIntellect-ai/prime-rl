@@ -25,7 +25,6 @@ Core guarantees:
 
 from __future__ import annotations
 
-import hashlib
 import math
 import os
 import time
@@ -137,13 +136,10 @@ def _write_4d_slots(
         view_bnhd[block_ids[:, None], slot_ids[:, None], head_idx[None, :]] = vals
 
 
-def _make_mutated_block_hash(prev_hash: bytes | None, req_id: str, mutation_seq: int, block_idx: int) -> bytes:
-    """Generate a collision-free BlockHash for mutated blocks so they never alias clean prefix blocks."""
-    h = hashlib.sha256()
-    if prev_hash is not None:
-        h.update(prev_hash)
-    h.update(f"::kv_lab_mut::{req_id}::{mutation_seq}::{block_idx}".encode("utf-8"))
-    return h.digest()
+def _private_block_hashes(count: int) -> list[bytes]:
+    """Keys for private KV pages with no corresponding token content hash."""
+    # Opaque V32 preserves every byte, including trailing zeroes.
+    return np.frombuffer(os.urandom(32 * count), dtype="V32").tolist()
 
 
 def _wire_ids(ids: np.ndarray) -> np.ndarray | list[int]:
@@ -642,7 +638,7 @@ class KVSessionEditor:
         # Without a surviving private parent, a partial edited tail would
         # become a *clean* global cache entry as soon as new tokens fill it.
         retained = int(req.num_computed_tokens) // hash_bs
-        first_hash_blk = max(0, min(first_mutated_token // hash_bs, retained - 1))
+        first_hash_blk = max(0, min(first_mutated_token // hash_bs, retained - 1, len(req.block_hashes)))
         num_full_hash_blks = req.num_tokens // hash_bs
         # External IDs can be reused after close. Cache entries outlive sessions.
         lineage = os.urandom(16).hex()
@@ -654,16 +650,12 @@ class KVSessionEditor:
         for mgr in self.coordinator.single_type_managers:
             mgr.num_cached_block[req.request_id] = req.num_computed_tokens // mgr.block_size
 
-        # Replace block_hashes from `first_hash_blk` onward with unique lineage-salted hashes
-        keep_hashes = list(req.block_hashes[:first_hash_blk])
-        prev = keep_hashes[-1] if keep_hashes else None
-        for bidx in range(first_hash_blk, num_full_hash_blks):
-            nxt = _make_mutated_block_hash(prev, lineage, mut_seq, bidx)
-            keep_hashes.append(nxt)
-            prev = nxt
-
-        req.block_hashes[:] = keep_hashes
-        # Also salt cache_salt so any *future* blocks added on Turn 2+ chain off our mutated lineage
+        # No token hash describes an edited page. Give each affected block
+        # an opaque private 32-byte key, in one allocation. Only the parent
+        # surviving the resume must be distinct for vLLM to hash its new suffix.
+        count = num_full_hash_blks - first_hash_blk
+        req.block_hashes[first_hash_blk:] = _private_block_hashes(count)
+        # The salt protects a wholly partial prefix (no complete parent).
         base_salt = (req.cache_salt or "").split("::kv_lab_mut::")[0]
         req.cache_salt = f"{base_salt}::kv_lab_mut::{lineage}::{mut_seq}"
 
@@ -2044,14 +2036,11 @@ class KVSessionEditor:
         hash_bs = self.anatomy.hash_block_size
         n_snap_hashes = snap_computed // hash_bs
         keep_hashes = list(snap_req.block_hashes[:n_snap_hashes])
-        prev = keep_hashes[-1] if keep_hashes else None
-        for bidx in range(len(keep_hashes), n_snap_hashes):
-            nxt = _make_mutated_block_hash(prev, req_id, 0, bidx)
-            keep_hashes.append(nxt)
-            prev = nxt
+        if len(keep_hashes) < n_snap_hashes:
+            keep_hashes.extend(_private_block_hashes(n_snap_hashes - len(keep_hashes)))
         request.block_hashes[:] = keep_hashes
         base_salt = (request.cache_salt or "").split("::kv_lab_fork::")[0]
-        request.cache_salt = f"{base_salt}::kv_lab_fork::{snapshot_id}::{req_id}"
+        request.cache_salt = f"{base_salt}::kv_lab_fork::{os.urandom(16).hex()}"
         request.update_block_hashes()
         request.prefix_cache_hit_limit = request.get_prefix_cache_hit_limit()
 

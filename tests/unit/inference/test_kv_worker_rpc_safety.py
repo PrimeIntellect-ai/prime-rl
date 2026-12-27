@@ -1092,6 +1092,7 @@ def test_mutated_partial_tail_cannot_publish_under_clean_hash_even_after_resume(
         )
         editor._invalidate_prefix_hashes_from_token(req, n - 1)
         assert len(req.block_hashes) == len(clean)
+        assert all(isinstance(key, bytes) and len(key) == 32 for key in req.block_hashes)
         assert req.cache_salt.startswith("user::kv_lab_mut::")
         assert [m.num_cached_block["repeat"] for m in managers] == [n // 4, n // 64]
         # Scheduler._update_request_as_session discards the trailing sample.
@@ -1135,3 +1136,11 @@ def test_compact_reuses_intact_suffix_but_rebuilds_splice_and_private_tail(monke
     assert not dst[:, 15].any()
     stats = result.details["group_stats"][0]
     assert (stats["aligned_suffix_pages"], stats["slots_copied"]) == (2, 7)
+
+def test_private_keys_preserve_nuls_and_use_individual_page_ids(monkeypatch):
+    from prime_rl.inference.vllm.kv_mutations import editor
+
+    data = [bytes([n]) + bytes(31) for n in range(5)]
+    monkeypatch.setattr(editor.os, "urandom", lambda n: b"".join(data)[:n])
+    assert editor._private_block_hashes(0) == []
+    assert editor._private_block_hashes(len(data)) == data
