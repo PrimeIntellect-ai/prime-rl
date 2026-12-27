@@ -620,3 +620,90 @@ def test_worker_value_edits_respect_tp_heads_and_snapshot_overlapping_sources(mo
     )
     tp_worker_ops.worker_copy_span(worker, [move], 0.37, targets)
     assert torch.equal(raw, expected)
+
+
+def _parked_editor(monkeypatch, *, distributed=False):
+    # Logical page 0 has already aged out of the sliding window.
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (0, 1))
+    editor = object.__new__(KVSessionEditor)
+    keys = torch.arange(8 * 4 * 2 * 8, dtype=torch.float32).view(8, 4, 2, 8)
+    editor.worker = _make_fake_worker(keys, keys + 1000)
+    editor.model_runner = editor.worker.model_runner
+    editor.forward_ctx = editor.model_runner.compilation_config.static_forward_context
+    editor.kv_caches_by_layer = editor.model_runner.kv_caches_by_layer
+    editor.is_distributed = distributed
+    editor.tp_size = 2 if distributed else 1
+    editor._collective_rpc_checked = lambda fn, args: [fn(editor.worker, *args)]
+    info = SimpleNamespace(
+        group_id=0,
+        layer_name="layer_0",
+        layer_id=0,
+        pass_idx=0,
+        kind="swa_attn",
+        head_size=8,
+        block_size=4,
+        num_kv_heads=2,
+        block_axis=0,
+        slot_axis=1,
+        head_axis=2,
+        dim_axis=3,
+    )
+    editor.anatomy = SimpleNamespace(
+        groups=[SimpleNamespace(block_size=4, layer_names=["layer_0"])],
+        layers={"layer_0": info},
+        select_layers=lambda **kwargs: [info],
+    )
+    pages = [SimpleNamespace(block_id=i, is_null=(i == 0)) for i in range(3)]
+    editor.coordinator = SimpleNamespace(
+        single_type_managers=[
+            SimpleNamespace(block_size=4, req_to_blocks={"r": pages}),
+        ]
+    )
+    editor.block_pool = SimpleNamespace(is_block_writable=lambda b: True)
+    editor._assert_parked = lambda rid: SimpleNamespace(num_computed_tokens=11, num_tokens=12)
+    editor.get_scheduler_request = editor._assert_parked
+    editor.sessions = {"r": SimpleNamespace(mutations=[])}
+    editor._invalidate_prefix_hashes_from_token = lambda *a, **kw: None
+    return editor, editor.model_runner.kv_caches_by_layer["layer_0"]
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_editor_missing_pages_filter_pairs_together(monkeypatch, distributed):
+    editor, cache = _parked_editor(monkeypatch, distributed=distributed)
+    expected = cache.clone()
+    # Only (6,8) is a valid pair. Filtering sources and destinations
+    # independently would also overwrite position 9 from position 4.
+    editor.copy_span_kv("r", [4, 2, 6], [1, 9, 8], heads=[1])
+    expected[:, 2, 0, 1] = expected[:, 1, 2, 1]
+    assert torch.equal(cache, expected)
+    with pytest.raises(ValueError, match="length mismatch"):
+        editor.copy_span_kv("r", [1, 2], [5])
+    assert torch.equal(cache, expected)
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+)
+def test_edit_batches_are_exact_for_aliases_and_duplicate_destinations(monkeypatch, device):
+    if device == "cpu":
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (0, 1))
+    data = torch.randn((8, 4, 2, 64), dtype=torch.bfloat16, device=device)
+    worker = _make_fake_worker(data, data + 1)
+    cache = worker.model_runner.kv_caches_by_layer
+    cache.update(layer_1=cache["layer_0"] + 10, layer_2=cache["layer_0"])
+    meta = [dict(layer_name=k, kind="full_attn", head_size=64, num_kv_heads=2, axes=(0, 1, 2, 3)) for k in cache]
+    expected = {k: v.clone() for k, v in cache.items()}
+    for slots in ([0, 3], [0, 0, 3]):
+        payload = dict(block_ids=[1] * len(slots), slot_ids=slots, layers=meta)
+        tp_worker_ops.worker_apply_affine(worker, [payload], 0.72, 0.72, -2.1, -2.1, [0, 0])
+        for i in (0, 1, 0):
+            ref = expected[f"layer_{i}"]
+            ref[:, 1, [0, 3], 0] = ref[:, 1, [0, 3], 0] * 0.72 - 2.1
+        assert torch.equal(cache["layer_0"], expected["layer_0"])
+        assert torch.equal(cache["layer_1"], expected["layer_1"])
+    for coords in (dict(block_ids=[-1], slot_ids=[0]), dict(block_ids=[1], slot_ids=[4])):
+        with pytest.raises(IndexError, match="outside"):
+            tp_worker_ops.worker_apply_affine(worker, [dict(layers=meta, **coords)], 1.0, 1.0, 0.0, 0.0)

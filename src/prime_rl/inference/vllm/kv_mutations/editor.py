@@ -40,7 +40,7 @@ from .anatomy import (
     inspect_kv_anatomy,
     inspect_kv_anatomy_via_rpc,
 )
-from .mutation_program import MutationOp, MutationProgram, TurnSegment
+from .mutation_program import MutationOp, MutationProgram
 from .tp_worker_ops import (
     KV_WORKER_RPC_ERROR_KEY,
     worker_apply_affine,
@@ -327,6 +327,11 @@ class KVSessionEditor:
         if errors:
             raise RuntimeError(f"KV worker RPC '{fn_name}' failed: " + "; ".join(errors))
         return res_list
+
+    def _run_edit(self, fn: Callable[..., Any], *args: Any) -> list[Any]:
+        if self.is_distributed:
+            return self._collective_rpc_checked(fn, args=args)
+        return [fn(self.worker, *args)]
 
     def snapshot_routed_experts(self, req_id: str, start_pos: int = 0) -> Any:
         """Read captured routed_experts `[T, num_layers, top_k]` for a parked session before eviction."""
@@ -843,7 +848,7 @@ class KVSessionEditor:
                     "layers": [
                         {
                             "layer_name": info.layer_name,
-                            "layer_id": int(info.layer_id),
+                            "layer_id": int(info.layer_id) if info.layer_id is not None else -1,
                             "pass_idx": int(info.pass_idx),
                             "head_size": int(info.head_size),
                             "num_kv_heads": int(info.num_kv_heads),
@@ -1293,27 +1298,6 @@ class KVSessionEditor:
     ) -> MutationRecord:
         """TP-safe affine KV transform `K <- K*k_scale + k_bias`, `V <- V*v_scale + v_bias`."""
         name = op_name or f"affine_kv(ks={k_scale},kb={k_bias},vs={v_scale},vb={v_bias})"
-        if not self.is_distributed:
-            def _affine(_info: LayerCacheInfo, k: torch.Tensor, v: torch.Tensor | None):
-                k_out = k * k_scale + k_bias if k_bias != 0.0 else k * k_scale
-                v_out = (
-                    (v * v_scale + v_bias if v_bias != 0.0 else v * v_scale)
-                    if v is not None
-                    else None
-                )
-                return k_out, v_out
-
-            return self.transform_kv(
-                req_id,
-                positions,
-                _affine,
-                scope=scope,
-                layer_ids=layer_ids,
-                passes=passes,
-                heads=heads,
-                op_name=name,
-            )
-
         t0 = time.perf_counter()
         req = self._assert_parked(req_id)
         pos_list = self._resolve_positions(req, positions)
@@ -1331,9 +1315,8 @@ class KVSessionEditor:
 
         payloads = self._build_group_layer_payloads(req_id, pos_list, layers)
         heads_list = [int(h) for h in heads] if heads is not None else None
-        rank_results = self._collective_rpc_checked(
-            worker_apply_affine,
-            args=(payloads, float(k_scale), float(v_scale), float(k_bias), float(v_bias), heads_list),
+        rank_results = self._run_edit(
+            worker_apply_affine, payloads, float(k_scale), float(v_scale), float(k_bias), float(v_bias), heads_list
         )
         self._invalidate_prefix_hashes_from_token(req, min(pos_list))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1368,27 +1351,6 @@ class KVSessionEditor:
         heads: Sequence[int] | None = None,
     ) -> MutationRecord:
         """TP-safe span copy/blend `(1-alpha)*dst + alpha*src` within a session."""
-        if not self.is_distributed:
-            src_kv = self.read_kv(
-                req_id,
-                src_positions,
-                scope=scope,
-                layer_ids=layer_ids,
-                passes=passes,
-                heads=heads,
-                clone=True,
-            )
-            return self.inject_kv(
-                req_id,
-                dst_positions,
-                src_kv,
-                alpha=alpha,
-                scope=scope,
-                layer_ids=layer_ids,
-                passes=passes,
-                heads=heads,
-            )
-
         t0 = time.perf_counter()
         req = self._assert_parked(req_id)
         src_list = self._resolve_positions(req, src_positions)
@@ -1463,9 +1425,7 @@ class KVSessionEditor:
             )
 
         heads_list = [int(h) for h in heads] if heads is not None else None
-        rank_results = self._collective_rpc_checked(
-            worker_copy_span, args=(group_payloads, float(alpha), heads_list)
-        )
+        rank_results = self._run_edit(worker_copy_span, group_payloads, float(alpha), heads_list)
         self._invalidate_prefix_hashes_from_token(req, min(dst_list))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rec = MutationRecord(
@@ -1476,6 +1436,7 @@ class KVSessionEditor:
                 "num_positions": len(dst_list),
                 "min_pos": min(dst_list),
                 "max_pos": max(dst_list),
+                "layers_mutated": max((r["layers_mutated"] for r in rank_results), default=0),
                 "rank_results": rank_results,
                 "cow_clones_by_group": cow_clones_by_group,
                 "scope": scope,
@@ -1498,7 +1459,7 @@ class KVSessionEditor:
         heads: Sequence[int] | None = None,
     ) -> MutationRecord:
         """Scale K and/or V tensors at specified positions (e.g., 0.0 to erase, >1.0 to amplify)."""
-        if self.is_distributed and not isinstance(k_scale, torch.Tensor) and not isinstance(v_scale, torch.Tensor):
+        if not isinstance(k_scale, torch.Tensor) and not isinstance(v_scale, torch.Tensor):
             return self.affine_kv(
                 req_id,
                 positions,
@@ -1872,6 +1833,7 @@ class KVSessionEditor:
     def clone_session(self, src_req_id: str, snapshot_id: str) -> dict[str, Any]:
         """Create an editable zero-copy CoW snapshot of a parked session or snapshot."""
         import copy as _copy
+
         from vllm.v1.request import RequestStatus
         from vllm.v1.token_buffer import TokenBuffer
         from vllm.v1.utils import ConstantList
