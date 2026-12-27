@@ -124,6 +124,7 @@ class ShadowStep:
     heads: tuple[int, ...] | None = None  # None => all KV heads
     detach: bool = False  # Option B stop-gradient toggle for cross-agent KV reads
     zero_count: int = 0  # used when kind == "zero"
+    sconv_tp_layout: tuple[int, int] | None = None
     unique_indices: bool = False  # each gather has unique positions (checked on CPU by the planner)
 
 
@@ -305,6 +306,47 @@ class LayerMVCCPlan:
 
 
 @dataclass
+class SConvReplay:
+    """Value-edited short-convolution streams at turn boundaries for one visit."""
+
+    src_idx: Tensor
+    steps: list[ShadowStep]
+    total: int
+    num_heads: int
+
+    @torch.compiler.disable
+    def materialize(self, x: Tensor, *, hidden_stream: bool = False) -> Tensor:
+        """Replay the packed BF16 K, V, attention and MLP streams independently.
+
+        The worker stores all four streams along the width of its single
+        K-shaped cache. Rank-local head IDs repeat across K/V shards.
+        A replicated hidden vector instead spans just one rank's heads.
+        """
+        from dataclasses import replace
+
+        b, n, width = x.shape
+        h = self.num_heads
+        cols = x.view(b, n, h, width // h).transpose(1, 2)
+        steps = []
+        masks = {}
+        for step in self.steps:
+            if step.heads is not None:
+                tp, hidden_shards = step.sconv_tp_layout or (1, 1)
+                if h % tp:
+                    raise ValueError(f"{h} convolution heads cannot span {tp} TP ranks")
+                if hidden_stream and hidden_shards == 1:
+                    selected = tuple(i for i in range(h) if i // tp in step.heads)
+                else:
+                    selected = tuple(i for i in range(h) if i % (h // tp) in step.heads)
+                if selected not in masks:
+                    masks[selected] = torch.tensor([i in selected for i in range(h)], device=x.device).view(1, h, 1, 1)
+                step = replace(step, heads=selected)
+            steps.append(step)
+        values = _ReplayShadow.apply(cols, steps, self.total, True, masks)
+        return values.transpose(1, 2).reshape(b, self.total, width)
+
+
+@dataclass
 class Inkling2MVCCPlan:
     """Complete compiled MVCC plan attached to one packed `Inkling2ForCausalLM` / `Inkling2LoopForCausalLM` forward call."""
 
@@ -313,6 +355,11 @@ class Inkling2MVCCPlan:
     layer_plans: list[LayerMVCCPlan]  # len == num_layer_visits (== num_hidden_layers when non-looped)
     metadata: dict[str, Any] = field(default_factory=dict)
     sconv_is_identity: bool = False  # True iff sconv_src_idx is bit-identical to sequential (t - lag) within each doc
+
+    sconv_overrides: list[SConvReplay] = field(default_factory=list)
+
+    def sconv_for_visit(self, visit: int) -> SConvReplay | Tensor | None:
+        return self.sconv_overrides[visit] if self.sconv_overrides else self.effective_sconv_src_idx
 
     @property
     def effective_sconv_src_idx(self) -> Tensor | None:
@@ -326,14 +373,18 @@ class Inkling2MVCCPlan:
         return self.layer_plans[layer_idx]
 
 
-def _op_applies_to_layer(op: MutationOp, layer_idx: int, is_sliding: bool, pass_idx: int = 0) -> bool:
+def _op_applies_to_layer(
+    op: MutationOp, layer_idx: int, is_sliding: bool, pass_idx: int = 0, *, sconv: bool = False
+) -> bool:
     """Return True if a KV-value mutation op (`scale_kv`, `affine_kv`, `copy_span_kv`, `import_span_kv`) hits `(layer_idx, pass_idx)`."""
     scope = op.scope
+    if sconv and scope not in ("sconv", "all"):
+        return False
     if scope == "full_attn" and is_sliding:
         return False
     if scope == "swa_attn" and not is_sliding:
         return False
-    if scope == "sconv":
+    if not sconv and scope == "sconv":
         return False
     if op.layer_ids is not None and layer_idx not in op.layer_ids:
         return False
@@ -681,10 +732,11 @@ def compile_inkling2_mvcc_plan(
         return (sliding if has_window_edits else None, applied)
 
     def _compile_columns(
-        layer_idx: int, pass_idx: int,
+        layer_idx: int, pass_idx: int, *, sconv: bool = False,
     ) -> tuple[list[ShadowStep], int, list[tuple[int, int]], list[tuple[int, int, int, np.ndarray]]]:
         """Replay the DAG into immutable live column lists, one per turn."""
-        is_s = layer_is_sliding[layer_idx]
+        is_s = layer_is_sliding[layer_idx] and not sconv
+        window = sconv_k if sconv else sliding_window
         shadow_steps: list[ShadowStep] = []
         next_col = total_seq
 
@@ -706,8 +758,12 @@ def compile_inkling2_mvcc_plan(
             segs_by_key: dict[tuple[str, int], TurnSegment],
             doc_ubs: int,
         ) -> np.ndarray:
-            starts = op.swa_starts if is_s else None
+            starts = op.sconv_starts if sconv else op.swa_starts if is_s else None
             src_min, dst_min, after_min = starts or (0, 0, 0)
+            if sconv and starts is None:
+                src_min = dst_min = max(0, (len(live_cols) // sconv_k - 1) * sconv_k)
+                after_min = len(live_cols)
+            layout = tuple(op.sconv_tp_layout) if sconv and op.sconv_tp_layout else None
             if op.op in ("evict_blocks", "evict_and_compact_tokens"):
                 keep = _keep(op, len(live_cols), doc_ubs)
                 out = live_cols[keep]
@@ -715,7 +771,7 @@ def compile_inkling2_mvcc_plan(
                     # A surviving token from a retired page is zero when
                     # compaction or a window shift makes it readable again.
                     missing_end = int(np.count_nonzero(keep[:dst_min]))
-                    first = min(after_min, max(0, len(out) - sliding_window + 1))
+                    first = min(after_min, max(0, len(out) - window + 1))
                     if first < missing_end:
                         count = missing_end - first
                         shadow_steps.append(ShadowStep(kind="zero", zero_count=count))
@@ -732,8 +788,10 @@ def compile_inkling2_mvcc_plan(
                     src_live = cols_ckpts[(op.src_agent_id, int(op.src_turn_idx), ec)]
                 else:
                     src_live = live_cols
+                if sconv and starts is None:
+                    src_min = max(0, (len(src_live) // sconv_k - 1) * sconv_k)
                 is_append = bool(op.append or op.positions is None)
-                applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx)
+                applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx, sconv=sconv)
 
                 if is_append:
                     m = len(src_pos)
@@ -755,6 +813,7 @@ def compile_inkling2_mvcc_plan(
                             unique_indices=len(set(src_cols)) == m,
                             src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                             heads=heads_tuple,
+                            sconv_tp_layout=layout,
                             detach=detach_cross,
                         )
                     )
@@ -781,6 +840,7 @@ def compile_inkling2_mvcc_plan(
                             dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
                             alpha=float(op.alpha),
                             heads=heads_tuple,
+                            sconv_tp_layout=layout,
                             detach=detach_cross,
                         )
                     )
@@ -788,7 +848,7 @@ def compile_inkling2_mvcc_plan(
                     out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
                     return out
 
-            if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx):
+            if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx, sconv=sconv):
                 return live_cols
 
             if op.op in ("scale_kv", "affine_kv"):
@@ -809,6 +869,7 @@ def compile_inkling2_mvcc_plan(
                         k_bias=k_bias,
                         v_bias=v_bias,
                         heads=heads_tuple,
+                        sconv_tp_layout=layout,
                     )
                 )
                 out = live_cols.copy()
@@ -836,6 +897,7 @@ def compile_inkling2_mvcc_plan(
                         dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
                         alpha=float(op.alpha),
                         heads=heads_tuple,
+                        sconv_tp_layout=layout,
                     )
                 )
                 out = live_cols.copy()
@@ -910,6 +972,36 @@ def compile_inkling2_mvcc_plan(
 
         return shadow_steps, next_col, shadow_docs, epoch_live_slices
 
+    # The usual eviction/append path needs only shared, unedited tap
+    # indices. A layer/head-scoped import, edited convolution value, or
+    # detached DAG edge additionally needs the value history of this visit.
+    needs_conv_values = any(
+        op.scope in ("all", "sconv") and (
+            op.op != "import_span_kv" or not (op.append or op.positions is None)
+            or op.heads is not None or op.layer_ids is not None or op.passes is not None
+        )
+        for op in value_ops
+    ) or any(prog and prog.detach_cross_agent_kv and _needs_history(prog) for prog in programs)
+    sconv_overrides: list[SConvReplay] = []
+    if needs_conv_values:
+        conv_cache = {}
+        for layer_idx, pass_idx in visit_specs:
+            n_heads = int(config.swa_num_key_value_heads if layer_is_sliding[layer_idx] else config.num_key_value_heads)
+            sig = n_heads, tuple(
+                _op_applies_to_layer(op, layer_idx, False, pass_idx, sconv=True) for op in value_ops
+            )
+            if sig not in conv_cache:
+                steps, raw, _, slices = _compile_columns(layer_idx, pass_idx, sconv=True)
+                indices = sconv_src_np.copy()
+                for _, start, end, live in slices:
+                    before = len(live) - (end - start)
+                    for lag in range(1, sconv_k):
+                        for j in range(min(lag, end - start)):
+                            source = before + j - lag
+                            indices[lag, start + j] = live[source] if source >= 0 else -1
+                conv_cache[sig] = SConvReplay(torch.from_numpy(indices).unsqueeze(1).to(dev), steps, raw, n_heads)
+            sconv_overrides.append(conv_cache[sig])
+
     q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
     q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
     q_doc_ids_gpu = q_doc_ids_cpu.unsqueeze(0).to(dev)
@@ -974,6 +1066,7 @@ def compile_inkling2_mvcc_plan(
         sconv_src_idx=sconv_src_cpu.unsqueeze(1).to(dev),  # [K, 1, S]
         layer_plans=layer_plans,
         sconv_is_identity=sconv_is_identity,
+        sconv_overrides=sconv_overrides,
         metadata={
             "total_seq": total_seq,
             "num_docs": len(seq_lens),

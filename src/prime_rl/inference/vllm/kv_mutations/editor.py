@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import time
 from bisect import bisect_left
 from dataclasses import dataclass, field
@@ -2242,6 +2243,10 @@ class KVSessionEditor:
                 continue
             if first or source[key] or changes_length:
                 rec.details[key] = [source[key], first, after[key]]
+        if op.scope in ("sconv", "all") and op.heads is not None and self.tp_size > 1:
+            sharded_hidden = os.environ.get("INKLING2_SHARDED_CONV", "0") == "1"
+            rec.details["sconv_tp_layout"] = [self.tp_size, self.tp_size if sharded_hidden else 1]
+        op.record_layout(rec.details)
         return rec
 
     def _execute_mutation(self, req_id: str, op: MutationOp, src_id: str) -> MutationRecord:

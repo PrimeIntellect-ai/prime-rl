@@ -55,7 +55,7 @@ from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
 if TYPE_CHECKING:
-    from prime_rl.trainer.models.inkling2.mvcc import Inkling2MVCCPlan, LayerMVCCPlan
+    from prime_rl.trainer.models.inkling2.mvcc import Inkling2MVCCPlan, LayerMVCCPlan, SConvReplay
 
 # Eager flex_attention materializes the full [heads, seq, seq] score matrix through the vmap
 # reference path (48 x 8192 x 8192 fp32 = 24 GiB at 8K). The compiled kernel fuses score_mod
@@ -126,12 +126,17 @@ def _shifted_within_documents(x: Tensor, before: Tensor, lag: int, positions: Te
 
 
 def _mvcc_sconv_taps(
-    x: Tensor, sconv_src_idx: Tensor, kernel_size: int, cp: CPContext, comm_dtype: torch.dtype
+    x: Tensor, sconv_src_idx: Tensor | SConvReplay, kernel_size: int, cp: CPContext, comm_dtype: torch.dtype,
+    *, hidden_stream: bool = False,
 ) -> list[Tensor]:
     """Gather surviving source tokens, including jumps across context-parallel shards."""
+    local_tokens = x.shape[1]
     if cp.cp_enabled:
-        local_tokens = x.shape[1]
         x = gather_for_cp(x.to(comm_dtype), cp.cp_group).to(x.dtype)
+    if not isinstance(sconv_src_idx, Tensor):
+        x = sconv_src_idx.materialize(x.to(comm_dtype), hidden_stream=hidden_stream).to(x.dtype)
+        sconv_src_idx = sconv_src_idx.src_idx
+    if cp.cp_enabled:
         start = cp.cp_rank * local_tokens
         sconv_src_idx = sconv_src_idx[:, :, start : start + local_tokens]
     taps = []
@@ -152,20 +157,21 @@ class Inkling2ShortConvolution(nn.Module):
 
     cp_context: CPContext = CPContext()
 
-    def __init__(self, hidden_size: int, kernel_size: int):
+    def __init__(self, hidden_size: int, kernel_size: int, *, hidden_stream: bool = False):
         super().__init__()
+        self.hidden_stream = hidden_stream
         self.kernel_size = kernel_size
         self.conv1d = nn.Conv1d(hidden_size, hidden_size, kernel_size, groups=hidden_size, bias=False)
         self.scale = 1.0 / math.sqrt(kernel_size + 1)
 
     def forward(
-        self, hidden_states: Tensor, positions: Tensor, sconv_src_idx: Tensor | None = None
+        self, hidden_states: Tensor, positions: Tensor, sconv_src_idx: Tensor | SConvReplay | None = None
     ) -> Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
         before = _tokens_before(x, self.kernel_size - 1, self.cp_context) if sconv_src_idx is None else None
         shifted_taps = (
-            _mvcc_sconv_taps(x, sconv_src_idx, self.kernel_size, self.cp_context, dtype)
+            _mvcc_sconv_taps(x, sconv_src_idx, self.kernel_size, self.cp_context, dtype, hidden_stream=self.hidden_stream)
             if sconv_src_idx is not None
             else None
         )
@@ -196,7 +202,7 @@ class Inkling2DynamicShortConvolution(nn.Module):
         self.scale = 1.0 / math.sqrt(2 * kernel_size + 1)
 
     def forward(
-        self, hidden_states: Tensor, dynamic_input: Tensor, positions: Tensor, sconv_src_idx: Tensor | None = None
+        self, hidden_states: Tensor, dynamic_input: Tensor, positions: Tensor, sconv_src_idx: Tensor | SConvReplay | None = None
     ) -> Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
@@ -289,7 +295,7 @@ class Inkling2Attention(nn.Module):
         block_mask: BlockMask | None,
         layer_mvcc_plan: LayerMVCCPlan | None = None,
         mvcc_positions: Tensor | None = None,
-        sconv_src_idx: Tensor | None = None,
+        sconv_src_idx: Tensor | SConvReplay | None = None,
     ) -> Tensor:
         """``positions [T]`` counts tokens inside each document. ``block_mask`` covers the whole row,
         which under context parallelism is longer than this rank's ``T`` tokens."""
@@ -475,8 +481,8 @@ class Inkling2DecoderLayer(nn.Module):
             self.k_input_layernorm = RMSNorm(RMSNormConfig(hidden, config.rms_norm_eps))
             self.v_input_layernorm = RMSNorm(RMSNormConfig(hidden, config.rms_norm_eps))
         self.post_attention_layernorm = RMSNorm(RMSNormConfig(hidden, config.rms_norm_eps))
-        self.post_attention_convolution = Inkling2ShortConvolution(hidden, config.sconv_kernel_size)
-        self.post_mlp_convolution = Inkling2ShortConvolution(hidden, config.sconv_kernel_size)
+        self.post_attention_convolution = Inkling2ShortConvolution(hidden, config.sconv_kernel_size, hidden_stream=True)
+        self.post_mlp_convolution = Inkling2ShortConvolution(hidden, config.sconv_kernel_size, hidden_stream=True)
         self.attention_input = Inkling2BlockAttentionResidual(hidden, config.rms_norm_eps) if layer_idx > 0 else None
         self.mlp_input = Inkling2BlockAttentionResidual(hidden, config.rms_norm_eps)
         if layer_idx in config.loop_core_layers:
@@ -522,7 +528,7 @@ class Inkling2DecoderLayer(nn.Module):
         message_queries: Tensor | None = None,
         layer_mvcc_plan: LayerMVCCPlan | None = None,
         mvcc_positions: Tensor | None = None,
-        sconv_src_idx: Tensor | None = None,
+        sconv_src_idx: Tensor | SConvReplay | None = None,
         **kwargs,
     ) -> tuple[Tensor, Tensor]:
         """``bank`` (``[B, S, n, H]``) and ``message_queries`` (``[4, H]``) are given to a loop core
@@ -804,7 +810,7 @@ class Inkling2Model(Inkling2PreTrainedModel):
             message_queries,
             layer_mvcc_plan=mvcc_plan.for_visit(visit) if mvcc_plan is not None else None,
             mvcc_positions=mvcc_positions,
-            sconv_src_idx=mvcc_plan.effective_sconv_src_idx if mvcc_plan is not None else None,
+            sconv_src_idx=mvcc_plan.sconv_for_visit(visit) if mvcc_plan is not None else None,
         )
 
     def _run_layers(

@@ -100,7 +100,7 @@ def _filter_local_heads(
 
     Returns `(should_run, local_heads)`.
     - If `global_heads is None`: `(True, None)` (all local heads).
-    - If `kind == "sconv"`: sconv caches pack streams along the head axis; pass through
+    - If `kind == "sconv"`: sconv streams share the width of each rank-local head; pass through
       indices in `[0, local_num_kv_heads)`.
     - For attention layers: rank `tp_rank` owns `[tp_rank * H, (tp_rank + 1) * H)`.
     """

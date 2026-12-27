@@ -1219,3 +1219,55 @@ def test_sliding_residency_filters_both_ends_and_revives_zeros():
             assert x.grad.flatten().nonzero().flatten().tolist() == [5, 8, 9]
         else:
             assert visible.tolist() == [1.0, 5.0, 3.0, 4.0, 1.0, 10.0, 6.0]
+
+
+@pytest.mark.parametrize("hidden_shards", [1, 2])
+def test_convolution_value_replay_preserves_rank_local_head_selection_and_gradients(hidden_shards):
+    import torch
+
+    op = MutationOp(
+        "affine_kv", scope="sconv", layer_ids=[1], heads=[1], positions=[7],
+        k_scale=0.5, k_bias=2.0, v_scale=-1.0, v_bias=-8.0,
+        sconv_starts=[4, 4, 4], sconv_tp_layout=[2, hidden_shards],
+    )
+    program = MutationProgram("sconv", segments=[
+        TurnSegment(0, list(range(8)), [], [], edits_after_turn=[op]),
+        TurnSegment(1, [8, 9], [], []),
+    ])
+    config = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0], num_key_value_heads=4, swa_num_key_value_heads=4)
+    plan = compile_inkling2_mvcc_plan([program], [10], config, device="cpu")
+    assert all(not layer.has_shadow_steps for layer in plan.layer_plans)
+    for hidden in (False, True):
+        x = torch.arange(80, dtype=torch.bfloat16).view(1, 10, 8).requires_grad_()
+        replay = plan.sconv_for_visit(1)
+        edited = replay.materialize(x, hidden_stream=hidden)
+        tap = edited[:, replay.src_idx[1, 0, 8]]
+        mask = torch.tensor([False, False, True, True] if hidden and hidden_shards == 1 else [False, True] * 2)
+        mask = mask.repeat_interleave(2)
+        assert torch.equal(tap, torch.where(mask, x[:, 7] * 0.5 + 2.0, x[:, 7]))
+        tap.sum().backward()
+        assert torch.equal(x.grad[0, 7], torch.where(mask, 0.5, 1.0))
+        assert x.grad.count_nonzero() == 8
+
+
+def test_convolution_fork_stops_parent_gradient_on_detached_replay():
+    import torch
+
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram, ForkSpec
+
+    program = MutationProgram(
+        "detached", detach_cross_agent_kv=True, agents=[
+            AgentTraceProgram("a", segments=[TurnSegment(0, [1, 2, 3], [], [])]),
+            AgentTraceProgram("b", fork_from=ForkSpec("a", 0), segments=[TurnSegment(0, [4], [], [])]),
+        ],
+    )
+    config = Inkling2TextConfig(num_hidden_layers=1, local_layer_ids=[], num_key_value_heads=2)
+    plan = compile_inkling2_mvcc_plan([program], [4], config, device="cpu")
+    replay = plan.sconv_for_visit(0)
+    x = torch.arange(32, dtype=torch.float32).view(1, 4, 8).requires_grad_()
+    values = replay.materialize(x)
+    boundary = values[:, replay.src_idx[:2, 0, 3]]
+    assert torch.equal(boundary, x[:, [3, 2]])
+    boundary.sum().backward()
+    assert not x.grad[:, :3].any()
+    assert x.grad[0, 3].eq(1).all()
