@@ -1892,6 +1892,8 @@ class KVSessionEditor:
         """Bind an upcoming child `external_req_id` to boot zero-prefill from `snapshot_id`."""
         if snapshot_id not in self._snapshot_reqs:
             raise KeyError(f"Snapshot {snapshot_id!r} not found")
+        if external_req_id in self._pending_forks:
+            raise ValueError(f"Pending fork {external_req_id!r} is already registered")
         self._pending_forks[external_req_id] = snapshot_id
         return {
             "external_req_id": external_req_id,
@@ -1899,17 +1901,24 @@ class KVSessionEditor:
             "num_computed_tokens": int(self._snapshot_reqs[snapshot_id].num_computed_tokens),
         }
 
+    def cancel_pending_fork(self, external_req_id: str, snapshot_id: str) -> dict[str, bool]:
+        if self._pending_forks.get(external_req_id) != snapshot_id:
+            return {"cancelled": False}
+        self._pending_forks.pop(external_req_id)
+        return {"cancelled": True}
+
     def hydrate_forked_request(self, request: Any) -> bool:
         """Hydrate a newly arriving child Request with CoW blocks from its registered snapshot."""
         ext_id = getattr(request, "external_req_id", None)
         snapshot_id = self._pending_forks.pop(ext_id, None) if ext_id else None
-        if snapshot_id is None:
+        if not ext_id:
+            # vLLM appends one randomized suffix. A parent named "a" must
+            # never seed "a-b" just because the latter shares its prefix.
             snapshot_id = self._pending_forks.pop(request.request_id, None)
-        if snapshot_id is None:
-            for cand_key in list(self._pending_forks.keys()):
-                if request.request_id.startswith(f"{cand_key}-"):
-                    snapshot_id = self._pending_forks.pop(cand_key)
-                    break
+            if snapshot_id is None:
+                legacy_id, sep, _ = request.request_id.rpartition("-")
+                if sep:
+                    snapshot_id = self._pending_forks.pop(legacy_id, None)
         if snapshot_id is None:
             return False
         snap_req = self._snapshot_reqs.get(snapshot_id)

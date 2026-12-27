@@ -50,7 +50,8 @@ class EngineCoreKVAdapter:
         matches = [
             rid
             for rid, r in reqs.items()
-            if getattr(r, "external_req_id", None) == req_id or rid.startswith(f"{req_id}-")
+            if getattr(r, "external_req_id", None) == req_id
+            or (not getattr(r, "external_req_id", None) and rid.rpartition("-")[0] == req_id)
         ]
         if len(matches) == 1:
             return matches[0]
@@ -103,6 +104,9 @@ class EngineCoreKVAdapter:
                 str(payload["external_req_id"]),
                 str(payload["snapshot_id"]),
             )
+
+        if op == "cancel_pending_fork":
+            return self.editor.cancel_pending_fork(str(payload["external_req_id"]), str(payload["snapshot_id"]))
 
         if op == "list_snapshots":
             return {

@@ -13,8 +13,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import time
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, AsyncGenerator
+from weakref import WeakValueDictionary
 
 import numpy as np
 
@@ -187,6 +189,7 @@ class _ManagedKVSession:
     last_active_at: float = field(default_factory=time.time)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     closed: bool = False
+    in_flight: bool = False
     internal_req_id: str | None = None
 
 
@@ -201,6 +204,9 @@ class KVStreamingSessionManager:
     ) -> None:
         self.engine_client = engine_client
         self.sessions: dict[str, _ManagedKVSession] = {}
+        # The lock lifetime includes pending fork registration and final drain.
+        # A closed session ID can be reclaimed after its last waiter leaves.
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self.idle_ttl_s: float | None = (
             float(idle_ttl_s) if idle_ttl_s is not None and idle_ttl_s > 0 else None
         )
@@ -239,25 +245,23 @@ class KVStreamingSessionManager:
         if self.idle_ttl_s is None:
             return []
         ts = time.time() if now is None else float(now)
-        expired = [
-            sid
-            for sid, sess in list(self.sessions.items())
-            if not sess.closed
-            and not sess.lock.locked()
-            and (ts - sess.last_active_at) > self.idle_ttl_s
-        ]
         closed_ids: list[str] = []
-        for sid in expired:
-            res = await self.close_session(sid)
-            if res.get("closed"):
-                closed_ids.append(sid)
+        for sid, sess in list(self.sessions.items()):
+            # A prior close can yield long enough for another parked session
+            # to resume or for its name to be reused.
+            if self.sessions.get(sid) is not sess or sess.lock.locked():
+                continue
+            if sess.closed or ts - sess.last_active_at > self.idle_ttl_s:
+                res = await self.close_session(sid, _expired=(sess, ts - self.idle_ttl_s))
+                if res.get("closed"):
+                    closed_ids.append(sid)
         return closed_ids
 
     async def close_all_sessions(self) -> int:
         """Close every active session (e.g. on server shutdown)."""
         await self.stop_sweeper()
         closed = 0
-        for sid in list(self.sessions.keys()):
+        for sid in list(self.sessions.keys() | self._locks.keys()):
             res = await self.close_session(sid)
             if res.get("closed"):
                 closed += 1
@@ -270,6 +274,68 @@ class KVStreamingSessionManager:
             mc = getattr(vcfg, "model_config", None) if vcfg is not None else None
         val = getattr(mc, "max_model_len", None) if mc is not None else None
         return int(val) if val is not None and int(val) > 0 else None
+
+    def _session_lock(self, session_id: str) -> asyncio.Lock:
+        sess = self.sessions.get(session_id)
+        if sess is not None:
+            self._locks[session_id] = sess.lock
+            return sess.lock
+        return self._locks.setdefault(session_id, asyncio.Lock())
+
+    async def _abort(self, sess: _ManagedKVSession) -> None:
+        sess.closed = True
+        sess.input_queue.put_nowait(None)
+        with suppress(Exception):
+            async with asyncio.timeout(5):
+                await sess.output_gen.aclose()
+        # AsyncLLM.abort defaults to external IDs. This also works when the
+        # stream failed before the first output assigned an internal ID.
+        with suppress(Exception):
+            async with asyncio.timeout(5):
+                await self.engine_client.abort(sess.session_id)
+
+    @asynccontextmanager
+    async def _turn_guard(self, sid: str, expected: int | None, snapshot_id: str | None):
+        lock = self._session_lock(sid)
+        async with lock:
+            sess = self.sessions.get(sid)
+            new = sess is None or sess.closed
+            turn = 0 if new else sess.turn_idx
+            if expected is not None and int(expected) != turn:
+                raise SessionClosedError(f"KV session {sid!r} expected turn {expected}, current turn is {turn}")
+            if not new and snapshot_id is not None:
+                raise SessionClosedError(f"KV session {sid!r} already exists and cannot be initialized again")
+            try:
+                yield lock
+            except BaseException:
+                # Cancellation after handing off input is delivery-ambiguous.
+                # Never consume a stale completion as the next turn's output.
+                failed = self.sessions.get(sid)
+                if failed is not None and failed.in_flight:
+                    self.sessions.pop(sid, None)
+                    await self._abort(failed)
+                if new and snapshot_id is not None:
+                    with suppress(Exception):
+                        async with asyncio.timeout(5):
+                            await self.engine_client.engine_core.call_utility_async(
+                                "kv_lab_rpc",
+                                "cancel_pending_fork",
+                                {"external_req_id": sid, "snapshot_id": str(snapshot_id)},
+                            )
+                raise
+
+    @staticmethod
+    def _limit_generation(sp: SamplingParams, maximum: int | None, live: int, added: int) -> None:
+        if maximum is None:
+            return
+        remaining = max(1, maximum - 2) - live - added
+        if remaining <= 0:
+            raise ContextLengthExceededError(
+                f"maximum context length ({maximum}) exceeded: "
+                f"session has {live} live KV tokens + {added} new tokens = {live + added}"
+            )
+        if sp.max_tokens is None or sp.max_tokens > remaining:
+            sp.max_tokens = remaining
 
     async def run_turn(
         self,
@@ -291,94 +357,63 @@ class KVStreamingSessionManager:
         self.start_sweeper()
         sp = _build_sampling_params(sampling_params)
         max_model_len = self._get_max_model_len()
-        sess = self.sessions.get(session_id)
-
-        if sess is None or sess.closed:
-            if expected_turn_idx is not None and int(expected_turn_idx) > 0:
-                raise SessionClosedError(
-                    f"KV session {session_id!r} not found or already closed when resuming turn {int(expected_turn_idx)}"
-                )
-            if max_model_len is not None and not init_snapshot_id:
-                safe_limit = max(1, max_model_len - 2)
-                if len(token_ids) >= safe_limit:
-                    raise ContextLengthExceededError(
-                        f"maximum context length ({max_model_len}) exceeded: "
-                        f"prompt has {len(token_ids)} tokens (safe limit {safe_limit})"
+        async with self._turn_guard(session_id, expected_turn_idx, init_snapshot_id) as lock:
+            sess = self.sessions.get(session_id)
+            if sess is None or sess.closed:
+                inherited = 0
+                if init_snapshot_id is not None:
+                    binding = await self.engine_client.engine_core.call_utility_async(
+                        "kv_lab_rpc",
+                        "register_pending_fork",
+                        {"external_req_id": session_id, "snapshot_id": str(init_snapshot_id)},
                     )
-                remaining = safe_limit - len(token_ids)
-                if sp.max_tokens is None or sp.max_tokens > remaining:
-                    sp.max_tokens = max(1, remaining)
-            if init_snapshot_id:
-                await self.engine_client.engine_core.call_utility_async(
-                    "kv_lab_rpc",
-                    "register_pending_fork",
-                    {"external_req_id": session_id, "snapshot_id": str(init_snapshot_id)},
+                    inherited = int(binding["num_computed_tokens"])
+                self._limit_generation(sp, max_model_len, inherited, len(token_ids))
+                input_queue: asyncio.Queue[StreamingInput | None] = asyncio.Queue()
+
+                async def _input_stream() -> AsyncGenerator[StreamingInput, None]:
+                    while True:
+                        item = await input_queue.get()
+                        if item is None:
+                            break
+                        yield item
+
+                # Queue Turn 0 immediately before starting generate()
+                input_queue.put_nowait(
+                    StreamingInput(
+                        prompt=TokensPrompt(prompt_token_ids=[int(t) for t in token_ids]),
+                        sampling_params=sp,
+                    )
                 )
-            input_queue: asyncio.Queue[StreamingInput | None] = asyncio.Queue()
-
-            async def _input_stream() -> AsyncGenerator[StreamingInput, None]:
-                while True:
-                    item = await input_queue.get()
-                    if item is None:
-                        break
-                    yield item
-
-            # Queue Turn 0 immediately before starting generate()
-            await input_queue.put(
-                StreamingInput(
-                    prompt=TokensPrompt(prompt_token_ids=[int(t) for t in token_ids]),
+                gen = self.engine_client.generate(
+                    _input_stream(),
                     sampling_params=sp,
+                    request_id=session_id,
                 )
-            )
-            gen = self.engine_client.generate(
-                _input_stream(),
-                sampling_params=sp,
-                request_id=session_id,
-            )
-            sess = _ManagedKVSession(
-                session_id=session_id,
-                input_queue=input_queue,
-                output_gen=gen,
-                turn_idx=0,
-            )
-            self.sessions[session_id] = sess
-            is_new = True
-        else:
-            is_new = False
-
-        async with sess.lock:
-            if sess.closed:
-                raise SessionClosedError(f"KV session {session_id!r} is already closed")
-
-            if not is_new:
+                sess = _ManagedKVSession(
+                    session_id=session_id,
+                    input_queue=input_queue,
+                    output_gen=gen,
+                    turn_idx=0,
+                    lock=lock,
+                )
+                self.sessions[session_id] = sess
+            else:
                 if max_model_len is not None:
-                    safe_limit = max(1, max_model_len - 2)
-                    cur_live = 0
-                    try:
-                        pre_info = await self.engine_client.engine_core.call_utility_async(
-                            "kv_lab_rpc",
-                            "inspect_request",
-                            {"req_id": session_id, "include_tokens": False, "include_blocks": False},
-                        )
-                        cur_live = int(pre_info.get("num_computed_tokens") or 0)
-                    except Exception:
-                        cur_live = 0
-                    next_prompt_len = cur_live + len(token_ids)
-                    if next_prompt_len >= safe_limit:
-                        raise ContextLengthExceededError(
-                            f"maximum context length ({max_model_len}) exceeded: "
-                            f"session has {cur_live} live KV tokens + {len(token_ids)} new tokens = {next_prompt_len}"
-                        )
-                    remaining = safe_limit - next_prompt_len
-                    if sp.max_tokens is None or sp.max_tokens > remaining:
-                        sp.max_tokens = max(1, remaining)
-                await sess.input_queue.put(
+                    pre_info = await self.engine_client.engine_core.call_utility_async(
+                        "kv_lab_rpc",
+                        "inspect_request",
+                        {"req_id": session_id, "include_tokens": False, "include_blocks": False},
+                    )
+                    self._limit_generation(sp, max_model_len, int(pre_info["num_computed_tokens"]), len(token_ids))
+                sess.input_queue.put_nowait(
                     StreamingInput(
                         prompt=TokensPrompt(prompt_token_ids=[int(t) for t in token_ids]),
                         sampling_params=sp,
                     )
                 )
 
+            sess.in_flight = True
             gen_tokens: list[int] = []
             gen_logprobs: list[float | None] = []
             prompt_token_logprobs: list[float | None] | None = None
@@ -520,6 +555,9 @@ class KVStreamingSessionManager:
                     except Exception:
                         routed_experts_wire = None
 
+            sess.in_flight = False
+            if sess.closed:
+                self.sessions.pop(session_id, None)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             return {
                 "session_id": session_id,
@@ -540,31 +578,31 @@ class KVStreamingSessionManager:
                 "elapsed_ms": round(elapsed_ms, 2),
             }
 
-    async def close_session(self, session_id: str) -> dict[str, Any]:
+    async def close_session(
+        self, session_id: str, *, _expired: tuple[_ManagedKVSession, float] | None = None
+    ) -> dict[str, Any]:
         """Close a parked streaming session and free all of its GPU KV blocks."""
-        sess = self.sessions.pop(session_id, None)
-        if sess is None:
-            return {"session_id": session_id, "closed": False, "reason": "not_found"}
-
-        async with sess.lock:
+        async with self._session_lock(session_id):
+            sess = self.sessions.get(session_id)
+            if sess is None:
+                return {"session_id": session_id, "closed": False, "reason": "not_found"}
+            if _expired is not None:
+                old, cutoff = _expired
+                if old is not sess or (not sess.closed and sess.last_active_at >= cutoff):
+                    return {"session_id": session_id, "closed": False, "reason": "active"}
+            self.sessions.pop(session_id)
             if not sess.closed:
                 sess.closed = True
-                # Close the input stream cleanly so AsyncLLM sends final_req and releases KV blocks.
-                await sess.input_queue.put(None)
+                sess.input_queue.put_nowait(None)
                 try:
                     async with asyncio.timeout(5.0):
                         async for _ in sess.output_gen:
                             pass
+                except asyncio.CancelledError:
+                    await self._abort(sess)
+                    raise
                 except Exception:
-                    try:
-                        await sess.output_gen.aclose()
-                    except Exception:
-                        pass
-                    if sess.internal_req_id:
-                        try:
-                            await self.engine_client.abort(sess.internal_req_id)
-                        except Exception:
-                            pass
+                    await self._abort(sess)
 
         try:
             pool = await self.engine_client.engine_core.call_utility_async(

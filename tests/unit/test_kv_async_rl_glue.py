@@ -20,13 +20,13 @@ from prime_rl.configs.components.orchestrator.sources import TrainConfig, TrainS
 from prime_rl.configs.components.router import VllmRouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
+from prime_rl.env.heads import _versions
 from prime_rl.inference.vllm.kv_mutations.session_manager import (
     KVStreamingSessionManager,
     _ManagedKVSession,
     _slice_turn_weight_versions,
 )
 from prime_rl.orchestrator.clients import InferenceClient, setup_client
-from prime_rl.env.heads import _versions
 
 
 def test_slice_turn_weight_versions_single_multi_and_midturn_swap() -> None:
@@ -228,6 +228,7 @@ def test_trace_versions_consumes_kv_weight_versions() -> None:
 
 def _make_real_aux_connector(block_size: int = 16):
     from threading import Lock
+
     from vllm.distributed.aux_output_connector.routed_experts import RoutedExpertsBuffer
     from vllm.distributed.aux_output_connector.store import BackgroundBlockObjectStore, BlockObjectStore
     from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
@@ -513,3 +514,123 @@ def test_inspect_counts_avoids_materializing_block_tables():
     result = adapter.dispatch("inspect_request", {"req_id": "r", "include_tokens": False, "include_blocks": False})
     assert result["num_computed_tokens"] == 65535 and result["free_blocks"] == 109
     assert result["computed_token_ids"] is None and result["full_attn_blocks"] is None
+
+
+@pytest.mark.asyncio
+async def test_session_open_and_duplicate_turn_share_a_lock():
+    from prime_rl.inference.vllm.kv_mutations.session_manager import SessionClosedError
+
+    manager = KVStreamingSessionManager(SimpleNamespace(), idle_ttl_s=None)
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stream():
+        if False:
+            yield
+
+    async def first():
+        async with manager._turn_guard("a", 0, "parent") as lock:
+            blocked.set()
+            await release.wait()
+            manager.sessions["a"] = _ManagedKVSession("a", asyncio.Queue(), stream(), turn_idx=1, lock=lock)
+
+    async def duplicate():
+        async with manager._turn_guard("a", 0, None):
+            raise AssertionError("duplicate request was accepted")
+
+    creating = asyncio.create_task(first())
+    await blocked.wait()
+    waiting = asyncio.create_task(duplicate())
+    await asyncio.sleep(0)
+    assert not waiting.done()
+    release.set()
+    await creating
+    with pytest.raises(SessionClosedError, match="current turn is 1"):
+        await waiting
+    assert await manager.close_all_sessions() == 1
+    assert not manager.sessions
+
+
+@pytest.mark.asyncio
+async def test_expired_session_can_resume_while_another_is_draining():
+    manager = KVStreamingSessionManager(SimpleNamespace(), idle_ttl_s=30)
+
+    async def drain():
+        await asyncio.sleep(0)
+        manager.sessions["resumed"].last_active_at = 100
+        replacement = _ManagedKVSession("reused", asyncio.Queue(), noop(), last_active_at=100)
+        manager.sessions["reused"] = replacement
+        if False:
+            yield
+
+    async def noop():
+        if False:
+            yield
+
+    for sid in ("first", "resumed", "reused"):
+        gen = drain() if sid == "first" else noop()
+        manager.sessions[sid] = _ManagedKVSession(sid, asyncio.Queue(), gen, last_active_at=0)
+    assert await manager.sweep_idle_sessions(now=100) == ["first"]
+    assert set(manager.sessions) == {"resumed", "reused"}
+    assert await manager.close_all_sessions() == 2
+
+
+@pytest.mark.asyncio
+async def test_abandoned_stream_is_aborted_and_pending_binding_removed():
+    from unittest.mock import AsyncMock
+
+    engine = SimpleNamespace(engine_core=SimpleNamespace(call_utility_async=AsyncMock()), abort=AsyncMock())
+    manager = KVStreamingSessionManager(engine, idle_ttl_s=None)
+
+    async def stream():
+        if False:
+            yield
+
+    started = asyncio.Event()
+
+    async def task():
+        async with manager._turn_guard("fork", 0, "snapshot") as lock:
+            manager.sessions["fork"] = _ManagedKVSession("fork", asyncio.Queue(), stream(), lock=lock, in_flight=True)
+            started.set()
+            await asyncio.Event().wait()
+
+    pending = asyncio.create_task(task())
+    await started.wait()
+    pending.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await pending
+    assert not manager.sessions
+    engine.abort.assert_awaited_once_with("fork")
+    engine.engine_core.call_utility_async.assert_awaited_once_with(
+        "kv_lab_rpc", "cancel_pending_fork", {"external_req_id": "fork", "snapshot_id": "snapshot"}
+    )
+
+
+def test_fork_name_prefix_cannot_claim_a_sibling_request():
+    from prime_rl.inference.vllm.kv_mutations.editor import KVSessionEditor
+    from prime_rl.inference.vllm.kv_mutations.rpc_handler import EngineCoreKVAdapter
+
+    editor = object.__new__(KVSessionEditor)
+    editor._pending_forks = {"a": "parent-A"}
+    editor._snapshot_reqs = {}
+    req = SimpleNamespace(external_req_id="a-b", request_id="a-b-52a2bc67")
+    assert not editor.hydrate_forked_request(req)
+    assert editor._pending_forks == {"a": "parent-A"}
+    assert not editor.cancel_pending_fork("a", "another-snapshot")["cancelled"]
+    assert editor.cancel_pending_fork("a", "parent-A")["cancelled"]
+    adapter = object.__new__(EngineCoreKVAdapter)
+    adapter.editor = editor
+    adapter.scheduler = SimpleNamespace(requests={req.request_id: req})
+    with pytest.raises(KeyError):
+        adapter._resolve_req_id("a")
+    assert adapter._resolve_req_id("a-b") == req.request_id
+
+
+def test_fork_generation_limit_includes_inherited_prefix():
+    from prime_rl.inference.vllm.kv_mutations.session_manager import ContextLengthExceededError
+
+    sp = SimpleNamespace(max_tokens=20)
+    KVStreamingSessionManager._limit_generation(sp, 128, 100, 23)
+    assert sp.max_tokens == 3
+    with pytest.raises(ContextLengthExceededError, match="maximum context length"):
+        KVStreamingSessionManager._limit_generation(sp, 128, 100, 26)
