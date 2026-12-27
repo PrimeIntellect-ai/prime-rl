@@ -97,3 +97,35 @@ def copy_slots(cache: torch.Tensor, coords, heads, alpha: float, addresses=None)
     edit_slots(cache, src_b, src_s, heads, "gather", addresses, temp=temp)
     mode = "copy" if alpha == 1.0 else "blend"
     edit_slots(cache, dst_b, dst_s, heads, mode, addresses, temp=temp, scales=(1.0 - alpha, alpha))
+
+
+@triton.jit
+def _fill_pages(
+    CACHE, ADDRESSES, PAGES, SLOTS, n_heads, stride_b, stride_s, stride_h, stride_kv,
+    PAGE_SIZE: tl.constexpr, CHANNELS: tl.constexpr, WIDTH: tl.constexpr,
+):
+    row = tl.program_id(0)
+    if ADDRESSES is not None:
+        cache = tl.load(ADDRESSES + tl.program_id(1)).to(tl.pointer_type(tl.bfloat16))
+    else:
+        cache = CACHE
+    pos = row // n_heads
+    dst = tl.load(PAGES + pos // PAGE_SIZE)
+    src = tl.load(SLOTS + pos).to(tl.int64)
+    # -1 is a hole. Never access the null sentinel, even for a masked load.
+    safe = tl.maximum(src, 0)
+    inner = (row % n_heads) * stride_h + tl.arange(0, WIDTH)
+    read = (safe // PAGE_SIZE) * stride_b + (safe % PAGE_SIZE) * stride_s + inner
+    write = dst * stride_b + (pos % PAGE_SIZE) * stride_s + inner
+    for i in tl.static_range(CHANNELS):
+        values = tl.load(cache + read + i * stride_kv, mask=src >= 0, other=0.)
+        tl.store(cache + write + i * stride_kv, values)
+
+
+def fill_pages(cache: torch.Tensor, pages, slots, addresses=None):
+    grid = (slots.numel() * cache.shape[2], 1 if addresses is None else addresses.numel())
+    _fill_pages[grid](
+        cache, addresses, pages, slots, cache.shape[2], *cache.stride()[:4],
+        cache.shape[1], cache.shape[-2], cache.shape[-1],
+        num_warps=1 if cache.shape[-1] <= 128 else 2,
+    )

@@ -1813,16 +1813,20 @@ class KVSessionEditor:
                 for idx, page in zip(alloc_indices, fresh_blocks, strict=True):
                     new_blocks[idx] = page
                 fresh_block_ids = [int(nb.block_id) for nb in fresh_blocks]
-                dst_ids = np.empty(new_num_blks, dtype=np.int64)
-                dst_ids[alloc_indices] = fresh_block_ids
                 if fresh_block_ids:
+                    # One physical source slot per destination, -1 for holes
+                    # or unused tail slots. Destination IDs are sent only once
+                    # per page. Reused pages are never included in this map.
+                    ordinal = np.empty(new_num_blks, dtype=np.int64)
+                    ordinal[alloc_indices] = np.arange(len(fresh_blocks))
+                    sources = src_b[valid] * bs + src_s[valid]
+                    dtype = np.int32 if sources.max(initial=-1) <= np.iinfo(np.int32).max else np.int64
+                    source_slots = np.full((len(fresh_blocks), bs), -1, dtype=dtype)
+                    source_slots[ordinal[dst_logical], dst_s] = sources
                     compact_payloads.append(
                         {
                             "group_id": gid,
-                            "src_block_ids": _wire_ids(src_b[valid]),
-                            "src_slot_ids": _wire_ids(src_s[valid]),
-                            "dst_block_ids": _wire_ids(dst_ids[dst_logical]),
-                            "dst_slot_ids": _wire_ids(dst_s),
+                            "source_slots": source_slots,
                             "fresh_block_ids": fresh_block_ids,
                             "layers": self._compact_layer_metas(gid),
                         }
@@ -2349,10 +2353,10 @@ class KVSessionEditor:
 
         previous = None
         for op in ops:
-            for field in ("layer_ids", "heads", "passes"):
-                ids = getattr(op, field)
+            for selector in ("layer_ids", "heads", "passes"):
+                ids = getattr(op, selector)
                 if ids is not None and any(type(i) is not int or i < 0 for i in ids):
-                    raise ValueError(f"Invalid KV selector {field}")
+                    raise ValueError(f"Invalid KV selector {selector}")
             if not all(math.isfinite(float(x)) for x in (op.alpha, op.k_scale, op.v_scale, op.k_bias, op.v_bias)):
                 raise ValueError("Nonfinite KV edit coefficient")
             if op.op == "evict_blocks":

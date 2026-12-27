@@ -558,6 +558,54 @@ def worker_copy_span(
     return {"tp_rank": tp_rank, "layers_mutated": layers_mutated}
 
 
+def _fill_fresh_pages(worker, cp) -> int:
+    """Copy each slot into new, disjoint pages once, zeroing unassigned slots."""
+    fresh = np.asarray(cp["fresh_block_ids"], dtype=np.int64)
+    sources = np.asarray(cp["source_slots"])
+    if fresh.ndim != 1 or sources.ndim != 2 or len(sources) != len(fresh) or sources.dtype.kind != "i":
+        raise ValueError("Expected signed [new pages, block size] source slots")
+    if not len(fresh):
+        return 0
+    if not sources.shape[1] or sources.min() < -1 or fresh.min() < 0:
+        raise IndexError("Invalid page or source slot")
+    bs = sources.shape[1]
+    if len(np.unique(fresh)) != len(fresh) or np.isin(sources // bs, fresh).any():
+        raise ValueError("Compaction requires unique destinations disjoint from sources")
+    highest = max(int(fresh.max()), int(sources.max()) // bs)
+    layers = []
+    for meta in cp["layers"]:
+        layer, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+        if raw is None:
+            raise RuntimeError(f"Missing KV tensor for {meta['layer_name']}")
+        cache = _paired_cache_view(layer, raw, meta)
+        if cache.shape[1] != bs or highest >= cache.shape[0]:
+            raise IndexError(f"Invalid compaction layout for {meta['layer_name']}")
+        if layers and layers[0][0].device != cache.device:
+            raise ValueError("Mixed devices in KV cache group")
+        layers.append((cache, None))
+
+    pages = slots = moves = None
+    for cache, _, addresses, _ in _edit_batches(layers, unique=True):
+        if pages is None:
+            pages = torch.from_numpy(fresh).to(cache.device, non_blocking=True)
+        if _use_slot_kernel(cache):
+            from .slot_kernels import fill_pages
+
+            if slots is None:
+                slots = torch.from_numpy(np.ascontiguousarray(sources)).to(cache.device, non_blocking=True)
+            fill_pages(cache, pages, slots, addresses)
+        else:
+            if moves is None:
+                rows, dst = np.nonzero(sources >= 0)
+                src = sources[rows, dst].astype(np.int64, copy=False)
+                indices = np.stack([fresh[rows], dst, src // bs, src % bs])
+                moves = torch.from_numpy(indices).to(cache.device, non_blocking=True).unbind()
+            db, ds, sb, ss = moves
+            cache.index_fill_(0, pages, 0)
+            cache[db, ds] = cache[sb, ss]
+    return int(np.count_nonzero(sources >= 0))
+
+
 def worker_compact_groups(
     worker: Any,
     compact_payloads: list[dict[str, Any]],
@@ -567,6 +615,9 @@ def worker_compact_groups(
     total_slots = 0
 
     for cp in compact_payloads:
+        if "source_slots" in cp:
+            total_slots += _fill_fresh_pages(worker, cp)
+            continue
         src_b_list = cp["src_block_ids"]
         src_s_list = cp["src_slot_ids"]
         dst_b_list = cp["dst_block_ids"]

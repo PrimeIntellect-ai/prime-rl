@@ -472,7 +472,8 @@ def test_aux_output_reanchor_updates_vllm035_buffer_start_and_head_rows():
 
 
 @pytest.mark.parametrize("layout", ["packed", "split", "conv"])
-def test_block_moves_preserve_sources_and_clear_unwritten_slots(monkeypatch, layout):
+@pytest.mark.parametrize("dense", [True, False])
+def test_block_moves_preserve_sources_and_clear_unwritten_slots(monkeypatch, layout, dense):
     monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (0, 1))
     data = torch.arange(8 * 4 * 3 * 8, dtype=torch.float32).reshape(8, 4, 3, 8)
@@ -506,6 +507,9 @@ def test_block_moves_preserve_sources_and_clear_unwritten_slots(monkeypatch, lay
         fresh_block_ids=[3],
         layers=[meta],
     )
+    if dense:
+        moves = dict(source_slots=[[11, -1, -1, 9], [1, -1, -1, -1]], fresh_block_ids=[4, 5], layers=[meta])
+        empty = dict(source_slots=[[-1] * 4], fresh_block_ids=[3], layers=[meta])
     result = tp_worker_ops.worker_compact_groups(worker, [moves, empty])
     assert result["total_slots_copied"] == 3
     expected = original.clone()
@@ -1144,3 +1148,28 @@ def test_private_keys_preserve_nuls_and_use_individual_page_ids(monkeypatch):
     monkeypatch.setattr(editor.os, "urandom", lambda n: b"".join(data)[:n])
     assert editor._private_block_hashes(0) == []
     assert editor._private_block_hashes(len(data)) == data
+
+@pytest.mark.parametrize(
+    "pages,sources",
+    [
+        ([2], [[8, 1, 3, 7]]),  # new page cannot also supply samples
+        ([3, 3], [[-1] * 4, [-1] * 4]),
+        ([4], [[-1] * 4]),
+        ([3], [[0, 1, 2, 16]]),
+        ([3], [[0, 1, 2, -2]]),
+        ([3], [[0, 1]]),
+        ([3], [[1, 2, 3, 4], [-1] * 4]),
+    ],
+)
+def test_invalid_page_map_rejected_without_writing(monkeypatch, pages, sources):
+    monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (0, 1))
+    data = torch.randn(4, 4, 3, 8)
+    worker = _make_fake_worker(data, data + 1000)
+    raw = worker.model_runner.kv_caches_by_layer["layer_0"]
+    original = raw.clone()
+    meta = dict(layer_name="layer_0", head_size=8, axes=(0, 1, 2, 3))
+    with pytest.raises((IndexError, ValueError)):
+        tp_worker_ops.worker_compact_groups(
+            worker, [dict(source_slots=sources, fresh_block_ids=pages, layers=[meta])]
+        )
+    assert torch.equal(raw, original)
