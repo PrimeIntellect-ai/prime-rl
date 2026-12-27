@@ -549,16 +549,31 @@ def _program_unit_block_size(prog: MutationProgram | None, default: int) -> int:
     return int(default)
 
 
+def _position_array(values: list[int] | None) -> np.ndarray:
+    try:
+        result = np.asarray(values or (), dtype=np.int64)
+    except OverflowError:
+        # Oversized Python integers are outside every valid sequence.
+        result = np.fromiter((i if 0 <= i < 2**63 else -1 for i in map(int, values)), dtype=np.int64)
+    if result.ndim != 1:
+        raise ValueError("KV position lists must be one-dimensional")
+    return result
+
+
+def _distinct_columns(cols: np.ndarray) -> bool:
+    return bool((cols[1:] > cols[:-1]).all()) or np.unique(cols).size == cols.size
+
+
 def _surviving_positions(op: MutationOp, cur_len: int, unit_block_size: int) -> np.ndarray:
     """Return a physical-position mask for an eviction, shared across all layer visits."""
     keep = np.ones(cur_len, dtype=np.bool_)
     if op.op == "evict_blocks":
         max_evictable_blk = max(0, (cur_len - 1) // unit_block_size)
-        blocks = op.blocks or []
-        valid = [int(b) for b in blocks if 0 <= int(b) < max_evictable_blk]
-        if valid:
+        blocks = _position_array(op.blocks)
+        valid = blocks[(blocks >= 0) & (blocks < max_evictable_blk)]
+        if valid.size:
             keep[: max_evictable_blk * unit_block_size].reshape(-1, unit_block_size)[valid] = False
-        elif blocks:
+        elif blocks.size:
             import logging
 
             logging.getLogger(__name__).warning(
@@ -569,8 +584,8 @@ def _surviving_positions(op: MutationOp, cur_len: int, unit_block_size: int) -> 
                 max_evictable_blk,
             )
     else:
-        positions = [int(p) for p in (op.positions or []) if 0 <= int(p) < cur_len]
-        keep[positions] = False
+        positions = _position_array(op.positions)
+        keep[positions[(positions >= 0) & (positions < cur_len)]] = False
     return keep
 
 
@@ -740,6 +755,17 @@ def compile_inkling2_mvcc_plan(
     # need random access to older checkpoints.
     empty = np.empty(0, dtype=np.int64)
     keep_masks: dict[tuple[int, int, int], np.ndarray] = {}
+    # The journal owns these lists for the entire compile. Convert each at
+    # most once, even when many visit-specific plans touch the same span.
+    vectors: dict[int, np.ndarray] = {}
+
+    def _positions(values: list[int] | None) -> np.ndarray:
+        if not values:
+            return empty
+        key = id(values)
+        if key not in vectors:
+            vectors[key] = _position_array(values)
+        return vectors[key]
 
     def _keep(op: MutationOp, length: int, block_size: int) -> np.ndarray:
         key = (id(op), length, block_size)
@@ -770,8 +796,8 @@ def compile_inkling2_mvcc_plan(
                 return live
             return _sconv_snapshot_with_window(live, starts[1] if starts else None)[keep]
         if op.op == "import_span_kv" and (op.append or op.positions is None):
-            src_positions = [int(p) for p in (op.src_positions or [])]
-            if not src_positions:
+            src_positions = _positions(op.src_positions)
+            if not src_positions.size:
                 return live
             src_aid = op.src_agent_id
             src_tidx = op.src_turn_idx
@@ -784,9 +810,8 @@ def compile_inkling2_mvcc_plan(
             src_live = _sconv_snapshot_with_window(src_live, starts[0] if starts else None)
             appended = np.full(len(src_positions), -1, dtype=np.int64)
             if op.scope in ("all", "sconv"):
-                for i, sp in enumerate(src_positions):
-                    if 0 <= sp < len(src_live):
-                        appended[i] = src_live[sp]
+                valid = (src_positions >= 0) & (src_positions < len(src_live))
+                appended[valid] = src_live[src_positions[valid]]
             return np.concatenate((live, appended))
         return live
 
@@ -946,6 +971,9 @@ def compile_inkling2_mvcc_plan(
         shadow_docs: list[tuple[int, int]] = []
         epoch_live_slices: list[tuple[int, int, int, np.ndarray]] = []
 
+        def _indices(columns: np.ndarray) -> Tensor:
+            return torch.from_numpy(columns).to(index_device, non_blocking=True)
+
         def _reserve_shadow(doc: int, count: int) -> np.ndarray:
             nonlocal next_col
             shadow_docs.append((doc, count))
@@ -981,78 +1009,72 @@ def compile_inkling2_mvcc_plan(
                         out[first:missing_end] = _reserve_shadow(doc_idx, count)
                 return out
 
-            if op.op == "import_span_kv":
-                # A local import (including an earlier checkpoint of this
-                # same agent) is not a stop-gradient boundary.
-                detach_source = detach_cross and op.src_agent_id is not None and op.src_agent_id != owner
-                src_pos = [int(p) for p in (op.src_positions or [])]
-                if not src_pos:
+            if op.op in ("import_span_kv", "copy_span_kv"):
+                importing = op.op == "import_span_kv"
+                detach_source = importing and detach_cross and op.src_agent_id is not None and op.src_agent_id != owner
+                src_pos = _positions(op.src_positions)
+                if not src_pos.size:
                     return live_cols
-                if op.src_agent_id is not None and op.src_turn_idx is not None:
+                src_live = live_cols
+                if importing and op.src_agent_id is not None and op.src_turn_idx is not None:
                     src_seg = segs_by_key[(op.src_agent_id, int(op.src_turn_idx))]
                     ec = len(src_seg.edits_after_turn) if op.src_edit_idx is None else int(op.src_edit_idx)
                     src_live = cols_ckpts[(op.src_agent_id, int(op.src_turn_idx), ec)]
-                else:
-                    src_live = live_cols
-                if sconv and starts is None:
-                    src_min = max(0, (len(src_live) // sconv_k - 1) * sconv_k)
-                is_append = bool(op.append or op.positions is None)
-                applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx, sconv=sconv)
+                    if sconv and starts is None:
+                        src_min = max(0, (len(src_live) // sconv_k - 1) * sconv_k)
 
-                if is_append:
+                applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx, sconv=sconv)
+                heads = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                if importing and (op.append or op.positions is None):
                     m = len(src_pos)
                     if not applies:
                         shadow_steps.append(ShadowStep(kind="zero", zero_count=m))
-                        return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
-                    # Older journals did not record physical cache residency.
-                    swa_min_alive = src_min
-                    if starts is None and is_s and sliding_window > 0 and len(src_live) > sliding_window:
-                        swa_min_alive = max(0, ((len(src_live) - sliding_window) // doc_ubs) * doc_ubs)
-                    src_cols = [
-                        src_live[sp] if (0 <= sp < len(src_live) and sp >= swa_min_alive) else -1
-                        for sp in src_pos
-                    ]
-                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                    shadow_steps.append(
-                        ShadowStep(
-                            kind="import_append",
-                            unique_indices=len(set(src_cols)) == m,
-                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
-                            heads=heads_tuple,
-                            sconv_tp_layout=layout,
-                            detach=detach_source,
+                    else:
+                        if starts is None and is_s and sliding_window > 0 and len(src_live) > sliding_window:
+                            src_min = ((len(src_live) - sliding_window) // doc_ubs) * doc_ubs
+                        valid = (src_pos >= src_min) & (src_pos < len(src_live))
+                        src_cols = np.full(m, -1, dtype=np.int64)
+                        src_cols[valid] = src_live[src_pos[valid]]
+                        shadow_steps.append(
+                            ShadowStep(
+                                kind="import_append",
+                                unique_indices=_distinct_columns(src_cols),
+                                src_indices=_indices(src_cols),
+                                heads=heads,
+                                sconv_tp_layout=layout,
+                                detach=detach_source,
+                            )
                         )
-                    )
                     return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
-                else:
-                    if not applies:
-                        return live_cols
-                    dst_pos = [int(p) for p in (op.positions or [])]
-                    pairs = [
-                        (sp, dp)
-                        for sp, dp in zip(src_pos, dst_pos)
-                        if src_min <= sp < len(src_live) and dst_min <= dp < len(live_cols)
-                    ]
-                    if not pairs:
-                        return live_cols
-                    src_cols = [src_live[sp] for sp, _ in pairs]
-                    dst_cols = [live_cols[dp] for _, dp in pairs]
-                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                    shadow_steps.append(
-                        ShadowStep(
-                            kind="copy_blend",
-                            unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
-                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
-                            dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=index_device),
-                            alpha=float(op.alpha),
-                            heads=heads_tuple,
-                            sconv_tp_layout=layout,
-                            detach=detach_source,
-                        )
+                if not applies:
+                    return live_cols
+                dst_pos = _positions(op.positions)
+                length = min(len(src_pos), len(dst_pos))
+                src_pos, dst_pos = src_pos[:length], dst_pos[:length]
+                # A missing page skips the whole pair, never shift one
+                # side relative to the other.
+                valid = (src_pos >= src_min) & (src_pos < len(src_live))
+                valid &= (dst_pos >= dst_min) & (dst_pos < len(live_cols))
+                dst_pos = dst_pos[valid]
+                if not dst_pos.size:
+                    return live_cols
+                src_cols = src_live[src_pos[valid]]
+                dst_cols = live_cols[dst_pos]
+                shadow_steps.append(
+                    ShadowStep(
+                        kind="copy_blend",
+                        unique_indices=_distinct_columns(src_cols) and _distinct_columns(dst_cols),
+                        src_indices=_indices(src_cols),
+                        dst_indices=_indices(dst_cols),
+                        alpha=float(op.alpha),
+                        heads=heads,
+                        sconv_tp_layout=layout,
+                        detach=detach_source,
                     )
-                    out = live_cols.copy()
-                    out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
-                    return out
+                )
+                out = live_cols.copy()
+                out[dst_pos] = _reserve_shadow(doc_idx, len(dst_pos))
+                return out
 
             if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx, sconv=sconv):
                 return live_cols
@@ -1061,43 +1083,18 @@ def compile_inkling2_mvcc_plan(
                 nonlocal affine_count
                 ordinal = affine_count
                 affine_count += 1
-                pos_list = sorted(set(int(p) for p in (op.positions or []) if dst_min <= int(p) < len(live_cols)))
-                if not pos_list:
+                positions = _positions(op.positions)
+                pos_list = positions[(positions >= dst_min) & (positions < len(live_cols))]
+                if not pos_list.size:
                     return live_cols
                 if bindings is not None:
                     bindings.append((len(shadow_steps), ordinal))
-                indices = torch.as_tensor(live_cols[pos_list], device=index_device)
+                if not (pos_list[1:] > pos_list[:-1]).all():
+                    pos_list = np.unique(pos_list)
+                indices = _indices(live_cols[pos_list])
                 shadow_steps.append(_affine_step(op, indices, layout))
                 out = live_cols.copy()
                 out[pos_list] = _reserve_shadow(doc_idx, len(pos_list))
-                return out
-
-            if op.op == "copy_span_kv":
-                src_pos = [int(p) for p in (op.src_positions or [])]
-                dst_pos = [int(p) for p in (op.positions or [])]
-                pairs = [
-                    (sp, dp)
-                    for sp, dp in zip(src_pos, dst_pos)
-                    if src_min <= sp < len(live_cols) and dst_min <= dp < len(live_cols)
-                ]
-                if not pairs:
-                    return live_cols
-                src_cols = [live_cols[sp] for sp, _ in pairs]
-                dst_cols = [live_cols[dp] for _, dp in pairs]
-                heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                shadow_steps.append(
-                    ShadowStep(
-                        kind="copy_blend",
-                        unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
-                        src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
-                        dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=index_device),
-                        alpha=float(op.alpha),
-                        heads=heads_tuple,
-                        sconv_tp_layout=layout,
-                    )
-                )
-                out = live_cols.copy()
-                out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
                 return out
 
             return live_cols
@@ -1133,7 +1130,7 @@ def compile_inkling2_mvcc_plan(
                             ShadowStep(
                                 kind="import_append",
                                 unique_indices=True,
-                                src_indices=torch.as_tensor(live, device=index_device),
+                                src_indices=_indices(live),
                                 detach=True,
                             )
                         )
