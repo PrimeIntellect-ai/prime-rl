@@ -970,3 +970,20 @@ def test_trace_to_samples_guards_mismatched_and_multiagent_fallback_programs():
 
 
 
+
+
+def test_mvcc_rejects_ambiguous_event_keys():
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram, ForkSpec
+
+    turn = TurnSegment(0, [1], [], [])
+    parent = AgentTraceProgram("a", segments=[turn])
+    duplicate = MutationProgram("duplicate", segments=[turn, turn])
+    with pytest.raises(ValueError, match="Duplicate turn"):
+        _mvcc._build_dag_event_schedule(duplicate, 0, 2)
+    with pytest.raises(ValueError, match="Duplicate agent"):
+        _mvcc._build_dag_event_schedule(MutationProgram("dup", agents=[parent, parent]), 0, 2)
+    child = AgentTraceProgram("b", fork_from=ForkSpec("a", 0, parent_edit_idx=1), segments=[turn])
+    with pytest.raises(ValueError, match="Invalid edit count"):
+        _mvcc._build_dag_event_schedule(MutationProgram("bad", agents=[parent, child]), 0, 2)
+    with pytest.raises(ValueError, match="one program per document"):
+        compile_inkling2_mvcc_plan([None], [1, 1], Inkling2TextConfig(), device="cpu")

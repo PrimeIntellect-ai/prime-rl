@@ -34,7 +34,6 @@ from torch.nn.attention.flex_attention import flex_attention as _flex_attention
 
 from prime_rl.inference.vllm.kv_mutations.mutation_program import (
     AgentTraceProgram,
-    ForkSpec,
     MutationOp,
     MutationProgram,
     TurnSegment,
@@ -80,14 +79,19 @@ def segment_computed_tokens(seg: TurnSegment) -> list[int]:
     return list(seg.input_token_ids) + list(seg.generated_token_ids)
 
 
+def _computed_length(seg: TurnSegment) -> int:
+    n = len(seg.generated_token_ids)
+    return len(seg.input_token_ids) + n - int(seg.dropped_trailing_token and n > 0)
+
+
 def program_total_computed_tokens(program: MutationProgram) -> int:
     if program.is_multi_agent():
         return sum(
-            len(segment_computed_tokens(seg))
+            _computed_length(seg)
             for agent in program.agents
             for seg in agent.segments
         )
-    return sum(len(segment_computed_tokens(seg)) for seg in program.segments)
+    return sum(_computed_length(seg) for seg in program.segments)
 
 
 @dataclass
@@ -330,18 +334,16 @@ def _program_unit_block_size(prog: MutationProgram | None, default: int) -> int:
     return int(default)
 
 
-def _evicted_positions_for_op(op: MutationOp, cur_len: int, unit_block_size: int) -> set[int]:
-    """Compute the exact physical positions dropped by `evict_blocks` or `evict_and_compact_tokens`."""
+def _surviving_positions(op: MutationOp, cur_len: int, unit_block_size: int) -> np.ndarray:
+    """Return a physical-position mask for an eviction, shared across all layer visits."""
+    keep = np.ones(cur_len, dtype=np.bool_)
     if op.op == "evict_blocks":
-        blocks = sorted(set(int(b) for b in (op.blocks or [])))
         max_evictable_blk = max(0, (cur_len - 1) // unit_block_size)
-        dropped: set[int] = set()
-        for blk in blocks:
-            if 0 <= blk < max_evictable_blk:
-                s = blk * unit_block_size
-                e = min(cur_len, (blk + 1) * unit_block_size)
-                dropped.update(range(s, e))
-        if blocks and not dropped:
+        blocks = op.blocks or []
+        valid = [int(b) for b in blocks if 0 <= int(b) < max_evictable_blk]
+        if valid:
+            keep[: max_evictable_blk * unit_block_size].reshape(-1, unit_block_size)[valid] = False
+        elif blocks:
             import logging
 
             logging.getLogger(__name__).warning(
@@ -351,10 +353,10 @@ def _evicted_positions_for_op(op: MutationOp, cur_len: int, unit_block_size: int
                 unit_block_size,
                 max_evictable_blk,
             )
-        return dropped
-    if op.op == "evict_and_compact_tokens":
-        return {int(p) for p in (op.positions or []) if 0 <= int(p) < cur_len}
-    return set()
+    else:
+        positions = [int(p) for p in (op.positions or []) if 0 <= int(p) < cur_len]
+        keep[positions] = False
+    return keep
 
 
 def _normalize_program_agents(prog: MutationProgram) -> list[AgentTraceProgram]:
@@ -391,6 +393,8 @@ def _build_dag_event_schedule(
 
     agents = _normalize_program_agents(prog)
     agents_by_id: dict[str, AgentTraceProgram] = {a.agent_id: a for a in agents}
+    if len(agents_by_id) != len(agents):
+        raise ValueError("Duplicate agent id in MutationProgram")
     segs_by_key: dict[tuple[str, int], TurnSegment] = {}
     turn_layout: dict[tuple[str, int], tuple[int, int, int]] = {}
 
@@ -398,13 +402,15 @@ def _build_dag_event_schedule(
     epoch_id = 0
     for a_i, agent in enumerate(agents):
         for s_i, seg in enumerate(agent.segments):
-            seg_len = len(segment_computed_tokens(seg))
+            seg_len = _computed_length(seg)
             seg_start = tok_cursor
             tok_cursor += seg_len
             # Fold any trailing loss-masked padding tokens onto the final turn of the final agent
             if a_i == len(agents) - 1 and s_i == len(agent.segments) - 1 and tok_cursor < base + sl:
                 tok_cursor = base + sl
             key = (agent.agent_id, int(seg.turn_idx))
+            if key in segs_by_key:
+                raise ValueError(f"Duplicate turn in MutationProgram: {key}")
             segs_by_key[key] = seg
             turn_layout[key] = (seg_start, tok_cursor, epoch_id)
             epoch_id += 1
@@ -417,7 +423,9 @@ def _build_dag_event_schedule(
     def _state_event(agent_id: str, turn_idx: int, edit_count: int | None) -> tuple[Any, ...]:
         seg = segs_by_key[(agent_id, int(turn_idx))]
         ec = len(seg.edits_after_turn) if edit_count is None else int(edit_count)
-        if ec <= 0:
+        if not 0 <= ec <= len(seg.edits_after_turn):
+            raise ValueError(f"Invalid edit count {ec} for {agent_id} turn {turn_idx}")
+        if ec == 0:
             return ("turn", agent_id, int(turn_idx))
         return ("edit", agent_id, int(turn_idx), ec - 1)
 
@@ -545,6 +553,8 @@ def compile_inkling2_mvcc_plan(
     pad_to_buckets: bool = True,
 ) -> Inkling2MVCCPlan:
     """Compile packed single- or multi-agent DAG `MutationProgram`s into a single-pass `Inkling2MVCCPlan`."""
+    if len(programs) != len(seq_lens):
+        raise ValueError(f"Expected one program per document, got {len(programs)} programs and {len(seq_lens)} lengths")
     dev = torch.device(device)
     total_seq = int(sum(seq_lens))
     num_layers = int(config.num_hidden_layers)
@@ -576,25 +586,40 @@ def compile_inkling2_mvcc_plan(
         | None
     ] = []
 
-    def _sconv_snapshot_with_window(live: list[int]) -> list[int]:
-        old_len = len(live)
-        sconv_min_alive = max(0, ((old_len - sconv_k) // sconv_k) * sconv_k) if old_len >= sconv_k else 0
-        return [orig_g if p >= sconv_min_alive else -1 for p, orig_g in enumerate(live)]
+    def _needs_history(program: MutationProgram) -> bool:
+        return bool(program.agents) or any(
+            op.src_agent_id is not None for seg in program.segments for op in seg.edits_after_turn
+        )
+
+    # Checkpoints reference immutable arrays. Only forks and cross-agent imports
+    # need random access to older checkpoints.
+    empty = np.empty(0, dtype=np.int64)
+    keep_masks: dict[tuple[int, int, int], np.ndarray] = {}
+
+    def _keep(op: MutationOp, length: int, block_size: int) -> np.ndarray:
+        key = (id(op), length, block_size)
+        if key not in keep_masks:
+            keep_masks[key] = _surviving_positions(op, length, block_size)
+        return keep_masks[key]
+
+    def _sconv_snapshot_with_window(live: np.ndarray) -> np.ndarray:
+        first = max(0, (len(live) // sconv_k - 1) * sconv_k)
+        if first == 0:
+            return live
+        snapshot = np.full_like(live, -1)
+        snapshot[first:] = live[first:]
+        return snapshot
 
     def _apply_sconv_op(
-        live: list[int],
+        live: np.ndarray,
         op: MutationOp,
-        sconv_ckpts: dict[tuple[str, int, int], list[int]],
+        sconv_ckpts: dict[tuple[str, int, int], np.ndarray],
         segs_by_key: dict[tuple[str, int], TurnSegment],
         doc_ubs: int,
-    ) -> list[int]:
+    ) -> np.ndarray:
         if op.op in ("evict_blocks", "evict_and_compact_tokens"):
-            old_len = len(live)
-            dropped = _evicted_positions_for_op(op, old_len, doc_ubs)
-            if not dropped:
-                return live
-            windowed = _sconv_snapshot_with_window(live)
-            return [orig_g for old_p, orig_g in enumerate(windowed) if old_p not in dropped]
+            keep = _keep(op, len(live), doc_ubs)
+            return live if keep.all() else _sconv_snapshot_with_window(live)[keep]
         if op.op == "import_span_kv" and (op.append or op.positions is None):
             src_positions = [int(p) for p in (op.src_positions or [])]
             if not src_positions:
@@ -607,14 +632,12 @@ def compile_inkling2_mvcc_plan(
                 src_live = _sconv_snapshot_with_window(sconv_ckpts[(src_aid, int(src_tidx), ec)])
             else:
                 src_live = _sconv_snapshot_with_window(live)
-            out = list(live)
-            sconv_copied = op.scope in ("all", "sconv")
-            for sp in src_positions:
-                if sconv_copied and 0 <= sp < len(src_live):
-                    out.append(src_live[sp])
-                else:
-                    out.append(-1)
-            return out
+            appended = np.full(len(src_positions), -1, dtype=np.int64)
+            if op.scope in ("all", "sconv"):
+                for i, sp in enumerate(src_positions):
+                    if 0 <= sp < len(src_live):
+                        appended[i] = src_live[sp]
+            return np.concatenate((live, appended))
         return live
 
     for doc_idx, (prog, sl) in enumerate(zip(programs, seq_lens)):
@@ -639,8 +662,9 @@ def compile_inkling2_mvcc_plan(
         ordered_events, turn_layout, agents_by_id, segs_by_key, num_doc_epochs = sched
         max_epochs = max(max_epochs, num_doc_epochs)
 
-        live_sconv_by_agent: dict[str, list[int]] = {}
-        sconv_ckpts: dict[tuple[str, int, int], list[int]] = {}
+        needs_history = _needs_history(prog)
+        live_sconv_by_agent: dict[str, np.ndarray] = {}
+        sconv_ckpts: dict[tuple[str, int, int], np.ndarray] = {}
 
         for ev in ordered_events:
             kind = ev[0]
@@ -650,13 +674,13 @@ def compile_inkling2_mvcc_plan(
                 assert fspec is not None
                 p_seg = segs_by_key[(fspec.parent_agent_id, int(fspec.parent_turn_idx))]
                 ec = len(p_seg.edits_after_turn) if fspec.parent_edit_idx is None else int(fspec.parent_edit_idx)
-                live = list(sconv_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)])
+                live = sconv_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)]
                 for fop in fspec.fork_edits:
                     live = _apply_sconv_op(live, fop, sconv_ckpts, segs_by_key, doc_ubs)
                 live_sconv_by_agent[aid] = live
             elif kind == "turn":
                 aid, t_idx = ev[1], ev[2]
-                live = live_sconv_by_agent.setdefault(aid, [])
+                live = live_sconv_by_agent.get(aid, empty)
                 seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
                 seg_len = seg_end - seg_start
                 if seg_len > 0:
@@ -678,14 +702,17 @@ def compile_inkling2_mvcc_plan(
                             sconv_src_np[lag, seg_start + lag : seg_end] = np.arange(
                                 seg_start, seg_end - lag, dtype=np.int64
                             )
-                    live.extend(range(seg_start, seg_end))
-                sconv_ckpts[(aid, t_idx, 0)] = list(live)
+                    live = np.concatenate((live, sconv_src_np[0, seg_start:seg_end]))
+                live_sconv_by_agent[aid] = live
+                if needs_history:
+                    sconv_ckpts[(aid, t_idx, 0)] = live
             elif kind == "edit":
                 aid, t_idx, e_i = ev[1], ev[2], ev[3]
                 op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
                 live = _apply_sconv_op(live_sconv_by_agent[aid], op, sconv_ckpts, segs_by_key, doc_ubs)
                 live_sconv_by_agent[aid] = live
-                sconv_ckpts[(aid, t_idx, e_i + 1)] = list(live)
+                if needs_history:
+                    sconv_ckpts[(aid, t_idx, e_i + 1)] = live
 
     q_phys_pos_cpu = torch.from_numpy(q_phys_pos_np)
     q_epoch_cpu = torch.from_numpy(q_epoch_np)
@@ -702,58 +729,25 @@ def compile_inkling2_mvcc_plan(
         for pidx, vid in enumerate(vids):
             visit_specs[int(vid)] = (lid, pidx)
 
-    def _kv_layout_signature(layer_idx: int, pass_idx: int) -> tuple:
-        """Signature of KV layout (`kv_phys_pos`, `kv_doc_ids`, `shadow_steps`).
+    # Programs are fixed for this compilation. Layouts are equivalent exactly when
+    # the same value edits apply at the same points. Never stringify positions per visit.
+    value_ops: list[MutationOp] = []
+    for prog in programs:
+        if prog is None:
+            continue
+        for agent in _normalize_program_agents(prog):
+            if agent.fork_from:
+                value_ops.extend(agent.fork_from.fork_edits)
+            for seg in agent.segments:
+                value_ops.extend(seg.edits_after_turn)
+    value_ops = [op for op in value_ops if op.op not in ("evict_blocks", "evict_and_compact_tokens")]
+    has_import = any(op.op == "import_span_kv" for op in value_ops)
 
-        Omits `is_sliding` unless an `import_span_kv` op depends on sliding-window null
-        blocks, so `full_attn` and `swa_attn` share one `kv_phys_pos` tensor on eviction-only
-        and `scope="all"` batches.
-        """
-        is_s = layer_is_sliding[layer_idx]
-        sig: list[Any] = []
-        has_import = False
-        for doc_idx, prog in enumerate(programs):
-            if prog is None:
-                continue
-            for agent in _normalize_program_agents(prog):
-                if agent.fork_from is not None:
-                    for fi, fop in enumerate(agent.fork_from.fork_edits):
-                        if fop.op in ("evict_blocks", "evict_and_compact_tokens"):
-                            continue
-                        applies = _op_applies_to_layer(fop, layer_idx, is_s, pass_idx=pass_idx)
-                        if fop.op == "import_span_kv":
-                            has_import = True
-                        if fop.op == "import_span_kv" or applies:
-                            sig.append(
-                                (
-                                    doc_idx,
-                                    agent.agent_id,
-                                    "fork",
-                                    fi,
-                                    applies,
-                                    fop.to_dict().__repr__(),
-                                )
-                            )
-                for seg in agent.segments:
-                    for op in seg.edits_after_turn:
-                        if op.op in ("evict_blocks", "evict_and_compact_tokens"):
-                            continue
-                        applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx)
-                        if op.op == "import_span_kv":
-                            has_import = True
-                        if op.op == "import_span_kv" or applies:
-                            sig.append(
-                                (
-                                    doc_idx,
-                                    agent.agent_id,
-                                    seg.turn_idx,
-                                    applies,
-                                    op.to_dict().__repr__(),
-                                )
-                            )
-        if has_import:
-            sig.insert(0, is_s)
-        return tuple(sig)
+    def _kv_layout_signature(layer_idx: int, pass_idx: int) -> tuple:
+        sliding = layer_is_sliding[layer_idx]
+        applied = tuple(_op_applies_to_layer(op, layer_idx, sliding, pass_idx) for op in value_ops)
+        # Imports also depend on sliding-window null blocks on the source.
+        return (sliding if has_import else None, applied)
 
     q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
     q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
@@ -777,24 +771,26 @@ def compile_inkling2_mvcc_plan(
             shadow_steps: list[ShadowStep] = []
             next_col = total_seq
 
-            kv_doc_list: list[int] = q_doc_ids_np.tolist()
+            shadow_docs: list[tuple[int, int]] = []
             epoch_live_slices: list[tuple[int, np.ndarray]] = []
 
+            def _reserve_shadow(doc: int, count: int) -> np.ndarray:
+                nonlocal next_col
+                shadow_docs.append((doc, count))
+                next_col += count
+                return np.arange(next_col - count, next_col, dtype=np.int64)
+
             def _apply_layer_op(
-                live_cols: list[int],
+                live_cols: np.ndarray,
                 op: MutationOp,
                 doc_idx: int,
                 detach_cross: bool,
-                cols_ckpts: dict[tuple[str, int, int], list[int]],
+                cols_ckpts: dict[tuple[str, int, int], np.ndarray],
                 segs_by_key: dict[tuple[str, int], TurnSegment],
                 doc_ubs: int,
-            ) -> list[int]:
-                nonlocal next_col
+            ) -> np.ndarray:
                 if op.op in ("evict_blocks", "evict_and_compact_tokens"):
-                    dropped = _evicted_positions_for_op(op, len(live_cols), doc_ubs)
-                    if dropped:
-                        return [c for p, c in enumerate(live_cols) if p not in dropped]
-                    return live_cols
+                    return live_cols[_keep(op, len(live_cols), doc_ubs)]
 
                 if op.op == "import_span_kv":
                     src_pos = [int(p) for p in (op.src_positions or [])]
@@ -813,12 +809,7 @@ def compile_inkling2_mvcc_plan(
                         m = len(src_pos)
                         if not applies:
                             shadow_steps.append(ShadowStep(kind="zero", zero_count=m))
-                            out = list(live_cols)
-                            for _ in range(m):
-                                out.append(next_col)
-                                kv_doc_list.append(doc_idx)
-                                next_col += 1
-                            return out
+                            return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
                         # Determine SWA null blocks on source (matching vLLM SlidingWindowManager)
                         swa_min_alive = 0
                         if is_s and sliding_window > 0 and len(src_live) > sliding_window:
@@ -831,17 +822,12 @@ def compile_inkling2_mvcc_plan(
                         shadow_steps.append(
                             ShadowStep(
                                 kind="import_append",
-                                src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
+                                src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                                 heads=heads_tuple,
                                 detach=detach_cross,
                             )
                         )
-                        out = list(live_cols)
-                        for _ in range(m):
-                            out.append(next_col)
-                            kv_doc_list.append(doc_idx)
-                            next_col += 1
-                        return out
+                        return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
                     else:
                         if not applies:
                             return live_cols
@@ -859,18 +845,15 @@ def compile_inkling2_mvcc_plan(
                         shadow_steps.append(
                             ShadowStep(
                                 kind="copy_blend",
-                                src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
-                                dst_indices=torch.tensor(dst_cols, dtype=torch.int64, device=dev),
+                                src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                                dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
                                 alpha=float(op.alpha),
                                 heads=heads_tuple,
                                 detach=detach_cross,
                             )
                         )
-                        out = list(live_cols)
-                        for _, dp in pairs:
-                            out[dp] = next_col
-                            kv_doc_list.append(doc_idx)
-                            next_col += 1
+                        out = live_cols.copy()
+                        out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
                         return out
 
                 if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx):
@@ -880,14 +863,14 @@ def compile_inkling2_mvcc_plan(
                     pos_list = sorted(set(int(p) for p in (op.positions or []) if 0 <= int(p) < len(live_cols)))
                     if not pos_list:
                         return live_cols
-                    src_cols = [live_cols[p] for p in pos_list]
+                    src_cols = live_cols[pos_list]
                     k_bias = float(op.k_bias) if op.op == "affine_kv" else 0.0
                     v_bias = float(op.v_bias) if op.op == "affine_kv" else 0.0
                     heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
                     shadow_steps.append(
                         ShadowStep(
                             kind="affine",
-                            src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
+                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                             k_scale=float(op.k_scale),
                             v_scale=float(op.v_scale),
                             k_bias=k_bias,
@@ -895,11 +878,8 @@ def compile_inkling2_mvcc_plan(
                             heads=heads_tuple,
                         )
                     )
-                    out = list(live_cols)
-                    for p in pos_list:
-                        out[p] = next_col
-                        kv_doc_list.append(doc_idx)
-                        next_col += 1
+                    out = live_cols.copy()
+                    out[pos_list] = _reserve_shadow(doc_idx, len(pos_list))
                     return out
 
                 if op.op == "copy_span_kv":
@@ -918,17 +898,14 @@ def compile_inkling2_mvcc_plan(
                     shadow_steps.append(
                         ShadowStep(
                             kind="copy_blend",
-                            src_indices=torch.tensor(src_cols, dtype=torch.int64, device=dev),
-                            dst_indices=torch.tensor(dst_cols, dtype=torch.int64, device=dev),
+                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                            dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
                             alpha=float(op.alpha),
                             heads=heads_tuple,
                         )
                     )
-                    out = list(live_cols)
-                    for _, dp in pairs:
-                        out[dp] = next_col
-                        kv_doc_list.append(doc_idx)
-                        next_col += 1
+                    out = live_cols.copy()
+                    out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
                     return out
 
                 return live_cols
@@ -945,8 +922,9 @@ def compile_inkling2_mvcc_plan(
                 ordered_events, turn_layout, agents_by_id, segs_by_key, _ = sched
                 doc_ubs = _program_unit_block_size(prog, unit_block_size)
                 detach_cross = bool(prog.detach_cross_agent_kv)
-                live_cols_by_agent: dict[str, list[int]] = {}
-                cols_ckpts: dict[tuple[str, int, int], list[int]] = {}
+                needs_history = _needs_history(prog)
+                live_cols_by_agent: dict[str, np.ndarray] = {}
+                cols_ckpts: dict[tuple[str, int, int], np.ndarray] = {}
 
                 for ev in ordered_events:
                     kind = ev[0]
@@ -956,33 +934,30 @@ def compile_inkling2_mvcc_plan(
                         assert fspec is not None
                         p_seg = segs_by_key[(fspec.parent_agent_id, int(fspec.parent_turn_idx))]
                         ec = len(p_seg.edits_after_turn) if fspec.parent_edit_idx is None else int(fspec.parent_edit_idx)
-                        live = list(cols_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)])
-                        if detach_cross and live:
+                        live = cols_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)]
+                        if detach_cross and len(live):
                             # Option B stop-gradient across fork edge
                             shadow_steps.append(
                                 ShadowStep(
                                     kind="import_append",
-                                    src_indices=torch.tensor(live, dtype=torch.int64, device=dev),
+                                    src_indices=torch.as_tensor(live, device=dev),
                                     detach=True,
                                 )
                             )
-                            detached_live: list[int] = []
-                            for _ in live:
-                                detached_live.append(next_col)
-                                kv_doc_list.append(doc_idx)
-                                next_col += 1
-                            live = detached_live
+                            live = _reserve_shadow(doc_idx, len(live))
                         for fop in fspec.fork_edits:
                             live = _apply_layer_op(live, fop, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs)
                         live_cols_by_agent[aid] = live
                     elif kind == "turn":
                         aid, t_idx = ev[1], ev[2]
-                        live = live_cols_by_agent.setdefault(aid, [])
+                        live = live_cols_by_agent.get(aid, empty)
                         seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
-                        live.extend(range(seg_start, seg_end))
-                        if live:
-                            epoch_live_slices.append((e_id, np.asarray(live, dtype=np.int64)))
-                        cols_ckpts[(aid, t_idx, 0)] = list(live)
+                        live = np.concatenate((live, np.arange(seg_start, seg_end, dtype=np.int64)))
+                        live_cols_by_agent[aid] = live
+                        if len(live):
+                            epoch_live_slices.append((e_id, live))
+                        if needs_history:
+                            cols_ckpts[(aid, t_idx, 0)] = live
                     elif kind == "edit":
                         aid, t_idx, e_i = ev[1], ev[2], ev[3]
                         op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
@@ -990,7 +965,8 @@ def compile_inkling2_mvcc_plan(
                             live_cols_by_agent[aid], op, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs
                         )
                         live_cols_by_agent[aid] = live
-                        cols_ckpts[(aid, t_idx, e_i + 1)] = list(live)
+                        if needs_history:
+                            cols_ckpts[(aid, t_idx, e_i + 1)] = live
 
             raw_kv_len = next_col
             bucketed_epochs = _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs
@@ -999,11 +975,17 @@ def compile_inkling2_mvcc_plan(
             for e_idx, cols_arr in epoch_live_slices:
                 kv_phys_pos_np[e_idx, cols_arr] = np.arange(cols_arr.size, dtype=np.int32)
 
-            if total_kv_len > raw_kv_len:
-                kv_doc_list = kv_doc_list + [-1] * (total_kv_len - raw_kv_len)
-
             kv_phys_pos_gpu = torch.from_numpy(kv_phys_pos_np).unsqueeze(0).to(dev)
-            kv_doc_ids_gpu = torch.tensor(kv_doc_list, dtype=torch.int32, device=dev).unsqueeze(0)
+            if total_kv_len == total_seq:
+                kv_doc_ids_gpu = q_doc_ids_gpu
+            else:
+                docs = np.full(total_kv_len, -1, dtype=np.int32)
+                docs[:total_seq] = q_doc_ids_np
+                offset = total_seq
+                for doc, count in shadow_docs:
+                    docs[offset : offset + count] = doc
+                    offset += count
+                kv_doc_ids_gpu = torch.from_numpy(docs).unsqueeze(0).to(dev)
             layout_cache[layout_sig] = (kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len)
 
         win = sliding_window if is_s else None
