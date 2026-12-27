@@ -33,6 +33,7 @@ from torch import Tensor, nn
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask
 from torch.nn.attention.flex_attention import flex_attention as _flex_attention
 
+from prime_rl.trainer.distributed.collectives import cp_prepend_left_halo
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput, count_active_params
 from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
     Inkling2Config,
@@ -108,6 +109,14 @@ def _tokens_before(x: Tensor, count: int, cp_context: CPContext) -> Tensor:
     """The ``count`` tokens before ``x [B, T, ...]`` in the row. Under context parallelism ``x`` is
     this rank's shard, and they end the previous rank's shard. The row's first tokens get its last
     ones, the way ``torch.roll`` wraps, and the document mask drops them."""
+    if x.shape[1] < count:
+        # A single predecessor may not have enough tokens. The left
+        # halo collective handles multiple shards and pads the first rank.
+        if not cp_context.cp_enabled:
+            return x.new_zeros((x.shape[0], count, *x.shape[2:]))
+        return cp_prepend_left_halo(
+            x, count, cp_context.cp_group, cp_context.cp_rank, cp_context.cp_world_size
+        )[:, :count]
     tail = x[:, x.shape[1] - count :]
     if not cp_context.cp_enabled:
         return tail
@@ -121,7 +130,11 @@ def _shifted_within_documents(x: Tensor, before: Tensor, lag: int, positions: Te
     tokens before ``x`` (``_tokens_before``), and ``positions [T]`` counts tokens inside each document."""
     if lag == 0:
         return x
-    shifted = torch.cat([before[:, before.shape[1] - lag :], x[:, : x.shape[1] - lag]], dim=1)
+    start = before.shape[1] - lag
+    if lag >= x.shape[1]:
+        shifted = before[:, start : start + x.shape[1]]
+    else:
+        shifted = torch.cat([before[:, start:], x[:, : x.shape[1] - lag]], dim=1)
     return shifted * (positions >= lag).view(1, -1, *([1] * (x.dim() - 2)))
 
 

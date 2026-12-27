@@ -256,6 +256,15 @@ def _halo_worker(rank: int, world_size: int, port: int, seq_len_local: int, halo
 
         x_local = x_full[:, rank * seq_len_local : (rank + 1) * seq_len_local, :].clone().requires_grad_(True)
         ext = cp_prepend_left_halo(x_local, halo_size, cp_group, rank, world_size)
+        # Exercise the model's real fast path too. A halo wider than a
+        # local CP shard must span multiple ranks without wrapping rows.
+        ctx = CPContext(cp_group=cp_group, cp_rank=rank, cp_world_size=world_size)
+        before = modeling_inkling2._tokens_before(x_local, halo_size, ctx)
+        positions = torch.arange(seq_len_local) + rank * seq_len_local
+        for lag in range(halo_size + 1):
+            tap = modeling_inkling2._shifted_within_documents(x_local, before, lag, positions)
+            expected = ext[:, halo_size - lag : halo_size - lag + seq_len_local]
+            torch.testing.assert_close(tap, expected, atol=0.0, rtol=0.0)
         loss = (ext * w_full[:, rank]).sum()
         loss.backward()
 
@@ -607,3 +616,15 @@ def test_inkling2_real_flex_attention_cp_forward_parity(use_mvcc: bool) -> None:
         res = torch.load(tmp.name, weights_only=True)
 
     torch.testing.assert_close(res["logits"], logits_ref, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("tokens", [1, 2, 3])
+def test_short_sequences_keep_convolution_shape_and_do_not_wrap(tokens):
+    x = torch.arange(1, tokens + 1, dtype=torch.float32).view(1, tokens, 1).requires_grad_()
+    before = modeling_inkling2._tokens_before(x, 3, CPContext())
+    taps = [modeling_inkling2._shifted_within_documents(x, before, lag, torch.arange(tokens)) for lag in range(4)]
+    padded = torch.nn.functional.pad(x, (0, 0, 3, 0))
+    for lag, tap in enumerate(taps):
+        torch.testing.assert_close(tap, padded[:, 3 - lag : 3 - lag + tokens])
+    sum(taps).sum().backward()
+    assert x.grad.flatten().tolist() == list(range(tokens, 0, -1))
