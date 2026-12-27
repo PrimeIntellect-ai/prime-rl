@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import torch
 
 from .anatomy import _classify_layer, _infer_axes_4d, _parse_layer_and_pass, get_layer_kv_views
@@ -151,6 +152,7 @@ def _edit_layers(worker, layers, global_heads, tp_rank, tp_size):
     # Most layers in an HMA group have the same head layout. Send the head
     # selector to this rank's device once, not once per K/V read and write.
     selectors = {}
+    layout = None
     for meta in layers:
         kind, count = meta["kind"], int(meta["num_kv_heads"])
         layer, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
@@ -159,11 +161,20 @@ def _edit_layers(worker, layers, global_heads, tp_rank, tp_size):
         key = (kind, count, raw.device)
         if key not in selectors:
             run, heads = _filter_local_heads(global_heads, count, tp_rank, tp_size, kind)
-            index = None if heads is None else torch.tensor(heads, dtype=torch.long).to(raw.device, non_blocking=True)
+            index = None
+            if heads:
+                index = torch.tensor(list(dict.fromkeys(heads)), dtype=torch.long, device="cpu").to(
+                    raw.device, non_blocking=True
+                )
             selectors[key] = (run, index)
         run, index = selectors[key]
         if run:
-            yield _paired_cache_view(layer, raw, meta), index
+            cache = _paired_cache_view(layer, raw, meta)
+            if layout is None:
+                layout = (cache.device, *cache.shape[:2])
+            if (cache.device, *cache.shape[:2]) != layout or cache.shape[2] != count:
+                raise ValueError(f"Invalid slot layout for {meta['layer_name']}")
+            yield cache, index
 
 
 def _slot_index(blocks: torch.Tensor, slots: torch.Tensor, heads: torch.Tensor | None):
@@ -172,8 +183,22 @@ def _slot_index(blocks: torch.Tensor, slots: torch.Tensor, heads: torch.Tensor |
     return blocks[:, None], slots[:, None], heads[None, :]
 
 
-def _device_indices(device: torch.device, *indices: list[int]) -> tuple[torch.Tensor, ...]:
-    return torch.tensor(indices, dtype=torch.long).to(device, non_blocking=True).unbind()
+def _edit_indices(cache: torch.Tensor, *indices: list[int]):
+    # Validate the CPU program before launching a kernel that uses raw offsets.
+    coords = np.asarray(indices, dtype=np.int64)
+    if coords.min() < 0 or coords[::2].max() >= cache.shape[0] or coords[1::2].max() >= cache.shape[1]:
+        raise IndexError("KV block or slot index outside the cache")
+    # Repeated destinations require gather-before-scatter, even for an affine.
+    dst = coords[-2] * cache.shape[1] + coords[-1]
+    unique = len(np.unique(dst)) == len(dst)
+    return torch.from_numpy(coords).to(cache.device, non_blocking=True).unbind(), unique
+
+
+def _use_slot_kernel(cache: torch.Tensor) -> bool:
+    return (
+        cache.is_cuda and torch.version.hip is None and cache.dtype == torch.bfloat16
+        and cache.shape[-1] in (32, 64, 128, 256) and cache.stride(-1) == 1
+    )
 
 
 def worker_inspect_layers(
@@ -328,21 +353,26 @@ def worker_apply_affine(
         coords = None
         for cache, heads in _edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size):
             if coords is None:
-                coords = _device_indices(cache.device, gp["block_ids"], gp["slot_ids"])
-            idx = _slot_index(*coords, heads)
-            # Advanced indexing snapshots just the touched heads. Round the
-            # multiply and add separately at cache precision, matching MVCC.
-            values = cache[idx]
-            keys = values[..., 0, :]
-            keys.mul_(k_scale)
-            if k_bias != 0.0:
-                keys.add_(k_bias)
-            if values.shape[-2] == 2:
-                vals = values[..., 1, :]
-                vals.mul_(v_scale)
-                if v_bias != 0.0:
-                    vals.add_(v_bias)
-            cache[idx] = values
+                coords, unique = _edit_indices(cache, gp["block_ids"], gp["slot_ids"])
+            if unique and _use_slot_kernel(cache):
+                from .slot_kernels import edit_slots
+
+                edit_slots(cache, *coords, heads, "affine", scales=(k_scale, v_scale), biases=(k_bias, v_bias))
+            else:
+                idx = _slot_index(*coords, heads)
+                # Advanced indexing snapshots just the touched heads. Round the
+                # multiply and add separately at cache precision, matching MVCC.
+                values = cache[idx]
+                keys = values[..., 0, :]
+                keys.mul_(k_scale)
+                if k_bias != 0.0:
+                    keys.add_(k_bias)
+                if values.shape[-2] == 2:
+                    vals = values[..., 1, :]
+                    vals.mul_(v_scale)
+                    if v_bias != 0.0:
+                        vals.add_(v_bias)
+                cache[idx] = values
             layers_mutated += 1
             heads_mutated += len(heads) if heads is not None else cache.shape[2]
 
@@ -376,22 +406,30 @@ def worker_copy_span(
             continue
         coords = clear = None
         for cache, heads in _edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size):
-            if zero:
-                if clear is None:
-                    clear = _device_indices(cache.device, gp["zero_dst_block_ids"], gp["zero_dst_slot_ids"])
-                cache[_slot_index(*clear, heads)] = 0
-            if copy:
-                if coords is None:
-                    coords = _device_indices(
-                        cache.device, gp["src_block_ids"], gp["src_slot_ids"], gp["dst_block_ids"], gp["dst_slot_ids"]
-                    )
-                src = _slot_index(coords[0], coords[1], heads)
-                dst = _slot_index(coords[2], coords[3], heads)
-                # One gather snapshots both K and V before an overlapping write.
-                values = cache[src]
-                if alpha != 1.0:
-                    values = (1.0 - alpha) * cache[dst] + alpha * values
-                cache[dst] = values
+            if zero and clear is None:
+                clear, _ = _edit_indices(cache, gp["zero_dst_block_ids"], gp["zero_dst_slot_ids"])
+            if copy and coords is None:
+                coords, unique = _edit_indices(
+                    cache, gp["src_block_ids"], gp["src_slot_ids"], gp["dst_block_ids"], gp["dst_slot_ids"]
+                )
+            if _use_slot_kernel(cache) and (not copy or unique):
+                from .slot_kernels import copy_slots, edit_slots
+
+                if clear is not None:
+                    edit_slots(cache, *clear, heads, "zero")
+                if coords is not None:
+                    copy_slots(cache, coords, heads, alpha)
+            else:
+                if clear is not None:
+                    cache[_slot_index(*clear, heads)] = 0
+                if coords is not None:
+                    src = _slot_index(coords[0], coords[1], heads)
+                    dst = _slot_index(coords[2], coords[3], heads)
+                    # One gather snapshots both K and V before an overlapping write.
+                    values = cache[src]
+                    if alpha != 1.0:
+                        values = (1.0 - alpha) * cache[dst] + alpha * values
+                    cache[dst] = values
             layers_mutated += 1
 
     torch.cuda.synchronize()
