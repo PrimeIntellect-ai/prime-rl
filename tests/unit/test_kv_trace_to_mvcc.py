@@ -1083,3 +1083,39 @@ def test_wire_format_matches_verifiers_and_snapshots_edit_arrays():
         assert decoded.to_json() == wire
     segment.rollout_logprobs[-1] = -1e-8
     assert MutationProgram.from_json(program.to_json()) == program
+
+
+def test_trace_rejects_equal_length_wrong_tokens_and_future_checkpoints():
+    from prime_rl.orchestrator.trajectories import _validate_mutation_program_for_sample
+
+    trace = _build_two_turn_trace_with_mutation_program()
+    key = KV_MUTATION_PROGRAM_INFO_KEY
+    prog = MutationProgram.from_json(trace.info[key])
+    prog.segments[1].generated_token_ids[0] += 1
+    trace.info[key] = prog.to_json()
+    assert trace_to_samples(trace) == []
+
+    read = MutationOp("import_span_kv", src_positions=[0], src_agent_id="r", src_turn_idx=0, append=True)
+    prog = MutationProgram("self", [TurnSegment(0, [10], [], [], edits_after_turn=[read])], metadata={"agent_id": "r"})
+    for invalid in (None, -1, 1, 2):
+        read.src_edit_idx = invalid
+        assert not _validate_mutation_program_for_sample(prog, 1)[0]
+        with pytest.raises(ValueError, match="Cycle|Invalid edit count"):
+            _mvcc._build_dag_event_schedule(prog, 0, 1)
+    read.src_edit_idx = 0
+    assert _validate_mutation_program_for_sample(prog, 1) == (True, "")
+    assert _mvcc._build_dag_event_schedule(prog, 0, 1)[0] == [("turn", "r", 0), ("edit", "r", 0, 0)]
+
+
+def test_trace_decodes_single_branch_default_program_once(monkeypatch):
+    trace = _build_two_turn_trace_with_mutation_program()
+    decode = MutationProgram.from_json
+    decoded = []
+
+    def count(payload):
+        decoded.append(payload)
+        return decode(payload)
+
+    monkeypatch.setattr(MutationProgram, "from_json", count)
+    assert len(trace_to_samples(trace)) == 1
+    assert len(decoded) == 1

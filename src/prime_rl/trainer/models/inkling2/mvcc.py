@@ -38,6 +38,15 @@ from prime_rl.inference.vllm.kv_mutations.mutation_program import (
     MutationProgram,
     TurnSegment,
 )
+from prime_rl.inference.vllm.kv_mutations.mutation_program import (
+    build_event_schedule as _build_dag_event_schedule,
+)
+from prime_rl.inference.vllm.kv_mutations.mutation_program import (
+    program_agents as _normalize_program_agents,
+)
+from prime_rl.inference.vllm.kv_mutations.mutation_program import (
+    segment_computed_length as _computed_length,
+)
 from prime_rl.trainer.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 
 # Dynamic-shape compiled flex_attention for variable-length MVCC shadow KV plans.
@@ -77,11 +86,6 @@ def segment_computed_tokens(seg: TurnSegment) -> list[int]:
     if seg.dropped_trailing_token and len(seg.generated_token_ids) > 0:
         return list(seg.input_token_ids) + list(seg.generated_token_ids[:-1])
     return list(seg.input_token_ids) + list(seg.generated_token_ids)
-
-
-def _computed_length(seg: TurnSegment) -> int:
-    n = len(seg.generated_token_ids)
-    return len(seg.input_token_ids) + n - int(seg.dropped_trailing_token and n > 0)
 
 
 def program_total_computed_tokens(program: MutationProgram) -> int:
@@ -359,135 +363,6 @@ def _surviving_positions(op: MutationOp, cur_len: int, unit_block_size: int) -> 
         positions = [int(p) for p in (op.positions or []) if 0 <= int(p) < cur_len]
         keep[positions] = False
     return keep
-
-
-def _normalize_program_agents(prog: MutationProgram) -> list[AgentTraceProgram]:
-    """Normalize a single-agent or multi-agent `MutationProgram` into a list of `AgentTraceProgram`s."""
-    if prog.agents:
-        return list(prog.agents)
-    return [AgentTraceProgram(agent_id="root", segments=list(prog.segments))]
-
-
-def _build_dag_event_schedule(
-    prog: MutationProgram,
-    base: int,
-    sl: int,
-) -> tuple[
-    list[tuple[Any, ...]],
-    dict[tuple[str, int], tuple[int, int, int]],
-    dict[str, AgentTraceProgram],
-    dict[tuple[str, int], TurnSegment],
-    int,
-]:
-    """Topologically order all fork/turn/edit events for one packed rollout DAG.
-
-    Returns:
-      - `ordered_events`: causal list of events:
-          - `("fork", agent_id)`
-          - `("turn", agent_id, turn_idx)`
-          - `("edit", agent_id, turn_idx, edit_idx)`  (0-based index into `seg.edits_after_turn`)
-      - `turn_layout`: `(agent_id, turn_idx) -> (tok_start, tok_end, epoch_id)`
-      - `agents_by_id`: `agent_id -> AgentTraceProgram`
-      - `segs_by_key`: `(agent_id, turn_idx) -> TurnSegment`
-      - `num_epochs`: total distinct turn epochs in this document
-    """
-    from collections import deque
-
-    agents = _normalize_program_agents(prog)
-    agents_by_id: dict[str, AgentTraceProgram] = {a.agent_id: a for a in agents}
-    if len(agents_by_id) != len(agents):
-        raise ValueError("Duplicate agent id in MutationProgram")
-    segs_by_key: dict[tuple[str, int], TurnSegment] = {}
-    turn_layout: dict[tuple[str, int], tuple[int, int, int]] = {}
-
-    tok_cursor = base
-    epoch_id = 0
-    for a_i, agent in enumerate(agents):
-        for s_i, seg in enumerate(agent.segments):
-            seg_len = _computed_length(seg)
-            seg_start = tok_cursor
-            tok_cursor += seg_len
-            # Fold any trailing loss-masked padding tokens onto the final turn of the final agent
-            if a_i == len(agents) - 1 and s_i == len(agent.segments) - 1 and tok_cursor < base + sl:
-                tok_cursor = base + sl
-            key = (agent.agent_id, int(seg.turn_idx))
-            if key in segs_by_key:
-                raise ValueError(f"Duplicate turn in MutationProgram: {key}")
-            segs_by_key[key] = seg
-            turn_layout[key] = (seg_start, tok_cursor, epoch_id)
-            epoch_id += 1
-
-    assert tok_cursor == base + sl, (
-        f"MutationProgram computed tokens ({tok_cursor - base}) != seq_len ({sl})"
-    )
-
-    # Helper to resolve the causal event that produces state `(agent_id, turn_idx, edit_count)`
-    def _state_event(agent_id: str, turn_idx: int, edit_count: int | None) -> tuple[Any, ...]:
-        seg = segs_by_key[(agent_id, int(turn_idx))]
-        ec = len(seg.edits_after_turn) if edit_count is None else int(edit_count)
-        if not 0 <= ec <= len(seg.edits_after_turn):
-            raise ValueError(f"Invalid edit count {ec} for {agent_id} turn {turn_idx}")
-        if ec == 0:
-            return ("turn", agent_id, int(turn_idx))
-        return ("edit", agent_id, int(turn_idx), ec - 1)
-
-    events: list[tuple[Any, ...]] = []
-    deps: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
-
-    def _add_event(ev: tuple[Any, ...], ev_deps: list[tuple[Any, ...]]) -> None:
-        events.append(ev)
-        deps[ev] = ev_deps
-
-    for agent in agents:
-        aid = agent.agent_id
-        prev_ev: tuple[Any, ...] | None = None
-        if agent.fork_from is not None:
-            fspec = agent.fork_from
-            f_deps = [_state_event(fspec.parent_agent_id, fspec.parent_turn_idx, fspec.parent_edit_idx)]
-            for fop in fspec.fork_edits:
-                if fop.op == "import_span_kv" and fop.src_agent_id and fop.src_turn_idx is not None:
-                    f_deps.append(_state_event(fop.src_agent_id, fop.src_turn_idx, fop.src_edit_idx))
-            fork_ev = ("fork", aid)
-            _add_event(fork_ev, f_deps)
-            prev_ev = fork_ev
-
-        for seg in agent.segments:
-            t_idx = int(seg.turn_idx)
-            turn_ev = ("turn", aid, t_idx)
-            _add_event(turn_ev, [prev_ev] if prev_ev is not None else [])
-            prev_ev = turn_ev
-            for e_i, op in enumerate(seg.edits_after_turn):
-                e_deps = [prev_ev]
-                if op.op == "import_span_kv" and op.src_agent_id and op.src_turn_idx is not None:
-                    if op.src_agent_id != aid or int(op.src_turn_idx) != t_idx:
-                        e_deps.append(_state_event(op.src_agent_id, op.src_turn_idx, op.src_edit_idx))
-                edit_ev = ("edit", aid, t_idx, e_i)
-                _add_event(edit_ev, e_deps)
-                prev_ev = edit_ev
-
-    # Kahn's topological sort (preserving declaration order among ready events)
-    indeg: dict[tuple[Any, ...], int] = {ev: 0 for ev in events}
-    children: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {ev: [] for ev in events}
-    for ev in events:
-        for d in deps[ev]:
-            if d in indeg:
-                indeg[ev] += 1
-                children[d].append(ev)
-
-    ready = deque([ev for ev in events if indeg[ev] == 0])
-    ordered: list[tuple[Any, ...]] = []
-    while ready:
-        cur = ready.popleft()
-        ordered.append(cur)
-        for nxt in children[cur]:
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                ready.append(nxt)
-
-    if len(ordered) != len(events):
-        raise ValueError("Cycle detected in multi-agent MutationProgram DAG!")
-
-    return ordered, turn_layout, agents_by_id, segs_by_key, max(1, epoch_id)
 
 
 # Match the sparse block size used by FlexAttention and the non-MVCC model.

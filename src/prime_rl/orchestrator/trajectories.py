@@ -191,181 +191,72 @@ def _concat_optional_streams(
     return np.concatenate(parts) if parts else None
 
 
-def _segment_computed_len(seg: Any) -> int:
-    """Exact computed-token length of one `TurnSegment` (matches `mvcc.segment_computed_tokens`)."""
-    gen_len = len(seg.generated_token_ids)
-    eff_gen = (gen_len - 1) if (seg.dropped_trailing_token and gen_len > 0) else gen_len
-    return len(seg.input_token_ids) + eff_gen
+def _validate_mutation_program_for_sample(prog: Any, expected_tokens: int) -> tuple[bool, str]:
+    """Run the trainer's causal event checks before admitting a rollout, without padding."""
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import build_event_schedule
 
-
-def _validate_mutation_program_for_sample(
-    prog: Any,
-    expected_tokens: int,
-) -> tuple[bool, str]:
-    """Validate that a `MutationProgram` matches `expected_tokens` and has an acyclic closed DAG.
-
-    Mirrors `_build_dag_event_schedule` in `mvcc.py` (unique `(agent_id, turn_idx)` keys,
-    closed fork/import refs, and Kahn's topological sort acyclicity check) so any malformed
-    program is caught and logged at the orchestrator boundary instead of crashing a
-    distributed trainer step.
-    """
-    from collections import deque
-
-    agents = list(prog.agents) if prog.agents else []
-    if not agents:
-        if not prog.segments:
-            return True, ""
-        segs = list(prog.segments)
-        seen_turns: set[int] = set()
-        for s in segs:
-            t_idx = int(s.turn_idx)
-            if t_idx in seen_turns:
-                return False, f"duplicate turn_idx={t_idx} in single-agent MutationProgram"
-            seen_turns.add(t_idx)
-        computed = sum(_segment_computed_len(s) for s in segs)
-        if computed != expected_tokens:
-            return False, f"computed_tokens={computed} != seq_len={expected_tokens}"
+    if not prog.agents and not prog.segments:
         return True, ""
-
-    segs_by_key: dict[tuple[str, int], Any] = {}
-    seen_agents: set[str] = set()
-    computed = 0
-    for a in agents:
-        if a.agent_id in seen_agents:
-            return False, f"duplicate agent_id {a.agent_id!r} in MutationProgram"
-        seen_agents.add(a.agent_id)
-        for s in a.segments:
-            key = (a.agent_id, int(s.turn_idx))
-            if key in segs_by_key:
-                return False, f"duplicate (agent_id, turn_idx)={key} in MutationProgram"
-            segs_by_key[key] = s
-            computed += _segment_computed_len(s)
-
-    if computed != expected_tokens:
-        return False, f"computed_tokens={computed} != seq_len={expected_tokens}"
-
-    for a in agents:
-        if a.fork_from is not None:
-            key = (a.fork_from.parent_agent_id, int(a.fork_from.parent_turn_idx))
-            if key not in segs_by_key:
-                return False, f"missing fork_from parent {key} for agent {a.agent_id!r}"
-            for fop in a.fork_from.fork_edits:
-                if fop.op == "import_span_kv" and fop.src_agent_id and fop.src_turn_idx is not None:
-                    ikey = (fop.src_agent_id, int(fop.src_turn_idx))
-                    if ikey not in segs_by_key:
-                        return False, f"missing fork_edit import_span_kv src {ikey} for agent {a.agent_id!r}"
-        for s in a.segments:
-            for op in s.edits_after_turn:
-                if op.op == "import_span_kv" and op.src_agent_id and op.src_turn_idx is not None:
-                    ikey = (op.src_agent_id, int(op.src_turn_idx))
-                    if ikey not in segs_by_key:
-                        return (
-                            False,
-                            f"missing import_span_kv src {ikey} on agent {a.agent_id!r} turn {s.turn_idx}",
-                        )
-
-    # Mirror `_build_dag_event_schedule` Kahn's topological sort to guarantee DAG acyclicity
-    def _state_event(agent_id: str, turn_idx: int, edit_count: int | None) -> tuple[Any, ...]:
-        seg = segs_by_key[(agent_id, int(turn_idx))]
-        ec = len(seg.edits_after_turn) if edit_count is None else int(edit_count)
-        if ec <= 0:
-            return ("turn", agent_id, int(turn_idx))
-        return ("edit", agent_id, int(turn_idx), ec - 1)
-
-    events: list[tuple[Any, ...]] = []
-    deps: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {}
-    for a in agents:
-        aid = a.agent_id
-        prev_ev: tuple[Any, ...] | None = None
-        if a.fork_from is not None:
-            fspec = a.fork_from
-            f_deps = [_state_event(fspec.parent_agent_id, fspec.parent_turn_idx, fspec.parent_edit_idx)]
-            for fop in fspec.fork_edits:
-                if fop.op == "import_span_kv" and fop.src_agent_id and fop.src_turn_idx is not None:
-                    f_deps.append(_state_event(fop.src_agent_id, fop.src_turn_idx, fop.src_edit_idx))
-            fork_ev = ("fork", aid)
-            events.append(fork_ev)
-            deps[fork_ev] = f_deps
-            prev_ev = fork_ev
-
-        for s in a.segments:
-            t_idx = int(s.turn_idx)
-            turn_ev = ("turn", aid, t_idx)
-            events.append(turn_ev)
-            deps[turn_ev] = [prev_ev] if prev_ev is not None else []
-            prev_ev = turn_ev
-            for e_i, op in enumerate(s.edits_after_turn):
-                e_deps = [prev_ev]
-                if op.op == "import_span_kv" and op.src_agent_id and op.src_turn_idx is not None:
-                    if op.src_agent_id != aid or int(op.src_turn_idx) != t_idx:
-                        e_deps.append(_state_event(op.src_agent_id, op.src_turn_idx, op.src_edit_idx))
-                edit_ev = ("edit", aid, t_idx, e_i)
-                events.append(edit_ev)
-                deps[edit_ev] = e_deps
-                prev_ev = edit_ev
-
-    indeg: dict[tuple[Any, ...], int] = {ev: 0 for ev in events}
-    children: dict[tuple[Any, ...], list[tuple[Any, ...]]] = {ev: [] for ev in events}
-    for ev in events:
-        for d in deps[ev]:
-            if d in indeg:
-                indeg[ev] += 1
-                children[d].append(ev)
-
-    ready = deque([ev for ev in events if indeg[ev] == 0])
-    visited = 0
-    while ready:
-        cur = ready.popleft()
-        visited += 1
-        for nxt in children[cur]:
-            indeg[nxt] -= 1
-            if indeg[nxt] == 0:
-                ready.append(nxt)
-
-    if visited != len(events):
-        return False, "cycle detected in multi-agent MutationProgram DAG"
-
+    try:
+        build_event_schedule(prog, 0, expected_tokens, allow_padding=False)
+    except (TypeError, ValueError, KeyError) as exc:
+        return False, str(exc)
     return True, ""
+
+
+def _matches_kv_tokens(segments: list[Any], token_ids: list[int]) -> bool:
+    """Match the actual replay stream, excluding a turn's uncomputed trailing token."""
+    cursor = 0
+    for seg in segments:
+        inputs = seg.input_token_ids
+        generated = seg.generated_token_ids
+        if seg.dropped_trailing_token:
+            generated = generated[:-1]
+        for ids in (inputs, generated):
+            end = cursor + len(ids)
+            if token_ids[cursor:end] != ids:
+                return False
+            cursor = end
+    return cursor == len(token_ids)
 
 
 def _copack_dag_samples(
     trace: vf.Trace,
     *,
     branch_entries: list[tuple[vf.Branch, np.ndarray]],
-    kv_prog_json: str | dict,
+    prog: Any,
     kv_unit_block_size: int | None,
     trained_loss_nodes: dict[str, set[int]],
 ) -> list[BranchSample] | None:
     """Co-pack KV-connected multi-agent branches into one `BranchSample` per connected component.
 
-    Returns `None` if `kv_prog_json` has no cross-agent KV edges (caller falls back to
+    Returns `None` if `prog` has no cross-agent KV edges (caller falls back to
     independent per-branch samples, i.e. Level 1 isolated mode).
     """
-    import json as _json
-
     from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
-
-    prog_str = _json.dumps(kv_prog_json) if isinstance(kv_prog_json, dict) else kv_prog_json
-    try:
-        prog = MutationProgram.from_json(prog_str)
-    except Exception:
-        return None
-    if not prog.is_multi_agent():
-        return None
 
     # Build undirected adjacency for KV-connected components
     agent_ids = [a.agent_id for a in prog.agents]
     adj: dict[str, set[str]] = {aid: set() for aid in agent_ids}
+    if len(adj) != len(agent_ids):
+        get_logger().error(f"Dropping KV DAG on trace={trace.id} with duplicate agent IDs")
+        return []
     has_cross_edge = False
     for a in prog.agents:
-        if a.fork_from is not None and a.fork_from.parent_agent_id in adj:
+        if a.fork_from is not None and a.fork_from.parent_agent_id not in adj:
+            get_logger().error(f"Dropping KV DAG on trace={trace.id} with missing fork parent")
+            return []
+        if a.fork_from is not None:
             p = a.fork_from.parent_agent_id
             adj[a.agent_id].add(p)
             adj[p].add(a.agent_id)
             has_cross_edge = True
         for seg in a.segments:
             for op in seg.edits_after_turn:
-                if op.op == "import_span_kv" and op.src_agent_id and op.src_agent_id in adj:
+                if op.op == "import_span_kv" and op.src_agent_id is not None:
+                    if op.src_agent_id not in adj:
+                        get_logger().error(f"Dropping KV DAG on trace={trace.id} with missing import source")
+                        return []
                     if op.src_agent_id != a.agent_id:
                         adj[a.agent_id].add(op.src_agent_id)
                         adj[op.src_agent_id].add(a.agent_id)
@@ -381,30 +272,35 @@ def _copack_dag_samples(
     if not has_cross_edge:
         return None
 
-    # Map each branch_index to (branch, mask)
-    by_bidx: dict[int, tuple[vf.Branch, np.ndarray]] = {b.index: (b, m) for b, m in branch_entries}
-    # Map each agent_id to its branch_index
+    # Branches with the same prompt and length can have different completions.
+    # Reject duplicate stamps and only fall back to a unique full-token match.
+    by_bidx = {b.index: (b, mask) for b, mask in branch_entries}
+    tokens = {i: np.asarray(b.token_ids).tolist() for i, (b, _) in by_bidx.items()}
     agent_to_bidx: dict[str, int] = {}
     used_bidx: set[int] = set()
-    for a in prog.agents:
-        if a.branch_index is not None and int(a.branch_index) in by_bidx:
-            agent_to_bidx[a.agent_id] = int(a.branch_index)
-            used_bidx.add(int(a.branch_index))
-    # Fallback matching by exact token count + Turn-0 prefix if branch_index wasn't stamped
-    remaining = [(b.index, b) for b, _ in branch_entries if b.index not in used_bidx]
-    for a in prog.agents:
-        if a.agent_id in agent_to_bidx or not a.segments:
+    for agent in prog.agents:
+        if agent.branch_index is None:
             continue
-        first_in = a.segments[0].input_token_ids
-        expected_len = sum(_segment_computed_len(s) for s in a.segments)
-        for bidx, br in remaining:
-            if bidx in used_bidx:
-                continue
-            btoks = br.token_ids.tolist() if hasattr(br.token_ids, "tolist") else list(br.token_ids)
-            if len(btoks) == expected_len and len(btoks) >= len(first_in) and btoks[: len(first_in)] == first_in:
-                agent_to_bidx[a.agent_id] = bidx
-                used_bidx.add(bidx)
-                break
+        idx = int(agent.branch_index)
+        if idx not in by_bidx:
+            continue
+        if idx in used_bidx:
+            get_logger().error(f"Dropping KV DAG on trace={trace.id} with duplicate branch index {idx}")
+            return []
+        used_bidx.add(idx)
+        if _matches_kv_tokens(agent.segments, tokens[idx]):
+            agent_to_bidx[agent.agent_id] = idx
+
+    for agent in prog.agents:
+        if agent.branch_index is not None or not agent.segments:
+            continue
+        matches = [
+            idx for idx, ids in tokens.items()
+            if idx not in used_bidx and _matches_kv_tokens(agent.segments, ids)
+        ]
+        if len(matches) == 1:
+            agent_to_bidx[agent.agent_id] = matches[0]
+            used_bidx.add(matches[0])
 
     # Partition agents into connected components preserving declaration order
     visited: set[str] = set()
@@ -442,6 +338,20 @@ def _copack_dag_samples(
         comp_branches = [by_bidx[agent_to_bidx[a.agent_id]] for a in comp_agents]
         lengths = [len(b.token_ids) for b, _ in comp_branches]
 
+        comp_prog = MutationProgram(
+            rollout_id=prog.rollout_id,
+            agents=comp_agents,
+            metadata=dict(prog.metadata),
+            detach_cross_agent_kv=prog.detach_cross_agent_kv,
+        )
+        ok, reason = _validate_mutation_program_for_sample(comp_prog, sum(lengths))
+        if not ok:
+            get_logger().error(
+                f"Dropping mismatched KV DAG sample on trace={trace.id} "
+                f"branch={comp_branches[0][0].index} (stop={trace.stop_condition}, "
+                f"branches={len(trace.branches)}, comp={comp}): {reason}"
+            )
+            continue
         tok_ids = np.concatenate([np.asarray(b.token_ids, dtype=np.int32) for b, _ in comp_branches])
         mask = np.concatenate([m for _, m in comp_branches])
         logprobs = np.concatenate([np.asarray(b.logprobs, dtype=np.float32) for b, _ in comp_branches])
@@ -467,20 +377,6 @@ def _copack_dag_samples(
             lengths,
             np.dtype(np.float32),
         )
-        comp_prog = MutationProgram(
-            rollout_id=prog.rollout_id,
-            agents=comp_agents,
-            metadata=dict(prog.metadata),
-            detach_cross_agent_kv=prog.detach_cross_agent_kv,
-        )
-        ok, reason = _validate_mutation_program_for_sample(comp_prog, len(tok_ids))
-        if not ok:
-            get_logger().error(
-                f"Dropping mismatched KV DAG sample on trace={trace.id} "
-                f"branch={comp_branches[0][0].index} (stop={trace.stop_condition}, "
-                f"branches={len(trace.branches)}, comp={comp}): {reason}"
-            )
-            continue
         samples.append(
             BranchSample(
                 branch=comp_branches[0][0],
@@ -518,29 +414,30 @@ def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
     trained_loss_nodes: dict[str, set[int]] = {"rl": set(), "ce": set(), "ref_kl": set()}
     branch_entries = list(iter_trainable_branches(trace))
 
-    if kv_prog_default is not None and len(branch_entries) > 1:
-        copacked = _copack_dag_samples(
-            trace,
-            branch_entries=branch_entries,
-            kv_prog_json=kv_prog_default,
-            kv_unit_block_size=int(kv_unit_block_size) if kv_unit_block_size is not None else None,
-            trained_loss_nodes=trained_loss_nodes,
-        )
-        if copacked is not None:
-            return copacked
-
-    # Parse `kv_prog_default` once if present so we can detect multi-agent DAG programs
-    # and never accidentally attach a multi-agent DAG onto a single branch.
+    # Parse the default journal only once, including the common single-branch path.
     parsed_default_prog = None
     if kv_prog_default is not None:
-        try:
-            from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+        from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
 
-            default_str = _json.dumps(kv_prog_default) if isinstance(kv_prog_default, dict) else kv_prog_default
-            if isinstance(default_str, str):
-                parsed_default_prog = MutationProgram.from_json(default_str)
-        except Exception:
-            parsed_default_prog = None
+        try:
+            parsed_default_prog = (
+                MutationProgram.from_dict(kv_prog_default)
+                if isinstance(kv_prog_default, dict)
+                else MutationProgram.from_json(kv_prog_default)
+            )
+        except (TypeError, ValueError, KeyError, AttributeError) as exc:
+            get_logger().error(f"Dropping trace={trace.id} with malformed KV journal: {exc}")
+            return []
+        if parsed_default_prog.is_multi_agent():
+            copacked = _copack_dag_samples(
+                trace,
+                branch_entries=branch_entries,
+                prog=parsed_default_prog,
+                kv_unit_block_size=int(kv_unit_block_size) if kv_unit_block_size is not None else None,
+                trained_loss_nodes=trained_loss_nodes,
+            )
+            if copacked is not None:
+                return copacked
 
     for branch, mask in branch_entries:
         token_ids = branch.token_ids
@@ -553,6 +450,7 @@ def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
                 raise ValueError("Inline images have no expanded multimodal prompt tokens")
             mm_refs = _build_mm_refs(image_urls, mm_token_type_ids)
         bkey = str(branch.index)
+        parsed_prog = None
         if bkey in kv_progs_by_branch:
             raw_prog = kv_progs_by_branch[bkey]
         elif parsed_default_prog is not None and parsed_default_prog.is_multi_agent():
@@ -565,12 +463,13 @@ def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
             if matched_agent is not None:
                 from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
 
-                raw_prog = MutationProgram(
+                parsed_prog = MutationProgram(
                     rollout_id=parsed_default_prog.rollout_id,
                     agents=[matched_agent],
                     metadata=dict(parsed_default_prog.metadata),
                     detach_cross_agent_kv=parsed_default_prog.detach_cross_agent_kv,
-                ).to_json()
+                )
+                raw_prog = parsed_prog.to_json()
             else:
                 get_logger().error(
                     f"Dropping single-branch sample on trace={trace.id} branch={branch.index}: "
@@ -581,6 +480,7 @@ def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
                 continue
         else:
             raw_prog = kv_prog_default
+            parsed_prog = parsed_default_prog
 
         if isinstance(raw_prog, dict):
             mutation_program = _json.dumps(raw_prog)
@@ -593,8 +493,13 @@ def trace_to_samples(trace: vf.Trace) -> list[BranchSample]:
             from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
 
             try:
-                parsed_prog = MutationProgram.from_json(mutation_program)
+                if parsed_prog is None:
+                    parsed_prog = MutationProgram.from_json(mutation_program)
                 ok, reason = _validate_mutation_program_for_sample(parsed_prog, len(token_ids))
+                if ok and (parsed_prog.segments or parsed_prog.agents):
+                    segments = parsed_prog.agents[0].segments if parsed_prog.agents else parsed_prog.segments
+                    if len(parsed_prog.agents) > 1 or not _matches_kv_tokens(segments, np.asarray(token_ids).tolist()):
+                        ok, reason = False, "KV journal tokens do not match the branch"
             except Exception as exc:
                 ok, reason = False, f"invalid JSON: {exc}"
             if not ok:
