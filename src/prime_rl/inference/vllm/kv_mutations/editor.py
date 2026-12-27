@@ -1736,7 +1736,8 @@ class KVSessionEditor:
 
         - Preserves untouched prefix blocks strictly before `first_dropped_pos` with ZERO copies
           (keeping prefix-cache sharing intact!).
-        - Allocates private destination blocks for the compacted suffix, gathers surviving KV slots
+        - Reuses aligned full pages anywhere in the suffix. For mixed pages and
+          the writable tail, allocates private destination blocks and gathers surviving KV slots
           on GPU across all layers (`full_attn`, `swa_attn`, `sconv`), swaps `req_to_blocks`, and
           frees all old suffix blocks back to `BlockPool` (strictly reclaiming trailing blocks!).
         """
@@ -1774,19 +1775,44 @@ class KVSessionEditor:
                 new_total_tokens = new_computed + (req.num_tokens - old_computed)
                 new_num_blks = max(1, math.ceil(new_total_tokens / bs))
 
-                # Build mapping of surviving token moves from suffix `[prefix_blks_kept * bs .. new_computed)`
+                # A position list is strictly increasing. If its first and last
+                # surviving slots span exactly one aligned page, the entire
+                # page is unchanged, even after an arbitrary earlier splice.
+                # Transfer the reference, including a null sentinel. Never
+                # reuse a partial page that the next decode will write into.
                 start_new_pos = prefix_blks_kept * bs
-                # Null SWA/sconv pages stay absent. Clear all fresh pages, even
-                # those containing only the uncomputed trailing token.
-                src_b, src_s = self._physical_slots(old_blocks, bs, keep_positions[start_new_pos:])
-                valid = src_b >= 0
-                new_pos = np.flatnonzero(valid) + start_new_pos
+                full = new_computed // bs
+                new_blocks = list(old_blocks[:prefix_blks_kept]) + [mgr._null_block] * (new_num_blks - prefix_blks_kept)
+                reused = np.empty(0, dtype=np.int64)
+                if old_computed - new_computed >= bs and full > prefix_blks_kept:
+                    starts = keep_positions[start_new_pos:full * bs:bs]
+                    ends = keep_positions[start_new_pos + bs - 1:full * bs:bs]
+                    aligned = (starts % bs == 0) & (ends - starts == bs - 1) & (starts < len(old_blocks) * bs)
+                    reused = np.flatnonzero(aligned)
+                if reused.size:
+                    old_idx = starts[reused] // bs
+                    for dst, src in zip(reused + prefix_blks_kept, old_idx, strict=True):
+                        new_blocks[dst] = old_blocks[src]
+                    release = np.ones(len(old_blocks), dtype=np.bool_)
+                    release[:prefix_blks_kept] = False
+                    release[old_idx] = False
+                    old_suffix_non_null = [old_blocks[j] for j in np.flatnonzero(release) if not old_blocks[j].is_null]
+                    move = np.ones(new_num_blks - prefix_blks_kept, dtype=np.bool_)
+                    move[reused] = False
+                    slots = np.flatnonzero(np.repeat(move, bs)[:new_computed - start_new_pos]) + start_new_pos
+                    src_b, src_s = self._physical_slots(old_blocks, bs, keep_positions[slots])
+                    valid = src_b >= 0
+                    new_pos = slots[valid]
+                else:
+                    old_suffix_non_null = [b for b in old_blocks[prefix_blks_kept:] if not b.is_null]
+                    src_b, src_s = self._physical_slots(old_blocks, bs, keep_positions[start_new_pos:])
+                    valid = src_b >= 0
+                    new_pos = np.flatnonzero(valid) + start_new_pos
+
                 dst_logical, dst_s = np.divmod(new_pos, bs)
                 allocate = np.zeros(new_num_blks, dtype=np.bool_)
                 allocate[dst_logical] = True
-                if new_num_blks > prefix_blks_kept:
-                    allocate[-1] = True
-                new_blocks = list(old_blocks[:prefix_blks_kept]) + [mgr._null_block] * (new_num_blks - prefix_blks_kept)
+                allocate[full:] = True
                 revived = self._visible_null_pages(gid, new_blocks, new_computed)
                 allocate[revived] = True
                 alloc_indices = np.flatnonzero(allocate)
@@ -1810,13 +1836,13 @@ class KVSessionEditor:
                         }
                     )
 
-                old_suffix_non_null = [b for b in old_blocks[prefix_blks_kept:] if not b.is_null]
                 pending_swaps.append((mgr, new_blocks, old_suffix_non_null))
 
                 group_stats[gid] = {
                     "old_logical_blocks": len(old_blocks),
                     "new_logical_blocks": len(new_blocks),
                     "prefix_blocks_reused": prefix_blks_kept - sum(i < prefix_blks_kept for i in revived),
+                    "aligned_suffix_pages": int(reused.size),
                     "allocated_blocks": len(fresh_blocks),
                     "freed_blocks": len(old_suffix_non_null),
                     "slots_copied": len(new_pos),
@@ -1834,7 +1860,7 @@ class KVSessionEditor:
                 self.block_pool.free_blocks(reserved)
             raise
 
-        # Swap block lists and free ALL old suffix blocks AFTER GPU copies complete on all ranks!
+        # Publish only after all ranks finish. Release exactly the references not transferred.
         for mgr, new_blocks, old_suffix_non_null in pending_swaps:
             mgr.req_to_blocks[req_id] = new_blocks
             if old_suffix_non_null:

@@ -942,7 +942,7 @@ def test_eviction_reopens_retired_pages_as_private_zeros(monkeypatch, fast, fail
         with pytest.raises(RuntimeError, match="failed clear"):
             editor.apply_mutation_op("r", op)
         assert mgr.req_to_blocks["r"] == pages
-        assert released == fresh[:1 if fast else 2]
+        assert released == fresh[:1]  # the aligned final page is retained on both paths
         assert torch.equal(cache, before)
         return
 
@@ -953,7 +953,8 @@ def test_eviction_reopens_retired_pages_as_private_zeros(monkeypatch, fast, fail
     assert not cache[:, kept[0].block_id].any()
     assert torch.equal(cache[:, kept[1].block_id, :3], before[:, 2, :3])
     assert torch.equal(cache[:, 0], before[:, 0])  # never write the shared sentinel
-    assert {b.block_id for b in released} == ({1} if fast else {1, 2})
+    assert kept[1] is pages[2]
+    assert {b.block_id for b in released} == {1}
 
 
 @pytest.mark.parametrize("heads", [None, [1]])
@@ -1102,3 +1103,35 @@ def test_mutated_partial_tail_cannot_publish_under_clean_hash_even_after_resume(
         return req.block_hashes[-1]
 
     assert mutate() != mutate()
+
+
+def test_compact_reuses_intact_suffix_but_rebuilds_splice_and_private_tail(monkeypatch):
+    editor, cache = _parked_editor(monkeypatch, distributed=True)
+    mgr = editor.coordinator.single_type_managers[0]
+    mgr._null_block = mgr.req_to_blocks["r"][0]
+    pages = [SimpleNamespace(block_id=i, is_null=False, ref_cnt=2) for i in range(1, 6)]
+    mgr.req_to_blocks["r"] = pages.copy()
+    editor._assert_parked = lambda rid: SimpleNamespace(num_computed_tokens=19, num_tokens=20)
+    editor._sync_request_tokens_after_eviction = lambda req, kept, first: (19, len(kept))
+    editor.block_pool.get_num_free_blocks = lambda: 2
+    released = []
+    editor.block_pool.free_blocks = released.extend
+
+    def reserve(n):
+        # The old method needed four new pages, risking exhaustion.
+        assert n == 2
+        return [SimpleNamespace(block_id=i, is_null=False) for i in (6, 7)]
+
+    editor.block_pool.get_new_blocks = reserve
+    before = cache.clone()
+    result = editor.evict_and_compact_tokens("r", [5, 2, 3, 4, 4])
+    kept = mgr.req_to_blocks["r"]
+    assert [b.block_id for b in kept] == [6, 3, 4, 7]
+    assert {b.block_id for b in released} == {1, 2, 5}
+    assert torch.equal(cache[:, :6], before[:, :6])
+    src = before[:, 1:6].flatten(1, 2)[:, [0, 1, *range(6, 19)]]
+    dst = cache[:, [6, 3, 4, 7]].flatten(1, 2)
+    assert torch.equal(dst[:, :15], src)
+    assert not dst[:, 15].any()
+    stats = result.details["group_stats"][0]
+    assert (stats["aligned_suffix_pages"], stats["slots_copied"]) == (2, 7)
