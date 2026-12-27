@@ -7,6 +7,7 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 # Rows per program: each expert group's rows in blocks of BLOCK_M
 BLOCK_M = 128
@@ -15,8 +16,8 @@ _BLOCK_K = 64
 
 @triton.jit
 def _grouped_gemm_kernel(
-    a_ptr,
-    w_ptr,
+    a_desc,
+    w_desc,
     token_scale_ptr,
     expert_scale_ptr,
     block_start_ptr,
@@ -24,7 +25,6 @@ def _grouped_gemm_kernel(
     offsets_ptr,
     out_ptr,
     gate_up_ptr,
-    num_rows,
     n,
     k,
     limit,
@@ -38,25 +38,21 @@ def _grouped_gemm_kernel(
     expert = tl.load(block_expert_ptr + tl.program_id(1))
     if expert < 0:
         return
-    rows = tl.load(block_start_ptr + tl.program_id(1)) + tl.arange(0, BLOCK_M)
+    first_row = tl.load(block_start_ptr + tl.program_id(1))
+    rows = first_row + tl.arange(0, BLOCK_M)
     end = tl.load(offsets_ptr + expert)
-    cols = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
-    ks = tl.arange(0, BLOCK_K)
-    weight_rows = 2 * n if GATED else n
-    a_ptrs = a_ptr + rows[:, None].to(tl.int64) * k + ks[None, :]
-    w_ptrs = w_ptr + (expert.to(tl.int64) * weight_rows + cols[None, :]) * k + ks[:, None]
-    # Rows past the group belong to the next one and only skip the store; rows past the input read as zero
-    in_input = rows[:, None] < num_rows
+    first_col = tl.program_id(0) * BLOCK_N
+    cols = first_col + tl.arange(0, BLOCK_N)
+    weight_row = expert * (2 * n if GATED else n) + first_col
+    # Rows past the group belong to the next one and only skip the store; rows past the input load as zero
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     if GATED:
         acc_up = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    for _ in range(0, k, BLOCK_K):
-        a = tl.load(a_ptrs, mask=in_input, other=0.0)
-        acc = tl.dot(a, tl.load(w_ptrs), acc)
+    for start in range(0, k, BLOCK_K):
+        a = a_desc.load([first_row, start])
+        acc = tl.dot(a, w_desc.load([weight_row, start]).T, acc)
         if GATED:
-            acc_up = tl.dot(a, tl.load(w_ptrs + n * k), acc_up)
-        a_ptrs += BLOCK_K
-        w_ptrs += BLOCK_K
+            acc_up = tl.dot(a, w_desc.load([weight_row + n, start]).T, acc_up)
 
     in_group = rows < end
     # 2^14 undoes the operands' 2^-7 exactly; the decode scales multiply first, as in the reference path
@@ -99,12 +95,15 @@ def nvfp4_grouped_gemm(
     n = out.shape[1]
     gated = gate_up_out is not None
     # GEMM1 holds a gate and an up accumulator
-    block_n = 64 if gated else next((size for size in (256, 128, 64) if n % size == 0), None)
-    if k % _BLOCK_K or block_n is None or n % block_n:
-        raise ValueError(f"NVFP4 grouped GEMM needs K and N divisible by {_BLOCK_K}, got {k} and {n}")
+    block_n = 64 if gated else 128
+    if k % _BLOCK_K or n % block_n:
+        raise ValueError(f"NVFP4 grouped GEMM needs K divisible by {_BLOCK_K} and N by {block_n}, got {k} and {n}")
+    if num_rows == 0:
+        return
+    weight = weight.view(-1, k)
     _grouped_gemm_kernel[(n // block_n, block_experts.numel())](
-        a,
-        weight,
+        TensorDescriptor(a, [num_rows, k], [k, 1], [BLOCK_M, _BLOCK_K]),
+        TensorDescriptor(weight, [weight.shape[0], k], [k, 1], [block_n, _BLOCK_K]),
         token_scales,
         expert_scales,
         block_starts,
@@ -112,7 +111,6 @@ def nvfp4_grouped_gemm(
         offsets,
         out,
         gate_up_out if gated else out,
-        num_rows,
         n,
         k,
         limit if limit is not None else 0.0,
@@ -122,5 +120,5 @@ def nvfp4_grouped_gemm(
         BLOCK_N=block_n,
         BLOCK_K=_BLOCK_K,
         num_warps=8,
-        num_stages=3 if gated else 4,
+        num_stages=3,
     )
