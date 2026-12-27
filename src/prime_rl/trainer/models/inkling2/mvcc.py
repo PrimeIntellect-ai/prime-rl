@@ -49,11 +49,24 @@ from prime_rl.inference.vllm.kv_mutations.mutation_program import (
 )
 from prime_rl.trainer.models.inkling2.configuration_inkling2 import Inkling2TextConfig
 
-# Dynamic-shape compiled flex_attention for variable-length MVCC shadow KV plans.
-mvcc_flex_attention = torch.compile(_flex_attention, dynamic=True)
+
+# Dynamo caches guards by Python code object. Give each of the two MVCC
+# graphs its own cache, separate from ordinary Inkling attention, whose
+# score/mask closures have a different layout. Otherwise a failed guard
+# can index the wrong closure, or exhaust the recompile budget and fall
+# back to a dense eager score matrix on long sequences.
+@torch.compile(dynamic=True)
+def mvcc_flex_attention(query, key, value, **kwargs):
+    return _flex_attention(query, key, value, **kwargs)
+
+
 _DEFAULT_MVCC_FLEX_ATTENTION = mvcc_flex_attention
-# Static-shape compiled flex_attention for eviction-only MVCC plans (KV_LEN == Q_LEN, fixed E_bucket).
-mvcc_flex_attention_static = torch.compile(_flex_attention, dynamic=False)
+
+
+@torch.compile(dynamic=False)
+def mvcc_flex_attention_static(query, key, value, **kwargs):
+    return _flex_attention(query, key, value, **kwargs)
+
 
 # Minimum epoch bucket for `kv_phys_pos` (`[1, E_bucket, S_kv_bucket]`) so rollouts
 # with varying turn counts (1..64, covering max_turns=50) reuse one compiled static graph
@@ -297,21 +310,19 @@ class LayerMVCCPlan:
         # into the final bin. Spread those writes over the profile. Valid
         # distances still map to themselves, including at the wrap boundary.
         can_wrap = rel_extent > 0 and rel_extent & (rel_extent - 1) == 0
-        if can_wrap and self.sequential_extent >= rel_extent:
-            def sequential_score_mod(score, b, h, q_idx, kv_idx):
-                dist = q_idx - kv_idx
-                valid = (dist >= 0) & (dist < rel_extent)
-                return score + rel_logits[b, q_idx, h, dist & (rel_extent - 1)] * valid
-
-            return sequential_score_mod
-
+        sequential = can_wrap and self.sequential_extent >= rel_extent
         q_epoch = self.q_epoch
         q_phys_pos = self.q_phys_pos
         kv_phys_pos = self.kv_phys_pos
 
         def score_mod(score, b, h, q_idx, kv_idx):
-            e = q_epoch[b, q_idx]
-            dist = q_phys_pos[b, q_idx] - kv_phys_pos[b, e, kv_idx]
+            # Keep one closure layout across batches. The specialization
+            # is a Python bool, so the unused path is removed at trace time.
+            if sequential:
+                dist = q_idx - kv_idx
+            else:
+                e = q_epoch[b, q_idx]
+                dist = q_phys_pos[b, q_idx] - kv_phys_pos[b, e, kv_idx]
             valid = (dist >= 0) & (dist < rel_extent)
             idx = dist & (rel_extent - 1) if can_wrap else dist.clamp(0, rel_extent - 1)
             return score + rel_logits[b, q_idx, h, idx] * valid
