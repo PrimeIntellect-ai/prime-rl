@@ -1271,3 +1271,59 @@ def test_convolution_fork_stops_parent_gradient_on_detached_replay():
     boundary.sum().backward()
     assert not x.grad[:, :3].any()
     assert x.grad[0, 3].eq(1).all()
+
+
+def test_per_visit_renorm_shares_geometry_but_preserves_coefficients_and_gradients():
+    import torch
+
+    ops = []
+    for positions in ([20], [2, 6, 9], [2, 6, 9]):
+        for i in range(4):
+            ops.append(MutationOp(
+                "affine_kv", positions=positions, heads=[i % 2], layer_ids=[i],
+                k_scale=i + 2, v_scale=-(i + 1), k_bias=0.5 * i, v_bias=2.0, swa_starts=[4, 4, 4],
+            ))
+    prog = MutationProgram("renorm", segments=[
+        TurnSegment(0, list(range(12)), [], [], edits_after_turn=ops),
+        TurnSegment(1, [14, 15], [], []),
+    ])
+    cfg = Inkling2TextConfig(num_hidden_layers=4, local_layer_ids=[0, 1], sliding_window_size=8)
+    plan = compile_inkling2_mvcc_plan([prog], [14], cfg, device="cpu", pad_to_buckets=False)
+    assert plan.metadata["unique_kv_layouts"] == 2
+    for i, layer in enumerate(plan.layer_plans):
+        peer = plan.layer_plans[i ^ 1]
+        assert layer.kv_phys_pos is peer.kv_phys_pos
+        assert layer.block_mask is peer.block_mask
+        assert layer.shadow_steps[0].src_indices is peer.shadow_steps[0].src_indices
+        assert len(layer.shadow_steps) == 2
+        pos = [6, 9] if i < 2 else [2, 6, 9]
+        x = torch.arange(1, 29, dtype=torch.float32).view(1, 2, 14, 1).requires_grad_()
+        k, v = layer.materialize_kv(x, x)
+        n = len(pos)
+        for values, scale, bias in ((k, i + 2, 0.5 * i), (v, -(i + 1), 2.0)):
+            assert torch.equal(values[:, 1 - i % 2, -n:], x[:, 1 - i % 2, pos])
+            want = (x[:, i % 2, pos] * scale + bias) * scale + bias
+            assert torch.equal(values[:, i % 2, -n:], want)
+        (k[:, :, -n:] + v[:, :, -n:]).sum().backward()
+        expected = torch.zeros_like(x)
+        expected[:, i % 2, pos] = min(i + 2, 2) ** 2 + min(i + 1, 2) ** 2  # gain limit per edit
+        expected[:, 1 - i % 2, pos] = 2
+        assert torch.equal(x.grad, expected)
+
+
+def test_matching_positions_do_not_share_geometry_across_turns_or_distinct_window_starts():
+    cfg = Inkling2TextConfig(num_hidden_layers=3, local_layer_ids=[0, 1, 2], sliding_window_size=8)
+    ops = [
+        MutationOp("scale_kv", positions=[2, 7], layer_ids=[i], swa_starts=[0, 4 * i, 0]) for i in range(2)
+    ]
+    prog = MutationProgram("barrier", segments=[
+        TurnSegment(0, list(range(12)), [], [], edits_after_turn=ops),
+        TurnSegment(1, [13], [], [], edits_after_turn=[MutationOp("scale_kv", positions=[2, 7], layer_ids=[2])]),
+        TurnSegment(2, [14], [], []),
+    ])
+    plan = compile_inkling2_mvcc_plan([prog], [14], cfg, device="cpu", pad_to_buckets=False)
+    assert plan.metadata["unique_kv_layouts"] == 3
+    early, partial, late = plan.layer_plans
+    assert partial.shadow_steps[0].src_indices.tolist() == [7]
+    assert early.kv_phys_pos[0, 1, 2] < 0
+    assert late.kv_phys_pos[0, 1, 2] == 2

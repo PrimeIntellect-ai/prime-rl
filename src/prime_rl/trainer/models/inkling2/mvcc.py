@@ -709,36 +709,66 @@ def compile_inkling2_mvcc_plan(
         for pidx, vid in enumerate(vids):
             visit_specs[int(vid)] = (lid, pidx)
 
-    # Programs are fixed for this compilation. Layouts are equivalent exactly when
-    # the same value edits apply at the same points. Never stringify positions per visit.
+    # A norm-preserving merge emits one scale per layer/pass. Coefficients
+    # and head masks change the values, but not which physical columns exist.
+    # Group only adjacent affines with identical target positions. Cross-agent
+    # checkpoints can observe intermediate states, so retain exact IDs for DAGs.
+    affine_kinds = ("scale_kv", "affine_kv")
     value_ops: list[MutationOp] = []
+    run_ids: list[int] = []
+    has_window_edits = False
+    share_affines = not any(prog and _needs_history(prog) for prog in programs)
+
+    def _register_ops(edits: list[MutationOp]) -> None:
+        nonlocal has_window_edits
+        prev = None
+        for op in edits:
+            if op.op == "import_span_kv" or (op.swa_starts is not None and any(op.swa_starts)):
+                has_window_edits = True
+            if op.op in ("evict_blocks", "evict_and_compact_tokens"):
+                prev = None
+                continue
+            affine = share_affines and op.op in affine_kinds
+            if affine and prev is not None and op.positions == prev.positions:
+                run_ids.append(run_ids[-1])
+            else:
+                run_ids.append(len(value_ops))
+            value_ops.append(op)
+            prev = op if affine else None
+
     for prog in programs:
         if prog is None:
             continue
         for agent in _normalize_program_agents(prog):
             if agent.fork_from:
-                value_ops.extend(agent.fork_from.fork_edits)
+                _register_ops(agent.fork_from.fork_edits)
             for seg in agent.segments:
-                value_ops.extend(seg.edits_after_turn)
-    has_window_edits = any(
-        op.op == "import_span_kv" or (op.swa_starts is not None and any(op.swa_starts)) for op in value_ops
-    )
-    value_ops = [op for op in value_ops if op.op not in ("evict_blocks", "evict_and_compact_tokens")]
+                _register_ops(seg.edits_after_turn)
 
-    def _kv_layout_signature(layer_idx: int, pass_idx: int) -> tuple:
-        sliding = layer_is_sliding[layer_idx]
-        applied = tuple(_op_applies_to_layer(op, layer_idx, sliding, pass_idx) for op in value_ops)
-        # Never share a full-attention layout with a masked sliding-window copy.
-        return (sliding if has_window_edits else None, applied)
+    has_runs = any(i != run for i, run in enumerate(run_ids))
+
+    def _affine_step(op: MutationOp, indices: Tensor, layout: tuple[int, int] | None = None) -> ShadowStep:
+        return ShadowStep(
+            kind="affine",
+            unique_indices=True,
+            src_indices=indices,
+            k_scale=float(op.k_scale),
+            v_scale=float(op.v_scale),
+            k_bias=float(op.k_bias) if op.op == "affine_kv" else 0.0,
+            v_bias=float(op.v_bias) if op.op == "affine_kv" else 0.0,
+            heads=tuple(int(h) for h in op.heads) if op.heads is not None else None,
+            sconv_tp_layout=layout,
+        )
 
     def _compile_columns(
-        layer_idx: int, pass_idx: int, *, sconv: bool = False,
+        layer_idx: int, pass_idx: int, *, sconv: bool = False, bindings: list[tuple[int, int]] | None = None,
     ) -> tuple[list[ShadowStep], int, list[tuple[int, int]], list[tuple[int, int, int, np.ndarray]]]:
         """Replay the DAG into immutable live column lists, one per turn."""
         is_s = layer_is_sliding[layer_idx] and not sconv
         window = sconv_k if sconv else sliding_window
         shadow_steps: list[ShadowStep] = []
         next_col = total_seq
+        affine_count = 0
 
         shadow_docs: list[tuple[int, int]] = []
         epoch_live_slices: list[tuple[int, int, int, np.ndarray]] = []
@@ -851,27 +881,17 @@ def compile_inkling2_mvcc_plan(
             if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx, sconv=sconv):
                 return live_cols
 
-            if op.op in ("scale_kv", "affine_kv"):
+            if op.op in affine_kinds:
+                nonlocal affine_count
+                ordinal = affine_count
+                affine_count += 1
                 pos_list = sorted(set(int(p) for p in (op.positions or []) if dst_min <= int(p) < len(live_cols)))
                 if not pos_list:
                     return live_cols
-                src_cols = live_cols[pos_list]
-                k_bias = float(op.k_bias) if op.op == "affine_kv" else 0.0
-                v_bias = float(op.v_bias) if op.op == "affine_kv" else 0.0
-                heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                shadow_steps.append(
-                    ShadowStep(
-                        kind="affine",
-                        unique_indices=True,
-                        src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                        k_scale=float(op.k_scale),
-                        v_scale=float(op.v_scale),
-                        k_bias=k_bias,
-                        v_bias=v_bias,
-                        heads=heads_tuple,
-                        sconv_tp_layout=layout,
-                    )
-                )
+                if bindings is not None:
+                    bindings.append((len(shadow_steps), ordinal))
+                indices = torch.as_tensor(live_cols[pos_list], device=dev)
+                shadow_steps.append(_affine_step(op, indices, layout))
                 out = live_cols.copy()
                 out[pos_list] = _reserve_shadow(doc_idx, len(pos_list))
                 return out
@@ -1008,20 +1028,37 @@ def compile_inkling2_mvcc_plan(
 
     layout_cache: dict[tuple, tuple[Tensor, Tensor, list[ShadowStep], int, int, list[tuple[int, int, int, np.ndarray]]]] = {}
     plan_cache: dict[tuple, LayerMVCCPlan] = {}
+    bindings_by_layout: dict[tuple, list[tuple[int, int]]] = {}
+    mask_cache: dict[tuple, BlockMask] = {}
     layer_plans: list[LayerMVCCPlan] = []
 
     for visit_idx, (layer_idx, pass_idx) in enumerate(visit_specs):
         is_s = layer_is_sliding[layer_idx]
-        layout_sig = _kv_layout_signature(layer_idx, pass_idx)
-        plan_sig = (is_s, layout_sig)
+        applied = tuple(i for i, op in enumerate(value_ops) if _op_applies_to_layer(op, layer_idx, is_s, pass_idx))
+        plan_sig = (is_s, applied)
         if plan_sig in plan_cache:
             layer_plans.append(plan_cache[plan_sig])
             continue
 
+        geometry = applied
+        if has_runs:
+            geometry = tuple(
+                (run_ids[i], value_ops[i].swa_starts[1] if is_s and value_ops[i].swa_starts else 0)
+                for i in applied
+            )
+        layout_sig = (is_s if has_window_edits else None, geometry)
         if layout_sig in layout_cache:
             kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len, epoch_live_slices = layout_cache[layout_sig]
+            if has_runs:
+                affines = [value_ops[i] for i in applied if value_ops[i].op in affine_kinds]
+                shadow_steps = list(shadow_steps)
+                for step_idx, ordinal in bindings_by_layout[layout_sig]:
+                    shadow_steps[step_idx] = _affine_step(affines[ordinal], shadow_steps[step_idx].src_indices)
         else:
-            shadow_steps, raw_kv_len, shadow_docs, epoch_live_slices = _compile_columns(layer_idx, pass_idx)
+            bindings = bindings_by_layout.setdefault(layout_sig, []) if has_runs else None
+            shadow_steps, raw_kv_len, shadow_docs, epoch_live_slices = _compile_columns(
+                layer_idx, pass_idx, bindings=bindings
+            )
             bucketed_epochs = _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs
             total_kv_len = _bucket_kv_len(raw_kv_len, total_seq) if pad_to_buckets else raw_kv_len
             kv_phys_pos_np = np.full((bucketed_epochs, total_kv_len), -1, dtype=np.int32)
@@ -1043,9 +1080,12 @@ def compile_inkling2_mvcc_plan(
 
         win = sliding_window if is_s else None
 
-        block_mask = _mvcc_block_mask(
-            epoch_live_slices, q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, win
-        )
+        mask_key = (win, layout_sig)
+        if mask_key not in mask_cache:
+            mask_cache[mask_key] = _mvcc_block_mask(
+                epoch_live_slices, q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, win
+            )
+        block_mask = mask_cache[mask_key]
 
         lp = LayerMVCCPlan(
             is_sliding=is_s,
