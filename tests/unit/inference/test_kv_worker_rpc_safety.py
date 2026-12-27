@@ -561,3 +561,62 @@ def test_block_reservation_rollback(failure):
             editor.evict_and_compact_tokens("r", [1])
     assert sorted(free, key=lambda b: b.block_id) == initial
     assert [m.req_to_blocks["r"] for m in managers] == originals
+
+
+@pytest.mark.parametrize("layout", ["packed", "split", "interleaved", "conv"])
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+)
+def test_worker_value_edits_respect_tp_heads_and_snapshot_overlapping_sources(monkeypatch, layout, device):
+    monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (1, 2))
+    if device == "cpu":
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    torch.manual_seed(44)
+    data = torch.randn((8, 16, 3, 128), dtype=torch.bfloat16, device=device)
+    worker = _make_fake_worker(data, data + 1)
+    cache = worker.model_runner.kv_caches_by_layer
+    axes = (0, 1, 2, 3)
+    if layout == "interleaved":
+        cache["layer_0"] = cache["layer_0"].transpose(0, 1).contiguous()
+    if layout in ("packed", "conv"):
+        cache["layer_0"] = (
+            (data if layout == "conv" else torch.cat(cache["layer_0"].unbind(), -1)).transpose(1, 2).contiguous()
+        )
+        axes = (0, 2, 1, 3)
+    meta = dict(
+        layer_name="layer_0",
+        head_size=128,
+        num_kv_heads=3,
+        kind="sconv" if layout == "conv" else "full_attn",
+        axes=axes,
+    )
+    targets = [1] if layout == "conv" else [1, 4]
+    raw = cache["layer_0"]
+    expected = raw.clone()
+    key, value = tp_worker_ops.get_layer_kv_views(None, expected, 128)
+    x = key.permute(axes)
+    x[0, :8, 1] = x[0, :8, 1] * 1.35 + 0.52
+    if value is not None:
+        y = value.permute(axes)
+        y[0, :8, 1] = y[0, :8, 1] * -0.8 - 0.32
+    base = dict(block_ids=[0] * 8, slot_ids=list(range(8)), layers=[meta])
+    tp_worker_ops.worker_apply_affine(worker, [base], 1.35, -0.8, 0.52, -0.32, targets)
+    assert torch.equal(raw, expected)
+
+    for component in (key, value):
+        if component is not None:
+            v = component.permute(axes)
+            v[0, 1:9, 1] = 0.63 * v[0, 1:9, 1] + 0.37 * v[0, :8, 1]
+            v[1, 7, 1] = 0
+    move = dict(
+        src_block_ids=[0] * 8,
+        src_slot_ids=list(range(8)),
+        dst_block_ids=[0] * 8,
+        dst_slot_ids=list(range(1, 9)),
+        zero_dst_block_ids=[1],
+        zero_dst_slot_ids=[7],
+        layers=[meta],
+    )
+    tp_worker_ops.worker_copy_span(worker, [move], 0.37, targets)
+    assert torch.equal(raw, expected)

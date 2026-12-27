@@ -134,22 +134,46 @@ def _select_slots_bnhd(
     return sel
 
 
-def _write_slots_bnhd(
-    t: torch.Tensor,
-    axes: tuple[int, int, int, int],
-    block_ids: torch.Tensor,
-    slot_ids: torch.Tensor,
-    values: torch.Tensor,
-    local_heads: list[int] | None,
-) -> None:
-    bnhd = _permute_to_bnhd(t, axes)
-    if local_heads is None:
-        bnhd[block_ids, slot_ids] = values.to(dtype=t.dtype)
-    else:
-        cur = bnhd[block_ids, slot_ids]
-        h_idx = torch.tensor(local_heads, dtype=torch.long, device=t.device)
-        cur.index_copy_(1, h_idx, values.to(dtype=t.dtype))
-        bnhd[block_ids, slot_ids] = cur
+def _paired_cache_view(layer: Any, raw: torch.Tensor, meta: dict[str, Any]) -> torch.Tensor:
+    """Normalize slots as [block, slot, head, K/V, dim] without copying the cache."""
+    axes = tuple(meta["axes"])
+    if raw.ndim == 4:
+        _, v = get_layer_kv_views(layer, raw, int(meta["head_size"]))
+        cache = raw.permute(axes)
+        return cache.unsqueeze(-2) if v is None else cache.unflatten(-1, (2, int(meta["head_size"])))
+    if raw.ndim == 5 and (raw.shape[0] == 2 or raw.shape[1] == 2):
+        kv_axis = 0 if raw.shape[0] == 2 else 1
+        return raw.movedim(kv_axis, -1).permute(*axes[:3], 4, axes[3])
+    raise ValueError(f"Unsupported KV tensor shape {tuple(raw.shape)}")
+
+
+def _edit_layers(worker, layers, global_heads, tp_rank, tp_size):
+    # Most layers in an HMA group have the same head layout. Send the head
+    # selector to this rank's device once, not once per K/V read and write.
+    selectors = {}
+    for meta in layers:
+        kind, count = meta["kind"], int(meta["num_kv_heads"])
+        layer, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+        if raw is None:
+            continue
+        key = (kind, count, raw.device)
+        if key not in selectors:
+            run, heads = _filter_local_heads(global_heads, count, tp_rank, tp_size, kind)
+            index = None if heads is None else torch.tensor(heads, dtype=torch.long).to(raw.device, non_blocking=True)
+            selectors[key] = (run, index)
+        run, index = selectors[key]
+        if run:
+            yield _paired_cache_view(layer, raw, meta), index
+
+
+def _slot_index(blocks: torch.Tensor, slots: torch.Tensor, heads: torch.Tensor | None):
+    if heads is None:
+        return blocks, slots
+    return blocks[:, None], slots[:, None], heads[None, :]
+
+
+def _device_indices(device: torch.device, *indices: list[int]) -> tuple[torch.Tensor, ...]:
+    return torch.tensor(indices, dtype=torch.long).to(device, non_blocking=True).unbind()
 
 
 def worker_inspect_layers(
@@ -299,40 +323,28 @@ def worker_apply_affine(
     heads_mutated = 0
 
     for gp in group_payloads:
-        b_ids = gp["block_ids"]
-        s_ids = gp["slot_ids"]
-        if not b_ids:
+        if not gp["block_ids"]:
             continue
-        b_t = None
-        s_t = None
-        for meta in gp["layers"]:
-            should_run, local_heads = _filter_local_heads(
-                global_heads,
-                int(meta["num_kv_heads"]),
-                tp_rank,
-                tp_size,
-                meta["kind"],
-            )
-            if not should_run:
-                continue
-            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
-            if raw is None:
-                continue
-            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
-            if b_t is None:
-                dev = k_view.device
-                b_t = torch.tensor(b_ids, dtype=torch.long, device=dev)
-                s_t = torch.tensor(s_ids, dtype=torch.long, device=dev)
-            axes = tuple(meta["axes"])
-            k_cur = _select_slots_bnhd(k_view, axes, b_t, s_t, local_heads)
-            k_new = k_cur * k_scale + k_bias if k_bias != 0.0 else k_cur * k_scale
-            _write_slots_bnhd(k_view, axes, b_t, s_t, k_new, local_heads)
-            if v_view is not None:
-                v_cur = _select_slots_bnhd(v_view, axes, b_t, s_t, local_heads)
-                v_new = v_cur * v_scale + v_bias if v_bias != 0.0 else v_cur * v_scale
-                _write_slots_bnhd(v_view, axes, b_t, s_t, v_new, local_heads)
+        coords = None
+        for cache, heads in _edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size):
+            if coords is None:
+                coords = _device_indices(cache.device, gp["block_ids"], gp["slot_ids"])
+            idx = _slot_index(*coords, heads)
+            # Advanced indexing snapshots just the touched heads. Round the
+            # multiply and add separately at cache precision, matching MVCC.
+            values = cache[idx]
+            keys = values[..., 0, :]
+            keys.mul_(k_scale)
+            if k_bias != 0.0:
+                keys.add_(k_bias)
+            if values.shape[-2] == 2:
+                vals = values[..., 1, :]
+                vals.mul_(v_scale)
+                if v_bias != 0.0:
+                    vals.add_(v_bias)
+            cache[idx] = values
             layers_mutated += 1
-            heads_mutated += len(local_heads) if local_heads is not None else int(meta["num_kv_heads"])
+            heads_mutated += len(heads) if heads is not None else cache.shape[2]
 
     torch.cuda.synchronize()
     return {
@@ -358,64 +370,28 @@ def worker_copy_span(
     layers_mutated = 0
 
     for gp in group_payloads:
-        src_b_list = gp.get("src_block_ids") or []
-        src_s_list = gp.get("src_slot_ids") or []
-        dst_b_list = gp.get("dst_block_ids") or []
-        dst_s_list = gp.get("dst_slot_ids") or []
-        zero_b_list = gp.get("zero_dst_block_ids") or []
-        zero_s_list = gp.get("zero_dst_slot_ids") or []
-        if not dst_b_list and not zero_b_list:
+        copy = bool(gp.get("src_block_ids") and gp.get("dst_block_ids"))
+        zero = bool(gp.get("zero_dst_block_ids"))
+        if not copy and not zero:
             continue
-        src_b = src_s = dst_b = dst_s = None
-        zero_b = zero_s = None
-        for meta in gp["layers"]:
-            should_run, local_heads = _filter_local_heads(
-                global_heads,
-                int(meta["num_kv_heads"]),
-                tp_rank,
-                tp_size,
-                meta["kind"],
-            )
-            if not should_run:
-                continue
-            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
-            if raw is None:
-                continue
-            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
-            dev = k_view.device
-            axes = tuple(meta["axes"])
-
-            if zero_b_list:
-                if zero_b is None:
-                    zero_b = torch.tensor(zero_b_list, dtype=torch.long, device=dev)
-                    zero_s = torch.tensor(zero_s_list, dtype=torch.long, device=dev)
-                k_zero = torch.zeros_like(_select_slots_bnhd(k_view, axes, zero_b, zero_s, local_heads))
-                _write_slots_bnhd(k_view, axes, zero_b, zero_s, k_zero, local_heads)
-                if v_view is not None:
-                    v_zero = torch.zeros_like(_select_slots_bnhd(v_view, axes, zero_b, zero_s, local_heads))
-                    _write_slots_bnhd(v_view, axes, zero_b, zero_s, v_zero, local_heads)
-
-            if src_b_list and dst_b_list:
-                if src_b is None:
-                    src_b = torch.tensor(src_b_list, dtype=torch.long, device=dev)
-                    src_s = torch.tensor(src_s_list, dtype=torch.long, device=dev)
-                    dst_b = torch.tensor(dst_b_list, dtype=torch.long, device=dev)
-                    dst_s = torch.tensor(dst_s_list, dtype=torch.long, device=dev)
-                k_src = _select_slots_bnhd(k_view, axes, src_b, src_s, local_heads).clone()
-                if alpha == 1.0:
-                    k_out = k_src
-                else:
-                    k_dst = _select_slots_bnhd(k_view, axes, dst_b, dst_s, local_heads)
-                    k_out = (1.0 - alpha) * k_dst + alpha * k_src
-                _write_slots_bnhd(k_view, axes, dst_b, dst_s, k_out, local_heads)
-                if v_view is not None:
-                    v_src = _select_slots_bnhd(v_view, axes, src_b, src_s, local_heads).clone()
-                    if alpha == 1.0:
-                        v_out = v_src
-                    else:
-                        v_dst = _select_slots_bnhd(v_view, axes, dst_b, dst_s, local_heads)
-                        v_out = (1.0 - alpha) * v_dst + alpha * v_src
-                    _write_slots_bnhd(v_view, axes, dst_b, dst_s, v_out, local_heads)
+        coords = clear = None
+        for cache, heads in _edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size):
+            if zero:
+                if clear is None:
+                    clear = _device_indices(cache.device, gp["zero_dst_block_ids"], gp["zero_dst_slot_ids"])
+                cache[_slot_index(*clear, heads)] = 0
+            if copy:
+                if coords is None:
+                    coords = _device_indices(
+                        cache.device, gp["src_block_ids"], gp["src_slot_ids"], gp["dst_block_ids"], gp["dst_slot_ids"]
+                    )
+                src = _slot_index(coords[0], coords[1], heads)
+                dst = _slot_index(coords[2], coords[3], heads)
+                # One gather snapshots both K and V before an overlapping write.
+                values = cache[src]
+                if alpha != 1.0:
+                    values = (1.0 - alpha) * cache[dst] + alpha * values
+                cache[dst] = values
             layers_mutated += 1
 
     torch.cuda.synchronize()
