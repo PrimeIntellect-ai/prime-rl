@@ -634,3 +634,21 @@ def test_fork_generation_limit_includes_inherited_prefix():
     assert sp.max_tokens == 3
     with pytest.raises(ContextLengthExceededError, match="maximum context length"):
         KVStreamingSessionManager._limit_generation(sp, 128, 100, 26)
+
+
+def test_logprobs_follow_sampled_ids_and_preserve_missing_delta_positions():
+    from types import SimpleNamespace
+
+    from prime_rl.inference.vllm.kv_mutations.session_manager import _extract_delta_logprobs
+
+    def extract(rows):
+        return _extract_delta_logprobs(SimpleNamespace(token_ids=[9, 8, 7, 6], logprobs=rows))
+
+    assert extract(None) == [None] * 4
+    assert extract([{8: -0.25, 9: SimpleNamespace(logprob=-1.0)}, {4: -1.2}, {7: -0.5}]) == [-1.0, None, -0.5, None]
+    flat = SimpleNamespace(
+        start_indices=[0, 2, 3, 4], end_indices=[2, 3, 4, 20],
+        token_ids=[8, 9, 4, 7], logprobs=[-0.25, -1.0, -1.2, -0.5],
+    )
+    assert extract(flat) == [-1.0, None, -0.5, None]
+    assert extract([{}, None, {7: 0.0}, {6: -0.125}]) == [None, None, 0.0, -0.125]

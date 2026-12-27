@@ -44,6 +44,7 @@ from .anatomy import (
     inspect_kv_anatomy_via_rpc,
 )
 from .mutation_program import MutationOp, MutationProgram
+from .session_manager import _extract_delta_logprobs
 from .tp_worker_ops import (
     KV_WORKER_RPC_ERROR_KEY,
     worker_apply_affine,
@@ -445,15 +446,9 @@ class KVSessionEditor:
                     comp = out.outputs[0]
                     if getattr(comp, "routed_experts", None) is not None:
                         routed_experts = comp.routed_experts
-                    if comp.token_ids:
-                        new_tids = [int(t) for t in comp.token_ids]
-                        gen_tokens.extend(new_tids)
-                        if comp.logprobs:
-                            for tid, lp_dict in zip(new_tids, comp.logprobs):
-                                if lp_dict is not None and tid in lp_dict:
-                                    gen_logprobs.append(float(lp_dict[tid].logprob))
-                                else:
-                                    gen_logprobs.append(None)
+                    if len(comp.token_ids):
+                        gen_tokens.extend(int(t) for t in comp.token_ids)
+                        gen_logprobs.extend(_extract_delta_logprobs(comp))
                     if comp.text:
                         gen_text_parts.append(comp.text)
                     if comp.finish_reason is not None:

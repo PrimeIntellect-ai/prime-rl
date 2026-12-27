@@ -73,41 +73,34 @@ def _release_turn_routes(engine_client: Any, session_id: str, internal_id: str |
 
 
 def _extract_delta_logprobs(output: Any) -> list[float | None]:
-    """Extract sampled-token logprobs from a vLLM CompletionOutput (dict or FlatLogprobs)."""
-    raw_lps = getattr(output, "logprobs", None)
-    tok_ids = list(getattr(output, "token_ids", ()) or ())
-    if not tok_ids:
-        return []
-    if raw_lps is None:
-        return [None] * len(tok_ids)
-
-    # FlatLogprobs support
-    if hasattr(raw_lps, "start_indices") and hasattr(raw_lps, "logprobs"):
-        starts = raw_lps.start_indices
-        ends = raw_lps.end_indices
-        vals = raw_lps.logprobs
-        out: list[float | None] = []
-        for i in range(len(tok_ids)):
-            if i < len(starts) and starts[i] < ends[i]:
-                out.append(float(vals[starts[i]]))
+    """One entry per emitted token. Never substitute another candidate's probability."""
+    ids = output.token_ids
+    result: list[float | None] = [None] * len(ids)
+    raw = getattr(output, "logprobs", None)
+    if not len(ids) or raw is None:
+        return result
+    if hasattr(raw, "start_indices") and hasattr(raw, "logprobs"):
+        starts, ends, values = raw.start_indices, raw.end_indices, raw.logprobs
+        candidates = getattr(raw, "token_ids", None)
+        for i in range(min(len(ids), len(starts), len(ends))):
+            lo, hi = int(starts[i]), int(ends[i])
+            if not 0 <= lo < hi <= len(values):
+                continue
+            if candidates is None:
+                # Older flat records put the sampled token first.
+                result[i] = float(values[lo])
             else:
-                out.append(None)
-        return out
+                for j in range(lo, min(hi, len(candidates))):
+                    if candidates[j] == ids[i]:
+                        result[i] = float(values[j])
+                        break
+        return result
 
-    # Standard list[dict[int, Logprob]] support
-    out = []
-    for tid, lp_dict in zip(tok_ids, raw_lps):
-        if lp_dict is None:
-            out.append(None)
-        elif tid in lp_dict:
-            entry = lp_dict[tid]
-            out.append(float(getattr(entry, "logprob", entry)))
-        elif lp_dict:
-            first = next(iter(lp_dict.values()))
-            out.append(float(getattr(first, "logprob", first)))
-        else:
-            out.append(None)
-    return out
+    for i, (tid, row) in enumerate(zip(ids, raw)):
+        entry = row.get(tid) if row is not None else None
+        if entry is not None:
+            result[i] = float(getattr(entry, "logprob", entry))
+    return result
 
 
 def _build_sampling_params(params: dict[str, Any] | None) -> SamplingParams:
@@ -465,7 +458,7 @@ class KVStreamingSessionManager:
                     prompt_top1_logprobs = t1_lps
                 if out.outputs:
                     comp = out.outputs[0]
-                    if comp.token_ids:
+                    if len(comp.token_ids):
                         gen_tokens.extend(int(t) for t in comp.token_ids)
                         gen_logprobs.extend(_extract_delta_logprobs(comp))
                     if getattr(comp, "routed_experts", None) is not None:
