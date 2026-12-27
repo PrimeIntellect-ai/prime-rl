@@ -449,7 +449,10 @@ def worker_copy_span(
         zero = len(gp.get("zero_dst_block_ids", ())) > 0
         if not copy and not zero:
             continue
-        layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size))
+        # An append must clear every head even on ranks that own no
+        # selected source head. Never broaden the selection of a copy.
+        selected = None if zero and not copy and gp.get("clear_all_heads") else global_heads
+        layers = list(_edit_layers(worker, gp["layers"], selected, tp_rank, tp_size))
         if not layers:
             continue
         coords = clear = None

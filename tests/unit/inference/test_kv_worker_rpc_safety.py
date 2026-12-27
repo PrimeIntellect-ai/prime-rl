@@ -773,3 +773,88 @@ def test_copy_last_writer_is_deterministic_even_when_source_changes(monkeypatch,
     )
     tp_worker_ops.worker_copy_span(worker, [gp])
     assert torch.equal(raw, expected)
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+@pytest.mark.parametrize("fault", ["reservation", "worker", None])
+def test_append_reserves_privately_and_clears_unselected_heads(monkeypatch, distributed, fault):
+    import numpy as np
+
+    editor, cache = _parked_editor(monkeypatch, distributed=distributed)
+    before = cache.clone()
+    manager = editor.coordinator.single_type_managers[0]
+    original = [SimpleNamespace(block_id=i, is_null=False) for i in (3, 4)]
+    manager.req_to_blocks["d"] = original.copy()
+    free = [SimpleNamespace(block_id=i, is_null=False) for i in (5, 6)]
+    if fault == "reservation":
+        editor.coordinator.single_type_managers.append(
+            SimpleNamespace(block_size=4, req_to_blocks={"d": original.copy()})
+        )
+        editor.anatomy.groups.append(SimpleNamespace(block_size=4, layer_names=[]))
+
+    def allocate(count):
+        if count > len(free):
+            raise ValueError("out of blocks")
+        return [free.pop(0) for _ in range(count)]
+
+    editor.block_pool = SimpleNamespace(
+        is_block_writable=lambda page: False,
+        get_new_blocks=allocate,
+        free_blocks=free.extend,
+    )
+    calls = []
+    run = editor._run_edit
+
+    def dispatch(fn, *args):
+        calls.append(fn.__name__)
+        result = run(fn, *args)
+        if fault == "worker" and fn == tp_worker_ops.worker_copy_span:
+            raise RuntimeError("another rank failed")
+        return result
+
+    editor._run_edit = dispatch
+    args = ("d", "r", np.array([1, 4, 5, 9]), np.arange(6, 10), list(editor.anatomy.layers.values()), [1])
+    if fault:
+        with pytest.raises((RuntimeError, ValueError), match="another rank failed|out of blocks"):
+            editor._append_import(*args)
+        assert all(m.req_to_blocks["d"] == original for m in editor.coordinator.single_type_managers)
+        assert sorted(b.block_id for b in free) == [5, 6]
+        assert torch.equal(cache[:, :5], before[:, :5])
+        return
+
+    clones, _ = editor._append_import(*args)
+    assert clones == {0: 1}
+    assert calls == ["worker_cow_copy_blocks", "worker_copy_span"]
+    assert [b.block_id for b in manager.req_to_blocks["d"]] == [3, 5, 6]
+    assert free == [original[1]]
+    expected = before.clone()
+    expected[:, 5] = before[:, 4]
+    expected[:, 5, 2:] = 0
+    expected[:, 6, :2] = 0
+    expected[:, 5, 3, 1] = before[:, 1, 0, 1]
+    expected[:, 6, 0, 1] = before[:, 1, 1, 1]
+    expected[:, 6, 1, 1] = before[:, 2, 1, 1]
+    assert torch.equal(cache, expected)
+
+
+def test_import_preserves_uncomputed_token_and_handles_same_request(monkeypatch):
+    token_buffer = pytest.importorskip("vllm.v1.token_buffer").TokenBuffer
+    editor, cache = _parked_editor(monkeypatch)
+    before = cache.clone()
+    req = SimpleNamespace(
+        num_tokens=12,
+        num_computed_tokens=11,
+        _all_token_ids=token_buffer(range(12)),
+        prompt_token_ids=token_buffer(range(10)),
+        _output_token_ids=[10, 11],
+    )
+    editor._assert_parked = lambda rid: req
+    editor.block_pool.get_new_blocks = lambda n: [SimpleNamespace(block_id=3, is_null=False)]
+    editor.import_span_kv("r", "r", [1, 9, 10], heads=[1])
+    assert req.num_computed_tokens == req.num_prompt_tokens == 14
+    assert list(req.prompt_token_ids) == [*range(11), 1, 9, 10]
+    assert list(req.all_token_ids) == [*range(11), 1, 9, 10, 11]
+    assert req._output_token_ids == [11]
+    assert not cache[:, 2, 3].any()
+    assert not cache[:, 3, :2, 0].any()
+    assert torch.equal(cache[:, 3, :2, 1], before[:, 2, 1:3, 1])

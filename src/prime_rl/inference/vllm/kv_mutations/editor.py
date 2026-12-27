@@ -557,6 +557,17 @@ class KVSessionEditor:
     # ------------------------------------------------------------------
     # Copy-on-Write (CoW) & Prefix-Cache Hash Isolation
     # ------------------------------------------------------------------
+    def _cow_layer_metas(self, group_id: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "layer_name": lname,
+                "head_size": int(self.anatomy.layers[lname].head_size),
+                "block_axis": int(self.anatomy.layers[lname].block_axis),
+            }
+            for lname in self.anatomy.groups[group_id].layer_names
+            if lname in self.anatomy.layers
+        ]
+
     def _cow_isolate_blocks(
         self,
         req_id: str,
@@ -569,7 +580,6 @@ class KVSessionEditor:
         """
         mgr = self.coordinator.single_type_managers[group_id]
         req_blocks = mgr.req_to_blocks[req_id]
-        group_info = self.anatomy.groups[group_id]
         targets = [
             idx for idx in sorted(set(logical_block_indices))
             if 0 <= idx < len(req_blocks)
@@ -579,15 +589,7 @@ class KVSessionEditor:
         if not targets:
             return []
 
-        layer_metas = [
-            {
-                "layer_name": lname,
-                "head_size": int(self.anatomy.layers[lname].head_size),
-                "block_axis": int(self.anatomy.layers[lname].block_axis),
-            }
-            for lname in group_info.layer_names
-            if lname in self.anatomy.layers
-        ]
+        layer_metas = self._cow_layer_metas(group_id)
         old_blocks = [req_blocks[idx] for idx in targets]
         # Reserve the whole group before publishing any replacement. A failed copy
         # must leave all live references on their original, initialized pages.
@@ -1968,6 +1970,87 @@ class KVSessionEditor:
         self.sessions[req_id] = KVSession(req_id=req_id)
         return True
 
+    def _append_import(
+        self,
+        dst_id: str,
+        src_id: str,
+        source: np.ndarray,
+        target: np.ndarray,
+        layers: list[LayerCacheInfo],
+        heads: list[int] | None,
+    ) -> tuple[dict[int, int], list[Any]]:
+        """Prepare all HMA groups privately, then publish after the last rank succeeds.
+
+        A writable tail can be reused beyond the computed prefix. No failed import
+        may free a live page, expose uninitialized slots or strand a new allocation.
+        """
+        first, end = int(target[0]), int(target[-1]) + 1
+        tables: dict[int, list[Any]] = {}
+        reserved, replaced = [], []
+        clones = {}
+        zero_payloads = []
+        metas = self._group_layers(self.anatomy.layers.values())
+        try:
+            for gid, mgr in enumerate(self.coordinator.single_type_managers):
+                bs = self.anatomy.groups[gid].block_size
+                start_page, stop_page = first // bs, math.ceil(end / bs)
+                old = mgr.req_to_blocks[dst_id]
+                table = list(old)
+                tables[gid] = table
+                needs = [
+                    i
+                    for i in range(start_page, stop_page)
+                    if i >= len(old) or old[i].is_null or not self.block_pool.is_block_writable(old[i])
+                ]
+                fresh = self.block_pool.get_new_blocks(len(needs)) if needs else []
+                reserved.extend(fresh)
+                zero_start = first
+                clones[gid] = 0
+                for idx, page in zip(needs, fresh, strict=True):
+                    if idx < len(old) and not old[idx].is_null:
+                        replaced.append(old[idx])
+                        clones[gid] += 1
+                        if idx * bs < first:
+                            # Only the partial tail contains computed slots.
+                            pairs = [(int(old[idx].block_id), int(page.block_id))]
+                            self._run_edit(worker_cow_copy_blocks, self._cow_layer_metas(gid), pairs)
+                    elif idx * bs < first:
+                        # A null page has no readable history. Do not expose stale
+                        # prefix slots when reviving part of a recycled page.
+                        zero_start = idx * bs
+                    if idx < len(table):
+                        table[idx] = page
+                    else:
+                        if idx != len(table):
+                            raise ValueError("Missing computed KV pages before the append range")
+                        table.append(page)
+                positions = target if zero_start == first else np.arange(zero_start, end, dtype=np.int64)
+                db, ds = self._physical_slots(table, bs, positions)
+                zero_payloads.append(
+                    {
+                        "group_id": gid,
+                        "zero_dst_block_ids": _wire_ids(db),
+                        "zero_dst_slot_ids": _wire_ids(ds),
+                        "clear_all_heads": True,
+                        "layers": metas.get(gid, []),
+                    }
+                )
+
+            # One collective clears all streams (including unselected heads)
+            # then copies only live source/target pairs on the requested heads.
+            copies = self._copy_payloads(src_id, dst_id, source, target, layers, dest_tables=tables)
+            results = self._run_edit(worker_copy_span, zero_payloads + copies, 1.0, heads)
+        except BaseException:
+            if reserved:
+                self.block_pool.free_blocks(reserved)
+            raise
+
+        for gid, table in tables.items():
+            self.coordinator.single_type_managers[gid].req_to_blocks[dst_id] = table
+        if replaced:
+            self.block_pool.free_blocks(replaced)
+        return clones, results
+
     def import_span_kv(
         self,
         dst_req_id: str,
@@ -1990,11 +2073,17 @@ class KVSessionEditor:
         t0 = time.perf_counter()
         dst_req = self._assert_parked(dst_req_id)
         src_req = self._assert_parked(src_req_id)
-        src_list = self._resolve_positions(src_req, src_positions)
-        if dst_positions is None:
-            append = True
-
-        if not src_list:
+        source = self._edit_positions(src_req, src_positions)
+        append = append or dst_positions is None
+        old_computed = int(dst_req.num_computed_tokens)
+        if append:
+            target = np.arange(old_computed, old_computed + len(source), dtype=np.int64)
+        else:
+            assert dst_positions is not None
+            target = self._edit_positions(dst_req, dst_positions)
+            if len(source) != len(target):
+                raise ValueError(f"import_span_kv length mismatch: src={len(source)} vs dst={len(target)}")
+        if not source.size:
             return MutationRecord(
                 op=f"import_span_kv(append={append},alpha={alpha})",
                 req_id=dst_req_id,
@@ -2002,216 +2091,22 @@ class KVSessionEditor:
                 details={"num_positions": 0, "src_req_id": src_req_id},
             )
 
-        old_computed = int(dst_req.num_computed_tokens)
+        layers = self.anatomy.select_layers(scope=scope, layer_ids=layer_ids, passes=passes)
+        heads_list = [int(h) for h in heads] if heads is not None else None
         if append:
-            dst_list = list(range(old_computed, old_computed + len(src_list)))
-            new_computed = old_computed + len(src_list)
-            # Allocate blocks across ALL HMA groups for the appended slots & CoW-isolate tail blocks
-            cow_clones_by_group: dict[int, int] = {}
-            for gid, mgr in enumerate(self.coordinator.single_type_managers):
-                bs = self.anatomy.groups[gid].block_size
-                req_blocks = mgr.req_to_blocks[dst_req_id]
-                need_blks = math.ceil(new_computed / bs)
-                if len(req_blocks) < need_blks:
-                    req_blocks.extend(self.block_pool.get_new_blocks(need_blks - len(req_blocks)))
-                # Replace any null block that falls in the newly appended range
-                touched_blks = sorted({p // bs for p in dst_list})
-                for bidx in touched_blks:
-                    if req_blocks[bidx].is_null:
-                        req_blocks[bidx] = self.block_pool.get_new_blocks(1)[0]
-                cloned = self._cow_isolate_blocks(dst_req_id, gid, touched_blks)
-                cow_clones_by_group[gid] = len(cloned)
-        else:
-            assert dst_positions is not None
-            dst_list = self._resolve_positions(dst_req, dst_positions)
-            if len(src_list) != len(dst_list):
-                raise ValueError(
-                    f"import_span_kv length mismatch: src={len(src_list)} vs dst={len(dst_list)}"
-                )
-            new_computed = old_computed
-            cow_clones_by_group = {}
-
-        # Determine layers to copy (and for append, zero all newly appended slots across ALL groups first
-        # so recycled GPU blocks never leak garbage on unselected/null-window layers!)
-        selected_layers = self.anatomy.select_layers(scope=scope, layer_ids=layer_ids, passes=passes)
-        if not append:
-            for gid in sorted({l.group_id for l in selected_layers}):
-                bs = self.anatomy.groups[gid].block_size
-                touched_blks = {p // bs for p in dst_list}
-                cloned = self._cow_isolate_blocks(dst_req_id, gid, touched_blks)
-                cow_clones_by_group[gid] = len(cloned)
-
-        if not self.is_distributed:
-            # Local TP=1 fast path
-            if append:
-                # Zero all newly appended slots across every layer first
-                for info in self.anatomy.layers.values():
-                    gid = info.group_id
-                    bs = self.anatomy.groups[gid].block_size
-                    dst_blocks = self.coordinator.single_type_managers[gid].req_to_blocks[dst_req_id]
-                    k_view, v_view = self._get_kv_views(info.layer_name)
-                    dev = k_view.device
-                    db = torch.tensor([dst_blocks[dp // bs].block_id for dp in dst_list], dtype=torch.long, device=dev)
-                    ds = torch.tensor([dp % bs for dp in dst_list], dtype=torch.long, device=dev)
-                    k_zero = torch.zeros_like(_select_4d_slots(k_view, info, db, ds, None))
-                    _write_4d_slots(k_view, info, db, ds, k_zero, None)
-                    if v_view is not None:
-                        v_zero = torch.zeros_like(_select_4d_slots(v_view, info, db, ds, None))
-                        _write_4d_slots(v_view, info, db, ds, v_zero, None)
-
-            for info in selected_layers:
-                gid = info.group_id
-                bs = self.anatomy.groups[gid].block_size
-                mgr = self.coordinator.single_type_managers[gid]
-                src_blocks = mgr.req_to_blocks[src_req_id]
-                dst_blocks = mgr.req_to_blocks[dst_req_id]
-                sb_l, ss_l, db_l, ds_l = [], [], [], []
-                for sp, dp in zip(src_list, dst_list):
-                    s_bidx, d_bidx = sp // bs, dp // bs
-                    if (
-                        s_bidx >= len(src_blocks)
-                        or d_bidx >= len(dst_blocks)
-                        or src_blocks[s_bidx].is_null
-                        or dst_blocks[d_bidx].is_null
-                    ):
-                        continue
-                    sb_l.append(int(src_blocks[s_bidx].block_id))
-                    ss_l.append(int(sp % bs))
-                    db_l.append(int(dst_blocks[d_bidx].block_id))
-                    ds_l.append(int(dp % bs))
-                if not sb_l:
-                    continue
-                k_view, v_view = self._get_kv_views(info.layer_name)
-                dev = k_view.device
-                sb = torch.tensor(sb_l, dtype=torch.long, device=dev)
-                ss = torch.tensor(ss_l, dtype=torch.long, device=dev)
-                db = torch.tensor(db_l, dtype=torch.long, device=dev)
-                ds = torch.tensor(ds_l, dtype=torch.long, device=dev)
-                k_src = _select_4d_slots(k_view, info, sb, ss, heads).clone()
-                if alpha == 1.0 or append:
-                    k_out = k_src
-                else:
-                    k_dst = _select_4d_slots(k_view, info, db, ds, heads)
-                    k_out = (1.0 - alpha) * k_dst + alpha * k_src
-                _write_4d_slots(k_view, info, db, ds, k_out, heads)
-                if v_view is not None:
-                    v_src = _select_4d_slots(v_view, info, sb, ss, heads).clone()
-                    if alpha == 1.0 or append:
-                        v_out = v_src
-                    else:
-                        v_dst = _select_4d_slots(v_view, info, db, ds, heads)
-                        v_out = (1.0 - alpha) * v_dst + alpha * v_src
-                    _write_4d_slots(v_view, info, db, ds, v_out, heads)
-            torch.cuda.synchronize()
-            rank_results = None
-        else:
-            # Distributed TP>=2 path via worker_copy_span
-            if append:
-                zero_payloads: list[dict[str, Any]] = []
-                by_gid_all: dict[int, list[LayerCacheInfo]] = {}
-                for info in self.anatomy.layers.values():
-                    by_gid_all.setdefault(info.group_id, []).append(info)
-                for gid, grp_layers in sorted(by_gid_all.items()):
-                    bs = self.anatomy.groups[gid].block_size
-                    dst_blocks = self.coordinator.single_type_managers[gid].req_to_blocks[dst_req_id]
-                    zero_payloads.append(
-                        {
-                            "group_id": gid,
-                            "zero_dst_block_ids": [int(dst_blocks[dp // bs].block_id) for dp in dst_list],
-                            "zero_dst_slot_ids": [int(dp % bs) for dp in dst_list],
-                            "layers": [
-                                {
-                                    "layer_name": info.layer_name,
-                                    "head_size": int(info.head_size),
-                                    "num_kv_heads": int(info.num_kv_heads),
-                                    "kind": info.kind,
-                                    "axes": (
-                                        int(info.block_axis),
-                                        int(info.slot_axis),
-                                        int(info.head_axis),
-                                        int(info.dim_axis),
-                                    ),
-                                }
-                                for info in grp_layers
-                            ],
-                        }
-                    )
-                self._collective_rpc_checked(worker_copy_span, args=(zero_payloads, 1.0, None))
-
-            by_gid: dict[int, list[LayerCacheInfo]] = {}
-            for info in selected_layers:
-                by_gid.setdefault(info.group_id, []).append(info)
-            group_payloads: list[dict[str, Any]] = []
-            for gid, grp_layers in sorted(by_gid.items()):
-                mgr = self.coordinator.single_type_managers[gid]
-                src_blocks = mgr.req_to_blocks[src_req_id]
-                dst_blocks = mgr.req_to_blocks[dst_req_id]
-                bs = self.anatomy.groups[gid].block_size
-                sb, ss, db, ds = [], [], [], []
-                for sp, dp in zip(src_list, dst_list):
-                    s_bidx, d_bidx = sp // bs, dp // bs
-                    if (
-                        s_bidx >= len(src_blocks)
-                        or d_bidx >= len(dst_blocks)
-                        or src_blocks[s_bidx].is_null
-                        or dst_blocks[d_bidx].is_null
-                    ):
-                        continue
-                    sb.append(int(src_blocks[s_bidx].block_id))
-                    ss.append(int(sp % bs))
-                    db.append(int(dst_blocks[d_bidx].block_id))
-                    ds.append(int(dp % bs))
-                if not sb:
-                    continue
-                group_payloads.append(
-                    {
-                        "group_id": gid,
-                        "src_block_ids": sb,
-                        "src_slot_ids": ss,
-                        "dst_block_ids": db,
-                        "dst_slot_ids": ds,
-                        "layers": [
-                            {
-                                "layer_name": info.layer_name,
-                                "head_size": int(info.head_size),
-                                "num_kv_heads": int(info.num_kv_heads),
-                                "kind": info.kind,
-                                "axes": (
-                                    int(info.block_axis),
-                                    int(info.slot_axis),
-                                    int(info.head_axis),
-                                    int(info.dim_axis),
-                                ),
-                            }
-                            for info in grp_layers
-                        ],
-                    }
-                )
-            heads_list = [int(h) for h in heads] if heads is not None else None
-            rank_results = self._collective_rpc_checked(
-                worker_copy_span, args=(group_payloads, 1.0 if append else float(alpha), heads_list)
+            original = np.asarray(dst_req._all_token_ids, dtype=np.int32)[:old_computed]
+            appended = np.asarray(src_req._all_token_ids, dtype=np.int32)[source]
+            computed = np.concatenate((original, appended))
+            cow_clones_by_group, rank_results = self._append_import(
+                dst_req_id, src_req_id, source, target, layers, heads_list
             )
-
-        if append:
-            from vllm.v1.token_buffer import TokenBuffer
-            from vllm.v1.utils import ConstantList
-
-            old_total = int(dst_req.num_tokens)
-            dst_all = list(dst_req._all_token_ids)
-            src_all = list(src_req._all_token_ids)
-            appended_toks = [int(src_all[p]) for p in src_list]
-            kept_computed = dst_all[:old_computed] + appended_toks
-            trailing_uncomputed = dst_all[old_computed:old_total]
-
-            dst_req.prompt_token_ids = TokenBuffer(kept_computed)
-            dst_req.num_prompt_tokens = new_computed
-            dst_req._output_token_ids[:] = trailing_uncomputed
-            dst_req._all_token_ids = TokenBuffer(kept_computed + trailing_uncomputed)
-            dst_req.all_token_ids = ConstantList(dst_req._all_token_ids)
-            dst_req.num_computed_tokens = new_computed
+            self._replace_computed_tokens(dst_req, computed)
             self._invalidate_prefix_hashes_from_token(dst_req, old_computed, grew=True)
         else:
-            self._invalidate_prefix_hashes_from_token(dst_req, min(dst_list))
+            cow_clones_by_group = self._isolate_positions(dst_req_id, target, layers)
+            payloads = self._copy_payloads(src_req_id, dst_req_id, source, target, layers)
+            rank_results = self._run_edit(worker_copy_span, payloads, float(alpha), heads_list)
+            self._invalidate_prefix_hashes_from_token(dst_req, int(target.min()))
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rec = MutationRecord(
@@ -2220,12 +2115,12 @@ class KVSessionEditor:
             elapsed_ms=elapsed_ms,
             details={
                 "src_req_id": src_req_id,
-                "num_positions": len(dst_list),
+                "num_positions": len(target),
                 "append": append,
-                "dst_start": min(dst_list),
-                "dst_end": max(dst_list) + 1,
+                "dst_start": int(target.min()),
+                "dst_end": int(target.max()) + 1,
                 "old_computed": old_computed,
-                "new_computed": new_computed,
+                "new_computed": int(dst_req.num_computed_tokens),
                 "cow_clones_by_group": cow_clones_by_group,
                 "rank_results": rank_results,
                 "scope": scope,
