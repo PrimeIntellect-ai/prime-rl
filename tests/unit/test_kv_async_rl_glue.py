@@ -476,6 +476,8 @@ def test_mutation_program_truncate_in_prepare_sample() -> None:
 def test_scoped_route_history_release_and_physical_start() -> None:
     import base64
 
+    import msgspec
+
     from prime_rl.inference.vllm.kv_mutations.session_manager import _encode_turn_routes, _release_turn_routes
 
     # A prior turn generated 13 rows, then evicted seven. The physical start
@@ -485,6 +487,9 @@ def test_scoped_route_history_release_and_physical_start() -> None:
     assert wire["start"] == 6
     assert wire["shape"] == [4, 3, 5]
     assert base64.b64decode(wire["data"]) == routes[-4:].tobytes()
+    raw = _encode_turn_routes(routes, computed_end=10, turn_rows=4, per_turn=True, binary=True)
+    decoded = msgspec.msgpack.decode(msgspec.msgpack.encode(raw))
+    assert decoded == {**wire, "data": routes[-4:].tobytes(), "encoding": "raw"}
     full = _encode_turn_routes(routes, computed_end=17, turn_rows=4, per_turn=False)
     assert full["start"] == 0 and base64.b64decode(full["data"]) == routes.tobytes()
     empty = _encode_turn_routes(routes, computed_end=10, turn_rows=0, per_turn=True)

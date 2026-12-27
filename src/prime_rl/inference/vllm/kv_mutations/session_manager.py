@@ -42,15 +42,27 @@ def _encode_turn_routes(
     computed_end: int,
     turn_rows: int,
     per_turn: bool,
+    binary: bool = False,
 ) -> dict[str, Any]:
-    """Slice *before* base64 encoding, even if vLLM concatenated prior turns.
+    """Slice *before* serialization, even if vLLM concatenated prior turns.
 
     The parked cursor excludes the last, not-yet-computed sample. The previous
     logical length may differ from this physical cursor after a cache edit.
     """
     if per_turn and len(routes) > turn_rows:
         routes = routes[len(routes) - turn_rows :]
-    return _encode_routed_experts(routes, start=max(computed_end - len(routes), 0))
+    start = max(computed_end - len(routes), 0)
+    if binary:
+        # The array stays alive until the endpoint encodes this result. Use
+        # one MessagePack bin, with no intermediate bytes or ASCII expansion.
+        return {
+            "data": memoryview(np.ascontiguousarray(routes)),
+            "encoding": "raw",
+            "dtype": routes.dtype.name,
+            "shape": list(routes.shape),
+            "start": start,
+        }
+    return _encode_routed_experts(routes, start=start)
 
 
 def _release_turn_routes(engine_client: Any, session_id: str, internal_id: str | None) -> None:
@@ -339,6 +351,7 @@ class KVStreamingSessionManager:
         return_routed_experts: bool = True,
         snapshot_routed_experts_start: int | None = None,
         routed_experts_per_turn: bool = False,
+        binary_routed_experts: bool = False,
         init_snapshot_id: str | None = None,
         expected_turn_idx: int | None = None,
     ) -> dict[str, Any]:
@@ -523,6 +536,7 @@ class KVStreamingSessionManager:
                         computed_end=int(inspect_info.get("num_computed_tokens") or default_end),
                         turn_rows=turn_rows,
                         per_turn=routed_experts_per_turn,
+                        binary=binary_routed_experts,
                     )
                     if routed_experts_per_turn:
                         _release_turn_routes(self.engine_client, session_id, inspect_info.get("internal_req_id"))

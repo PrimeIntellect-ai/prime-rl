@@ -4,9 +4,10 @@ import os
 from argparse import Namespace
 from typing import Literal
 
+import msgspec
 import uvloop
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, status
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from starlette.datastructures import State
 from vllm.engine.protocol import EngineClient
 from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
@@ -105,6 +106,9 @@ async def kv_lab_session_turn(request: Request):
     )
 
     data = await request.json()
+    # Only opt in for a client explicitly requesting MessagePack. Legacy
+    # clients and ordinary HTTP errors keep their JSON response format.
+    binary = any(t.strip().lower() == "application/msgpack" for t in request.headers.get("accept", "").split(","))
     try:
         result = await _kv_session_manager(request).run_turn(
             session_id=str(data["session_id"]),
@@ -112,6 +116,7 @@ async def kv_lab_session_turn(request: Request):
             sampling_params=data.get("sampling_params"),
             return_routed_experts=bool(data.get("return_routed_experts", True)),
             routed_experts_per_turn=bool(data.get("routed_experts_per_turn", False)),
+            binary_routed_experts=binary,
             snapshot_routed_experts_start=data.get("snapshot_routed_experts_start"),
             init_snapshot_id=data.get("init_snapshot_id"),
             expected_turn_idx=data.get("expected_turn_idx"),
@@ -120,7 +125,10 @@ async def kv_lab_session_turn(request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SessionClosedError as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
-    return {"status": "ok", "result": result}
+    response = {"status": "ok", "result": result}
+    if binary:
+        return Response(content=msgspec.msgpack.encode(response), media_type="application/msgpack")
+    return response
 
 
 @router.post("/kv_lab/session/close", dependencies=[Depends(require_kv_mutations)])

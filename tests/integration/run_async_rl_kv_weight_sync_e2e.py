@@ -319,6 +319,8 @@ async def _run_e2e() -> dict[str, Any]:
                 kv_controller=reg,
                 agent_id="root",
             )
+            assert resp0.tokens.routed_experts["encoding"] == "raw"
+            assert isinstance(resp0.tokens.routed_experts["data"], bytes)
             node0_id = pt0.commit(resp0)
             node0 = trace.nodes[node0_id]
             reg.record_agent_leaf("root", node0_id)
@@ -394,6 +396,8 @@ async def _run_e2e() -> dict[str, Any]:
             assert pt1.prefix_node_ids and int(pt1.prefix_node_ids[-1]) == int(node0_id), (
                 f"Expected Turn 1 to extend node0 ({node0_id}), got prefix_node_ids={pt1.prefix_node_ids}"
             )
+            # An old JSON endpoint must also resume and patch the last routing row.
+            kv_client._get_kv_http(v1_url).headers["Accept"] = "application/json"
             resp1 = await kv_client.get_response(
                 dialect,
                 body1,
@@ -402,6 +406,7 @@ async def _run_e2e() -> dict[str, Any]:
                 kv_controller=reg,
                 agent_id="root",
             )
+            assert isinstance(resp1.tokens.routed_experts["data"], str)
             node1_id = pt1.commit(resp1)
             node1 = trace.nodes[node1_id]
             reg.record_agent_leaf("root", node1_id)
