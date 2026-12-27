@@ -428,6 +428,8 @@ On the CLI the same keys are available as `--inference.vllm.max-num-seqs 256` (o
 
 vLLM counts the NaNs in every request's logits (`VLLM_COMPUTE_NANS_IN_LOGITS`, on by default in prime-rl), and prime-rl fails a request at its first one, for training and eval requests alike. The client gets a retryable 503 (`The model produced NaN logits`), and the request's blocks leave the prefix cache so that a retry recomputes them. Copies in a KV offload store are not removed.
 
+prime-rl also zeroes every KV block before a request uses it, including the draft model's blocks. Attention reads the unwritten positions of a block, so a NaN left there by the block's last request would otherwise spread to the next one.
+
 ### Router Replay
 
 Router replay works by capturing the expert routing decisions into a buffer. This buffer then gets sent to the trainer, which can use it instead of re-computing the routing. This lowers the trainer↔inference mismatch by an order of magnitude, resulting in more stable training.

@@ -1,7 +1,9 @@
-"""Fail a request at its first NaN logit.
+"""Fail a request at its first NaN logit, and keep its NaNs away from other requests.
 
 With ``VLLM_COMPUTE_NANS_IN_LOGITS`` (set in ``setup_vllm_env``) vLLM counts the NaNs in every request's logits, but only
-reports them as a metric. The request keeps sampling, usually the same token until it reaches its length limit.
+reports them as a metric. The request keeps sampling, usually the same token until it reaches its length limit, and
+writes NaNs into every KV block it fills. Attention also reads the unwritten positions of a block, so a request that gets
+one of these blocks next produces NaNs too.
 """
 
 from functools import wraps
@@ -74,3 +76,29 @@ def patch_fail_requests_with_nan_logits():
     GPUModelRunner.sample = sample
     Scheduler.update_from_output = update_from_output
     Scheduler._prime_fails_nan_logits = True
+
+
+def patch_zero_new_kv_blocks():
+    """Zero every KV block before a request uses it. vLLM does this only for Mamba and mixed-precision caches, and never
+    for the blocks of a draft model."""
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.utils import KVBlockZeroer
+
+    if getattr(KVCacheConfig, "_prime_zeroes_new_blocks", False):
+        return
+
+    def _init_kv_zero_meta(self):
+        attn_groups = [*self.attn_groups, *getattr(self.speculator, "attn_groups", [])]
+        self.kv_block_zeroer = KVBlockZeroer(
+            self.device,
+            attn_groups_iter=(group for groups in attn_groups for group in groups),
+            kernel_block_sizes=self.kernel_block_sizes,
+            static_forward_context=self.compilation_config.static_forward_context,
+            num_blocks=self.kv_cache_config.num_blocks,
+        )
+
+    # vLLM reads this property only to decide whether new blocks need zeroing.
+    KVCacheConfig.has_mixed_precision_kv_cache = property(lambda self: True)
+    GPUModelRunner._init_kv_zero_meta = _init_kv_zero_meta
+    KVCacheConfig._prime_zeroes_new_blocks = True
