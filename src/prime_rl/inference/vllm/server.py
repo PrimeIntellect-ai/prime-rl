@@ -89,13 +89,25 @@ def _kv_session_manager(request: Request):
     return mgr
 
 
+def _kv_binary_response(request: Request) -> bool:
+    # Require explicit opt-in. Legacy clients, */* and HTTP errors keep JSON.
+    return any(t.strip().lower() == "application/msgpack" for t in request.headers.get("accept", "").split(","))
+
+
+def _kv_result(result, binary: bool):
+    response = {"status": "ok", "result": result}
+    if binary:
+        return Response(content=msgspec.msgpack.encode(response), media_type="application/msgpack")
+    return response
+
+
 @router.post("/kv_lab_rpc", dependencies=[Depends(require_kv_mutations)])
 async def kv_lab_rpc(request: Request):
     data = await request.json()
     op = data["op"]
     payload = data.get("payload", {})
     result = await engine_client(request).engine_core.call_utility_async("kv_lab_rpc", op, payload)
-    return {"status": "ok", "result": result}
+    return _kv_result(result, _kv_binary_response(request))
 
 
 @router.post("/kv_lab/session/turn", dependencies=[Depends(require_kv_mutations)])
@@ -106,9 +118,7 @@ async def kv_lab_session_turn(request: Request):
     )
 
     data = await request.json()
-    # Only opt in for a client explicitly requesting MessagePack. Legacy
-    # clients and ordinary HTTP errors keep their JSON response format.
-    binary = any(t.strip().lower() == "application/msgpack" for t in request.headers.get("accept", "").split(","))
+    binary = _kv_binary_response(request)
     try:
         result = await _kv_session_manager(request).run_turn(
             session_id=str(data["session_id"]),
@@ -125,10 +135,7 @@ async def kv_lab_session_turn(request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except SessionClosedError as exc:
         raise HTTPException(status_code=410, detail=str(exc)) from exc
-    response = {"status": "ok", "result": result}
-    if binary:
-        return Response(content=msgspec.msgpack.encode(response), media_type="application/msgpack")
-    return response
+    return _kv_result(result, binary)
 
 
 @router.post("/kv_lab/session/close", dependencies=[Depends(require_kv_mutations)])
