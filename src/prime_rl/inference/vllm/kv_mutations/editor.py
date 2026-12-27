@@ -28,6 +28,7 @@ from __future__ import annotations
 import hashlib
 import math
 import time
+from bisect import bisect_left
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, Sequence
 
@@ -1592,6 +1593,31 @@ class KVSessionEditor:
             ids = np.take(table, logical, mode="clip")
         return ids, slots
 
+    def _visible_null_pages(self, gid: int, pages: list[Any], computed: int) -> list[int]:
+        """Sliding-window pages brought back into view by shortening a request.
+
+        vLLM's null page is a sentinel. Never point a readable position at
+        it or at uninitialized pool storage. Only the window needs new pages.
+        """
+        group = self.anatomy.groups[gid]
+        window = getattr(group, "sliding_window", None)
+        if not window:
+            return []
+        bs = group.block_size
+        first = max(0, computed + 1 - window) // bs
+        return [idx for idx in range(first, math.ceil(computed / bs)) if pages[idx].is_null]
+
+    def _compact_layer_metas(self, gid: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "layer_name": name,
+                "head_size": int(info.head_size),
+                "axes": (int(info.block_axis), int(info.slot_axis), int(info.head_axis), int(info.dim_axis)),
+            }
+            for name in self.anatomy.groups[gid].layer_names
+            if (info := self.anatomy.layers.get(name)) is not None
+        ]
+
     def evict_blocks(
         self,
         req_id: str,
@@ -1635,17 +1661,45 @@ class KVSessionEditor:
         for gid, mgr in enumerate(self.coordinator.single_type_managers):
             self._cow_isolate_blocks(req_id, gid, [old_computed // mgr.block_size])
 
-        for gid, mgr in enumerate(self.coordinator.single_type_managers):
-            ratio = unit_bs // mgr.block_size
-            pages = mgr.req_to_blocks[req_id]
-            retain = np.ones(len(pages), dtype=np.bool_)
-            for ub in drop_unit_blks:
-                retain[ub * ratio : (ub + 1) * ratio] = False
-            to_free = [pages[i] for i in np.flatnonzero(~retain) if not pages[i].is_null]
-            mgr.req_to_blocks[req_id] = [pages[i] for i in np.flatnonzero(retain)]
-            if to_free:
-                self.block_pool.free_blocks(reversed(to_free))
-            blocks_freed_by_group[gid] = len(to_free)
+        pending = []
+        reserved = []
+        clears = []
+        try:
+            for gid, mgr in enumerate(self.coordinator.single_type_managers):
+                ratio = unit_bs // mgr.block_size
+                pages = mgr.req_to_blocks[req_id]
+                retain = np.ones(len(pages), dtype=np.bool_)
+                for ub in drop_unit_blks:
+                    retain[ub * ratio : (ub + 1) * ratio] = False
+                dropped = [pages[i] for i in np.flatnonzero(~retain) if not pages[i].is_null]
+                kept = [pages[i] for i in np.flatnonzero(retain)]
+                revived = self._visible_null_pages(gid, kept, len(keep_positions))
+                if revived:
+                    fresh = self.block_pool.get_new_blocks(len(revived))
+                    reserved.extend(fresh)
+                    for idx, page in zip(revived, fresh, strict=True):
+                        kept[idx] = page
+                    clears.append({
+                        "group_id": gid,
+                        "src_block_ids": [],
+                        "src_slot_ids": [],
+                        "dst_block_ids": [],
+                        "dst_slot_ids": [],
+                        "fresh_block_ids": [int(b.block_id) for b in fresh],
+                        "layers": self._compact_layer_metas(gid),
+                    })
+                pending.append((mgr, kept, dropped))
+                blocks_freed_by_group[gid] = len(dropped)
+            if clears:
+                self._run_edit(worker_compact_groups, clears)
+        except BaseException:
+            if reserved:
+                self.block_pool.free_blocks(reserved)
+            raise
+        for mgr, kept, dropped in pending:
+            mgr.req_to_blocks[req_id] = kept
+            if dropped:
+                self.block_pool.free_blocks(reversed(dropped))
 
         first_dropped_pos = drop_unit_blks[0] * unit_bs
         old_len, new_len = self._sync_request_tokens_after_eviction(req, keep_positions, first_dropped_pos)
@@ -1710,7 +1764,6 @@ class KVSessionEditor:
             # Compact each HMA group independently (handles per-group block_size & SWA/sconv _null_blocks!)
             for gid, mgr in enumerate(self.coordinator.single_type_managers):
                 bs = mgr.block_size
-                group_info = self.anatomy.groups[gid]
                 old_blocks = mgr.req_to_blocks[req_id]
 
                 prefix_blks_kept = first_dropped_pos // bs
@@ -1730,10 +1783,12 @@ class KVSessionEditor:
                 allocate[dst_logical] = True
                 if new_num_blks > prefix_blks_kept:
                     allocate[-1] = True
+                new_blocks = list(old_blocks[:prefix_blks_kept]) + [mgr._null_block] * (new_num_blks - prefix_blks_kept)
+                revived = self._visible_null_pages(gid, new_blocks, new_computed)
+                allocate[revived] = True
                 alloc_indices = np.flatnonzero(allocate)
                 fresh_blocks = self.block_pool.get_new_blocks(len(alloc_indices)) if alloc_indices.size else []
                 reserved.extend(fresh_blocks)
-                new_blocks = list(old_blocks[:prefix_blks_kept]) + [mgr._null_block] * (new_num_blks - prefix_blks_kept)
                 for idx, page in zip(alloc_indices, fresh_blocks, strict=True):
                     new_blocks[idx] = page
                 fresh_block_ids = [int(nb.block_id) for nb in fresh_blocks]
@@ -1748,20 +1803,7 @@ class KVSessionEditor:
                             "dst_block_ids": _wire_ids(dst_ids[dst_logical]),
                             "dst_slot_ids": _wire_ids(dst_s),
                             "fresh_block_ids": fresh_block_ids,
-                            "layers": [
-                                {
-                                    "layer_name": lname,
-                                    "head_size": int(self.anatomy.layers[lname].head_size),
-                                    "axes": (
-                                        int(self.anatomy.layers[lname].block_axis),
-                                        int(self.anatomy.layers[lname].slot_axis),
-                                        int(self.anatomy.layers[lname].head_axis),
-                                        int(self.anatomy.layers[lname].dim_axis),
-                                    ),
-                                }
-                                for lname in group_info.layer_names
-                                if lname in self.anatomy.layers
-                            ],
+                            "layers": self._compact_layer_metas(gid),
                         }
                     )
 
@@ -1771,7 +1813,7 @@ class KVSessionEditor:
                 group_stats[gid] = {
                     "old_logical_blocks": len(old_blocks),
                     "new_logical_blocks": len(new_blocks),
-                    "prefix_blocks_reused": prefix_blks_kept,
+                    "prefix_blocks_reused": prefix_blks_kept - sum(i < prefix_blks_kept for i in revived),
                     "allocated_blocks": len(fresh_blocks),
                     "freed_blocks": len(old_suffix_non_null),
                     "slots_copied": len(new_pos),
@@ -2151,6 +2193,27 @@ class KVSessionEditor:
     # ------------------------------------------------------------------
     # Deterministic MutationProgram Execution & Teacher-Forced RL Replay
     # ------------------------------------------------------------------
+    def _resident_starts(self, req_id: str) -> dict[str, int]:
+        """First live token per sliding cache, including retained partial pages.
+
+        Inkling's SlidingWindowManager retires a prefix of complete pages.
+        Query the live table rather than guessing the cut from the model
+        window; prefill chunking and prior edits affect actual residency.
+        """
+        starts: dict[str, int] = {}
+        for gid, mgr in enumerate(self.coordinator.single_type_managers):
+            group = self.anatomy.groups[gid]
+            kind = group.kind
+            if kind not in ("swa_attn", "sconv"):
+                continue
+            key = "swa_starts" if kind == "swa_attn" else "sconv_starts"
+            pages = mgr.req_to_blocks[req_id]
+            first = bisect_left(pages, True, key=lambda b: not b.is_null) * group.block_size
+            if key in starts and starts[key] != first:
+                raise ValueError(f"Inconsistent {kind} residency across cache groups")
+            starts[key] = first
+        return starts
+
     def apply_mutation_op(
         self,
         req_id: str,
@@ -2158,7 +2221,30 @@ class KVSessionEditor:
         *,
         resolve_req_fn: Callable[[str], str] | None = None,
     ) -> MutationRecord:
-        """Execute one serialized `MutationOp` deterministically on a parked session."""
+        """Execute one serialized op and return physical window cuts for the journal."""
+        self._assert_parked(req_id)
+        src_id = req_id
+        if op.op == "import_span_kv":
+            raw_src = op.src_snapshot_id or op.src_agent_id or req_id
+            src_id = resolve_req_fn(raw_src) if resolve_req_fn is not None else raw_src
+            self._assert_parked(src_id)
+        before = self._resident_starts(req_id)
+        source = self._resident_starts(src_id) if src_id != req_id else before
+        rec = self._execute_mutation(req_id, op, src_id)
+        changes_length = op.op in ("evict_blocks", "evict_and_compact_tokens") or (
+            op.op == "import_span_kv" and (op.append or op.positions is None)
+        )
+        after = self._resident_starts(req_id) if changes_length else before
+        for key, first in before.items():
+            if key == "sconv_starts" and not changes_length and op.scope not in ("sconv", "all"):
+                continue
+            if key == "swa_starts" and not changes_length and op.scope not in ("swa_attn", "all_attn", "all"):
+                continue
+            if first or source[key] or changes_length:
+                rec.details[key] = [source[key], first, after[key]]
+        return rec
+
+    def _execute_mutation(self, req_id: str, op: MutationOp, src_id: str) -> MutationRecord:
         if op.op == "scale_kv":
             assert op.positions is not None
             return self.scale_kv(
@@ -2199,11 +2285,9 @@ class KVSessionEditor:
             )
         elif op.op == "import_span_kv":
             assert op.src_positions is not None
-            raw_src = op.src_snapshot_id or op.src_agent_id or req_id
-            src_rid = resolve_req_fn(raw_src) if resolve_req_fn is not None else raw_src
             return self.import_span_kv(
                 req_id,
-                src_rid,
+                src_id,
                 op.src_positions,
                 op.positions,
                 append=bool(op.append or op.positions is None),

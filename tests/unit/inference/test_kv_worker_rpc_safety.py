@@ -909,3 +909,48 @@ def test_unknown_snapshot_release_does_not_forget_an_active_session(monkeypatch)
     editor.get_free_block_count = lambda: 12
     assert not editor.release_snapshot("r")["released"]
     assert "r" in editor.sessions
+
+
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_eviction_reopens_retired_pages_as_private_zeros(monkeypatch, fast, fail):
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp
+
+    editor, cache = _parked_editor(monkeypatch, distributed=True)
+    group = editor.anatomy.groups[0]
+    editor._assert_parked = lambda rid: SimpleNamespace(num_computed_tokens=12, num_tokens=12)
+    group.kind = "swa_attn"
+    group.sliding_window = 8
+    mgr = editor.coordinator.single_type_managers[0]
+    pages = mgr.req_to_blocks["r"].copy()
+    # The old first page is missing. Evicting page one brings it into view.
+    mgr._null_block = pages[0]
+    before = cache.clone()
+    fresh = [SimpleNamespace(block_id=i, is_null=False) for i in (3, 4)]
+    released = []
+    editor.block_pool.get_num_free_blocks = lambda: 2
+    editor.block_pool.free_blocks = released.extend
+    editor.block_pool.get_new_blocks = lambda n: fresh[:n]
+    editor._sync_request_tokens_after_eviction = lambda req, kept, first: (12, len(kept))
+    op = (MutationOp("evict_blocks", scope="all", blocks=[1]) if fast
+          else MutationOp("evict_and_compact_tokens", scope="all", positions=list(range(4, 8))))
+    if fail:
+        def broken(*args, **kwargs):
+            raise RuntimeError("failed clear")
+
+        editor._collective_rpc_checked = broken
+        with pytest.raises(RuntimeError, match="failed clear"):
+            editor.apply_mutation_op("r", op)
+        assert mgr.req_to_blocks["r"] == pages
+        assert released == fresh[:1 if fast else 2]
+        assert torch.equal(cache, before)
+        return
+
+    result = editor.apply_mutation_op("r", op)
+    assert result.details["swa_starts"] == [4, 4, 0]
+    kept = mgr.req_to_blocks["r"]
+    assert len(kept) == 2 and kept[0] is fresh[0]
+    assert not cache[:, kept[0].block_id].any()
+    assert torch.equal(cache[:, kept[1].block_id, :3], before[:, 2, :3])
+    assert torch.equal(cache[:, 0], before[:, 0])  # never write the shared sentinel
+    assert {b.block_id for b in released} == ({1} if fast else {1, 2})

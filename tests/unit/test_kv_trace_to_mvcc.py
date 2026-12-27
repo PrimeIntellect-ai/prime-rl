@@ -1189,3 +1189,33 @@ def test_dag_prefix_preserves_transitive_edit_checkpoints():
         if size:
             _mvcc._build_dag_event_schedule(cut, 0, size, allow_padding=False)
     assert prog.truncate(9).to_json() == prog.to_json()
+
+
+def test_sliding_residency_filters_both_ends_and_revives_zeros():
+    import torch
+
+    # Source 0 is retired. Destination 1 is also retired. Only 5 -> 10
+    # remains valid in sliding layers, while full attention copies all pairs.
+    ops = [
+        MutationOp("copy_span_kv", src_positions=[0, 4, 5], positions=[8, 1, 10], swa_starts=[4, 4, 4]),
+        MutationOp("evict_blocks", scope="all", blocks=[1], swa_starts=[4, 4, 0]),
+        MutationOp("affine_kv", scope="swa_attn", positions=[1], k_bias=0.25),
+    ]
+    program = MutationProgram("window", segments=[
+        TurnSegment(0, list(range(11)), [], [], edits_after_turn=ops),
+        TurnSegment(1, [80, 81], [], []),
+    ])
+    config = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0], sliding_window_size=8)
+    program = MutationProgram.from_json(program.to_json())
+    plan = compile_inkling2_mvcc_plan([program], [13], config, unit_block_size=4, device="cpu", pad_to_buckets=False)
+    for layer in plan.layer_plans:
+        x = torch.arange(1, 14, dtype=torch.float32).view(1, 1, 13, 1).requires_grad_()
+        k, _ = layer.materialize_kv(x, x)
+        order = layer.kv_phys_pos[0, 1]
+        visible = k.flatten()[order[:, None].eq(torch.arange(7)).int().argmax(dim=0)]
+        if layer.is_sliding:
+            assert visible.tolist() == [0.0, 0.25, 0.0, 0.0, 9.0, 10.0, 6.0]
+            visible.sum().backward()
+            assert x.grad.flatten().nonzero().flatten().tolist() == [5, 8, 9]
+        else:
+            assert visible.tolist() == [1.0, 5.0, 3.0, 4.0, 1.0, 10.0, 6.0]

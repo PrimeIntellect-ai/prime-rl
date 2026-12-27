@@ -525,8 +525,9 @@ def compile_inkling2_mvcc_plan(
             keep_masks[key] = _surviving_positions(op, length, block_size)
         return keep_masks[key]
 
-    def _sconv_snapshot_with_window(live: np.ndarray) -> np.ndarray:
-        first = max(0, (len(live) // sconv_k - 1) * sconv_k)
+    def _sconv_snapshot_with_window(live: np.ndarray, first: int | None = None) -> np.ndarray:
+        if first is None:
+            first = max(0, (len(live) // sconv_k - 1) * sconv_k)
         if first == 0:
             return live
         snapshot = np.full_like(live, -1)
@@ -540,9 +541,12 @@ def compile_inkling2_mvcc_plan(
         segs_by_key: dict[tuple[str, int], TurnSegment],
         doc_ubs: int,
     ) -> np.ndarray:
+        starts = op.sconv_starts
         if op.op in ("evict_blocks", "evict_and_compact_tokens"):
             keep = _keep(op, len(live), doc_ubs)
-            return live if keep.all() else _sconv_snapshot_with_window(live)[keep]
+            if keep.all():
+                return live
+            return _sconv_snapshot_with_window(live, starts[1] if starts else None)[keep]
         if op.op == "import_span_kv" and (op.append or op.positions is None):
             src_positions = [int(p) for p in (op.src_positions or [])]
             if not src_positions:
@@ -552,9 +556,10 @@ def compile_inkling2_mvcc_plan(
             if src_aid is not None and src_tidx is not None:
                 src_seg = segs_by_key[(src_aid, int(src_tidx))]
                 ec = len(src_seg.edits_after_turn) if op.src_edit_idx is None else int(op.src_edit_idx)
-                src_live = _sconv_snapshot_with_window(sconv_ckpts[(src_aid, int(src_tidx), ec)])
+                src_live = sconv_ckpts[(src_aid, int(src_tidx), ec)]
             else:
-                src_live = _sconv_snapshot_with_window(live)
+                src_live = live
+            src_live = _sconv_snapshot_with_window(src_live, starts[0] if starts else None)
             appended = np.full(len(src_positions), -1, dtype=np.int64)
             if op.scope in ("all", "sconv"):
                 for i, sp in enumerate(src_positions):
@@ -664,14 +669,16 @@ def compile_inkling2_mvcc_plan(
                 value_ops.extend(agent.fork_from.fork_edits)
             for seg in agent.segments:
                 value_ops.extend(seg.edits_after_turn)
+    has_window_edits = any(
+        op.op == "import_span_kv" or (op.swa_starts is not None and any(op.swa_starts)) for op in value_ops
+    )
     value_ops = [op for op in value_ops if op.op not in ("evict_blocks", "evict_and_compact_tokens")]
-    has_import = any(op.op == "import_span_kv" for op in value_ops)
 
     def _kv_layout_signature(layer_idx: int, pass_idx: int) -> tuple:
         sliding = layer_is_sliding[layer_idx]
         applied = tuple(_op_applies_to_layer(op, layer_idx, sliding, pass_idx) for op in value_ops)
-        # Imports also depend on sliding-window null blocks on the source.
-        return (sliding if has_import else None, applied)
+        # Never share a full-attention layout with a masked sliding-window copy.
+        return (sliding if has_window_edits else None, applied)
 
     q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
     q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
@@ -713,8 +720,21 @@ def compile_inkling2_mvcc_plan(
                 segs_by_key: dict[tuple[str, int], TurnSegment],
                 doc_ubs: int,
             ) -> np.ndarray:
+                starts = op.swa_starts if is_s else None
+                src_min, dst_min, after_min = starts or (0, 0, 0)
                 if op.op in ("evict_blocks", "evict_and_compact_tokens"):
-                    return live_cols[_keep(op, len(live_cols), doc_ubs)]
+                    keep = _keep(op, len(live_cols), doc_ubs)
+                    out = live_cols[keep]
+                    if dst_min:
+                        # A surviving token from a retired page is zero when
+                        # compaction or a window shift makes it readable again.
+                        missing_end = int(np.count_nonzero(keep[:dst_min]))
+                        first = min(after_min, max(0, len(out) - sliding_window + 1))
+                        if first < missing_end:
+                            count = missing_end - first
+                            shadow_steps.append(ShadowStep(kind="zero", zero_count=count))
+                            out[first:missing_end] = _reserve_shadow(doc_idx, count)
+                    return out
 
                 if op.op == "import_span_kv":
                     src_pos = [int(p) for p in (op.src_positions or [])]
@@ -734,9 +754,9 @@ def compile_inkling2_mvcc_plan(
                         if not applies:
                             shadow_steps.append(ShadowStep(kind="zero", zero_count=m))
                             return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
-                        # Determine SWA null blocks on source (matching vLLM SlidingWindowManager)
-                        swa_min_alive = 0
-                        if is_s and sliding_window > 0 and len(src_live) > sliding_window:
+                        # Older journals did not record physical cache residency.
+                        swa_min_alive = src_min
+                        if starts is None and is_s and sliding_window > 0 and len(src_live) > sliding_window:
                             swa_min_alive = max(0, ((len(src_live) - sliding_window) // doc_ubs) * doc_ubs)
                         src_cols = [
                             src_live[sp] if (0 <= sp < len(src_live) and sp >= swa_min_alive) else -1
@@ -760,7 +780,7 @@ def compile_inkling2_mvcc_plan(
                         pairs = [
                             (sp, dp)
                             for sp, dp in zip(src_pos, dst_pos)
-                            if 0 <= sp < len(src_live) and 0 <= dp < len(live_cols)
+                            if src_min <= sp < len(src_live) and dst_min <= dp < len(live_cols)
                         ]
                         if not pairs:
                             return live_cols
@@ -786,7 +806,7 @@ def compile_inkling2_mvcc_plan(
                     return live_cols
 
                 if op.op in ("scale_kv", "affine_kv"):
-                    pos_list = sorted(set(int(p) for p in (op.positions or []) if 0 <= int(p) < len(live_cols)))
+                    pos_list = sorted(set(int(p) for p in (op.positions or []) if dst_min <= int(p) < len(live_cols)))
                     if not pos_list:
                         return live_cols
                     src_cols = live_cols[pos_list]
@@ -815,7 +835,7 @@ def compile_inkling2_mvcc_plan(
                     pairs = [
                         (sp, dp)
                         for sp, dp in zip(src_pos, dst_pos)
-                        if 0 <= sp < len(live_cols) and 0 <= dp < len(live_cols)
+                        if src_min <= sp < len(live_cols) and dst_min <= dp < len(live_cols)
                     ]
                     if not pairs:
                         return live_cols
