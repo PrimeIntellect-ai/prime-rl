@@ -220,9 +220,8 @@ class EngineCoreKVAdapter:
             op_dicts = payload.get("mutation_ops") or []
             records = []
             t0 = time.perf_counter()
-            for op_d in op_dicts:
-                mut_op = MutationOp.from_dict(op_d)
-                rec = self.editor.apply_mutation_batch(rid, [mut_op], resolve_req_fn=self._resolve_req_id)[0]
+            ops = [MutationOp.from_dict(op_d) for op_d in op_dicts]
+            for rec in self.editor.apply_mutation_batch(rid, ops, resolve_req_fn=self._resolve_req_id):
                 records.append(
                     {
                         "op": rec.op,

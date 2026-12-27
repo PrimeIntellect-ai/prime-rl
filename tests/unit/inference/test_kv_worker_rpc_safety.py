@@ -1040,3 +1040,34 @@ def test_bad_batch_fails_before_touching_cache(monkeypatch, failure):
         editor.apply_mutation_batch("r", ops)
     assert torch.equal(cache, before)
     assert not editor.sessions["r"].mutations
+
+
+def test_rpc_adapter_preserves_batch_across_dispatch(monkeypatch):
+    from prime_rl.inference.vllm.kv_mutations.editor import KVSession
+    from prime_rl.inference.vllm.kv_mutations.rpc_handler import EngineCoreKVAdapter
+
+    adapter = object.__new__(EngineCoreKVAdapter)
+    editor, cache = _parked_editor(monkeypatch, distributed=True)
+    adapter.editor = editor
+    adapter.scheduler = SimpleNamespace(requests={"r": object()})
+    editor.anatomy.groups[0].kind = "swa_attn"
+    editor.sessions["r"] = KVSession("r")
+    editor._snapshot_reqs = {}
+    editor.get_free_block_count = lambda: 5
+    calls = []
+    send = editor._collective_rpc_checked
+
+    def count(fn, args):
+        calls.append(fn.__name__)
+        return send(fn, args)
+
+    editor._collective_rpc_checked = count
+    ops = [{"op": "scale_kv", "positions": [5], "k_scale": 1.25}] * 2
+    saved = cache.clone()
+    with pytest.raises(ValueError):
+        adapter.dispatch("apply_batch", {"req_id": "r", "mutation_ops": [*ops, {"op": "scale_kv", "positions": [11]}]})
+    assert not calls and torch.equal(cache, saved)
+    response = adapter.dispatch("apply_batch", {"req_id": "r", "mutation_ops": ops})
+    assert calls == ["worker_apply_affines"]
+    assert all(item["details"]["batch_size"] == 2 for item in response["records"])
+    assert torch.equal(cache[0, 1, 1], saved[0, 1, 1] * 1.25 * 1.25)
