@@ -395,3 +395,77 @@ def test_aux_output_reanchor_handles_forward_jump_over_incomplete_tail_block():
         # Subsequent capture MUST succeed without AssertionError!
         buf.capture(req_id, incoming_start, np.ones((bs, 2), dtype=np.int32))
         assert state.capture_cursor == incoming_start
+
+
+def test_aux_output_reanchor_updates_vllm035_buffer_start_and_head_rows():
+    """Regression for Job 1433 crash: vLLM 0.35 state.buffer_start=1440 stayed stale after KV eviction
+    rewound request to target=1326 (block_start=1324), causing aux_output_pd._commit_output to compute
+    skip = 1440 - 1326 = 114 and call buffer.capture(req_id, 1440, ...) while tail expected 1324."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    import numpy as np
+    from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import reanchor_aux_worker_request_locked
+
+    @dataclass
+    class _Tail:
+        slot: int
+        block_start: int
+        length: int = 0
+
+    class _FakeBuf:
+        def __init__(self, block_size: int):
+            self.block_size = block_size
+            self._rows = np.zeros((8, block_size, 2), dtype=np.int32)
+            self._free_slots = list(range(7, -1, -1))
+            self._requests: dict[str, _Tail] = {}
+
+        def _tail(self, req_id: str, block_start: int) -> _Tail:
+            t = self._requests.get(req_id)
+            if t is not None:
+                assert t.block_start == block_start, f"expected={t.block_start}, actual={block_start}"
+                return t
+            t = _Tail(self._free_slots.pop(), block_start)
+            self._requests[req_id] = t
+            return t
+
+        def discard(self, req_id: str) -> None:
+            t = self._requests.pop(req_id, None)
+            if t is not None:
+                self._free_slots.append(t.slot)
+
+        def release_block(self, _rows) -> None:
+            pass
+
+        def capture(self, req_id: str, token_start: int, rows: np.ndarray) -> None:
+            bs = self.block_size
+            block_start = (token_start // bs) * bs
+            local_start = token_start - block_start
+            if req_id not in self._requests and local_start == 0 and len(rows) >= bs:
+                return
+            tail = self._tail(req_id, block_start)
+            assert local_start == tail.length, f"expected={block_start + tail.length}, actual={token_start}"
+
+    for bs, stale_buf_start, target in [(4, 1440, 1326), (16, 1440, 1324), (16, 1440, 1328)]:
+        buf = _FakeBuf(bs)
+        req_id = "kv_evict_req"
+        state = SimpleNamespace(
+            capture_cursor=1500,
+            scheduled_cursor=1500,
+            emit_cursor=1435,
+            buffer_start=stale_buf_start,
+            aux_output_keys=[],
+            pending_blocks=[],
+        )
+        aux = SimpleNamespace(
+            _buffer=buf,
+            _requests={req_id: state},
+            _generation=0,
+            _prime_rl_head_rows={req_id: (1435, np.ones((5, 2), dtype=np.int32))},
+            _publish_blocks=lambda *a, **k: None,
+        )
+        reanchor_aux_worker_request_locked(aux, req_id, target, preserve_prefix=True)
+        # aux_output_pd._commit_output computes skip = max(state.buffer_start - capture_start, 0)
+        skip = max(state.buffer_start - target, 0)
+        assert skip == 0, f"stale buffer_start={state.buffer_start} caused non-zero skip={skip} for target={target}"
+        assert req_id not in aux._prime_rl_head_rows
+        buf.capture(req_id, target + skip, np.ones((bs * 2, 2), dtype=np.int32))

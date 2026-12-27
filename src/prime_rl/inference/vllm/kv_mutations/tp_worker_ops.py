@@ -577,6 +577,17 @@ def reanchor_aux_worker_request_locked(
         state.capture_cursor = target
         state.scheduled_cursor = target
         state.emit_cursor = min(state.emit_cursor, target)
+        if hasattr(state, "buffer_start"):
+            state.buffer_start = min(int(state.buffer_start), target_block_start)
+        heads = getattr(aux, "_prime_rl_head_rows", None)
+        if isinstance(heads, dict) and req_id in heads:
+            head_start, head_rows = heads[req_id]
+            buf_start = int(getattr(state, "buffer_start", target_block_start))
+            keep_len = max(min(target, buf_start) - head_start, 0)
+            if keep_len <= 0:
+                heads.pop(req_id, None)
+            else:
+                heads[req_id] = (head_start, head_rows[:keep_len])
         return {"active": True, "found": True, "new_cursor": target, "mode": "tail_rewind"}
 
     # General rewind / re-anchor: optionally preserve [target_block_start, target) if it is
@@ -607,6 +618,20 @@ def reanchor_aux_worker_request_locked(
         state.emit_cursor = min(state.emit_cursor, target)
     else:
         state.emit_cursor = target
+    if hasattr(state, "buffer_start"):
+        state.buffer_start = min(int(state.buffer_start), target_block_start) if preserve_prefix else target_block_start
+    heads = getattr(aux, "_prime_rl_head_rows", None)
+    if isinstance(heads, dict) and req_id in heads:
+        if preserve_prefix:
+            head_start, head_rows = heads[req_id]
+            buf_start = int(getattr(state, "buffer_start", target_block_start))
+            keep_len = max(min(target, buf_start) - head_start, 0)
+            if keep_len <= 0:
+                heads.pop(req_id, None)
+            else:
+                heads[req_id] = (head_start, head_rows[:keep_len])
+        else:
+            heads.pop(req_id, None)
     return {"active": True, "found": True, "new_cursor": target, "mode": "reanchor"}
 
 
