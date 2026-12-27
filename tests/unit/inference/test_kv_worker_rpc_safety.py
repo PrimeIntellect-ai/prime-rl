@@ -319,3 +319,79 @@ def test_kv_stats_and_probe_attention_reduce_modes_tp_parity_and_compact_json() 
         tp_worker_ops._get_worker_raw_tensor = orig_get_raw
         tp_worker_ops._get_tp_rank_and_size = orig_get_tp
 
+
+def test_aux_output_reanchor_handles_forward_jump_over_incomplete_tail_block():
+    """Regression for Job 1432 crash: capture_start=1328 jumping over incomplete tail at block_start=1324
+    while async scheduling already advanced scheduled_cursor > capture_cursor."""
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+    import numpy as np
+    from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import reanchor_aux_worker_request_locked
+
+    @dataclass
+    class _Tail:
+        slot: int
+        block_start: int
+        length: int = 0
+
+    class _FakeBuf:
+        def __init__(self, block_size: int):
+            self.block_size = block_size
+            self._rows = np.zeros((8, block_size, 2), dtype=np.int32)
+            self._free_slots = list(range(7, -1, -1))
+            self._requests: dict[str, _Tail] = {}
+
+        def _tail(self, req_id: str, block_start: int) -> _Tail:
+            t = self._requests.get(req_id)
+            if t is not None:
+                assert t.block_start == block_start, f"expected={t.block_start}, actual={block_start}"
+                return t
+            t = _Tail(self._free_slots.pop(), block_start)
+            self._requests[req_id] = t
+            return t
+
+        def discard(self, req_id: str) -> None:
+            t = self._requests.pop(req_id, None)
+            if t is not None:
+                self._free_slots.append(t.slot)
+
+        def release_block(self, _rows) -> None:
+            pass
+
+        def capture(self, req_id: str, token_start: int, rows: np.ndarray) -> None:
+            bs = self.block_size
+            pos = token_start
+            block_start = (pos // bs) * bs
+            local_start = pos - block_start
+            if req_id not in self._requests and local_start == 0 and len(rows) >= bs:
+                return
+            tail = self._tail(req_id, block_start)
+            assert local_start == tail.length, f"expected={block_start + tail.length}, actual={pos}"
+
+    for bs, tail_start, tail_len, incoming_start in [
+        (4, 1324, 2, 1328),    # Exact Job 1432 failure: block_size=4, expected=1324, actual=1328
+        (16, 1312, 12, 1328),  # Same failure mode at block_size=16 (aligned jump)
+        (16, 1312, 12, 1331),  # Forward jump to a mid-block position in a later block
+    ]:
+        buf = _FakeBuf(bs)
+        req_id = "kv_test_req"
+        t = buf._tail(req_id, tail_start)
+        t.length = tail_len
+        state = SimpleNamespace(
+            capture_cursor=tail_start + tail_len,
+            scheduled_cursor=incoming_start + 19,  # async scheduler ahead of capture_cursor!
+            emit_cursor=tail_start,
+            aux_output_keys=[],
+            pending_blocks=[],
+        )
+        aux = SimpleNamespace(_buffer=buf, _requests={req_id: state}, _generation=0, _publish_blocks=lambda *a, **k: None)
+
+        # Simulate the exact guard added in patches.py:_commit_output
+        tail = buf._requests.get(req_id)
+        assert tail is not None and incoming_start != tail.block_start + tail.length
+        reanchor_aux_worker_request_locked(
+            aux, req_id, incoming_start, preserve_prefix=(incoming_start < tail.block_start + tail.length)
+        )
+        # Subsequent capture MUST succeed without AssertionError!
+        buf.capture(req_id, incoming_start, np.ones((bs, 2), dtype=np.int32))
+        assert state.capture_cursor == incoming_start

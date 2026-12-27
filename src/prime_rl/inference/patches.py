@@ -762,6 +762,7 @@ def monkey_patch_aux_output_resumable_kv():
                     continue
                 capture_start = int(token_start)
                 capture_cursor = state.capture_cursor
+                tail = buf._requests.get(request_id)
                 if capture_cursor is not None and capture_start < capture_cursor:
                     # Async streaming stop-token rollback or KV eviction moved cursor backwards.
                     reanchor_aux_worker_request_locked(
@@ -770,12 +771,19 @@ def monkey_patch_aux_output_resumable_kv():
                         capture_start,
                         preserve_prefix=True,
                     )
-                elif (
-                    capture_cursor is not None
-                    and capture_start > capture_cursor
-                    and capture_cursor >= state.scheduled_cursor
-                ):
-                    # KV import/append jumped forward without a spec-decode rejection gap.
+                elif tail is not None and capture_start != tail.block_start + tail.length:
+                    # Existing incomplete tail block does not match incoming capture_start
+                    # (e.g. forward jump past an incomplete block after prefix cache hit,
+                    # KV edit, or async scheduling advancing scheduled_cursor ahead of capture_cursor).
+                    reanchor_aux_worker_request_locked(
+                        self,
+                        request_id,
+                        capture_start,
+                        preserve_prefix=(capture_start < tail.block_start + tail.length),
+                    )
+                elif tail is None and capture_start % block_size != 0:
+                    # Mid-block capture with no active tail block (e.g. forked/re-anchored session
+                    # or resumed turn starting mid-block).
                     reanchor_aux_worker_request_locked(
                         self,
                         request_id,
@@ -783,11 +791,11 @@ def monkey_patch_aux_output_resumable_kv():
                         preserve_prefix=False,
                     )
                 elif (
-                    capture_cursor is None
-                    and capture_start % block_size != 0
-                    and request_id not in buf._requests
+                    capture_cursor is not None
+                    and capture_start > capture_cursor
+                    and capture_cursor >= state.scheduled_cursor
                 ):
-                    # First capture of a mid-block forked/re-anchored session.
+                    # Block-aligned KV import/append jumped forward without a spec-decode rejection gap.
                     reanchor_aux_worker_request_locked(
                         self,
                         request_id,
