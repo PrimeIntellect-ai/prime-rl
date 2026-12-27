@@ -1428,3 +1428,40 @@ def test_relative_bias_and_window_mask_match_physical_distances_after_edits(exte
         expected = (dot + rel[0, q, 0, distance.clamp(0, extent - 1).long()] * (distance < extent))[visible]
         assert torch.equal(actual, expected)
         assert torch.equal(torch.autograd.grad(actual.sum(), rel)[0], torch.autograd.grad(expected.sum(), rel)[0])
+
+
+def test_packed_program_preserves_agent_layout_stop_labels_and_all_sampled_logprobs():
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram, ForkSpec
+
+    parent = AgentTraceProgram("p", segments=[
+        TurnSegment(0, [1, 2], [3, 4], [-1.0, -2.0]),
+        TurnSegment(1, [5], [6], [-3.0], False),
+    ])
+    child = AgentTraceProgram("c", fork_from=ForkSpec("p", 0), segments=[
+        TurnSegment(0, [7, 8], [9, 10], [-4.0, -5.0]),
+    ])
+    programs = [
+        MutationProgram("dag", agents=[parent, child]),
+        MutationProgram("single", [TurnSegment(0, [11, 12], [], [])]),
+    ]
+    cfg = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0], rel_extent=4)
+    batch = _mvcc.build_packed_mvcc_batch(programs, cfg, device="cpu")
+    assert batch.input_ids.tolist() == [[1, 2, 3, 5, 6, 7, 8, 9, 11, 12]]
+    assert batch.position_ids.tolist() == [[0, 1, 2, 3, 4, 3, 4, 5, 0, 1]]
+    assert batch.seq_lens.tolist() == [8, 2]
+    assert batch.turn_spans == [[(0, 3, 1), (3, 5, 3), (5, 8, 6)], [(8, 10, 9)]]
+    assert batch.labels[batch.loss_mask].tolist() == [3, 4, 6, 9, 10]
+    assert batch.labels[0, 4] == 0
+    assert batch.rollout_logprobs[batch.loss_mask].tolist() == [-1, -2, -3, -4, -5]
+
+
+@pytest.mark.parametrize("lp", [[], [1, 2], [None], [float("nan")], [float("-inf")]])
+def test_packed_batch_rejects_missing_or_invalid_targets(lp):
+    cfg = Inkling2TextConfig(num_hidden_layers=1)
+    with pytest.raises(ValueError, match="logprobs"):
+        _mvcc.build_packed_mvcc_batch([MutationProgram("bad", [TurnSegment(0, [4], [5], lp)])], cfg, device="cpu")
+    with pytest.raises(ValueError, match="context"):
+        _mvcc.build_packed_mvcc_batch([MutationProgram("no-prompt", [TurnSegment(0, [], [1, 2], [0., 0.])])],
+                                     cfg, device="cpu")
+    with pytest.raises(ValueError, match="computed"):
+        _mvcc.build_packed_mvcc_batch([MutationProgram("no-turns")], cfg, device="cpu")

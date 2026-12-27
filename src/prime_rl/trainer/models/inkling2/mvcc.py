@@ -1332,51 +1332,45 @@ def build_packed_mvcc_batch(
 ) -> PackedMVCCBatch:
     """Pack one or more `MutationProgram`s into a training micro-batch + `Inkling2MVCCPlan`."""
     dev = torch.device(device)
-    input_ids_all: list[int] = []
-    labels_all: list[int] = []
-    loss_mask_all: list[bool] = []
-    rollout_lp_all: list[float] = []
-    seq_lens_list: list[int] = []
+    seq_lens_list = [program_total_computed_tokens(prog) for prog in programs]
+    if not seq_lens_list or min(seq_lens_list) <= 0:
+        raise ValueError("Each packed MVCC document must contain at least one computed token")
+    total = sum(seq_lens_list)
+    input_ids = np.empty(total, dtype=np.int64)
+    labels = np.zeros(total, dtype=np.int64)
+    mask = np.zeros(total, dtype=np.bool_)
+    logprobs = np.zeros(total, dtype=np.float32)
     turn_spans: list[list[tuple[int, int, int]]] = []
-
+    start = 0
     for prog in programs:
-        doc_spans: list[tuple[int, int, int]] = []
-        doc_len = 0
-        for seg in prog.segments:
-            comp = segment_computed_tokens(seg)
-            seg_len = len(comp)
-            start_idx = len(input_ids_all)
-            input_ids_all.extend(comp)
-
-            # Build per-token labels: standard next-token inside `comp`, and for the last
-            # computed token of a turn that generated tokens, its label is `generated_token_ids[-1]`!
-            seg_labels = [0] * seg_len
-            for i in range(seg_len - 1):
-                seg_labels[i] = comp[i + 1]
-            if seg.generated_token_ids:
-                seg_labels[seg_len - 1] = int(seg.generated_token_ids[-1])
-            labels_all.extend(seg_labels)
-
-            seg_mask = [False] * seg_len
-            seg_lp = [0.0] * seg_len
-            n_gen = len(seg.generated_token_ids)
-            n_in = len(seg.input_token_ids)
-            # Generated token `j` is predicted at position `n_in - 1 + j` within this segment
-            gen_pred_start = start_idx + n_in - 1
-            for j in range(n_gen):
-                pos_in_seg = n_in - 1 + j
-                if 0 <= pos_in_seg < seg_len:
-                    seg_mask[pos_in_seg] = True
-                    if j < len(seg.rollout_logprobs) and seg.rollout_logprobs[j] is not None:
-                        seg_lp[pos_in_seg] = float(seg.rollout_logprobs[j])
-            loss_mask_all.extend(seg_mask)
-            rollout_lp_all.extend(seg_lp)
-
-            doc_spans.append((start_idx, start_idx + seg_len, gen_pred_start))
-            doc_len += seg_len
-
-        seq_lens_list.append(doc_len)
+        doc_spans = []
+        # Match build_event_schedule's physical packing order. Topological
+        # execution order can differ, e.g. a parent reading a later child.
+        for agent in _normalize_program_agents(prog):
+            for seg in agent.segments:
+                n_in = len(seg.input_token_ids)
+                n_gen = len(seg.generated_token_ids)
+                if n_in == 0:
+                    raise ValueError(f"Missing prediction context for {agent.agent_id} turn {seg.turn_idx}")
+                if len(seg.rollout_logprobs) != n_gen:
+                    raise ValueError(f"Missing or extra rollout logprobs for {agent.agent_id} turn {seg.turn_idx}")
+                end = start + _computed_length(seg)
+                split = start + n_in
+                pred = split - 1
+                input_ids[start:split] = seg.input_token_ids
+                input_ids[split:end] = seg.generated_token_ids[: end - split]
+                labels[start : end - 1] = input_ids[start + 1 : end]
+                # Keep the dropped sample as a target, never a KV column.
+                # Otherwise its own row is unscored and cannot predict itself.
+                if n_gen and seg.dropped_trailing_token:
+                    labels[end - 1] = seg.generated_token_ids[-1]
+                mask[pred : pred + n_gen] = True
+                logprobs[pred : pred + n_gen] = seg.rollout_logprobs
+                doc_spans.append((start, end, pred))
+                start = end
         turn_spans.append(doc_spans)
+    if not np.isfinite(logprobs).all():
+        raise ValueError("Non-finite rollout logprobs in packed MVCC batch")
 
     mvcc_plan = compile_inkling2_mvcc_plan(
         programs,
@@ -1387,11 +1381,11 @@ def build_packed_mvcc_batch(
     )
 
     return PackedMVCCBatch(
-        input_ids=torch.tensor([input_ids_all], dtype=torch.long, device=dev),
+        input_ids=torch.from_numpy(input_ids[None]).to(dev, non_blocking=True),
         position_ids=mvcc_plan.position_ids,
-        labels=torch.tensor([labels_all], dtype=torch.long, device=dev),
-        loss_mask=torch.tensor([loss_mask_all], dtype=torch.bool, device=dev),
-        rollout_logprobs=torch.tensor([rollout_lp_all], dtype=torch.float32, device=dev),
+        labels=torch.from_numpy(labels[None]).to(dev, non_blocking=True),
+        loss_mask=torch.from_numpy(mask[None]).to(dev, non_blocking=True),
+        rollout_logprobs=torch.from_numpy(logprobs[None]).to(dev, non_blocking=True),
         seq_lens=torch.tensor(seq_lens_list, dtype=torch.long, device=dev),
         mvcc_plan=mvcc_plan,
         turn_spans=turn_spans,
