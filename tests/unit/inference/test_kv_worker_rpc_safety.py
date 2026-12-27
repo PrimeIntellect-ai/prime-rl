@@ -1215,3 +1215,19 @@ def test_measured_batch_probes_the_merge_after_prior_edits_and_before_following_
     pre, post, actual = run(True)
     assert pre and pre == old_pre and post and post == old_post
     assert torch.equal(actual, expected)
+
+
+def test_vectorized_tool_rounding_matches_python_on_both_sides_of_decimal_ties():
+    import numpy as np
+
+    from prime_rl.inference.vllm.kv_mutations.editor import _rounded_values
+
+    for digits in (4, 5):
+        halfway = (np.arange(-301, 302) + 0.5) / (10**digits)
+        values = np.concatenate([
+            halfway, np.nextafter(halfway, -np.inf), np.nextafter(halfway, np.inf),
+            [-0.0, -1e-100, 1e-18, 1e15, -1e305, np.inf, -np.inf],
+        ])
+        expected = np.asarray([round(x, digits) for x in values.tolist()])
+        actual = np.asarray(_rounded_values(values, digits))
+        np.testing.assert_array_equal(expected.view(np.uint64), actual.view(np.uint64))

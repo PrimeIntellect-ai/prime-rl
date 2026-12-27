@@ -107,7 +107,11 @@ async def kv_lab_rpc(request: Request):
     op = data["op"]
     payload = data.get("payload", {})
     result = await engine_client(request).engine_core.call_utility_async("kv_lab_rpc", op, payload)
-    return _kv_result(result, _kv_binary_response(request))
+    binary = _kv_binary_response(request)
+    if not binary and op in ("kv_stats", "probe_attention"):
+        # Already plain lists and scalars. Skip the generic per-value FastAPI traversal.
+        return JSONResponse({"status": "ok", "result": result})
+    return _kv_result(result, binary)
 
 
 @router.post("/kv_lab/session/turn", dependencies=[Depends(require_kv_mutations)])

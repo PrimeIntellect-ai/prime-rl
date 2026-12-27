@@ -152,6 +152,24 @@ def _wire_ids(ids: np.ndarray) -> np.ndarray | list[int]:
     return ids.astype(np.min_scalar_type(int(ids.max(initial=0))), copy=False)
 
 
+def _rounded_values(values: np.ndarray, digits: int) -> list[float]:
+    """Match Python round on FP64 vectors of per-token tool results."""
+    if values.size < 64:
+        return [round(v, digits) for v in values.tolist()]
+    # Below 2**52 all half integers are representable. Multiplication
+    # cannot cross a rounding boundary without landing on it. Resolve
+    # those ties from the original FP64 value (e.g. 2.675 at 2 digits).
+    scale = 10**digits
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = values * scale
+        nearest = np.rint(scaled)
+        ambiguous = (np.abs(scaled - nearest) == 0.5) | (np.abs(scaled) >= 2**52)
+    out = (nearest / scale).tolist()
+    for i in np.flatnonzero(ambiguous):
+        out[i] = round(float(values[i]), digits)
+    return out
+
+
 def _rank_values(
     slices: list[dict[str, Any]], key: str, valid: Sequence[int], size: int, *, maximum: bool = False
 ) -> np.ndarray:
@@ -1116,9 +1134,9 @@ class KVSessionEditor:
                     "v_std": round(v_std_scalar, 4) if v_std_scalar is not None else None,
                 }
                 if reduce == "mean_heads":
-                    layer_entry["k_norm_mean_heads"] = [round(v, 4) for v in k_norm_mean_h]
+                    layer_entry["k_norm_mean_heads"] = _rounded_values(k_vals, 4)
                     layer_entry["v_norm_mean_heads"] = (
-                        [round(v, 4) for v in v_norm_mean_h] if v_norm_mean_h is not None else None
+                        _rounded_values(v_vals, 4) if v_vals is not None else None
                     )
                 layers_out.append(layer_entry)
                 continue
@@ -1129,6 +1147,8 @@ class KVSessionEditor:
             def _concat_heads(field_name: str) -> list[list[float]] | None:
                 if any(s[field_name] is None for s in slices):
                     return None
+                if len(slices) == 1 and len(valid_idx) == n_pos:
+                    return slices[0][field_name]
                 out_t: list[list[float]] = [[0.0] * n_heads_total for _ in range(n_pos)]
                 for local_i, target_i in enumerate(valid_idx):
                     row: list[float] = []
@@ -1146,13 +1166,11 @@ class KVSessionEditor:
             v_std = _concat_heads("v_std")
 
             k_norm_mean_h = [sum(row) / n_h for row in k_norm]
-            for i, val in enumerate(k_norm_mean_h):
-                pos_k_accum[i] += val
+            pos_k_accum += k_norm_mean_h
             v_norm_mean_h = None
             if v_norm is not None:
                 v_norm_mean_h = [sum(row) / n_h for row in v_norm]
-                for i, val in enumerate(v_norm_mean_h):
-                    pos_v_accum[i] += val
+                pos_v_accum += v_norm_mean_h
                 v_layer_count += 1
 
             layers_out.append(
@@ -1178,11 +1196,11 @@ class KVSessionEditor:
             "positions": pos_list,
             "reduce": reduce,
             "layers": layers_out,
-            "per_position_k_norm": [
-                round(v / n_layers, 4) if round_pos else (v / n_layers) for v in pos_k_accum.tolist()
-            ],
+            "per_position_k_norm": (
+                _rounded_values(pos_k_accum / n_layers, 4) if round_pos else (pos_k_accum / n_layers).tolist()
+            ),
             "per_position_v_norm": (
-                [round(v / v_layer_count, 4) if round_pos else (v / v_layer_count) for v in pos_v_accum.tolist()]
+                (_rounded_values(pos_v_accum / v_layer_count, 4) if round_pos else (pos_v_accum / v_layer_count).tolist())
                 if v_layer_count > 0
                 else []
             ),
@@ -1300,8 +1318,8 @@ class KVSessionEditor:
                     "max_score": round(max(max_over_heads) if max_over_heads else 0.0, 6),
                 }
                 if eff_reduce == "mean_heads":
-                    layer_entry["mean_over_heads"] = [round(v, 5) for v in mean_over_heads]
-                    layer_entry["max_over_heads"] = [round(v, 5) for v in max_over_heads]
+                    layer_entry["mean_over_heads"] = _rounded_values(means, 5)
+                    layer_entry["max_over_heads"] = _rounded_values(maxima, 5)
                 layers_out.append(layer_entry)
                 continue
 
@@ -1312,6 +1330,10 @@ class KVSessionEditor:
             mean_scores: list[list[float]] = []
             max_scores: list[list[float]] = []
             for s in slices:
+                if len(valid_k_idx) == n_k:
+                    mean_scores.extend(s["mean_scores"])
+                    max_scores.extend(s["max_scores"])
+                    continue
                 for h_row in s["mean_scores"]:
                     full_row = [0.0] * n_k
                     for local_i, target_i in enumerate(valid_k_idx):
@@ -1326,12 +1348,8 @@ class KVSessionEditor:
                     max_scores.append(full_row)
 
             n_h = max(len(mean_scores), 1)
-            mean_over_heads = [
-                sum(mean_scores[h][k] for h in range(len(mean_scores))) / n_h
-                for k in range(n_k)
-            ]
-            for k in range(n_k):
-                layer_accum[k] += mean_over_heads[k]
+            mean_over_heads = [sum(row) / n_h for row in zip(*mean_scores, strict=True)] if mean_scores else [0.0] * n_k
+            layer_accum += mean_over_heads
 
             layers_out.append(
                 {
@@ -1352,9 +1370,7 @@ class KVSessionEditor:
             "value_weighted": bool(value_weighted),
             "reduce": eff_reduce,
             "layers": layers_out,
-            "mean_over_layers": [
-                round(v / n_l, 5) if round_pos else (v / n_l) for v in layer_accum.tolist()
-            ],
+            "mean_over_layers": _rounded_values(layer_accum / n_l, 5) if round_pos else (layer_accum / n_l).tolist(),
             "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
