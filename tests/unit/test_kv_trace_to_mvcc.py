@@ -1393,3 +1393,38 @@ def test_unobserved_convolution_edits_use_the_normal_local_halo():
     plan = compile_inkling2_mvcc_plan([prog], [34], cfg, device="cpu")
     assert plan.sconv_for_visit(0) is None
     assert plan.sconv_for_visit(1).total == 35
+
+
+@pytest.mark.parametrize("extent", [1, 7, 16, 32])
+@pytest.mark.parametrize("recent", [True, False])
+def test_relative_bias_and_window_mask_match_physical_distances_after_edits(extent, recent):
+    import torch
+
+    ops = [
+        MutationOp("evict_and_compact_tokens", positions=[2, 3, 4, 5, 6, 7, 8]),
+        MutationOp("affine_kv", positions=[70 if recent else 1], k_bias=0.25),
+    ]
+    prog = MutationProgram("bias", segments=[
+        TurnSegment(0, list(range(78)), [], [], edits_after_turn=ops),
+        TurnSegment(1, list(range(16)), [], []),
+    ])
+    cfg = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0], sliding_window_size=extent, rel_extent=extent)
+    plan = compile_inkling2_mvcc_plan([None, prog, None], [5, 94, 8], cfg, device="cpu")
+    for layer in plan.layer_plans:
+        assert bool(layer.sequential_extent) == (not recent or extent == 1)
+        q = torch.arange(107)[:, None]
+        k = torch.arange(layer.total_kv_len)[None, :]
+        phys_k = layer.kv_phys_pos[0, layer.q_epoch[0, q].long(), k]
+        distance = layer.q_phys_pos[0, q] - phys_k
+        qdoc = (q >= 5).int() + (q >= 99).int()
+        kdoc = torch.where(k < 107, (k >= 5).int() + (k >= 99).int(), 1)
+        visible = (qdoc == kdoc) & (phys_k >= 0) & (distance >= 0)
+        if layer.is_sliding:
+            visible &= distance < extent
+        assert torch.equal(layer.block_mask.mask_mod(0, 0, q, k), visible)
+        rel = torch.randn(1, 107, 1, extent, requires_grad=True)
+        dot = torch.randn(107, layer.total_kv_len)
+        actual = layer.make_score_mod(rel, extent)(dot, 0, 0, q, k)[visible]
+        expected = (dot + rel[0, q, 0, distance.clamp(0, extent - 1).long()] * (distance < extent))[visible]
+        assert torch.equal(actual, expected)
+        assert torch.equal(torch.autograd.grad(actual.sum(), rel)[0], torch.autograd.grad(expected.sum(), rel)[0])

@@ -266,6 +266,7 @@ class LayerMVCCPlan:
     block_mask: BlockMask
     has_shadow_steps: bool = False
     raw_kv_len: int = 0
+    sequential_extent: int = 0  # verified unbroken relative-bias suffix in every epoch
 
     def __post_init__(self) -> None:
         self.has_shadow_steps = bool(self.shadow_steps)
@@ -292,6 +293,18 @@ class LayerMVCCPlan:
         )
 
     def make_score_mod(self, rel_logits: Tensor, rel_extent: int):
+        # A clamped index makes every far-away key scatter its zero gradient
+        # into the final bin. Spread those writes over the profile. Valid
+        # distances still map to themselves, including at the wrap boundary.
+        can_wrap = rel_extent > 0 and rel_extent & (rel_extent - 1) == 0
+        if can_wrap and self.sequential_extent >= rel_extent:
+            def sequential_score_mod(score, b, h, q_idx, kv_idx):
+                dist = q_idx - kv_idx
+                valid = (dist >= 0) & (dist < rel_extent)
+                return score + rel_logits[b, q_idx, h, dist & (rel_extent - 1)] * valid
+
+            return sequential_score_mod
+
         q_epoch = self.q_epoch
         q_phys_pos = self.q_phys_pos
         kv_phys_pos = self.kv_phys_pos
@@ -300,7 +313,8 @@ class LayerMVCCPlan:
             e = q_epoch[b, q_idx]
             dist = q_phys_pos[b, q_idx] - kv_phys_pos[b, e, kv_idx]
             valid = (dist >= 0) & (dist < rel_extent)
-            return score + rel_logits[b, q_idx, h, dist.clamp(0, rel_extent - 1)] * valid
+            idx = dist & (rel_extent - 1) if can_wrap else dist.clamp(0, rel_extent - 1)
+            return score + rel_logits[b, q_idx, h, idx] * valid
 
         return score_mod
 
@@ -609,6 +623,26 @@ def _mvcc_tiles(
     if q_len % b:
         full[-1] = False
     return (any_delta[:-1] > 0) & ~full, full
+
+
+def _sequential_suffix(
+    live_slices: list[tuple[int, int, int, np.ndarray]], extent: int
+) -> bool:
+    """Are all keys within relative-bias range at their original distance?
+
+    Within a turn new columns are consecutive. Checking the preceding
+    extent - 1 live columns at its first query suffices for the entire turn.
+    Older visible columns cannot be in that interval because live columns
+    are unique, even when copied (a fresh shadow column is allocated).
+    """
+    if extent < 1:
+        return False
+    for _, start, end, live in live_slices:
+        before = len(live) - (end - start)
+        count = min(before, extent - 1)
+        if count and not np.array_equal(live[before - count:before], np.arange(start - count, start)):
+            return False
+    return True
 
 
 def _mvcc_block_mask(
@@ -1167,7 +1201,7 @@ def compile_inkling2_mvcc_plan(
     layout_cache: dict[tuple, tuple[Tensor, Tensor, list[ShadowStep], int, int, list[tuple[int, int, int, np.ndarray]]]] = {}
     plan_cache: dict[tuple, LayerMVCCPlan] = {}
     bindings_by_layout: dict[tuple, list[tuple[int, int]]] = {}
-    mask_cache: dict[tuple, BlockMask] = {}
+    mask_cache: dict[tuple, tuple[BlockMask, int]] = {}
     layer_plans: list[LayerMVCCPlan] = []
 
     for visit_idx, (layer_idx, pass_idx) in enumerate(visit_specs):
@@ -1220,10 +1254,13 @@ def compile_inkling2_mvcc_plan(
 
         mask_key = (win, layout_sig)
         if mask_key not in mask_cache:
-            mask_cache[mask_key] = _mvcc_block_mask(
-                epoch_live_slices, q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, win
+            extent = sliding_window if is_s else int(getattr(config, "rel_extent", 0))
+            sequential = _sequential_suffix(epoch_live_slices, extent)
+            block_mask = _mvcc_block_mask(
+                epoch_live_slices, q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, win,
             )
-        block_mask = mask_cache[mask_key]
+            mask_cache[mask_key] = (block_mask, extent if sequential else 0)
+        block_mask, sequential_extent = mask_cache[mask_key]
 
         lp = LayerMVCCPlan(
             is_sliding=is_s,
@@ -1235,6 +1272,7 @@ def compile_inkling2_mvcc_plan(
             kv_phys_pos=kv_phys_pos_gpu,
             block_mask=block_mask,
             raw_kv_len=raw_kv_len,
+            sequential_extent=sequential_extent,
         )
         plan_cache[plan_sig] = lp
         layer_plans.append(lp)
