@@ -1231,3 +1231,55 @@ def test_vectorized_tool_rounding_matches_python_on_both_sides_of_decimal_ties()
         expected = np.asarray([round(x, digits) for x in values.tolist()])
         actual = np.asarray(_rounded_values(values, digits))
         np.testing.assert_array_equal(expected.view(np.uint64), actual.view(np.uint64))
+
+
+def test_batched_parking_preserves_interleaved_routes_prompt_and_sampled_logprobs(monkeypatch):
+    import sys
+
+    from prime_rl.inference.vllm.kv_mutations.editor import KVSession
+
+    status = SimpleNamespace(WAITING_FOR_STREAMING_REQ="parked")
+    monkeypatch.setitem(sys.modules, "vllm.v1.request", SimpleNamespace(RequestStatus=status))
+    editor = object.__new__(KVSessionEditor)
+    editor.sessions = {rid: KVSession(rid, turn_idx=idx) for idx, rid in enumerate(("a", "b"))}
+    requests = {
+        rid: SimpleNamespace(status="running", num_computed_tokens=4, num_tokens=5, is_finished=lambda: False)
+        for rid in editor.sessions
+    }
+    editor.scheduler = SimpleNamespace(requests=requests)
+
+    def output(rid, token, lp, done):
+        comp = SimpleNamespace(
+            token_ids=[token],
+            logprobs=[{99: 0.0, token: SimpleNamespace(logprob=lp)}],
+            finish_reason="stop" if done else None, stop_reason=7, text=str(token),
+            routed_experts=[rid, token] if done else None,
+        )
+        return SimpleNamespace(
+            request_id=rid, outputs=[comp], num_cached_tokens=2,
+            prompt_logprobs=[None, {token: SimpleNamespace(logprob=-1.0)}] if token != 3 else None,
+        )
+
+    def steps():
+        requests["a"].status = "parked"
+        yield [output("b", 2, -0.2, False), output("a", 1, -0.1, True)]
+        requests["b"].status = "parked"
+        yield [output("b", 3, -0.3, True)]
+
+    editor.engine = SimpleNamespace(step=steps().__next__)
+    assert editor.step_many_until_parked([]) == {}
+    with pytest.raises(KeyError):
+        editor.step_many_until_parked(["a", "unused"])
+    with pytest.raises(ValueError, match="Duplicate"):
+        editor.step_many_until_parked(["a", "a"])
+    pair = editor.step_many_until_parked(["a", "b"])
+    assert pair["a"].generated_logprobs == [-0.1]
+    assert pair["b"].generated_logprobs == [-0.2, -0.3]
+    assert pair["a"].routed_experts == ["a", 1] and pair["b"].routed_experts == ["b", 3]
+    assert pair["a"].prompt_logprobs == [None, {1: -1.0}]
+    assert pair["b"].prompt_logprobs == [None, {2: -1.0}]
+    assert pair["b"].generated_token_ids == [2, 3] and pair["b"].steps == 2
+    for idx, rid in enumerate(("a", "b")):
+        assert editor.sessions[rid].history_turns == [pair[rid]]
+        assert pair[rid].turn_idx == idx
+        assert editor.sessions[rid].turn_idx == idx + 1

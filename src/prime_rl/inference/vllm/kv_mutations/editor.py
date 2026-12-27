@@ -86,7 +86,7 @@ class TurnResult:
     elapsed_ms: float
     steps: int
     generated_logprobs: list[float | None] = field(default_factory=list)
-    prompt_logprobs: list[float | None] = field(default_factory=list)
+    prompt_logprobs: list[dict[int, float] | None] = field(default_factory=list)
     routed_experts: Any = None
 
 
@@ -428,95 +428,25 @@ class KVSessionEditor:
 
     def step_until_parked(self, req_id: str, max_steps: int = 20000) -> TurnResult:
         """Step the engine until `req_id` reaches WAITING_FOR_STREAMING_REQ or finishes."""
-        from vllm.v1.request import RequestStatus
-
-        sess = self.sessions[req_id]
-        t0 = time.perf_counter()
-        gen_tokens: list[int] = []
-        gen_logprobs: list[float | None] = []
-        prompt_logprobs: list[float | None] = []
-        gen_text_parts: list[str] = []
-        finish_reason: str | None = None
-        stop_reason: Any = None
-        routed_experts: Any = None
-        num_cached_tokens = 0
-        steps = 0
-
-        for _ in range(max_steps):
-            outputs = self.engine.step()
-            steps += 1
-            for out in outputs:
-                if out.request_id != req_id:
-                    continue
-                if getattr(out, "num_cached_tokens", None):
-                    num_cached_tokens = max(num_cached_tokens, int(out.num_cached_tokens))
-                if getattr(out, "prompt_logprobs", None):
-                    for lp_dict in out.prompt_logprobs:
-                        if lp_dict is None:
-                            prompt_logprobs.append(None)
-                        else:
-                            # Keep full dict temporarily? Store {tok_id: logprob} via helper or extract below
-                            prompt_logprobs.append({int(k): float(v.logprob) for k, v in lp_dict.items()})
-                if out.outputs:
-                    comp = out.outputs[0]
-                    if getattr(comp, "routed_experts", None) is not None:
-                        routed_experts = comp.routed_experts
-                    if len(comp.token_ids):
-                        gen_tokens.extend(int(t) for t in comp.token_ids)
-                        gen_logprobs.extend(_extract_delta_logprobs(comp))
-                    if comp.text:
-                        gen_text_parts.append(comp.text)
-                    if comp.finish_reason is not None:
-                        finish_reason = str(comp.finish_reason)
-                        stop_reason = comp.stop_reason
-
-            req = self.scheduler.requests.get(req_id)
-            if req is None:
-                status_str = "FINISHED"
-                num_computed = 0
-                num_tokens = 0
-                break
-            if req.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-                status_str = "WAITING_FOR_STREAMING_REQ"
-                num_computed = req.num_computed_tokens
-                num_tokens = req.num_tokens
-                break
-            if req.is_finished():
-                status_str = str(req.status)
-                num_computed = req.num_computed_tokens
-                num_tokens = req.num_tokens
-                break
-        else:
-            raise TimeoutError(f"Session {req_id!r} did not park/finish within {max_steps} steps")
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        result = TurnResult(
-            req_id=req_id,
-            turn_idx=sess.turn_idx,
-            generated_token_ids=gen_tokens,
-            generated_text="".join(gen_text_parts),
-            finish_reason=finish_reason,
-            stop_reason=stop_reason,
-            status=status_str,
-            num_computed_tokens=num_computed,
-            num_tokens=num_tokens,
-            num_cached_tokens=num_cached_tokens,
-            elapsed_ms=elapsed_ms,
-            steps=steps,
-            generated_logprobs=gen_logprobs,
-            prompt_logprobs=prompt_logprobs,
-            routed_experts=routed_experts,
-        )
-        sess.turn_idx += 1
-        sess.history_turns.append(result)
-        return result
+        return self.step_many_until_parked([req_id], max_steps=max_steps)[req_id]
 
     def step_many_until_parked(self, req_ids: Sequence[str], max_steps: int = 20000) -> dict[str, TurnResult]:
         """Step the engine until ALL `req_ids` reach WAITING_FOR_STREAMING_REQ or finish."""
         from vllm.v1.request import RequestStatus
 
-        t0 = time.perf_counter()
+        if not req_ids:
+            return {}
         pending = set(req_ids)
+        if len(pending) != len(req_ids):
+            raise ValueError("Duplicate session IDs in a parked batch")
+        for rid in req_ids:
+            if rid not in self.sessions:
+                raise KeyError(f"Unknown session {rid!r}")
+
+        t0 = time.perf_counter()
+        gen_logprobs: dict[str, list[float | None]] = {r: [] for r in req_ids}
+        prompt_logprobs: dict[str, list[dict[int, float] | None]] = {r: [] for r in req_ids}
+        routed_experts: dict[str, Any] = {}
         gen_tokens: dict[str, list[int]] = {r: [] for r in req_ids}
         gen_text: dict[str, list[str]] = {r: [] for r in req_ids}
         finish_reason: dict[str, str | None] = {r: None for r in req_ids}
@@ -534,10 +464,18 @@ class KVSessionEditor:
                     continue
                 if getattr(out, "num_cached_tokens", None):
                     num_cached[rid] = max(num_cached[rid], int(out.num_cached_tokens))
+                if getattr(out, "prompt_logprobs", None):
+                    for row in out.prompt_logprobs:
+                        prompt_logprobs[rid].append(
+                            None if row is None else {int(k): float(getattr(v, "logprob", v)) for k, v in row.items()}
+                        )
                 if out.outputs:
                     comp = out.outputs[0]
-                    if comp.token_ids:
+                    if getattr(comp, "routed_experts", None) is not None:
+                        routed_experts[rid] = comp.routed_experts
+                    if len(comp.token_ids):
                         gen_tokens[rid].extend(int(t) for t in comp.token_ids)
+                        gen_logprobs[rid].extend(_extract_delta_logprobs(comp))
                     if comp.text:
                         gen_text[rid].append(comp.text)
                     if comp.finish_reason is not None:
@@ -573,6 +511,9 @@ class KVSessionEditor:
                         num_cached_tokens=num_cached[rid],
                         elapsed_ms=(time.perf_counter() - t0) * 1000.0,
                         steps=steps,
+                        generated_logprobs=gen_logprobs[rid],
+                        prompt_logprobs=prompt_logprobs[rid],
+                        routed_experts=routed_experts.get(rid),
                     )
                     sess.turn_idx += 1
                     sess.history_turns.append(res)
