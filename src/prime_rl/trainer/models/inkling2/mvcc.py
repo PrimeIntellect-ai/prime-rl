@@ -111,6 +111,17 @@ class ShadowStep:
     zero_count: int = 0  # used when kind == "zero"
 
 
+def _replay_affine(x: Tensor, scale: float, bias: float) -> Tensor:
+    """Round each operation at cache precision, as in worker_apply_affine."""
+    y = x * scale
+    if bias != 0.0:
+        y = y + bias
+    if abs(scale) > 2.0:
+        # Preserve the live forward value and cap only the backward gain.
+        return y.detach() + (x - x.detach()) * (2.0 if scale > 0 else -2.0)
+    return y
+
+
 @torch.compiler.disable
 def _materialize_shadow_kv_eager(
     k: Tensor,
@@ -159,22 +170,8 @@ def _materialize_shadow_kv_eager(
         if step.kind == "affine":
             k_base = k_cur.index_select(2, src_idx)
             v_base = v_cur.index_select(2, src_idx)
-            k_fwd = k_base.float() * step.k_scale + step.k_bias
-            v_fwd = v_base.float() * step.v_scale + step.v_bias
-            # Keep forward 100% bit-exact with vLLM, while bounding backward gain to
-            # [-2.0, 2.0] so multi-turn compounded scales cannot explode exponentially
-            # across Inkling-2's 3-pass global-attention loop.
-            _BWD_MAX_SCALE = 2.0
-            if abs(step.k_scale) > _BWD_MAX_SCALE:
-                k_bwd = k_base.float() * max(-_BWD_MAX_SCALE, min(_BWD_MAX_SCALE, step.k_scale))
-                k_mut = (k_bwd + (k_fwd - k_bwd).detach()).to(dtype)
-            else:
-                k_mut = k_fwd.to(dtype)
-            if abs(step.v_scale) > _BWD_MAX_SCALE:
-                v_bwd = v_base.float() * max(-_BWD_MAX_SCALE, min(_BWD_MAX_SCALE, step.v_scale))
-                v_mut = (v_bwd + (v_fwd - v_bwd).detach()).to(dtype)
-            else:
-                v_mut = v_fwd.to(dtype)
+            k_mut = _replay_affine(k_base, step.k_scale, step.k_bias)
+            v_mut = _replay_affine(v_base, step.v_scale, step.v_bias)
             if step.heads is not None:
                 h_mask = _head_mask(step.heads)
                 k_new = torch.where(h_mask, k_mut, k_base)
@@ -189,14 +186,10 @@ def _materialize_shadow_kv_eager(
             if step.detach:
                 k_src = k_src.detach()
                 v_src = v_src.detach()
-            k_src = torch.where(valid_mask, k_src, torch.zeros_like(k_src))
-            v_src = torch.where(valid_mask, v_src, torch.zeros_like(v_src))
             if step.heads is not None:
-                h_mask = _head_mask(step.heads)
-                k_new = torch.where(h_mask, k_src, torch.zeros_like(k_src))
-                v_new = torch.where(h_mask, v_src, torch.zeros_like(v_src))
-            else:
-                k_new, v_new = k_src, v_src
+                valid_mask = valid_mask & _head_mask(step.heads)
+            k_new = torch.where(valid_mask, k_src, 0.0)
+            v_new = torch.where(valid_mask, v_src, 0.0)
         else:
             assert step.dst_indices is not None
             dst_idx = step.dst_indices
@@ -207,14 +200,15 @@ def _materialize_shadow_kv_eager(
             if step.detach:
                 k_src = k_src.detach()
                 v_src = v_src.detach()
-            k_dst = k_cur.index_select(2, dst_idx)
-            v_dst = v_cur.index_select(2, dst_idx)
             a = float(step.alpha)
+            if a != 1.0 or step.heads is not None:
+                k_dst = k_cur.index_select(2, dst_idx)
+                v_dst = v_cur.index_select(2, dst_idx)
             if a == 1.0:
                 k_mut, v_mut = k_src, v_src
             else:
-                k_mut = ((1.0 - a) * k_dst.float() + a * k_src.float()).to(dtype)
-                v_mut = ((1.0 - a) * v_dst.float() + a * v_src.float()).to(dtype)
+                k_mut = (1.0 - a) * k_dst + a * k_src
+                v_mut = (1.0 - a) * v_dst + a * v_src
             if step.heads is not None:
                 h_mask = _head_mask(step.heads)
                 k_new = torch.where(h_mask, k_mut, k_dst)

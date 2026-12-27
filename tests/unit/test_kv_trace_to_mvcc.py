@@ -1021,3 +1021,23 @@ def test_sparse_mvcc_tiles_match_dense_flex_attention(window):
                 for field in ("num_blocks", "indices"):
                     key = f"{prefix}{direction}_{field}"
                     assert torch.equal(getattr(mask, key), getattr(dense, key)), key
+
+
+def test_shadow_edits_round_like_live_bf16_cache_and_bound_gradients():
+    import torch
+
+    # The three coefficients give different BF16 values if multiply and add
+    # are promoted to FP32 together, or if the forward scale is clipped.
+    x = torch.linspace(-3.0, 3.0, 64, dtype=torch.bfloat16).reshape(1, 1, 8, 8).requires_grad_()
+    positions = torch.arange(4)
+    steps = [
+        _mvcc.ShadowStep("affine", src_indices=positions, k_scale=3.7, k_bias=0.52, v_scale=-4.1, v_bias=-0.32),
+        _mvcc.ShadowStep("copy_blend", src_indices=positions, dst_indices=positions + 4, alpha=0.37),
+    ]
+    k, v = _mvcc._materialize_shadow_kv_eager(x, x, steps, 16)
+    assert torch.equal(k[:, :, 8:12], x[:, :, :4] * 3.7 + 0.52)
+    assert torch.equal(v[:, :, 8:12], x[:, :, :4] * -4.1 - 0.32)
+    assert torch.equal(k[:, :, 12:], 0.63 * x[:, :, 4:] + 0.37 * x[:, :, :4])
+    (k[:, :, 8:12] - v[:, :, 8:12]).sum().backward()
+    assert torch.all(x.grad[:, :, :4] == 4)
+    assert torch.all(x.grad[:, :, 4:] == 0)
