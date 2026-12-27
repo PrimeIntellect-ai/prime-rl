@@ -187,10 +187,11 @@ def _paired_cache_view(layer: Any, raw: torch.Tensor, meta: dict[str, Any]) -> t
     raise ValueError(f"Unsupported KV tensor shape {tuple(raw.shape)}")
 
 
-def _edit_layers(worker, layers, global_heads, tp_rank, tp_size):
+def _edit_layers(worker, layers, global_heads, tp_rank, tp_size, selectors=None):
     # Most layers in an HMA group have the same head layout. Send the head
     # selector to this rank's device once, not once per K/V read and write.
-    selectors = {}
+    if selectors is None:
+        selectors = {}
     layout = None
     for meta in layers:
         kind, count = meta["kind"], int(meta["num_kv_heads"])
@@ -426,17 +427,47 @@ def worker_apply_affine(
     global_heads: list[int] | None = None,
 ) -> dict[str, Any]:
     """Apply `K <- K * k_scale + k_bias`, `V <- V * v_scale + v_bias` on this rank's head shard."""
+    edit = (group_payloads, k_scale, v_scale, k_bias, v_bias, global_heads)
+    return worker_apply_affines(worker, [edit])[0]
+
+
+def worker_apply_affines(worker: Any, edits: list[tuple]) -> list[dict[str, Any]]:
+    """One collective for ordered scale/affine edits with the same physical targets.
+
+    Only the index tensors are reused. Each instruction rounds to cache
+    precision before the next one reads its result, even on overlapping heads.
+    """
     tp_rank, tp_size = _get_tp_rank_and_size(worker)
+    mappings, selectors = {}, {}
+    rows = []
+    for payloads, k_scale, v_scale, k_bias, v_bias, heads in edits:
+        key = tuple(heads) if heads is not None else None
+        selected = selectors.setdefault(key, {})
+        result = _apply_affine(
+            worker, tp_rank, tp_size, mappings, selected, payloads, k_scale, v_scale, k_bias, v_bias, heads
+        )
+        rows.append(result)
+    torch.cuda.synchronize()
+    return rows
+
+
+def _apply_affine(
+    worker, tp_rank, tp_size, mappings, selected, group_payloads, k_scale, v_scale, k_bias, v_bias, global_heads
+):
     layers_mutated = 0
     heads_mutated = 0
 
     for gp in group_payloads:
         if not len(gp["block_ids"]):
             continue
-        layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size))
+        layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size, selected))
         if not layers:
             continue
-        coords, unique = _edit_indices(layers[0][0], gp["block_ids"], gp["slot_ids"])
+        cache = layers[0][0]
+        key = (id(gp["block_ids"]), id(gp["slot_ids"]), cache.device, *cache.shape[:2])
+        if key not in mappings:
+            mappings[key] = _edit_indices(cache, gp["block_ids"], gp["slot_ids"])
+        coords, unique = mappings[key]
         for cache, heads, addresses, count in _edit_batches(layers, unique=unique):
             if unique and _use_slot_kernel(cache):
                 from .slot_kernels import edit_slots
@@ -460,7 +491,6 @@ def worker_apply_affine(
             layers_mutated += count
             heads_mutated += count * (len(heads) if heads is not None else cache.shape[2])
 
-    torch.cuda.synchronize()
     return {
         "tp_rank": tp_rank,
         "layers_mutated": layers_mutated,

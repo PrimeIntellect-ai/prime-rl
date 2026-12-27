@@ -973,3 +973,70 @@ def test_norm_only_reply_matches_the_merge_inputs_with_missing_pages(monkeypatch
     ]
     assert full["per_position_k_norm"][1] == full["per_position_k_norm"][4] == 0
     assert len(json.dumps(compact)) < len(json.dumps(full))
+
+
+@pytest.mark.parametrize("distributed", [False, True])
+def test_affine_batch_keeps_sequential_rounding_and_respects_copy_barriers(monkeypatch, distributed):
+    from prime_rl.inference.vllm.kv_mutations.editor import KVSession
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp
+
+    def run(batched):
+        editor, cache = _parked_editor(monkeypatch, distributed=distributed)
+        editor.anatomy.groups[0].kind = "swa_attn"
+        editor.sessions["r"] = KVSession("r")
+        raw = cache.bfloat16()
+        editor.model_runner.kv_caches_by_layer["layer_0"] = raw
+        editor.forward_ctx["layer_0"].kv_cache = raw
+        invalidated = []
+
+        def refresh(req, first):
+            editor.sessions["r"].mutation_seq += 1
+            invalidated.append(first)
+
+        editor._invalidate_prefix_hashes_from_token = refresh
+        positions = [0, 4, 8, 10]
+        ops = [
+            MutationOp("affine_kv", positions=positions, k_scale=1.312, v_bias=0.941),
+            MutationOp("scale_kv", positions=positions, heads=[0], k_scale=0.126, v_scale=1.455),
+            MutationOp("copy_span_kv", src_positions=[4, 8], positions=[8, 4], alpha=0.49),
+            MutationOp("scale_kv", positions=positions, heads=[1], k_scale=0.88),
+            MutationOp("affine_kv", positions=positions, k_bias=-0.733, v_scale=0.32),
+        ]
+        if batched:
+            records = editor.apply_mutation_batch("r", ops)
+            assert invalidated == [0, 4, 0]
+        else:
+            records = [editor.apply_mutation_op("r", op) for op in ops]
+        assert editor.sessions["r"].mutation_seq == len(ops)
+        assert all(op.swa_starts == [4, 4, 4] for op in ops)
+        return raw, [(r.op, r.details["rank_results"]) for r in records]
+
+    expected, info = run(False)
+    actual, results = run(True)
+    assert torch.equal(expected, actual)
+    assert results == info
+
+
+@pytest.mark.parametrize("failure", ["position", "evict", "invalidated_position", "nan", "source", "length"])
+def test_bad_batch_fails_before_touching_cache(monkeypatch, failure):
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp
+
+    editor, cache = _parked_editor(monkeypatch)
+    editor.anatomy.groups[0].kind = "swa_attn"
+    before = cache.clone()
+    ops = [MutationOp("scale_kv", positions=[6], k_scale=0)]
+    ops.extend({
+        "position": [MutationOp("scale_kv", positions=[11])],
+        "evict": [MutationOp("evict_blocks", blocks=[1])],
+        "invalidated_position": [
+            MutationOp("evict_and_compact_tokens", positions=[0, 1, 2]),
+            MutationOp("scale_kv", positions=[8]),
+        ],
+        "nan": [MutationOp("affine_kv", positions=[6], k_bias=float("nan"))],
+        "source": [MutationOp("import_span_kv", src_positions=[11], append=True)],
+        "length": [MutationOp("copy_span_kv", src_positions=[6, 9], positions=[9])],
+    }[failure])
+    with pytest.raises(ValueError):
+        editor.apply_mutation_batch("r", ops)
+    assert torch.equal(cache, before)
+    assert not editor.sessions["r"].mutations

@@ -203,7 +203,7 @@ class EngineCoreKVAdapter:
             rid = self._resolve_req_id(payload["req_id"])
             self._ensure_session(rid)
             mut_op = MutationOp.from_dict(payload["mutation_op"])
-            rec = self.editor.apply_mutation_op(rid, mut_op, resolve_req_fn=self._resolve_req_id)
+            rec = self.editor.apply_mutation_batch(rid, [mut_op], resolve_req_fn=self._resolve_req_id)[0]
             req = self.editor.get_scheduler_request(rid)
             return {
                 "internal_req_id": rid,
@@ -222,7 +222,7 @@ class EngineCoreKVAdapter:
             t0 = time.perf_counter()
             for op_d in op_dicts:
                 mut_op = MutationOp.from_dict(op_d)
-                rec = self.editor.apply_mutation_op(rid, mut_op, resolve_req_fn=self._resolve_req_id)
+                rec = self.editor.apply_mutation_batch(rid, [mut_op], resolve_req_fn=self._resolve_req_id)[0]
                 records.append(
                     {
                         "op": rec.op,

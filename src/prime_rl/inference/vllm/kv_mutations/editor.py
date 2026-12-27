@@ -47,6 +47,7 @@ from .mutation_program import MutationOp, MutationProgram
 from .tp_worker_ops import (
     KV_WORKER_RPC_ERROR_KEY,
     worker_apply_affine,
+    worker_apply_affines,
     worker_compact_groups,
     worker_copy_span,
     worker_cow_copy_blocks,
@@ -2236,6 +2237,10 @@ class KVSessionEditor:
             op.op == "import_span_kv" and (op.append or op.positions is None)
         )
         after = self._resident_starts(req_id) if changes_length else before
+        self._record_residency(op, rec, before, source, after, changes_length)
+        return rec
+
+    def _record_residency(self, op, rec, before, source, after, changes_length) -> None:
         for key, first in before.items():
             if key == "sconv_starts" and not changes_length and op.scope not in ("sconv", "all"):
                 continue
@@ -2247,7 +2252,137 @@ class KVSessionEditor:
             sharded_hidden = os.environ.get("INKLING2_SHARDED_CONV", "0") == "1"
             rec.details["sconv_tp_layout"] = [self.tp_size, self.tp_size if sharded_hidden else 1]
         op.record_layout(rec.details)
-        return rec
+
+    def _apply_affine_run(self, req_id: str, ops: Sequence[MutationOp]) -> list[MutationRecord]:
+        """Share CoW, position mapping, one ordered worker request and one hash refresh."""
+        start = time.perf_counter()
+        req = self._assert_parked(req_id)
+        positions = self._edit_positions(req, ops[0].positions)
+        starts = self._resident_starts(req_id)
+        groups = []
+        union = {}
+        for op in ops:
+            layers = self.anatomy.select_layers(scope=op.scope, layer_ids=op.layer_ids, passes=op.passes)
+            names = {layer.layer_name for layer in layers}
+            groups.append((names, {layer.group_id for layer in layers}))
+            union.update((layer.layer_name, layer) for layer in layers)
+        targets = list(union.values())
+        clones = self._isolate_positions(req_id, positions, targets)
+        payloads = self._build_group_layer_payloads(req_id, positions, targets, include_indices=False)
+        edits = []
+        for op, (names, _) in zip(ops, groups, strict=True):
+            selected = []
+            for group in payloads:
+                metas = [meta for meta in group["layers"] if meta["layer_name"] in names]
+                if metas:
+                    selected.append({**group, "layers": metas})
+            kb, vb = (float(op.k_bias), float(op.v_bias)) if op.op == "affine_kv" else (0.0, 0.0)
+            edits.append((selected, float(op.k_scale), float(op.v_scale), kb, vb, op.heads))
+        results = self._run_edit(worker_apply_affines, edits)
+        min_pos, max_pos = int(positions.min()), int(positions.max())
+        # Sequential edits here all invalidate the same suffix. Preserve the
+        # final lineage counter without hashing intermediate versions.
+        self.sessions[req_id].mutation_seq += len(ops) - 1
+        self._invalidate_prefix_hashes_from_token(req, min_pos)
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        records = []
+        for idx, (op, (_, gids)) in enumerate(zip(ops, groups, strict=True)):
+            ranks = [rank[idx] for rank in results]
+            name = (
+                f"scale_kv(k={op.k_scale},v={op.v_scale})" if op.op == "scale_kv" else
+                f"affine_kv(ks={op.k_scale},kb={op.k_bias},vs={op.v_scale},vb={op.v_bias})"
+            )
+            rec = MutationRecord(
+                op=name,
+                req_id=req_id,
+                # Attribute the shared cost once, not once per layer.
+                elapsed_ms=elapsed_ms if idx == 0 else 0.0,
+                details={
+                    "num_positions": len(positions),
+                    "min_pos": min_pos,
+                    "max_pos": max_pos,
+                    "layers_mutated": max((r["layers_mutated"] for r in ranks), default=0),
+                    "rank_results": ranks,
+                    "cow_clones_by_group": {gid: clones.pop(gid, 0) for gid in gids},
+                    "scope": op.scope,
+                    "tp_size": self.tp_size,
+                    "batch_size": len(ops),
+                },
+            )
+            self._record_residency(op, rec, starts, starts, starts, False)
+            records.append(rec)
+        self.sessions[req_id].mutations.extend(records)
+        return records
+
+    def apply_mutation_batch(
+        self,
+        req_id: str,
+        ops: Sequence[MutationOp],
+        *,
+        resolve_req_fn: Callable[[str], str] | None = None,
+    ) -> list[MutationRecord]:
+        """Preflight the entire batch before any write. Keep copy and eviction barriers."""
+        count = int(self._assert_parked(req_id).num_computed_tokens)
+        unit = math.lcm(*(m.block_size for m in self.coordinator.single_type_managers))
+        resolved = {req_id: req_id}
+        affine = ("scale_kv", "affine_kv")
+
+        def check(values: list[int] | None, limit: int, field: str) -> None:
+            if values is None or any(type(p) is not int or p < 0 or p >= limit for p in values):
+                raise ValueError(f"Invalid {field} for KV range [0, {limit})")
+
+        previous = None
+        for op in ops:
+            for field in ("layer_ids", "heads", "passes"):
+                ids = getattr(op, field)
+                if ids is not None and any(type(i) is not int or i < 0 for i in ids):
+                    raise ValueError(f"Invalid KV selector {field}")
+            if not all(math.isfinite(float(x)) for x in (op.alpha, op.k_scale, op.v_scale, op.k_bias, op.v_bias)):
+                raise ValueError("Nonfinite KV edit coefficient")
+            if op.op == "evict_blocks":
+                check(op.blocks, max(0, (count - 4) // unit), "blocks")
+                count -= len(set(op.blocks)) * unit
+            elif op.op == "evict_and_compact_tokens":
+                check(op.positions, count, "positions")
+                count -= len(set(op.positions))
+                if count <= 0:
+                    raise ValueError("Cannot evict all computed tokens")
+            elif op.op in affine:
+                if op.positions != previous or previous is None:
+                    check(op.positions, count, "positions")
+            elif op.op in ("copy_span_kv", "import_span_kv"):
+                src = req_id
+                if op.op == "import_span_kv":
+                    raw_id = op.src_snapshot_id or op.src_agent_id or req_id
+                    if raw_id not in resolved:
+                        resolved[raw_id] = resolve_req_fn(raw_id) if resolve_req_fn else raw_id
+                    src = resolved[raw_id]
+                limit = count if src == req_id else int(self._assert_parked(src).num_computed_tokens)
+                check(op.src_positions, limit, "src_positions")
+                if op.op == "import_span_kv" and (op.append or op.positions is None):
+                    count += len(op.src_positions)
+                else:
+                    check(op.positions, count, "positions")
+                    if len(op.positions) != len(op.src_positions):
+                        raise ValueError("Mismatched KV source and destination lengths")
+            else:
+                raise ValueError(f"Unknown KV edit: {op.op}")
+            previous = op.positions if op.op in affine else None
+
+        records = []
+        idx = 0
+        while idx < len(ops):
+            op = ops[idx]
+            end = idx + 1
+            if op.op in affine and op.positions:
+                while end < len(ops) and ops[end].op in affine and ops[end].positions == op.positions:
+                    end += 1
+            if end > idx + 1:
+                records.extend(self._apply_affine_run(req_id, ops[idx:end]))
+            else:
+                records.append(self.apply_mutation_op(req_id, op, resolve_req_fn=resolved.__getitem__))
+            idx = end
+        return records
 
     def _execute_mutation(self, req_id: str, op: MutationOp, src_id: str) -> MutationRecord:
         if op.op == "scale_kv":
