@@ -201,6 +201,44 @@ def _use_slot_kernel(cache: torch.Tensor) -> bool:
     )
 
 
+def _edit_batches(layers, *, unique: bool, snapshot_slots: int = 0):
+    """Batch only identical, independently allocated CUDA layouts.
+
+    The live cache references are retained throughout the launch. Never
+    reorder writes to views of shared storage or pass host-provided addresses.
+    Bound copy scratch to 8 MiB or one layer, whichever is larger.
+    """
+    i = 0
+    while i < len(layers):
+        cache, heads = layers[i]
+        end = i + 1
+        addresses = None
+        if unique and _use_slot_kernel(cache):
+            h = cache.shape[2] if heads is None else heads.numel()
+            size = snapshot_slots * h * cache.shape[-2] * cache.shape[-1] * cache.element_size()
+            limit = min(len(layers), i + max(1, (8 << 20) // max(1, size)))
+            storages = {cache.untyped_storage().data_ptr()}
+            while end < limit:
+                other, selector = layers[end]
+                if (
+                    selector is not heads
+                    or other.dtype != cache.dtype
+                    or other.shape != cache.shape
+                    or other.stride() != cache.stride()
+                ):
+                    break
+                storage = other.untyped_storage().data_ptr()
+                if storage in storages:
+                    break
+                storages.add(storage)
+                end += 1
+            if end > i + 1:
+                pointers = [t.data_ptr() for t, _ in layers[i:end]]
+                addresses = torch.tensor(pointers, device="cpu", dtype=torch.int64).to(cache.device, non_blocking=True)
+        yield cache, heads, addresses, end - i
+        i = end
+
+
 def worker_inspect_layers(
     worker: Any,
     group_specs: list[dict[str, Any]],
@@ -350,14 +388,15 @@ def worker_apply_affine(
     for gp in group_payloads:
         if not gp["block_ids"]:
             continue
-        coords = None
-        for cache, heads in _edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size):
-            if coords is None:
-                coords, unique = _edit_indices(cache, gp["block_ids"], gp["slot_ids"])
+        layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size))
+        if not layers:
+            continue
+        coords, unique = _edit_indices(layers[0][0], gp["block_ids"], gp["slot_ids"])
+        for cache, heads, addresses, count in _edit_batches(layers, unique=unique):
             if unique and _use_slot_kernel(cache):
                 from .slot_kernels import edit_slots
 
-                edit_slots(cache, *coords, heads, "affine", scales=(k_scale, v_scale), biases=(k_bias, v_bias))
+                edit_slots(cache, *coords, heads, "affine", addresses, scales=(k_scale, v_scale), biases=(k_bias, v_bias))
             else:
                 idx = _slot_index(*coords, heads)
                 # Advanced indexing snapshots just the touched heads. Round the
@@ -373,8 +412,8 @@ def worker_apply_affine(
                     if v_bias != 0.0:
                         vals.add_(v_bias)
                 cache[idx] = values
-            layers_mutated += 1
-            heads_mutated += len(heads) if heads is not None else cache.shape[2]
+            layers_mutated += count
+            heads_mutated += count * (len(heads) if heads is not None else cache.shape[2])
 
     torch.cuda.synchronize()
     return {
@@ -404,21 +443,26 @@ def worker_copy_span(
         zero = bool(gp.get("zero_dst_block_ids"))
         if not copy and not zero:
             continue
+        layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size))
+        if not layers:
+            continue
         coords = clear = None
-        for cache, heads in _edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size):
-            if zero and clear is None:
-                clear, _ = _edit_indices(cache, gp["zero_dst_block_ids"], gp["zero_dst_slot_ids"])
-            if copy and coords is None:
-                coords, unique = _edit_indices(
-                    cache, gp["src_block_ids"], gp["src_slot_ids"], gp["dst_block_ids"], gp["dst_slot_ids"]
-                )
+        unique = True
+        if zero:
+            clear, _ = _edit_indices(layers[0][0], gp["zero_dst_block_ids"], gp["zero_dst_slot_ids"])
+        if copy:
+            coords, unique = _edit_indices(
+                layers[0][0], gp["src_block_ids"], gp["src_slot_ids"], gp["dst_block_ids"], gp["dst_slot_ids"]
+            )
+        n = len(gp["src_block_ids"]) if copy else 0
+        for cache, heads, addresses, count in _edit_batches(layers, unique=unique, snapshot_slots=n):
             if _use_slot_kernel(cache) and (not copy or unique):
                 from .slot_kernels import copy_slots, edit_slots
 
                 if clear is not None:
-                    edit_slots(cache, *clear, heads, "zero")
+                    edit_slots(cache, *clear, heads, "zero", addresses)
                 if coords is not None:
-                    copy_slots(cache, coords, heads, alpha)
+                    copy_slots(cache, coords, heads, alpha, addresses)
             else:
                 if clear is not None:
                     cache[_slot_index(*clear, heads)] = 0
@@ -430,7 +474,7 @@ def worker_copy_span(
                     if alpha != 1.0:
                         values = (1.0 - alpha) * cache[dst] + alpha * values
                     cache[dst] = values
-            layers_mutated += 1
+            layers_mutated += count
 
     torch.cuda.synchronize()
     return {"tp_rank": tp_rank, "layers_mutated": layers_mutated}

@@ -8,6 +8,7 @@ import triton.language as tl
 @triton.jit
 def _edit_slots(
     CACHE,
+    ADDRESSES,
     TEMP,
     BLOCKS,
     SLOTS,
@@ -26,6 +27,11 @@ def _edit_slots(
     MODE: tl.constexpr,
 ):
     row = tl.program_id(0)
+    layer = tl.program_id(1)
+    if ADDRESSES is not None:
+        cache = tl.load(ADDRESSES + layer).to(tl.pointer_type(tl.bfloat16))
+    else:
+        cache = CACHE
     token = row // n_heads
     h = row % n_heads
     if HEADS is not None:
@@ -35,8 +41,8 @@ def _edit_slots(
     x = tl.arange(0, WIDTH)
     base = block * stride_b + slot * stride_s + h * stride_h + x
     for i in tl.static_range(CHANNELS):
-        ptr = CACHE + base + i * stride_kv
-        linear = (row.to(tl.int64) * CHANNELS + i) * WIDTH + x
+        ptr = cache + base + i * stride_kv
+        linear = ((layer.to(tl.int64) * tl.num_programs(0) + row) * CHANNELS + i) * WIDTH + x
         if MODE == "gather":
             tl.store(TEMP + linear, tl.load(ptr))
         elif MODE == "zero":
@@ -60,11 +66,12 @@ def _edit_slots(
             tl.store(ptr, old.to(tl.float32) + new.to(tl.float32))
 
 
-def edit_slots(cache, blocks, slots, heads, mode, temp=None, scales=(1.0, 1.0), biases=(0.0, 0.0)):
+def edit_slots(cache, blocks, slots, heads, mode, addresses=None, temp=None, scales=(1.0, 1.0), biases=(0.0, 0.0)):
     n_heads = cache.shape[2] if heads is None else heads.numel()
-    grid = (blocks.numel() * n_heads,)
+    grid = (blocks.numel() * n_heads, 1 if addresses is None else addresses.numel())
     _edit_slots[grid](
         cache,
+        addresses,
         temp,
         blocks,
         slots,
@@ -80,12 +87,13 @@ def edit_slots(cache, blocks, slots, heads, mode, temp=None, scales=(1.0, 1.0), 
     )
 
 
-def copy_slots(cache: torch.Tensor, coords, heads, alpha: float):
+def copy_slots(cache: torch.Tensor, coords, heads, alpha: float, addresses=None):
     # Source/destination overlap is legal. Snapshot only the selected heads
-    # of one layer before the scatter, never the entire cache.
+    # of a bounded group of layers before the scatter.
     src_b, src_s, dst_b, dst_s = coords
     h = cache.shape[2] if heads is None else heads.numel()
-    temp = cache.new_empty((src_b.numel(), h, *cache.shape[-2:]))
-    edit_slots(cache, src_b, src_s, heads, "gather", temp=temp)
+    layers = 1 if addresses is None else addresses.numel()
+    temp = cache.new_empty((layers, src_b.numel(), h, *cache.shape[-2:]))
+    edit_slots(cache, src_b, src_s, heads, "gather", addresses, temp=temp)
     mode = "copy" if alpha == 1.0 else "blend"
-    edit_slots(cache, dst_b, dst_s, heads, mode, temp=temp, scales=(1.0 - alpha, alpha))
+    edit_slots(cache, dst_b, dst_s, heads, mode, addresses, temp=temp, scales=(1.0 - alpha, alpha))
