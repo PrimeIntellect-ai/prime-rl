@@ -94,8 +94,10 @@ class ModelKVAnatomy:
             allowed_kinds = {"full_attn", "swa_attn"}
         elif scope == "sconv":
             allowed_kinds = {"sconv"}
-        else:
+        elif scope == "all":
             allowed_kinds = {"full_attn", "swa_attn", "sconv", "other"}
+        else:
+            raise ValueError(f"Unknown KV scope: {scope!r}")
 
         lid_set = set(layer_ids) if layer_ids is not None else None
         pass_set = set(passes) if passes is not None else None

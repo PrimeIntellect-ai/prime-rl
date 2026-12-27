@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 MutationOpType = Literal[
     "scale_kv",
@@ -62,6 +62,10 @@ class MutationOp:
         self._validate_layout()
 
     def __post_init__(self) -> None:
+        if self.op not in get_args(MutationOpType):
+            raise ValueError(f"Unknown KV operation: {self.op!r}")
+        if self.scope not in ("all_attn", "swa_attn", "full_attn", "sconv", "all"):
+            raise ValueError(f"Unknown KV scope: {self.scope!r}")
         self._validate_layout()
 
     def _validate_layout(self) -> None:
