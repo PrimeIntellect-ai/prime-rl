@@ -13,11 +13,9 @@ import asyncio
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 from typing import Any
 
@@ -27,32 +25,13 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-_VERIFIERS_ROOT = Path("/path/to/workspace/verifiers-kv-mut")
-_KV_SKILL_SRC = str(_VERIFIERS_ROOT / "verifiers/v1/kv/skills/kv/src")
-if str(_VERIFIERS_ROOT) not in sys.path:
-    sys.path.insert(0, str(_VERIFIERS_ROOT))
-if _KV_SKILL_SRC not in sys.path:
-    sys.path.insert(0, _KV_SKILL_SRC)
+if __package__:
+    from . import run_async_rl_kv_weight_sync_e2e as fixture
+else:
+    import run_async_rl_kv_weight_sync_e2e as fixture
 
-TOKENIZER_SRC = Path(
-    "/path/to/workspace/.cache/huggingface/hub/models--Qwen--Qwen3.8-Flash-Next/"
-    "snapshots/812d96e10a0dd82b69d749e68693698cf6c36daa"
-)
-REPORT_PATH = Path("/path/to/workspace/prime-rl-kv-mut/results/multiagent_kv_dag_e2e_report.json")
-LOOPED_REPORT_PATH = Path("/path/to/workspace/prime-rl-kv-mut/results/multiagent_kv_dag_looped_e2e_report.json")
-
-SIMPLE_CHATML_TEMPLATE = (
-    "{% for message in messages %}"
-    "<|im_start|>{{ message['role'] }}\n{{ message['content'] or '' }}<|im_end|>\n"
-    "{% endfor %}"
-    "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
-)
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+REPORT_PATH = Path("results/multiagent_kv_dag_e2e_report.json")
+LOOPED_REPORT_PATH = Path("results/multiagent_kv_dag_looped_e2e_report.json")
 
 
 def _build_inkling2_checkpoint(ckpt_dir: Path, *, looped: bool = False) -> tuple[Any, dict[str, torch.Tensor]]:
@@ -62,14 +41,12 @@ def _build_inkling2_checkpoint(ckpt_dir: Path, *, looped: bool = False) -> tuple
     from prime_rl.utils.weights import convert_state_dict_to_hf, resolve_wire_dtype
 
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(TOKENIZER_SRC / "tokenizer.json", ckpt_dir / "tokenizer.json")
-    tok_cfg = json.loads((TOKENIZER_SRC / "tokenizer_config.json").read_text())
-    tok_cfg["chat_template"] = SIMPLE_CHATML_TEMPLATE
-    (ckpt_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg, indent=2))
-
-    vocab_size = 248128
+    fixture._save_tokenizer(ckpt_dir, extra_words=(
+        "SHARED_FACT_ROOT=OMEGA-77.", "PART_A=DELTA-11.", "SECRET_CODE_B=ZETA-9942",
+    ))
     base_text_cfg: dict[str, Any] = dict(
-        vocab_size=vocab_size,
+        vocab_size=fixture.VOCAB_SIZE,
+        eos_token_id=2,
         hidden_size=512,
         num_hidden_layers=8,
         num_attention_heads=8,
@@ -133,80 +110,6 @@ def _build_inkling2_checkpoint(ckpt_dir: Path, *, looped: bool = False) -> tuple
     return text_cfg, sd
 
 
-def _launch_vllm_server(model_dir: Path, port: int, gpu_id: int) -> subprocess.Popen:
-    server_script = f"""
-import os
-os.environ["CUDA_VISIBLE_DEVICES"] = "{gpu_id}"
-os.environ["VLLM_NO_USAGE_STATS"] = "1"
-os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
-os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-os.environ["HF_HUB_OFFLINE"] = "1"
-
-from vllm.plugins import load_general_plugins
-from prime_rl.inference.patches import monkey_patch_kv_mutations_rpc, monkey_patch_routed_experts_layer_visits
-
-load_general_plugins()
-monkey_patch_routed_experts_layer_visits()
-monkey_patch_kv_mutations_rpc()
-
-from prime_rl.inference.vllm.server import server
-from prime_rl.configs.inference import InferenceConfig, ServerConfig, VllmConfig
-
-cfg = InferenceConfig(
-    vllm=VllmConfig(
-        model="{model_dir}",
-        max_model_len=2048,
-        gpu_memory_utilization=0.35,
-        enable_prefix_caching=True,
-        enable_return_routed_experts=True,
-        enforce_eager=True,
-        max_num_seqs=8,
-        tool_call_parser=None,
-        reasoning_parser=None,
-    ),
-    server=ServerConfig(host="127.0.0.1", port={port}),
-)
-server(cfg)
-"""
-    env = os.environ.copy()
-    env["PYTHONPATH"] = (
-        "/path/to/workspace/prime-rl-kv-mut/src:"
-        "/path/to/workspace/prime-rl-kv-mut/packages/prime-rl-configs/src:"
-        "/path/to/workspace/verifiers-kv-mut:"
-        + env.get("PYTHONPATH", "")
-    )
-    env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-    env["HF_HUB_OFFLINE"] = "1"
-    log_path = f"/tmp/vllm_multiagent_kv_e2e_{port}.log"
-    log_file = open(log_path, "w")
-    proc = subprocess.Popen(
-        [sys.executable, "-u", "-c", server_script],
-        env=env,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
-    )
-    proc._log_file = log_file  # type: ignore[attr-defined]
-    proc._log_path = log_path  # type: ignore[attr-defined]
-    return proc
-
-
-async def _wait_for_server(base_url: str, proc: subprocess.Popen, timeout_s: float = 180.0) -> None:
-    deadline = time.time() + timeout_s
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                log_tail = Path(proc._log_path).read_text()[-4000:]  # type: ignore[attr-defined]
-                raise RuntimeError(f"vLLM server exited early ({proc.returncode}):\n{log_tail}")
-            try:
-                r = await client.get(f"{base_url}/health")
-                if r.status_code == 200:
-                    return
-            except Exception:
-                pass
-            await asyncio.sleep(1.0)
-    raise TimeoutError(f"vLLM server at {base_url} did not become healthy in {timeout_s}s")
-
-
 async def run_multiagent_e2e(
     vllm_root: str,
     model_dir: Path,
@@ -216,8 +119,8 @@ async def run_multiagent_e2e(
     *,
     looped: bool = False,
 ) -> dict[str, Any]:
-    from kv.client import KVApiError, KVClient
     from renderers import Qwen3RendererConfig
+    from verifiers.v1 import kv as kv_module
     from verifiers.v1.clients.client import ModelContext, ModelRoute
     from verifiers.v1.configs.agent import AgentConfig
     from verifiers.v1.configs.client import TrainClientConfig
@@ -225,21 +128,29 @@ async def run_multiagent_e2e(
     from verifiers.v1.harnesses.rlm.harness import RLMHarnessConfig
     from verifiers.v1.interception.server import InterceptionServer
     from verifiers.v1.kv import KVRolloutRegistry, KVSubagentConfig
+
+    sys.path.insert(0, str(Path(kv_module.__file__).parent / "skills/kv/src"))
+    try:
+        from kv.client import KVApiError, KVClient
+    finally:
+        sys.path.pop(0)
     from verifiers.v1.session import RolloutSession
     from verifiers.v1.task import TaskData
     from verifiers.v1.trace import AgentInfo, Trace, TraceTask
 
     from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
-    from prime_rl.orchestrator.batch import packed_samples_into_micro_bs, pad_micro_batch, prepare_sample
     from prime_rl.orchestrator.trajectories import trace_to_samples
     from prime_rl.trainer.models.inkling2.modeling_inkling2 import Inkling2ForCausalLM
     from prime_rl.trainer.models.inkling2.mvcc import compile_inkling2_mvcc_plan
     from prime_rl.trainer.rl.data import DataLoader
-    from prime_rl.transports.batch.types import MicroBatch, encode_array
+    from prime_rl.transports.batch.materialize import materialize_bin, pad_micro_batch, prepare_sample
+    from prime_rl.transports.batch.types import MicroBatchPlan, SampleBody, SampleRef
+    from prime_rl.transports.payload import build_sample
+    from prime_rl.transports.payload_hook import encode_sample
 
     # 1. Measure baseline free GPU blocks
     async with httpx.AsyncClient(timeout=30.0) as hc:
-        pool_before = (await hc.get(f"{vllm_root}/kv_lab/sessions")).json()["result"]["pool_stats"]
+        pool_before = (await hc.post(f"{vllm_root}/kv_lab_rpc", json={"op": "pool_stats", "payload": {}})).json()["result"]
     free_before = int(pool_before["free_blocks"])
 
     trace = Trace(
@@ -458,46 +369,34 @@ async def run_multiagent_e2e(
 
     # 2. Verify ZERO leaked GPU KV blocks across root + snapshot + 2 forked children + import_span!
     async with httpx.AsyncClient(timeout=30.0) as hc:
-        pool_after = (await hc.get(f"{vllm_root}/kv_lab/sessions")).json()["result"]["pool_stats"]
+        pool_after = (await hc.post(f"{vllm_root}/kv_lab_rpc", json={"op": "pool_stats", "payload": {}})).json()["result"]
     free_after = int(pool_after["free_blocks"])
     block_leak = free_before - free_after
     assert block_leak == 0, f"KV block leak detected: before={free_before}, after={free_after}"
 
     # 3. Feed real multi-agent vf.Trace -> prime-rl co-packer -> Inkling2ForCausalLM single-pass DAG MVCC+R3!
-    samples = trace_to_samples(trace, env_name="multiagent_kv_e2e")
+    samples = trace_to_samples(trace)
     assert len(samples) == 1, f"Expected 1 co-packed DAG sample, got {len(samples)}"
     sample = samples[0]
     assert sample.mutation_program is not None
 
-    # Stitch R3 routed_experts across the co-packed component branches in exact agent order!
+    # Exercise the actual transport. A hand-built router tensor can hide
+    # lost, padded or reordered parent and child rows.
     prog_parsed = MutationProgram.from_json(sample.mutation_program)
+    assert len(prog_parsed.agents) == 3
     by_bidx = {b.index: b for b in trace.branches}
-    print("Trace branches summary:", [
-        (b.index, len(b.token_ids), [n.message.role for n in b.nodes], [None if n.routed_experts is None else tuple(n.routed_experts.shape) for n in b.nodes])
-        for b in trace.branches
-    ])
-    re_parts = []
-    for ag in prog_parsed.agents:
-        br = by_bidx[int(ag.branch_index)]
-        br_len = len(br.token_ids)
-        br_re = br.routed_experts
-        assert br_re is not None, f"Missing routed_experts on branch {br.index} ({ag.agent_id})"
-        re_np = np.asarray(br_re, dtype=np.int64)
-        if re_np.shape[0] < br_len:
-            pad_r = np.zeros((br_len - re_np.shape[0], *re_np.shape[1:]), dtype=np.int64)
-            re_np = np.concatenate([re_np, pad_r], axis=0)
-        re_parts.append(re_np[:br_len])
-    copacked_re = np.concatenate(re_parts, axis=0)
-
-    sample.advantages = np.ones(len(sample.token_ids), dtype=np.float32)
-    sample.temperatures = np.full(len(sample.token_ids), 0.8, dtype=np.float32)
-
-    mb_single = prepare_sample(sample, seq_len=1024)
-    packed = packed_samples_into_micro_bs([mb_single], max_seq_len=1024, num_train_workers=1, bin_cost=sum)
-    padded = pad_micro_batch(packed[0], pad_to_multiple_of=16)
-    wire = msgspec.msgpack.encode(padded, enc_hook=encode_array)
-    decoded = msgspec.msgpack.decode(wire, type=MicroBatch)
-    tmb = DataLoader._micro_batch_to_tensor(None, decoded)  # type: ignore[arg-type]
+    body, summary = encode_sample(sample)
+    body = msgspec.msgpack.decode(msgspec.msgpack.encode(body), type=SampleBody)
+    assert body.routed_experts is not None
+    ref = SampleRef(
+        url=vllm_root, id="dag", num_tokens=summary["num_tokens"], env_name="multiagent_kv_e2e",
+        trace_id=trace.id, branch_index=sample.branch.index, temperature=0.8, advantage=1.0,
+        kv_unit_block_size=summary.get("kv_unit_block_size"),
+    )
+    ready = build_sample(body, ref, MicroBatchPlan(samples=[ref], trained_version=0, min_version=0))
+    packed = materialize_bin([prepare_sample(ready)])
+    padded = pad_micro_batch(packed, padding_size=(-len(packed.input_ids)) % 16)
+    tmb = DataLoader._micro_batch_to_tensor(None, padded)  # type: ignore[arg-type]
 
     dev = torch.device(f"cuda:{trainer_gpu}")
     from prime_rl.trainer.models.inkling2.modeling_inkling2 import Inkling2LoopForCausalLM
@@ -517,18 +416,23 @@ async def run_multiagent_e2e(
     temperatures = tmb["temperatures"].to(dev)
     seq_lens = tmb["seq_lens"]
 
-    S = input_ids.shape[1]
-    if copacked_re.shape[0] < S:
-        pad_r = np.zeros((S - copacked_re.shape[0], *copacked_re.shape[1:]), dtype=np.int64)
-        copacked_re = np.concatenate([copacked_re, pad_r], axis=0)
-    re_tensor = torch.from_numpy(copacked_re[:S]).unsqueeze(0).to(dev)
+    assert tmb["routed_experts"] is not None
+    re_tensor = tmb["routed_experts"].to(dev).int()
+    offset = 0
+    for ag in prog_parsed.agents:
+        branch = by_bidx[int(ag.branch_index)]
+        end = offset + len(branch.token_ids)
+        assert branch.routed_experts is not None
+        np.testing.assert_array_equal(tmb["routed_experts"][0, offset:end].numpy(), branch.routed_experts)
+        offset = end
+    assert offset == len(sample.token_ids)
     expected_visits = int(getattr(text_cfg, "num_layer_visits", text_cfg.num_hidden_layers))
     assert re_tensor.shape[2] == expected_visits, (
         f"Expected routed_experts dim2={expected_visits} layer visits, got {tuple(re_tensor.shape)}"
     )
     labels = shift_tensor_left(input_ids)
 
-    parsed_progs = [MutationProgram.from_json(p) if p else None for p in tmb["mutation_programs"]]
+    parsed_progs = [MutationProgram.from_json(p) if isinstance(p, str) else p for p in tmb["mutation_programs"]]
     mvcc_plan = compile_inkling2_mvcc_plan(
         parsed_progs,
         seq_lens.tolist(),
@@ -677,6 +581,7 @@ async def run_multiagent_e2e(
     opt.step()
     assert np.isfinite(grad_norm) and grad_norm > 0.0
 
+    print("Parity", per_agent_parity, "child gradients", grad_option_a, grad_option_b)
     # Strict assertions!
     max_tol = 0.12 if looped else 0.08
     for aid, stats in per_agent_parity.items():
@@ -717,23 +622,26 @@ async def run_multiagent_e2e(
 
 async def _main() -> None:
     looped = ("--looped" in sys.argv) or (os.environ.get("INKLING2_LOOP_E2E", "0") == "1")
-    report_path = LOOPED_REPORT_PATH if looped else REPORT_PATH
+    report_path = Path(os.environ.get("DAG_KV_REPORT_PATH", LOOPED_REPORT_PATH if looped else REPORT_PATH))
     assert torch.cuda.device_count() >= 2, f"Need >= 2 GPUs, found {torch.cuda.device_count()}"
     vllm_gpu = 0
     trainer_gpu = 1
-    port = _find_free_port()
+    torch.cuda.set_device(trainer_gpu)
+    os.environ["KV_E2E_LOCAL_ADMIN_TOKEN"] = os.urandom(32).hex()
+    port = fixture._find_free_port()
     vllm_root = f"http://127.0.0.1:{port}"
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="multiagent_kv_e2e_"))
     model_dir = tmp_dir / ("inkling2_loop_8lx3p" if looped else "inkling2_8l")
+    log_path = tmp_dir / "vllm_server.log"
     proc: subprocess.Popen | None = None
     try:
         label = "8L x 3-pass Looped Inkling-2-Mini (16 visits)" if looped else "8-layer Inkling-2 MoE"
         print(f"[1/3] Building {label} checkpoint at {model_dir}...")
         text_cfg, trainer_sd = _build_inkling2_checkpoint(model_dir, looped=looped)
         print(f"[2/3] Launching live vLLM {label} HTTP server on GPU {vllm_gpu} port {port}...")
-        proc = _launch_vllm_server(model_dir, port, gpu_id=vllm_gpu)
-        await _wait_for_server(vllm_root, proc)
+        proc = fixture._launch_prime_rl_server(model_dir, port, log_path)
+        await fixture._wait_for_server(vllm_root, proc)
         print(f"[3/3] Running live 3-agent KV-DAG rollout ({label}) + single-pass MVCC+R3 parity + Option A/B grad checks...")
         report = await run_multiagent_e2e(vllm_root, model_dir, text_cfg, trainer_sd, trainer_gpu, looped=looped)
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -741,9 +649,9 @@ async def _main() -> None:
         print(f"\n=== MULTI-AGENT KV-DAG E2E ({label}) PASSED 100% ===")
         print(json.dumps(report, indent=2))
     except Exception:
-        if proc is not None and hasattr(proc, "_log_path") and Path(proc._log_path).exists():
+        if log_path.exists():
             print("\n=== vLLM SERVER LOG TAIL ===")
-            print(Path(proc._log_path).read_text()[-6000:])
+            print(log_path.read_text()[-6000:])
         raise
     finally:
         if proc is not None:
@@ -752,8 +660,7 @@ async def _main() -> None:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 proc.kill()
-            if hasattr(proc, "_log_file"):
-                proc._log_file.close()  # type: ignore[attr-defined]
+                proc.wait(timeout=10)
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

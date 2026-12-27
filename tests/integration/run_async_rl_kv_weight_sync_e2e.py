@@ -43,7 +43,7 @@ REPORT_PATH = Path(os.environ.get("ASYNC_KV_REPORT_PATH", "results/async_rl_kv_w
 VOCAB_SIZE = 8192
 
 
-def _save_tokenizer(ckpt_dir: Path) -> None:
+def _save_tokenizer(ckpt_dir: Path, *, extra_words: tuple[str, ...] = ()) -> None:
     """A local tokenizer with ChatML delimiters and round-trippable generated tokens."""
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
@@ -51,6 +51,7 @@ def _save_tokenizer(ckpt_dir: Path) -> None:
     special = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>",
                "<tool_response>", "</tool_response>", "<think>", "</think>", "<unk>"]
     words = special + "system assistant user alpha beta gamma delta".split()
+    words.extend(extra_words)
     words += [f"t{i}" for i in range(len(words), VOCAB_SIZE)]
     tokenizer = Tokenizer(models.WordLevel({word: i for i, word in enumerate(words)}, unk_token="<unk>"))
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
