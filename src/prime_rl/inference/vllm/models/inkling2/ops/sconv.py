@@ -177,6 +177,40 @@ def _tap_sum(
 
 
 @triton.jit
+def _publish_inputs_kernel(
+    x_ptr, v_ptr, cache_ptr, slots, T, stride_x, stride_v, stride_blk, stride_h, stride_n, N,
+    H: tl.constexpr, WS: tl.constexpr, OFF: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr,
+):
+    row = tl.program_id(0) * BT + tl.arange(0, BT)
+    col = tl.program_id(1) * BC + tl.arange(0, BC)
+    slot = tl.load(slots + row, mask=row < T, other=-1)
+    mask = (slot >= 0)[:, None] & (col < H * WS)[None, :]
+    if tl.program_id(2) == 1:
+        val = tl.load(v_ptr + row[:, None] * stride_v + col[None, :], mask, other=0)
+    else:
+        val = tl.load(x_ptr + row[:, None] * stride_x + col[None, :], mask, other=0)
+    safe = tl.maximum(slot, 0)
+    dst = cache_ptr + (safe // N)[:, None] * stride_blk + (safe % N)[:, None] * stride_n
+    off = (col // WS) * stride_h + OFF + tl.program_id(2) * WS + col % WS
+    tl.store(dst + off[None, :], val.to(cache_ptr.dtype.element_ty), mask)
+
+
+def _publish_inputs(x, cache, slots, width, offset, v=None):
+    # A second request can hit a prefix scheduled in this same forward.
+    # Other CTAs must see its convolution taps before reading the shared
+    # page. An ordinary launch provides that ordering, including under PDL.
+    rows, heads = slots.shape[0], cache.shape[1]
+    bc = min(512, triton.next_power_of_2(heads * width))
+    grid = (triton.cdiv(rows, 4), triton.cdiv(heads * width, bc), 1 if v is None else 2)
+    other = x if v is None else v
+    _publish_inputs_kernel[grid](
+        x, other, cache, slots, rows, x.stride(0), other.stride(0),
+        cache.stride(0), cache.stride(1), cache.stride(2), cache.shape[2],
+        H=heads, WS=width, OFF=offset, BT=4, BC=bc, num_warps=4,
+    )
+
+
+@triton.jit
 def _conv(
     x_ptr,  # [T, C] current-token inputs (also the residual)
     stride_x,
@@ -207,6 +241,7 @@ def _conv(
     SKIP_IDLE_CACHE: tl.constexpr = False,
     CACHE_FIRST: tl.constexpr = False,
     tile_reads_cache=True,
+    PUBLISHED: tl.constexpr = False,
 ):
     """Store the current inputs to the cache; return `y` in fp32.
 
@@ -253,7 +288,8 @@ def _conv(
         + (safe_slot % N)[:, None] * stride_c_n
         + cache_col[None, :]
     )
-    tl.store(dst, cur, mask=tc_mask & valid[:, None])
+    if not PUBLISHED:
+        tl.store(dst, cur, mask=tc_mask & valid[:, None])
 
     tap_args = (
         x_ptr,
@@ -324,6 +360,7 @@ def _sconv_kernel(
     BT: tl.constexpr,
     BLOCK_C: tl.constexpr,
     SKIP_IDLE_CACHE: tl.constexpr,
+    PUBLISHED: tl.constexpr,
 ):
     first = tl.program_id(0) * BT
     tile_reads_cache = True
@@ -366,6 +403,7 @@ def _sconv_kernel(
         SKIP_IDLE_CACHE=SKIP_IDLE_CACHE,
         CACHE_FIRST=not SKIP_IDLE_CACHE,
         tile_reads_cache=tile_reads_cache,
+        PUBLISHED=PUBLISHED,
     ).to(out_ptr.dtype.element_ty)
     offs = toff[:, None] * C + coff[None, :]
     mask = t_mask[:, None] & c_mask[None, :]
@@ -417,6 +455,9 @@ def short_conv(
         block_t, block_c = (4, 256) if prefill else (2, 512)
     block_c = min(triton.next_power_of_2(channels), block_c)
     grid = (triton.cdiv(num_tokens, block_t), triton.cdiv(channels, block_c))
+    publish = block_table.shape[0] > 1
+    if publish:
+        _publish_inputs(x, cache, slot_mapping, stream_width, stream_offset)
     _sconv_kernel[grid](
         x,
         cache,
@@ -449,6 +490,7 @@ def short_conv(
         BT=block_t,
         BLOCK_C=block_c,
         SKIP_IDLE_CACHE=prefill,
+        PUBLISHED=publish,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=True,
@@ -545,6 +587,7 @@ def _attn_prologue_kernel(
     BLOCK_HQ: tl.constexpr,
     BLOCK_E: tl.constexpr,
     QR_TOKENS: tl.constexpr,
+    PUBLISHED: tl.constexpr,
 ):
     tl.extra.cuda.gdc_wait()
     # The decode attention kernel prefetches cached keys meanwhile.
@@ -626,6 +669,7 @@ def _attn_prologue_kernel(
             D,
             DYNAMIC,
             BT,
+            PUBLISHED,
         )
 
 
@@ -671,6 +715,7 @@ def _kv_conv_tile(
     D: tl.constexpr,
     DYNAMIC: tl.constexpr,
     BT: tl.constexpr,
+    PUBLISHED: tl.constexpr,
 ):
     toff = tl.program_id(0) * BT + tl.arange(0, BT)
     head = tl.program_id(1)
@@ -717,6 +762,7 @@ def _kv_conv_tile(
         dyn_ptr if DYNAMIC else None,
         stride_dyn,
         D,
+        PUBLISHED=PUBLISHED,
     )
     y = y.to(k_ptr.dtype.element_ty).to(tl.float32)
     sum_sq = tl.sum(y * y, axis=1)
@@ -819,6 +865,9 @@ def attention_prologue(
         dyn_strides = (0, 0)
     block_t = 4
     grid = (triton.cdiv(num_tokens, block_t), num_heads, 3 + (extent + 256) // block_e)
+    publish = block_table.shape[0] > 1
+    if publish:
+        _publish_inputs(k, cache, slot_mapping, head_dim, 0, v)
     _attn_prologue_kernel[grid](
         k,
         v,
@@ -881,6 +930,7 @@ def attention_prologue(
         BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
         BLOCK_E=block_e,
         QR_TOKENS=triton.cdiv(block_t, num_heads),
+        PUBLISHED=publish,
         num_warps=4,
         enable_fp_fusion=False,
         launch_pdl=True,
