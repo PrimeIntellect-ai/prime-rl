@@ -707,3 +707,44 @@ def test_edit_batches_are_exact_for_aliases_and_duplicate_destinations(monkeypat
     for coords in (dict(block_ids=[-1], slot_ids=[0]), dict(block_ids=[1], slot_ids=[4])):
         with pytest.raises(IndexError, match="outside"):
             tp_worker_ops.worker_apply_affine(worker, [dict(layers=meta, **coords)], 1.0, 1.0, 0.0, 0.0)
+
+
+def test_failed_shared_tail_copy_cannot_drop_pages_from_any_group(monkeypatch):
+    editor, _ = _parked_editor(monkeypatch, distributed=True)
+    first = editor.coordinator.single_type_managers[0]
+    source = [SimpleNamespace(block_id=i, is_null=False) for i in range(6)]
+    first.req_to_blocks["r"] = source[:3]
+    second = SimpleNamespace(block_size=4, req_to_blocks={"r": source[3:]})
+    editor.coordinator.single_type_managers.append(second)
+    editor.anatomy.groups.append(SimpleNamespace(layer_names=[], block_size=4))
+    private = SimpleNamespace(block_id=7, is_null=False)
+    freed = []
+    editor.block_pool = SimpleNamespace(
+        is_block_writable=lambda block: block.block_id != 5,
+        get_num_free_blocks=lambda: 1,
+        get_new_blocks=lambda n: [private],
+        free_blocks=freed.extend,
+    )
+
+    def fail(*a, **kw):
+        raise RuntimeError("failed shared tail")
+
+    editor._collective_rpc_checked = fail
+    with pytest.raises(RuntimeError, match="failed shared tail"):
+        editor.evict_blocks("r", [0])
+    assert first.req_to_blocks["r"] == source[:3]
+    assert second.req_to_blocks["r"] == source[3:]
+    assert freed == [private]
+
+
+def test_compact_wire_coordinates_are_lossless_at_storage_boundaries():
+    import numpy as np
+
+    from prime_rl.inference.vllm.kv_mutations.editor import _wire_ids
+
+    for maximum in (15, 255, 256, 65535, 65536, 2**31 + 1):
+        raw = np.asarray([maximum, 0, 1], dtype=np.int64)
+        wire = pickle.loads(pickle.dumps(_wire_ids(raw), protocol=5))
+        assert np.array_equal(wire, raw)
+    with pytest.raises(ValueError, match="null KV page"):
+        _wire_ids(np.asarray([-1]))

@@ -494,7 +494,7 @@ def worker_compact_groups(
         dst_b_list = cp["dst_block_ids"]
         dst_s_list = cp["dst_slot_ids"]
         fresh_block_ids = cp["fresh_block_ids"]
-        if not src_b_list and not fresh_block_ids:
+        if not len(src_b_list) and not fresh_block_ids:
             continue
         moves = fresh = None
         for meta in cp["layers"]:
@@ -504,11 +504,10 @@ def worker_compact_groups(
                     if fresh is None:
                         fresh = torch.tensor(fresh_block_ids, dtype=torch.long, device=cache.device)
                     cache.index_fill_(0, fresh, 0)
-                if src_b_list:
+                if len(src_b_list):
                     if moves is None:
-                        moves = torch.tensor(
-                            [src_b_list, src_s_list, dst_b_list, dst_s_list], dtype=torch.long, device=cache.device
-                        ).unbind()
+                        coords = np.asarray([src_b_list, src_s_list, dst_b_list, dst_s_list], dtype=np.int64)
+                        moves = torch.from_numpy(coords).to(cache.device, non_blocking=True).unbind()
                     src_b, src_s, dst_b, dst_s = moves
                     cache[dst_b, dst_s] = cache[src_b, src_s]
         total_slots += len(src_b_list)

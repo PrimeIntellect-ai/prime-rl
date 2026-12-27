@@ -31,6 +31,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Literal, Sequence
 
+import numpy as np
 import torch
 
 from .anatomy import (
@@ -139,6 +140,13 @@ def _make_mutated_block_hash(prev_hash: bytes | None, req_id: str, mutation_seq:
         h.update(prev_hash)
     h.update(f"::kv_lab_mut::{req_id}::{mutation_seq}::{block_idx}".encode("utf-8"))
     return h.digest()
+
+
+def _wire_ids(ids: np.ndarray) -> np.ndarray:
+    """Send nonnegative physical coordinates at the narrowest lossless width."""
+    if ids.size and ids.min() < 0:
+        raise ValueError("A null KV page cannot be included in a worker payload")
+    return ids.astype(np.min_scalar_type(int(ids.max(initial=0))), copy=False)
 
 
 class KVSessionEditor:
@@ -1531,52 +1539,47 @@ class KVSessionEditor:
     # ------------------------------------------------------------------
     # True Variable-Length Eviction & Compaction
     # ------------------------------------------------------------------
-    def _sync_request_tokens_after_eviction(
-        self,
-        req: Any,
-        drop_set: set[int],
-        first_dropped_pos: int,
-    ) -> tuple[int, int]:
-        """Shrink `req._all_token_ids`, `req.prompt_token_ids`, `req._output_token_ids`,
-        `req.num_computed_tokens`, `req.num_prompt_tokens`, and recompute salted block hashes.
-
-        Note: In WAITING_FOR_STREAMING_REQ, `req.num_tokens == req.num_computed_tokens + 1`
-        (the last sampled stop token is kept in `_output_token_ids[-1]` and discarded by
-        `_update_request_as_session` when the next turn arrives). We ALWAYS preserve that final
-        uncomputed output token at index `req.num_tokens - 1`!
-        """
-        old_computed = req.num_computed_tokens
-        old_total = req.num_tokens
-        assert all(0 <= p < old_computed for p in drop_set), (
-            f"Can only evict computed token positions in [0, {old_computed})"
-        )
-
-        # Split existing tokens into computed [0..old_computed) and trailing uncomputed [old_computed..old_total)
-        all_toks = list(req._all_token_ids)
-        kept_computed = [all_toks[i] for i in range(old_computed) if i not in drop_set]
-        trailing_uncomputed = all_toks[old_computed:old_total]
-
-        new_computed = len(kept_computed)
-        new_all = kept_computed + trailing_uncomputed
-
-        # Update prompt_token_ids / _output_token_ids consistently using vLLM's TokenBuffer:
-        # Keep all kept_computed tokens in prompt_token_ids (so num_prompt_tokens = new_computed)
-        # and keep trailing_uncomputed in _output_token_ids (so _update_request_as_session's
-        # `keep_end = session.num_tokens - 1 >= session.num_computed_tokens` holds identically!).
+    @staticmethod
+    def _replace_computed_tokens(req: Any, computed: np.ndarray) -> None:
+        """Preserve trailing uncomputed samples and the output list referenced by vLLM."""
         from vllm.v1.token_buffer import TokenBuffer
         from vllm.v1.utils import ConstantList
 
+        trailing = req._all_token_ids[req.num_computed_tokens : req.num_tokens]
+        # vLLM's int32 TokenBuffer copies a contiguous array in one operation.
+        # Do not mutate any existing buffer that a snapshot may still reference.
         if req.prompt_token_ids is not None:
-            req.prompt_token_ids = TokenBuffer(kept_computed)
-        req.num_prompt_tokens = new_computed
-        req._output_token_ids[:] = trailing_uncomputed
-        req._all_token_ids = TokenBuffer(new_all)
+            req.prompt_token_ids = TokenBuffer(computed)
+        req.num_prompt_tokens = len(computed)
+        req._output_token_ids[:] = trailing
+        req._all_token_ids = TokenBuffer(computed)
+        req._all_token_ids.extend(trailing)
         req.all_token_ids = ConstantList(req._all_token_ids)
-        req.num_computed_tokens = new_computed
+        req.num_computed_tokens = len(computed)
 
-        # Update prefix hashes so blocks before `first_dropped_pos` stay shared and blocks after are salted
+    def _sync_request_tokens_after_eviction(
+        self, req: Any, keep_positions: np.ndarray, first_dropped_pos: int
+    ) -> tuple[int, int]:
+        old_computed = req.num_computed_tokens
+        kept = np.asarray(req._all_token_ids, dtype=np.int32)[keep_positions]
+        self._replace_computed_tokens(req, kept)
         self._invalidate_prefix_hashes_from_token(req, first_dropped_pos, shrank=True)
-        return old_computed, new_computed
+        return old_computed, len(kept)
+
+    @staticmethod
+    def _physical_slots(blocks: list[Any], bs: int, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return physical page IDs (-1 for absent pages) and slots, in caller order."""
+        logical, slots = np.divmod(positions, bs)
+        if len(logical) * 4 < len(blocks):
+            ids = np.fromiter(
+                (blocks[i].block_id if i < len(blocks) and not blocks[i].is_null else -1 for i in logical),
+                dtype=np.int64,
+                count=len(logical),
+            )
+        else:
+            table = np.asarray([b.block_id if not b.is_null else -1 for b in blocks] + [-1], dtype=np.int64)
+            ids = np.take(table, logical, mode="clip")
+        return ids, slots
 
     def evict_blocks(
         self,
@@ -1611,39 +1614,30 @@ class KVSessionEditor:
         free_before = self.get_free_block_count()
         blocks_freed_by_group: dict[int, int] = {}
 
+        keep = np.ones(old_computed, dtype=np.bool_)
+        for ub in drop_unit_blks:
+            keep[ub * unit_bs : (ub + 1) * unit_bs] = False
+        keep_positions = np.flatnonzero(keep)
+
+        # Isolate the page the next decode will actually write before dropping
+        # any references. A failed reservation must not leave a half-cut table.
+        for gid, mgr in enumerate(self.coordinator.single_type_managers):
+            self._cow_isolate_blocks(req_id, gid, [old_computed // mgr.block_size])
+
         for gid, mgr in enumerate(self.coordinator.single_type_managers):
             ratio = unit_bs // mgr.block_size
-            drop_sub = set()
+            pages = mgr.req_to_blocks[req_id]
+            retain = np.ones(len(pages), dtype=np.bool_)
             for ub in drop_unit_blks:
-                for r in range(ratio):
-                    drop_sub.add(ub * ratio + r)
-
-            old_blocks = mgr.req_to_blocks[req_id]
-            new_blocks = []
-            to_free = []
-            for idx, blk in enumerate(old_blocks):
-                if idx in drop_sub:
-                    if not blk.is_null:
-                        to_free.append(blk)
-                else:
-                    new_blocks.append(blk)
-            mgr.req_to_blocks[req_id] = new_blocks
+                retain[ub * ratio : (ub + 1) * ratio] = False
+            to_free = [pages[i] for i in np.flatnonzero(~retain) if not pages[i].is_null]
+            mgr.req_to_blocks[req_id] = [pages[i] for i in np.flatnonzero(retain)]
             if to_free:
                 self.block_pool.free_blocks(reversed(to_free))
             blocks_freed_by_group[gid] = len(to_free)
-            # If the surviving final block is partial and shared/cached, CoW-isolate it
-            # so Turn 2 decode writes into a private block.
-            if new_blocks and not new_blocks[-1].is_null:
-                self._cow_isolate_blocks(req_id, gid, [len(new_blocks) - 1])
-
-        # Build exact dropped token positions
-        drop_set: set[int] = set()
-        for ub in drop_unit_blks:
-            for t in range(ub * unit_bs, (ub + 1) * unit_bs):
-                drop_set.add(t)
 
         first_dropped_pos = drop_unit_blks[0] * unit_bs
-        old_len, new_len = self._sync_request_tokens_after_eviction(req, drop_set, first_dropped_pos)
+        old_len, new_len = self._sync_request_tokens_after_eviction(req, keep_positions, first_dropped_pos)
         free_after = self.get_free_block_count()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -1682,16 +1676,19 @@ class KVSessionEditor:
         req = self._assert_parked(req_id)
         old_computed = req.num_computed_tokens
         drop_list = self._resolve_positions(req, drop_positions)
-        drop_set = set(drop_list)
-        if not drop_set:
-            return MutationRecord(op="evict_and_compact_tokens", req_id=req_id, elapsed_ms=0.0, details={"tokens_evicted": 0})
+        if not drop_list:
+            return MutationRecord(
+                op="evict_and_compact_tokens", req_id=req_id, elapsed_ms=0.0, details={"tokens_evicted": 0}
+            )
 
-        keep_positions = [p for p in range(old_computed) if p not in drop_set]
+        keep = np.ones(old_computed, dtype=np.bool_)
+        keep[drop_list] = False
+        keep_positions = np.flatnonzero(keep)
         new_computed = len(keep_positions)
         if new_computed == 0:
             raise ValueError("Cannot evict all computed tokens; leave at least 1 token in the session.")
 
-        first_dropped_pos = min(drop_set)
+        first_dropped_pos = min(drop_list)
         free_before = self.get_free_block_count()
         group_stats: dict[int, dict[str, int]] = {}
         compact_payloads: list[dict[str, Any]] = []
@@ -1712,52 +1709,33 @@ class KVSessionEditor:
 
                 # Build mapping of surviving token moves from suffix `[prefix_blks_kept * bs .. new_computed)`
                 start_new_pos = prefix_blks_kept * bs
-                # Determine which new suffix blocks actually receive at least one non-null source token
-                dst_blk_needs_alloc: set[int] = set()
-                src_blk_ids_list: list[int] = []
-                src_slot_ids_list: list[int] = []
-                dst_local_blk_idx_list: list[int] = []
-                dst_slot_ids_list: list[int] = []
-
-                for new_pos in range(start_new_pos, new_computed):
-                    old_pos = keep_positions[new_pos]
-                    s_lidx = old_pos // bs
-                    if s_lidx >= len(old_blocks) or old_blocks[s_lidx].is_null:
-                        continue
-                    d_lidx = new_pos // bs
-                    dst_blk_needs_alloc.add(d_lidx)
-                    src_blk_ids_list.append(int(old_blocks[s_lidx].block_id))
-                    src_slot_ids_list.append(int(old_pos % bs))
-                    dst_local_blk_idx_list.append(d_lidx)
-                    dst_slot_ids_list.append(int(new_pos % bs))
-
-                # Ensure the final block covering `new_total_tokens - 1` is allocated so Turn 2 has a live block
-                last_blk_idx = new_num_blks - 1
-                if last_blk_idx >= prefix_blks_kept:
-                    dst_blk_needs_alloc.add(last_blk_idx)
-
-                # Allocate fresh private blocks for needed suffix blocks
-                alloc_indices = sorted(dst_blk_needs_alloc)
-                fresh_blocks = self.block_pool.get_new_blocks(len(alloc_indices)) if alloc_indices else []
+                # Null SWA/sconv pages stay absent. Clear all fresh pages, even
+                # those containing only the uncomputed trailing token.
+                src_b, src_s = self._physical_slots(old_blocks, bs, keep_positions[start_new_pos:])
+                valid = src_b >= 0
+                new_pos = np.flatnonzero(valid) + start_new_pos
+                dst_logical, dst_s = np.divmod(new_pos, bs)
+                allocate = np.zeros(new_num_blks, dtype=np.bool_)
+                allocate[dst_logical] = True
+                if new_num_blks > prefix_blks_kept:
+                    allocate[-1] = True
+                alloc_indices = np.flatnonzero(allocate)
+                fresh_blocks = self.block_pool.get_new_blocks(len(alloc_indices)) if alloc_indices.size else []
                 reserved.extend(fresh_blocks)
-                alloc_map = {lidx: blk for lidx, blk in zip(alloc_indices, fresh_blocks)}
-
-                # Assemble new logical block list for this group
-                new_blocks = list(old_blocks[:prefix_blks_kept])
-                for lidx in range(prefix_blks_kept, new_num_blks):
-                    new_blocks.append(alloc_map.get(lidx, mgr._null_block))
-
-                dst_blk_ids_list = [int(alloc_map[lidx].block_id) for lidx in dst_local_blk_idx_list]
+                new_blocks = list(old_blocks[:prefix_blks_kept]) + [mgr._null_block] * (new_num_blks - prefix_blks_kept)
+                for idx, page in zip(alloc_indices, fresh_blocks, strict=True):
+                    new_blocks[idx] = page
                 fresh_block_ids = [int(nb.block_id) for nb in fresh_blocks]
-
-                if src_blk_ids_list or fresh_block_ids:
+                dst_ids = np.empty(new_num_blks, dtype=np.int64)
+                dst_ids[alloc_indices] = fresh_block_ids
+                if fresh_block_ids:
                     compact_payloads.append(
                         {
                             "group_id": gid,
-                            "src_block_ids": src_blk_ids_list,
-                            "src_slot_ids": src_slot_ids_list,
-                            "dst_block_ids": dst_blk_ids_list,
-                            "dst_slot_ids": dst_slot_ids_list,
+                            "src_block_ids": _wire_ids(src_b[valid]),
+                            "src_slot_ids": _wire_ids(src_s[valid]),
+                            "dst_block_ids": _wire_ids(dst_ids[dst_logical]),
+                            "dst_slot_ids": _wire_ids(dst_s),
                             "fresh_block_ids": fresh_block_ids,
                             "layers": [
                                 {
@@ -1785,7 +1763,7 @@ class KVSessionEditor:
                     "prefix_blocks_reused": prefix_blks_kept,
                     "allocated_blocks": len(fresh_blocks),
                     "freed_blocks": len(old_suffix_non_null),
-                    "slots_copied": len(src_blk_ids_list),
+                    "slots_copied": len(new_pos),
                 }
 
             if compact_payloads:
@@ -1806,7 +1784,7 @@ class KVSessionEditor:
             if old_suffix_non_null:
                 self.block_pool.free_blocks(reversed(old_suffix_non_null))
 
-        old_len, new_len = self._sync_request_tokens_after_eviction(req, drop_set, first_dropped_pos)
+        old_len, new_len = self._sync_request_tokens_after_eviction(req, keep_positions, first_dropped_pos)
         free_after = self.get_free_block_count()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
