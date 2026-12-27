@@ -249,7 +249,7 @@ async def run_multiagent_e2e(
             )
 
             # --- STEP 4: Child A Turn 0 (boots onto edited CoW snapshot via __KV_SPAWN ticket!) ---
-            child_a_id = "child-a-001"
+            child_a_id = "worker-session-001"
             child_a_msgs_0 = [
                 {"role": "user", "content": reg_a["prefix"] + "Worker A task: analyze PART_A=DELTA-11."},
             ]
@@ -294,7 +294,7 @@ async def run_multiagent_e2e(
             assert ca1.status_code == 200, f"Child A Turn 1 failed: {ca1.status_code} {ca1.text}"
 
             # --- STEP 5: Child B Turn 0 (also boots onto edited CoW snapshot!) ---
-            child_b_id = "child-b-002"
+            child_b_id = "worker-session-002"
             child_b_msgs_0 = [
                 {
                     "role": "user",
