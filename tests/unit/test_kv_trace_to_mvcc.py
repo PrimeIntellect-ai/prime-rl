@@ -1327,3 +1327,30 @@ def test_matching_positions_do_not_share_geometry_across_turns_or_distinct_windo
     assert partial.shadow_steps[0].src_indices.tolist() == [7]
     assert early.kv_phys_pos[0, 1, 2] < 0
     assert late.kv_phys_pos[0, 1, 2] == 2
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_cross_agent_stop_gradient_preserves_import_from_self(checkpoint):
+    import torch
+
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram
+
+    source = dict(src_agent_id="solo", src_turn_idx=0, src_edit_idx=0) if checkpoint else {}
+    op = MutationOp("import_span_kv", scope="all", append=True, src_positions=[5, 6], **source)
+    prog = MutationProgram("own", detach_cross_agent_kv=True, agents=[
+        AgentTraceProgram("solo", segments=[
+            TurnSegment(0, list(range(8)), [], [], edits_after_turn=[op]),
+            TurnSegment(1, [9, 10], [], []),
+        ])
+    ])
+    cfg = Inkling2TextConfig(num_hidden_layers=1, local_layer_ids=[], num_key_value_heads=2)
+    plan = compile_inkling2_mvcc_plan([prog], [10], cfg, device="cpu", pad_to_buckets=False)
+    x = torch.randn((1, 2, 10, 4), requires_grad=True)
+    k, _ = plan.for_visit(0).materialize_kv(x, x)
+    assert torch.equal(k[:, :, 10:], x[:, :, 5:7])
+    k[:, :, 10:].sum().backward()
+    assert x.grad[:, :, 5:7].eq(1).all()
+    assert x.grad.count_nonzero() == 16
+    replay = plan.sconv_for_visit(0)
+    if isinstance(replay, _mvcc.SConvReplay):
+        assert not any(step.detach for step in replay.steps)

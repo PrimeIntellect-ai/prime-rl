@@ -867,7 +867,7 @@ def compile_inkling2_mvcc_plan(
             live_cols: np.ndarray,
             op: MutationOp,
             doc_idx: int,
-            detach_cross: bool,
+            owner: str,
             cols_ckpts: dict[tuple[str, int, int], np.ndarray],
             segs_by_key: dict[tuple[str, int], TurnSegment],
             doc_ubs: int,
@@ -893,6 +893,9 @@ def compile_inkling2_mvcc_plan(
                 return out
 
             if op.op == "import_span_kv":
+                # A local import (including an earlier checkpoint of this
+                # same agent) is not a stop-gradient boundary.
+                detach_source = detach_cross and op.src_agent_id is not None and op.src_agent_id != owner
                 src_pos = [int(p) for p in (op.src_positions or [])]
                 if not src_pos:
                     return live_cols
@@ -928,7 +931,7 @@ def compile_inkling2_mvcc_plan(
                             src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
                             heads=heads_tuple,
                             sconv_tp_layout=layout,
-                            detach=detach_cross,
+                            detach=detach_source,
                         )
                     )
                     return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
@@ -955,7 +958,7 @@ def compile_inkling2_mvcc_plan(
                             alpha=float(op.alpha),
                             heads=heads_tuple,
                             sconv_tp_layout=layout,
-                            detach=detach_cross,
+                            detach=detach_source,
                         )
                     )
                     out = live_cols.copy()
@@ -1047,7 +1050,7 @@ def compile_inkling2_mvcc_plan(
                         )
                         live = _reserve_shadow(doc_idx, len(live))
                     for fop in fspec.fork_edits:
-                        live = _apply_layer_op(live, fop, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs)
+                        live = _apply_layer_op(live, fop, doc_idx, aid, cols_ckpts, segs_by_key, doc_ubs)
                     live_cols_by_agent[aid] = live
                 elif kind == "turn":
                     aid, t_idx = ev[1], ev[2]
@@ -1068,7 +1071,7 @@ def compile_inkling2_mvcc_plan(
                     aid, t_idx, e_i = ev[1], ev[2], ev[3]
                     op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
                     live = _apply_layer_op(
-                        live_cols_by_agent[aid], op, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs
+                        live_cols_by_agent[aid], op, doc_idx, aid, cols_ckpts, segs_by_key, doc_ubs
                     )
                     live_cols_by_agent[aid] = live
                     if needs_history:
