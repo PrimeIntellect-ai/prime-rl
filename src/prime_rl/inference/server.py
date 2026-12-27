@@ -52,6 +52,9 @@ def setup_vllm_env(config: EngineConfig):
     # sees. Keep it off so rollout logprobs stay faithful for importance ratios.
     os.environ.setdefault("VLLM_ENFORCE_STRICT_TOOL_CALLING", "0")
 
+    # Counts the NaNs in every request's logits, so `patch_fail_requests_with_nan_logits` can fail the request.
+    os.environ.setdefault("VLLM_COMPUTE_NANS_IN_LOGITS", "1")
+
     deep_gemm_enabled = "1" if config.use_deep_gemm else "0"
     os.environ["VLLM_USE_DEEP_GEMM"] = deep_gemm_enabled
     os.environ["VLLM_MOE_USE_DEEP_GEMM"] = deep_gemm_enabled

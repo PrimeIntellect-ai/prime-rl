@@ -20,6 +20,7 @@ This page covers the inference configuration and the supported features/deployme
     - [Speculative Decoding](#speculative-decoding)
     - [Optimized P/D disaggregation deployment](#optimized-pd-disaggregation-deployment)
     - [Other vLLM features](#other-vllm-features)
+    - [NaN Logits](#nan-logits)
     - [Router Replay](#router-replay)
 
 
@@ -422,6 +423,10 @@ max_num_seqs = 256
 ```
 
 On the CLI the same keys are available as `--inference.vllm.max-num-seqs 256` (or `--vllm.max-num-seqs 256` for the standalone inference entrypoint); dict-valued arguments take a JSON string, e.g. `--vllm.compilation-config '{"cudagraph_mode": "NONE"}'`.
+
+### NaN Logits
+
+vLLM counts the NaNs in every request's logits (`VLLM_COMPUTE_NANS_IN_LOGITS`, on by default in prime-rl), and prime-rl fails a request at its first one, for training and eval requests alike. The client gets a retryable 503 (`The model produced NaN logits`), and the request's blocks leave the prefix cache so that a retry recomputes them. Copies in a KV offload store are not removed.
 
 ### Router Replay
 
