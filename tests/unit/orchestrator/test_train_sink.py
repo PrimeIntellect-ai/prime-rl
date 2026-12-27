@@ -800,3 +800,16 @@ def test_a_group_without_a_verdict_falls_back_to_reward_at_least_one():
             wait_for_deletes()
 
     asyncio.run(run())
+
+
+def test_queued_sample_shrinks_to_last_closed_kv_prefix():
+    from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
+
+    kept = episode([trace()]).traces[0]
+    summary = next(iter(kept.info[PAYLOAD_INFO_KEY]["branches"].values()))
+    summary["unsafe_kv_cuts"] = [[2, 4]]
+    kwargs = dict(env_name="test", temperature=1.0, policy_start=None)
+    assert queued_samples(kept, seq_len=4, **kwargs)[0].ref.num_tokens == 4
+    assert queued_samples(kept, seq_len=3, **kwargs)[0].ref.num_tokens == 2
+    summary["unsafe_kv_cuts"] = [[0, 4]]
+    assert queued_samples(kept, seq_len=3, **kwargs) == []

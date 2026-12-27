@@ -177,6 +177,7 @@ class BranchSample:
     mutation_program: str | None = None
     kv_unit_block_size: int | None = None
     branches: list[vf.Branch] | None = None
+    unsafe_kv_cuts: list[tuple[int, int]] | None = None
 
 
 def _concat_optional_streams(
@@ -393,6 +394,7 @@ def _copack_dag_samples(
                 ce_weights=ce_w,
                 ref_kl_weights=kl_w,
                 mutation_program=comp_prog.to_json(),
+                unsafe_kv_cuts=comp_prog.unsafe_cuts(),
                 kv_unit_block_size=int(kv_unit_block_size) if kv_unit_block_size is not None else None,
             )
         )

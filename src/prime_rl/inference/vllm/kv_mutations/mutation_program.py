@@ -201,13 +201,51 @@ class MutationProgram:
             detach_cross_agent_kv=bool(d.get("detach_cross_agent_kv", False)),
         )
 
-    def truncate(self, max_tokens: int) -> "MutationProgram":
-        """Return a prefix copy whose total computed tokens equal ``min(total, max_tokens)``.
+    def unsafe_cuts(self) -> list[tuple[int, int]]:
+        """Open intervals where a prefix would keep a KV reader but cut off its producer.
 
-        Matches `mvcc.segment_computed_tokens` accounting so that when `prepare_sample`
-        truncates a packed `TrainingSample` to `seq_len`, the `MutationProgram` stays
-        aligned with `len(input_ids)` and only retains KV edits strictly before the cut.
+        A co-packed parent can import from a child serialized *after* the parent.
+        A cut exactly at a turn boundary retains its tokens but strips its edits.
         """
+        if not self.agents:
+            return []
+        ends: dict[tuple[str, int], tuple[int, int]] = {}
+        reads: list[tuple[int, str, int, int | None]] = []
+
+        def add_imports(offset: int, ops: list[MutationOp]) -> None:
+            for op in ops:
+                if op.op == "import_span_kv" and op.src_agent_id is not None and op.src_turn_idx is not None:
+                    reads.append((offset, op.src_agent_id, int(op.src_turn_idx), op.src_edit_idx))
+
+        offset = 0
+        for agent in self.agents:
+            if fork := agent.fork_from:
+                reads.append((offset, fork.parent_agent_id, int(fork.parent_turn_idx), fork.parent_edit_idx))
+                add_imports(offset, fork.fork_edits)
+            for seg in agent.segments:
+                offset += segment_computed_length(seg)
+                ends[(agent.agent_id, int(seg.turn_idx))] = (offset, len(seg.edits_after_turn))
+                add_imports(offset, seg.edits_after_turn)
+
+        intervals: set[tuple[int, int]] = set()
+        for reader_start, producer, turn, count in reads:
+            end, edits = ends[(producer, turn)]
+            required = min(offset, end + int((edits if count is None else int(count)) > 0))
+            if reader_start + 1 < required:
+                intervals.add((reader_start, required))
+        # Descending starts let a single pass walk back transitive dependencies.
+        return sorted(intervals, reverse=True)
+
+    def truncate(self, max_tokens: int) -> "MutationProgram":
+        """Return the largest causally closed prefix up to max_tokens."""
+        if self.agents:
+            total = sum(segment_computed_length(seg) for a in self.agents for seg in a.segments)
+            if max_tokens >= total:
+                # A final producer's edits can still be read by earlier packed agents.
+                from copy import deepcopy
+
+                return deepcopy(self)
+            max_tokens = safe_kv_cut(max_tokens, self.unsafe_cuts())
         if max_tokens <= 0:
             return MutationProgram(
                 rollout_id=self.rollout_id,
@@ -274,7 +312,6 @@ class MutationProgram:
             )
 
         new_agents: list[AgentTraceProgram] = []
-        kept_keys: set[tuple[str, int]] = set()
         for agent in self.agents:
             if remaining <= 0:
                 break
@@ -285,7 +322,6 @@ class MutationProgram:
                     break
                 kept, remaining, hit_cut = _truncate_seg(seg, remaining)
                 a_segs.append(kept)
-                kept_keys.add((agent.agent_id, int(kept.turn_idx)))
                 if hit_cut:
                     break
             if a_segs:
@@ -300,21 +336,6 @@ class MutationProgram:
             if hit_cut:
                 break
 
-        # Drop any cross-agent import_span_kv edits referencing turns pruned by truncation
-        for agent in new_agents:
-            for seg in agent.segments:
-                if seg.edits_after_turn:
-                    seg.edits_after_turn = [
-                        op
-                        for op in seg.edits_after_turn
-                        if not (
-                            op.op == "import_span_kv"
-                            and op.src_agent_id is not None
-                            and op.src_turn_idx is not None
-                            and (op.src_agent_id, int(op.src_turn_idx)) not in kept_keys
-                        )
-                    ]
-
         return MutationProgram(
             rollout_id=self.rollout_id,
             segments=[],
@@ -325,6 +346,14 @@ class MutationProgram:
 
     def serialized_bytes(self) -> int:
         return len(self.to_json().encode("utf-8"))
+
+
+def safe_kv_cut(length: int, intervals: list[tuple[int, int]]) -> int:
+    """Find a closed prefix from the descending intervals returned by unsafe_cuts."""
+    for start, required in intervals:
+        if start < length < required:
+            length = start
+    return length
 
 
 def segment_computed_length(seg: TurnSegment) -> int:

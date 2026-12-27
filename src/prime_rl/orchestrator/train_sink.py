@@ -110,6 +110,13 @@ def queued_samples(
     samples = []
     for index, summary in payload["branches"].items():
         num_tokens = mm_cut(summary.get("images") or [], summary["num_tokens"], seq_len)
+        if intervals := summary.get("unsafe_kv_cuts"):
+            from prime_rl.inference.vllm.kv_mutations.mutation_program import safe_kv_cut
+
+            num_tokens = safe_kv_cut(num_tokens, intervals)
+            if not num_tokens:
+                get_logger().warning(f"No closed KV prefix for trace={trace.id}, branch={index} at seq_len={seq_len}")
+                continue
         images = [image for image in summary.get("images") or [] if image[0] + image[1] <= num_tokens]
         loss = {component: _counts(counts) for component, counts in summary["loss"].items()}
         if advantage is None and token_values is None and any(loss.get("rl", {}).values()):

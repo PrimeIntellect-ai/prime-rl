@@ -125,6 +125,8 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         "trainable": _version_counts(sample.versions, sample.mask),
         "loss": loss,
     }
+    if sample.unsafe_kv_cuts:
+        summary["unsafe_kv_cuts"] = sample.unsafe_kv_cuts
     if sample.kv_unit_block_size is not None:
         summary["kv_unit_block_size"] = sample.kv_unit_block_size
     counts, offset = [], 0

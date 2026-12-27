@@ -608,9 +608,21 @@ def build_sample(body: SampleBody, ref: SampleRef, plan: MicroBatchPlan) -> Trai
         staleness = np.where(versioned, np.maximum(0, plan.trained_version - effective), -1).astype(np.int16)
     mutation_program = body.mutation_program
     if mutation_program is not None and n < len(body.token_ids) // 4:
-        from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
+        from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram, segment_computed_length
 
-        mutation_program = MutationProgram.from_json(mutation_program).truncate(n).to_json()
+        program = MutationProgram.from_json(mutation_program)
+        truncated = program.truncate(n)
+        if program.is_multi_agent():
+            # Old in-flight references may predate unsafe_kv_cuts. Retain the
+            # planned shape, but never train the suffix without its KV producer.
+            end = sum(segment_computed_length(seg) for a in truncated.agents for seg in a.segments)
+            if end < n:
+                get_logger().warning(f"Masking KV-dependent suffix [{end}, {n}) on trace={ref.trace_id}")
+                mask[end:] = False
+                for weights in (advantages, rl_weights, ce_weights, ref_kl_weights):
+                    if weights is not None:
+                        weights[end:] = 0.0
+        mutation_program = truncated.to_json()
     return TrainingSample(
         token_ids=np.frombuffer(body.token_ids, np.int32)[:n],
         mask=mask,

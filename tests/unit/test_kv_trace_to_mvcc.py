@@ -424,6 +424,18 @@ def test_multiagent_dag_copacking_and_mvcc_compile_both_options():
         s = dag_samples[0]
         assert len(s.token_ids) == 42
         assert s.mutation_program is not None
+        # Root's second turn reads from the child at [30, 42). Cutting that
+        # checkpoint cannot silently turn the dependent root suffix into plain RL.
+        _, summary = encode_sample(s)
+        assert summary["unsafe_kv_cuts"] == [(19, 42)]
+        partial = _training_sample(s, num_tokens=40)
+        assert len(partial.token_ids) == 40
+        assert not partial.mask[19:].any()
+        assert not partial.advantages[19:].any()
+        truncated = MutationProgram.from_json(partial.mutation_program)
+        assert _mvcc.program_total_computed_tokens(truncated) == 19
+        assert not truncated.agents[0].segments[-1].edits_after_turn
+        _mvcc._build_dag_event_schedule(truncated, 0, 40)
 
         mb = prepare_sample(_training_sample(s))
         packed = materialize_bin([mb])
@@ -1147,3 +1159,33 @@ def test_fork_checkpoint_excludes_padding_and_uncached_final_sample(pad, parked)
         assert layer.kv_phys_pos[0, 0, 2 : 2 + n].tolist() == list(range(n))
         assert (layer.kv_phys_pos[0, 0, 2 + n :] == -1).all()
         assert layer.kv_phys_pos[0, 1, 8].item() == 6
+
+
+def test_dag_prefix_preserves_transitive_edit_checkpoints():
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import (
+        AgentTraceProgram,
+        ForkSpec,
+        safe_kv_cut,
+    )
+
+    # b forks from c after c's edit. a consumes b. d is independent.
+    read = MutationOp("import_span_kv", src_agent_id="b", src_turn_idx=0, src_edit_idx=0, src_positions=[0])
+    write = MutationOp("scale_kv", positions=[0], k_scale=0.5)
+    prog = MutationProgram(
+        "prefix",
+        agents=[
+            AgentTraceProgram("a", segments=[TurnSegment(0, [1, 2], [], [], edits_after_turn=[read]),
+                                            TurnSegment(1, [3], [], [])]),
+            AgentTraceProgram("b", fork_from=ForkSpec("c", 0, 1), segments=[TurnSegment(0, [4, 5], [], [])]),
+            AgentTraceProgram("c", segments=[TurnSegment(0, [6, 7], [], [], edits_after_turn=[write])]),
+            AgentTraceProgram("d", segments=[TurnSegment(0, [8, 9], [], [])]),
+        ],
+    )
+    expected = [0, 1, 2, 2, 2, 2, 2, 2, 8, 9]
+    for n, size in enumerate(expected):
+        assert safe_kv_cut(n, prog.unsafe_cuts()) == size
+        cut = prog.truncate(n)
+        assert _mvcc.program_total_computed_tokens(cut) == size
+        if size:
+            _mvcc._build_dag_event_schedule(cut, 0, size, allow_padding=False)
+    assert prog.truncate(9).to_json() == prog.to_json()
