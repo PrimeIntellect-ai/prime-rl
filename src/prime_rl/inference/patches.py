@@ -745,7 +745,7 @@ def monkey_patch_aux_output_resumable_kv():
     """
     from vllm.distributed.aux_output_connector.worker import AuxOutputWorkerConnector
 
-    if getattr(AuxOutputWorkerConnector, "_prl_resumable_kv_patched", False):
+    if getattr(AuxOutputWorkerConnector._commit_output, "_prl_resumable_kv_patched", False):
         return
 
     from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import reanchor_aux_worker_request_locked
@@ -762,8 +762,21 @@ def monkey_patch_aux_output_resumable_kv():
                     continue
                 capture_start = int(token_start)
                 capture_cursor = state.capture_cursor
+                if capture_cursor is None:
+                    # A fresh prefix hit may start mid-block. Let the connector keep
+                    # those first rows locally without publishing a synthetic prefix.
+                    continue
                 tail = buf._requests.get(request_id)
-                if capture_cursor is not None and capture_start < capture_cursor:
+                if capture_start == capture_cursor and tail is None and capture_start < state.buffer_start:
+                    # Another chunk of the same unpublishable first block.
+                    continue
+                if capture_cursor < capture_start == state.scheduled_cursor and (
+                    tail is None or tail.block_start + tail.length == capture_cursor
+                ):
+                    # Normal speculative rejection. vLLM will append at the accepted
+                    # cursor, preserving the partial block and the logical emit offset.
+                    continue
+                if capture_start < capture_cursor:
                     # Async streaming stop-token rollback or KV eviction moved cursor backwards.
                     reanchor_aux_worker_request_locked(
                         self,
@@ -790,11 +803,7 @@ def monkey_patch_aux_output_resumable_kv():
                         capture_start,
                         preserve_prefix=False,
                     )
-                elif (
-                    capture_cursor is not None
-                    and capture_start > capture_cursor
-                    and capture_cursor >= state.scheduled_cursor
-                ):
+                elif capture_start > capture_cursor and capture_cursor >= state.scheduled_cursor:
                     # Block-aligned KV import/append jumped forward without a spec-decode rejection gap.
                     reanchor_aux_worker_request_locked(
                         self,
@@ -804,8 +813,8 @@ def monkey_patch_aux_output_resumable_kv():
                     )
         return original_commit_output(self, pending)
 
+    _commit_output._prl_resumable_kv_patched = True
     AuxOutputWorkerConnector._commit_output = _commit_output
-    AuxOutputWorkerConnector._prl_resumable_kv_patched = True
 
 
 def monkey_patch_packed_aux_outputs():
@@ -817,11 +826,14 @@ def monkey_patch_packed_aux_outputs():
     monkey_patch_aux_output_resumable_kv()
 
     original_process_output = AuxOutputWorkerConnector.process_output
+    if getattr(original_process_output, "_prl_packed", False):
+        return
 
     def process_output(self, pending):
         outputs = original_process_output(self, pending)
         return PackedAuxOutputs.pack(outputs) if outputs else outputs
 
+    process_output._prl_packed = True
     AuxOutputWorkerConnector.process_output = process_output
 
 
