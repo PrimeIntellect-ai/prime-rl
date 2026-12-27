@@ -29,7 +29,7 @@ from typing import Any, Literal, Sequence
 import numpy as np
 import torch
 from torch import Tensor
-from torch.nn.attention.flex_attention import BlockMask, create_block_mask
+from torch.nn.attention.flex_attention import BlockMask
 from torch.nn.attention.flex_attention import flex_attention as _flex_attention
 
 from prime_rl.inference.vllm.kv_mutations.mutation_program import (
@@ -488,58 +488,93 @@ def _build_dag_event_schedule(
     return ordered, turn_layout, agents_by_id, segs_by_key, max(1, epoch_id)
 
 
-# Compiled BlockMask builders avoid materializing dense O(Q * KV) int64/bool
-# intermediates on GPU (which would otherwise allocate 32 GiB at seq_len=65536!).
-@torch.compile(dynamic=True)
-def _compiled_mvcc_block_mask_full(
+# Match the sparse block size used by FlexAttention and the non-MVCC model.
+_MVCC_TILE = 128
+
+
+def _mvcc_tiles(
+    live_slices: list[tuple[int, int, int, np.ndarray]],
+    q_len: int,
+    kv_len: int,
+    window: int | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Classify exact partial/full tiles without visiting every (query, key) pair.
+
+    Each turn's queries are the final positions of its live KV sequence. A run of
+    physically adjacent keys in one KV tile therefore sees an interval of query
+    tiles. Range-add those intervals, then prefix-sum once. A query tile spanning
+    multiple turns is full only if every fragment sees all keys in the KV tile.
+    """
+    b = _MVCC_TILE
+    nq, nk = (q_len + b - 1) // b, (kv_len + b - 1) // b
+    any_delta = np.zeros((nq + 1, nk), dtype=np.int32)
+    full_delta = np.zeros_like(any_delta)
+    fragments = np.zeros(nq, dtype=np.int32)
+
+    for _, start, end, cols in live_slices:
+        if end == start:
+            continue
+        first, stop = start // b, (end + b - 1) // b
+        fragments[first:stop] += 1
+        # A tile can occur more than once, e.g. when an edited span points to
+        # shadow columns. Preserve physical order rather than sorting by column.
+        tiles = cols // b
+        cuts = np.concatenate(([0], np.flatnonzero(tiles[1:] != tiles[:-1]) + 1, [len(cols)]))
+        key_tiles = tiles[cuts[:-1]]
+        lengths = np.diff(cuts)
+        # Map physical positions onto the query timeline of this turn only.
+        lo = cuts[:-1] + (end - len(cols))
+        hi = lo + lengths - 1
+
+        # At least one key in the run is visible for queries in [lo, hi + window).
+        begin = np.maximum(lo, start) // b
+        after = stop if window is None else (np.minimum(hi + window, end) + b - 1) // b
+        if window is not None:
+            after = np.where(hi + window <= start, begin, after)
+        np.add.at(any_delta, (begin, key_tiles), 1)
+        np.subtract.at(any_delta, (after, key_tiles), 1)
+
+        # Every key in the run is visible for queries in [hi, lo + window).
+        # Only the intersection with this turn needs to fit, including ragged edges.
+        begin = np.where(hi <= start, first, (hi + b - 1) // b)
+        after = stop if window is None else np.where(lo + window >= end, stop, (lo + window) // b)
+        after = np.maximum(begin, after)
+        np.add.at(full_delta, (begin, key_tiles), lengths)
+        np.subtract.at(full_delta, (after, key_tiles), lengths)
+
+    np.cumsum(any_delta, axis=0, out=any_delta)
+    np.cumsum(full_delta, axis=0, out=full_delta)
+    full = full_delta[:-1] == fragments[:, None] * b
+    if q_len % b:
+        full[-1] = False
+    return (any_delta[:-1] > 0) & ~full, full
+
+
+def _mvcc_block_mask(
+    live_slices: list[tuple[int, int, int, np.ndarray]],
     q_epoch: Tensor,
     q_phys: Tensor,
     kv_phys: Tensor,
     q_doc: Tensor,
     kv_doc: Tensor,
+    window: int | None,
 ) -> BlockMask:
     def mask_mod(b, h, q_idx, kv_idx):
-        e = q_epoch[b, q_idx]
-        k_p = kv_phys[b, e, kv_idx]
-        q_p = q_phys[b, q_idx]
-        same_doc = q_doc[b, q_idx] == kv_doc[b, kv_idx]
-        alive = (k_p >= 0) & (q_p >= k_p)
-        return same_doc & alive
+        k = kv_phys[b, q_epoch[b, q_idx], kv_idx]
+        q = q_phys[b, q_idx]
+        alive = (q_doc[b, q_idx] == kv_doc[b, kv_idx]) & (k >= 0) & (q >= k)
+        return alive if window is None else alive & (q - k < window)
 
-    return create_block_mask(
-        mask_mod,
-        B=1,
-        H=None,
-        Q_LEN=q_epoch.shape[1],
-        KV_LEN=kv_phys.shape[2],
-        device=q_epoch.device,
-    )
+    def ordered(mask: np.ndarray) -> tuple[Tensor, Tensor]:
+        tiles = torch.from_numpy(mask).to(device=q_epoch.device, dtype=torch.int32)
+        counts = tiles.sum(-1, dtype=torch.int32)
+        indices = torch.argsort(tiles, dim=-1, descending=True, stable=True).to(torch.int32)
+        return counts[None, None], indices[None, None]
 
-
-@torch.compile(dynamic=True)
-def _compiled_mvcc_block_mask_sliding(
-    q_epoch: Tensor,
-    q_phys: Tensor,
-    kv_phys: Tensor,
-    q_doc: Tensor,
-    kv_doc: Tensor,
-    win: int,
-) -> BlockMask:
-    def mask_mod(b, h, q_idx, kv_idx):
-        e = q_epoch[b, q_idx]
-        k_p = kv_phys[b, e, kv_idx]
-        q_p = q_phys[b, q_idx]
-        same_doc = q_doc[b, q_idx] == kv_doc[b, kv_idx]
-        alive = (k_p >= 0) & (q_p >= k_p)
-        return same_doc & alive & ((q_p - k_p) < win)
-
-    return create_block_mask(
-        mask_mod,
-        B=1,
-        H=None,
-        Q_LEN=q_epoch.shape[1],
-        KV_LEN=kv_phys.shape[2],
-        device=q_epoch.device,
+    lengths = (q_epoch.shape[1], kv_phys.shape[2])
+    partial, full = _mvcc_tiles(live_slices, *lengths, window)
+    return BlockMask.from_kv_blocks(
+        *ordered(partial), *ordered(full), BLOCK_SIZE=_MVCC_TILE, mask_mod=mask_mod, seq_lengths=lengths
     )
 
 
@@ -753,7 +788,7 @@ def compile_inkling2_mvcc_plan(
     q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
     q_doc_ids_gpu = q_doc_ids_cpu.unsqueeze(0).to(dev)
 
-    layout_cache: dict[tuple, tuple[Tensor, Tensor, list[ShadowStep], int, int]] = {}
+    layout_cache: dict[tuple, tuple[Tensor, Tensor, list[ShadowStep], int, int, list[tuple[int, int, int, np.ndarray]]]] = {}
     plan_cache: dict[tuple, LayerMVCCPlan] = {}
     layer_plans: list[LayerMVCCPlan] = []
 
@@ -766,13 +801,13 @@ def compile_inkling2_mvcc_plan(
             continue
 
         if layout_sig in layout_cache:
-            kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len = layout_cache[layout_sig]
+            kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len, epoch_live_slices = layout_cache[layout_sig]
         else:
             shadow_steps: list[ShadowStep] = []
             next_col = total_seq
 
             shadow_docs: list[tuple[int, int]] = []
-            epoch_live_slices: list[tuple[int, np.ndarray]] = []
+            epoch_live_slices: list[tuple[int, int, int, np.ndarray]] = []
 
             def _reserve_shadow(doc: int, count: int) -> np.ndarray:
                 nonlocal next_col
@@ -916,7 +951,7 @@ def compile_inkling2_mvcc_plan(
 
                 if sched is None or prog is None:
                     if sl > 0:
-                        epoch_live_slices.append((0, np.arange(base, base + sl, dtype=np.int64)))
+                        epoch_live_slices.append((0, base, base + sl, np.arange(base, base + sl, dtype=np.int64)))
                     continue
 
                 ordered_events, turn_layout, agents_by_id, segs_by_key, _ = sched
@@ -955,7 +990,7 @@ def compile_inkling2_mvcc_plan(
                         live = np.concatenate((live, np.arange(seg_start, seg_end, dtype=np.int64)))
                         live_cols_by_agent[aid] = live
                         if len(live):
-                            epoch_live_slices.append((e_id, live))
+                            epoch_live_slices.append((e_id, seg_start, seg_end, live))
                         if needs_history:
                             cols_ckpts[(aid, t_idx, 0)] = live
                     elif kind == "edit":
@@ -972,7 +1007,7 @@ def compile_inkling2_mvcc_plan(
             bucketed_epochs = _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs
             total_kv_len = _bucket_kv_len(raw_kv_len, total_seq) if pad_to_buckets else raw_kv_len
             kv_phys_pos_np = np.full((bucketed_epochs, total_kv_len), -1, dtype=np.int32)
-            for e_idx, cols_arr in epoch_live_slices:
+            for e_idx, _, _, cols_arr in epoch_live_slices:
                 kv_phys_pos_np[e_idx, cols_arr] = np.arange(cols_arr.size, dtype=np.int32)
 
             kv_phys_pos_gpu = torch.from_numpy(kv_phys_pos_np).unsqueeze(0).to(dev)
@@ -986,48 +1021,13 @@ def compile_inkling2_mvcc_plan(
                     docs[offset : offset + count] = doc
                     offset += count
                 kv_doc_ids_gpu = torch.from_numpy(docs).unsqueeze(0).to(dev)
-            layout_cache[layout_sig] = (kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len)
+            layout_cache[layout_sig] = (kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len, epoch_live_slices)
 
         win = sliding_window if is_s else None
 
-        if dev.type == "cuda":
-            if win is None:
-                block_mask = _compiled_mvcc_block_mask_full(
-                    q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu
-                )
-            else:
-                block_mask = _compiled_mvcc_block_mask_sliding(
-                    q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, int(win)
-                )
-        else:
-            def _make_mask_mod(
-                _q_epoch=q_epoch_gpu,
-                _q_phys=q_phys_pos_gpu,
-                _kv_phys=kv_phys_pos_gpu,
-                _q_doc=q_doc_ids_gpu,
-                _kv_doc=kv_doc_ids_gpu,
-                _win=win,
-            ):
-                def mask_mod(b, h, q_idx, kv_idx):
-                    e = _q_epoch[b, q_idx]
-                    k_p = _kv_phys[b, e, kv_idx]
-                    q_p = _q_phys[b, q_idx]
-                    same_doc = _q_doc[b, q_idx] == _kv_doc[b, kv_idx]
-                    alive = (k_p >= 0) & (q_p >= k_p)
-                    if _win is None:
-                        return same_doc & alive
-                    return same_doc & alive & ((q_p - k_p) < _win)
-
-                return mask_mod
-
-            block_mask = create_block_mask(
-                _make_mask_mod(),
-                B=1,
-                H=None,
-                Q_LEN=total_seq,
-                KV_LEN=total_kv_len,
-                device=dev,
-            )
+        block_mask = _mvcc_block_mask(
+            epoch_live_slices, q_epoch_gpu, q_phys_pos_gpu, kv_phys_pos_gpu, q_doc_ids_gpu, kv_doc_ids_gpu, win
+        )
 
         lp = LayerMVCCPlan(
             is_sliding=is_s,

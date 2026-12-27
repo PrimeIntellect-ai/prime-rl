@@ -987,3 +987,37 @@ def test_mvcc_rejects_ambiguous_event_keys():
         _mvcc._build_dag_event_schedule(MutationProgram("bad", agents=[parent, child]), 0, 2)
     with pytest.raises(ValueError, match="one program per document"):
         compile_inkling2_mvcc_plan([None], [1, 1], Inkling2TextConfig(), device="cpu")
+
+
+@pytest.mark.parametrize("window", [1, 37, 128, 257, 1024])
+def test_sparse_mvcc_tiles_match_dense_flex_attention(window):
+    """Cover a tile split across epochs, an unaligned document boundary and scattered shadow keys."""
+    import torch
+    from torch.nn.attention.flex_attention import create_block_mask
+
+    edits = [
+        MutationOp(op="evict_blocks", blocks=[2, 8]),
+        MutationOp(op="evict_and_compact_tokens", positions=[0, 3, 140]),
+        MutationOp(op="scale_kv", positions=list(range(36, 206, 2)), k_scale=1.5),
+        MutationOp(op="copy_span_kv", positions=[70, 18, 10], src_positions=[2, 5, 73]),
+    ]
+    program = MutationProgram(
+        rollout_id="sparse",
+        metadata={"unit_block_size": 16},
+        segments=[
+            TurnSegment(0, [1] * 298, [], [], edits_after_turn=edits),
+            TurnSegment(1, [1] * 63, [], []),
+            TurnSegment(2, [1] * 197, [], []),
+        ],
+    )
+    config = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0], sliding_window_size=window)
+    plan = compile_inkling2_mvcc_plan([program, None], [558, 280], config, device="cpu", pad_to_buckets=False)
+    for layer in plan.layer_plans:
+        mask = layer.block_mask
+        dense = create_block_mask(mask.mask_mod, 1, None, 838, layer.total_kv_len, device="cpu")
+        # Full blocks bypass mask_mod altogether, so equality of the union alone is insufficient.
+        for direction in ("kv", "q"):
+            for prefix in ("", "full_"):
+                for field in ("num_blocks", "indices"):
+                    key = f"{prefix}{direction}_{field}"
+                    assert torch.equal(getattr(mask, key), getattr(dense, key)), key
