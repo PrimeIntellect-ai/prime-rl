@@ -453,7 +453,7 @@ def test_muon_matrix_and_head_partitions():
     assert all(p not in dsa_parts for p in dsa.indexer.parameters())
 
 
-def reference_muon_step(params, grads, states, partitions, lr=0.02, mu=0.95, weight_decay=0.1, update_rms=0.18):
+def reference_muon_step(params, grads, states, partitions, lr=0.02, mu=0.9, weight_decay=0.1, update_rms=0.18):
     """Muon with Nesterov momentum and an update RMS of ``update_rms``, one matrix at a time."""
     for name, X in params.items():
         M = states[name]
