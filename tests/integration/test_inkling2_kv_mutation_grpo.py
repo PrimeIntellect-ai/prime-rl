@@ -13,17 +13,20 @@ End-to-end closed-loop RL experiment exercising the FULL native PrimeRL Inkling-
 
 Task — "Sliding-Window Memory Rescue (Active KV-Cache Hygiene)":
   - Each prompt spans 160 tokens (3 x 64-token blocks) with `sliding_window_size=128`:
-      * Block 0 [0..64):   regime cue + secret class `c in {0..7}` embedded at [12..28)
-      * Block 1 [64..128): noisy distractor tokens pushing [12..28) outside SWA on Turn 1!
+      * Block 0 [0..64):   regime cue + secret class `c in {0..3}` embedded at [16..64)
+      * Block 1 [64..128): noisy distractor tokens pushing [16..64) outside SWA on Turn 1!
       * Block 2 [128..160): Turn-0 query delimiter
   - Turn 0: Policy chooses a live KV mutation primitive (via full-vocab unrestricted softmax,
     zero logits processors!):
       * action 0: KEEP (no-op)
-      * action 1: `evict_blocks([1])` — pulls [12..28) back inside the 128-token SWA!
-      * action 2: `evict_and_compact_tokens([48..112))` — compacts mid-context span!
-      * action 3: `scale_kv([12..28), k=1.5, v=1.8)` — amplifies anchor KV in full-attn!
+      * action 1: `evict_blocks([1])` — pulls [16..64) back inside the 128-token SWA!
+      * action 2: `evict_and_compact_tokens([60..120))` — compacts mid-context span!
+      * action 3: `scale_kv([16..64), k=1.5, v=1.8)` — amplifies anchor KV in full-attn!
   - Turn 1: Resumes on the live mutated GPU KV cache and predicts the secret class `c`.
   - Reward in [0.0, 2.0]: +1.0 for optimal KV primitive + 1.0 for exact post-mutation class `c`.
+
+STEP_B_ROLLOUT_BATCH_SIZE=24 batches the default 24 episodes by turn. The default of 1
+retains the serial control, since changing prefill batch shape can change sampled trajectories.
 
 Logs on every GRPO step:
   - Mean reward, KV-action accuracy, Turn-1 post-mutation answer accuracy
@@ -247,58 +250,47 @@ def _inference_worker_main(gpu_id: str | int, model_dir_str: str, conn: Any) -> 
                 results_out = []
                 mut_latencies: dict[str, list[float]] = {k: [] for k in ACTION_NAMES}
 
-                for ep in episodes:
+                def params(ep, turn):
+                    return SamplingParams(
+                        temperature=temperature, top_p=1.0, max_tokens=GEN_T1_LEN if turn else GEN_T0_LEN,
+                        logprobs=1, detokenize=False, ignore_eos=True,
+                        seed=int(ep["seed"]) + (100003 if turn else 0), output_kind=RequestOutputKind.DELTA,
+                    )
+
+                def run_batch(batch):
+                    ids = [ep["req_id"] for ep in batch]
+                    turns = []
+                    with ExitStack() as stack:
+                        for rid, ep in zip(ids, batch, strict=True):
+                            stack.callback(editor.close_session, rid)
+                            editor.start_session(rid, ep["prompt"], params(ep, 0), run=False)
+                        first = editor.step_many_until_parked(ids)
+                        for rid, ep in zip(ids, batch, strict=True):
+                            res0 = first[rid]
+                            assert res0.status == "WAITING_FOR_STREAMING_REQ", f"{rid}: turn 0 status={res0.status}"
+                            # Snapshot each turn before eviction re-anchors the AuxOutput buffer.
+                            t0_re = res0.routed_experts
+                            if t0_re is None:
+                                t0_re = editor.snapshot_routed_experts(rid, start_pos=0)
+                            assert t0_re is not None, f"{rid}: missing Turn-0 routed_experts"
+                            action = int(res0.generated_token_ids[0]) // 32
+                            mut_ops = [MutationOp.from_dict(d) for d in action_to_mutation_ops(action)]
+                            turns.append((ep, res0, t0_re, action, mut_ops))
+                            for op in mut_ops:
+                                mrec = editor.apply_mutation_op(rid, op)
+                                mut_latencies[ACTION_NAMES[action]].append(float(mrec.elapsed_ms))
+                        for rid, ep in zip(ids, batch, strict=True):
+                            editor.continue_session(rid, T1_QUERY_DELTA, params(ep, 1), run=False)
+                        second = editor.step_many_until_parked(ids)
+                    return [(*turn, second[turn[0]["req_id"]]) for turn in turns]
+
+                width = payload["rollout_batch_size"]
+                batches = (episodes[i:i + width] for i in range(0, len(episodes), width))
+                for ep, res0, t0_re, action, mut_ops, res1 in (item for batch in batches for item in run_batch(batch)):
                     rid = ep["req_id"]
                     prompt_t0 = ep["prompt"]
-                    ep_seed = int(ep["seed"])
-
-                    sp_t0 = SamplingParams(
-                        temperature=temperature,
-                        top_p=1.0,
-                        max_tokens=GEN_T0_LEN,
-                        logprobs=1,
-                        detokenize=False,
-                        ignore_eos=True,
-                        seed=ep_seed,
-                        output_kind=RequestOutputKind.DELTA,
-                    )
-                    sp_t1 = SamplingParams(
-                        temperature=temperature,
-                        top_p=1.0,
-                        max_tokens=GEN_T1_LEN,
-                        logprobs=1,
-                        detokenize=False,
-                        ignore_eos=True,
-                        seed=ep_seed + 100003,
-                        output_kind=RequestOutputKind.DELTA,
-                    )
-
-                    try:
-                        res0 = editor.start_session(rid, prompt_token_ids=prompt_t0, sampling_params=sp_t0)
-                        assert res0.status == "WAITING_FOR_STREAMING_REQ", f"{rid}: turn 0 status={res0.status}"
-
-                        # Snapshot Turn-0 routed experts BEFORE any eviction re-anchors AuxOutput!
-                        t0_re = res0.routed_experts
-                        if t0_re is None:
-                            t0_re = editor.snapshot_routed_experts(rid, start_pos=0)
-                        assert t0_re is not None, f"{rid}: missing Turn-0 routed_experts"
-
-                        action = int(res0.generated_token_ids[0]) // 32
-                        op_dicts = action_to_mutation_ops(action)
-                        mut_ops = [MutationOp.from_dict(d) for d in op_dicts]
-
-                        for op in mut_ops:
-                            mrec = editor.apply_mutation_op(rid, op)
-                            mut_latencies[ACTION_NAMES[action]].append(float(mrec.elapsed_ms))
-
-                        res1 = editor.continue_session(
-                            rid, delta_token_ids=T1_QUERY_DELTA, sampling_params=sp_t1, resumable=True
-                        )
-                        assert res1.routed_experts is not None, f"{rid}: missing Turn-1 routed_experts"
-                        t1_re = res1.routed_experts
-                    finally:
-                        editor.close_session(rid)
-
+                    assert res1.routed_experts is not None, f"{rid}: missing Turn-1 routed_experts"
+                    t1_re = res1.routed_experts
                     pred_cls = int(res1.generated_token_ids[0]) // (VOCAB_SIZE // NUM_CLASSES)
                     reward, act_ok, ans_ok = score_episode(action, pred_cls, ep["meta"])
 
@@ -449,10 +441,13 @@ def run_step_b_grpo(
     *,
     num_steps: int = 64,
     group_size: int = 6,
+    rollout_batch_size: int = 1,
     lr: float = 2.5e-4,
     temperature: float = 1.0,
     report_path: str | None = None,
 ) -> dict[str, Any]:
+    if not 1 <= rollout_batch_size <= 32:
+        raise ValueError("rollout_batch_size must fit the 32-session inference scheduler")
     t_total = time.perf_counter()
     route_check = _smoke_test_http_kv_lab_rpc_route()
     print(f"[Step B] Verified prime-rl server router has /kv_lab_rpc: {route_check['has_kv_lab_rpc']}")
@@ -540,7 +535,10 @@ def run_step_b_grpo(
                 parent_conn.send(
                     (
                         "rollout_batch",
-                        {"step": step, "temperature": temperature, "episodes": episodes_spec},
+                        {
+                            "step": step, "temperature": temperature, "episodes": episodes_spec,
+                            "rollout_batch_size": rollout_batch_size,
+                        },
                     )
                 )
                 roll_resp = parent_conn.recv()
@@ -761,6 +759,7 @@ def run_step_b_grpo(
         "elapsed_s": round(time.perf_counter() - t_total, 2),
         "num_steps": num_steps,
         "episodes_per_step": 4 * group_size,
+        "rollout_batch_size": rollout_batch_size,
         "total_mutated_episodes": total_episodes,
         "total_kv_block_leaks": total_leaks,
         "nan_steps": nan_steps,
@@ -806,6 +805,7 @@ if __name__ == "__main__":
     run_step_b_grpo(
         num_steps=int(os.environ.get("STEP_B_STEPS", "64")),
         group_size=int(os.environ.get("STEP_B_GROUP_SIZE", "6")),
+        rollout_batch_size=int(os.environ.get("STEP_B_ROLLOUT_BATCH_SIZE", "1")),
         lr=float(os.environ.get("STEP_B_LR", "2.5e-4")),
         report_path=out_path,
     )
