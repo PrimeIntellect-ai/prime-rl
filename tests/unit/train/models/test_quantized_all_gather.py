@@ -177,7 +177,8 @@ class Model(nn.Module):
         super().__init__()
         torch.manual_seed(0)
         self.block = checkpoint_wrapper(block(gathered, world_size, wgrad_with_hp))
-        if block is FP8Block:
+        # SM90 has no MXFP8 GEMMs: its NVFP4 block gets the FP8 head
+        if block is FP8Block or torch.cuda.get_device_capability()[0] == 9:
             self.head = Float8BlockwiseLinear.from_linear(linear(128 * world_size, DIM))
             if gathered:
                 assert all_gather_linear_weight_in_fp8(self.head, world_size)
