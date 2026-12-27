@@ -9,7 +9,7 @@ deterministic KV-edit operations applied between turns.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 MutationOpType = Literal[
@@ -48,12 +48,17 @@ class MutationOp:
     append: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        # All vector fields are flat lists of integers. Preserve snapshot
+        # semantics without walking every position through dataclasses.asdict.
+        result = {}
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            result[name] = value.copy() if isinstance(value, list) else value
+        return result
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "MutationOp":
-        known = {f.name for f in cls.__dataclass_fields__.values()}
-        return cls(**{k: v for k, v in d.items() if k in known})
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
 
 
 @dataclass
@@ -134,9 +139,14 @@ class TurnSegment:
     edits_after_turn: list[MutationOp] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d["edits_after_turn"] = [e.to_dict() for e in self.edits_after_turn]
-        return d
+        return {
+            "turn_idx": self.turn_idx,
+            "input_token_ids": list(self.input_token_ids),
+            "generated_token_ids": list(self.generated_token_ids),
+            "rollout_logprobs": list(self.rollout_logprobs),
+            "dropped_trailing_token": self.dropped_trailing_token,
+            "edits_after_turn": [e.to_dict() for e in self.edits_after_turn],
+        }
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "TurnSegment":
@@ -172,7 +182,17 @@ class MutationProgram:
 
     @classmethod
     def from_json(cls, payload: str) -> "MutationProgram":
-        d = json.loads(payload)
+        import msgspec
+
+        try:
+            data = msgspec.json.decode(payload)
+        except msgspec.DecodeError:
+            # Older journals can contain non-standard -Infinity log probabilities.
+            data = json.loads(payload)
+        return cls.from_dict(data)
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "MutationProgram":
         return cls(
             rollout_id=d["rollout_id"],
             segments=[TurnSegment.from_dict(s) for s in d.get("segments", [])],

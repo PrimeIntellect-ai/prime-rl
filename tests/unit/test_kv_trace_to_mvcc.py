@@ -1066,3 +1066,20 @@ def test_shadow_sparse_backward_matches_native_history(detach):
     grad = torch.randn_like(expected)
     assert torch.equal(actual, expected)
     assert torch.equal(torch.autograd.grad(actual, x, grad)[0], torch.autograd.grad(expected, x, grad)[0])
+
+
+def test_wire_format_matches_verifiers_and_snapshots_edit_arrays():
+    from verifiers.v1.kv.types import MutationProgram as VerifierProgram
+
+    op = MutationOp("copy_span_kv", src_positions=[1], positions=[0], heads=[1], alpha=0.375)
+    segment = TurnSegment(0, [1, 4], [5, 6], [-0.123456789, -float("inf")], edits_after_turn=[op])
+    program = MutationProgram("cache", segments=[segment])
+    wire = program.to_json()
+    for cls in (MutationProgram, VerifierProgram):
+        decoded = cls.from_json(wire)
+        copy = decoded.segments[0].to_dict()
+        copy["input_token_ids"][0] = 22
+        copy["edits_after_turn"][0]["positions"][0] = 33
+        assert decoded.to_json() == wire
+    segment.rollout_logprobs[-1] = -1e-8
+    assert MutationProgram.from_json(program.to_json()) == program
