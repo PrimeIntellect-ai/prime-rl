@@ -73,15 +73,43 @@ class EngineCoreKVAdapter:
             if rid not in active and rid not in snaps:
                 self.editor.sessions.pop(rid, None)
 
+    def _measured_merge(self, rid: str, ops: list[MutationOp], measure: dict):
+        """Observe norms immediately around ordered blends in one EngineCore turn.
+
+        The controller still decides which scales to apply and records each
+        one in the journal. Never submit an unmeasured retry after a failure.
+        """
+        start = measure["offset"]
+        if type(start) is not int or not 0 <= start < len(ops):
+            raise ValueError("Invalid measured merge offset")
+        merge = ops[start:]
+        selector = {k: getattr(merge[0], k) for k in ("scope", "layer_ids", "passes", "heads")}
+        if any(op.op != "copy_span_kv" or any(getattr(op, k) != v for k, v in selector.items()) for op in merge):
+            raise ValueError("A measured merge requires copy operations on the same layers and heads")
+        resolved = self.editor._preflight_batch(rid, ops, self._resolve_req_id)
+        source, target = measure["ref_positions"], measure["dst_positions"]
+        if not source or len(source) != len(target):
+            raise ValueError("Merge measurement requires matching reference and target lengths")
+        for positions, field in ((source, "src_positions"), (target, "positions")):
+            covered = {p for op in merge for p in getattr(op, field)}
+            if any(type(p) is not int or p not in covered for p in positions):
+                raise ValueError("Measurement outside the merged positions")
+
+        def norms(positions):
+            return self.editor.kv_stats(rid, positions, **selector, norms_only=True)["layers"]
+
+        records = self.editor._execute_batch(rid, ops[:start], resolved)
+        before = norms(source)
+        records.extend(self.editor._execute_batch(rid, merge, resolved))
+        after = norms(target) if before else []
+        return records, {"pre_norms": before, "post_norms": after}
+
     def dispatch(self, op: str, payload: dict[str, Any] | None = None) -> Any:
         payload = payload or {}
         self._prune_dead_sessions()
 
-        if op == "anatomy":
-            return self.editor.anatomy.summary_dict()
-
-        if op == "pool_stats":
-            return {
+        if op in ("anatomy", "pool_stats"):
+            pool = {
                 "num_blocks": self.editor.anatomy.num_blocks,
                 "free_blocks": self.editor.get_free_block_count(),
                 "active_requests": len(self.scheduler.requests),
@@ -90,6 +118,10 @@ class EngineCoreKVAdapter:
                     *(m.block_size for m in self.editor.coordinator.single_type_managers)
                 ),
             }
+
+            if op == "anatomy":
+                return {**self.editor.anatomy.summary_dict(), **pool, "measured_merges": True}
+            return pool
 
         if op == "clone_session":
             src_rid = self._resolve_req_id(payload["src_req_id"])
@@ -214,28 +246,27 @@ class EngineCoreKVAdapter:
                 "free_blocks": self.editor.get_free_block_count(),
             }
 
-        if op == "apply_batch":
+        if op in ("apply_batch", "apply_measured_batch"):
             rid = self._resolve_req_id(payload["req_id"])
             self._ensure_session(rid)
-            op_dicts = payload.get("mutation_ops") or []
-            records = []
             t0 = time.perf_counter()
-            ops = [MutationOp.from_dict(op_d) for op_d in op_dicts]
-            for rec in self.editor.apply_mutation_batch(rid, ops, resolve_req_fn=self._resolve_req_id):
-                records.append(
-                    {
-                        "op": rec.op,
-                        "elapsed_ms": rec.elapsed_ms,
-                        "details": rec.details,
-                    }
-                )
+            ops = [MutationOp.from_dict(raw) for raw in (payload.get("mutation_ops") or [])]
+            measurements = {}
+            if op == "apply_measured_batch":
+                executed, measurements = self._measured_merge(rid, ops, payload["measure"])
+            else:
+                executed = self.editor.apply_mutation_batch(rid, ops, resolve_req_fn=self._resolve_req_id)
             req = self.editor.get_scheduler_request(rid)
             return {
                 "internal_req_id": rid,
-                "records": records,
+                "records": [
+                    {"op": rec.op, "elapsed_ms": rec.elapsed_ms, "details": rec.details}
+                    for rec in executed
+                ],
                 "total_elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "new_num_computed_tokens": int(req.num_computed_tokens),
                 "free_blocks": self.editor.get_free_block_count(),
+                **measurements,
             }
 
         if op == "reload_weights_from_safetensors":

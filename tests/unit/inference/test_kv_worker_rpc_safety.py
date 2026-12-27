@@ -1175,3 +1175,43 @@ def test_invalid_page_map_rejected_without_writing(monkeypatch, pages, sources):
             worker, [dict(source_slots=sources, fresh_block_ids=pages, layers=[meta])]
         )
     assert torch.equal(raw, original)
+
+
+def test_measured_batch_probes_the_merge_after_prior_edits_and_before_following_edits(monkeypatch):
+    from prime_rl.inference.vllm.kv_mutations.editor import KVSession
+    from prime_rl.inference.vllm.kv_mutations.rpc_handler import EngineCoreKVAdapter
+
+    def run(measured):
+        adapter = object.__new__(EngineCoreKVAdapter)
+        editor, raw = _parked_editor(monkeypatch, distributed=True)
+        adapter.editor = editor
+        adapter.scheduler = SimpleNamespace(requests={"r": object()})
+        editor.anatomy.groups[0].kind = "swa_attn"
+        editor.sessions["r"] = KVSession("r")
+        editor._snapshot_reqs = {}
+        editor.get_free_block_count = lambda: 12
+        ops = [
+            dict(op="scale_kv", positions=[4, 5], k_scale=0.4),
+            dict(op="copy_span_kv", positions=[7, 8], src_positions=[4, 5], alpha=0.75, heads=[0]),
+            dict(op="copy_span_kv", positions=[7, 8], src_positions=[7, 9], alpha=0.2, heads=[0]),
+        ]
+        measure = dict(offset=1, ref_positions=[4, 5], dst_positions=[7, 8])
+        if measured:
+            saved = raw.clone()
+            for invalid in (dict(offset=0), dict(offset=4), dict(dst_positions=[5, 6]), dict(ref_positions=[4])):
+                with pytest.raises(ValueError):
+                    adapter.dispatch("apply_measured_batch", dict(req_id="r", mutation_ops=ops, measure=measure | invalid))
+                assert torch.equal(raw, saved)
+            res = adapter.dispatch("apply_measured_batch", dict(req_id="r", mutation_ops=ops, measure=measure))
+            assert len(res["records"]) == 3 and res["new_num_computed_tokens"] == 11
+            return res["pre_norms"], res["post_norms"], raw
+        adapter.dispatch("apply_batch", dict(req_id="r", mutation_ops=ops[:1]))
+        pre = editor.kv_stats("r", [4, 5], heads=[0], norms_only=True)
+        adapter.dispatch("apply_batch", dict(req_id="r", mutation_ops=ops[1:]))
+        post = editor.kv_stats("r", [7, 8], heads=[0], norms_only=True)
+        return pre["layers"], post["layers"], raw
+
+    old_pre, old_post, expected = run(False)
+    pre, post, actual = run(True)
+    assert pre and pre == old_pre and post and post == old_post
+    assert torch.equal(actual, expected)

@@ -2355,6 +2355,10 @@ class KVSessionEditor:
         resolve_req_fn: Callable[[str], str] | None = None,
     ) -> list[MutationRecord]:
         """Preflight the entire batch before any write. Keep copy and eviction barriers."""
+        resolved = self._preflight_batch(req_id, ops, resolve_req_fn)
+        return self._execute_batch(req_id, ops, resolved)
+
+    def _preflight_batch(self, req_id, ops, resolve_req_fn) -> dict[str, str]:
         count = int(self._assert_parked(req_id).num_computed_tokens)
         unit = math.lcm(*(m.block_size for m in self.coordinator.single_type_managers))
         resolved = {req_id: req_id}
@@ -2402,6 +2406,10 @@ class KVSessionEditor:
                 raise ValueError(f"Unknown KV edit: {op.op}")
             previous = op.positions if op.op in affine else None
 
+        return resolved
+
+    def _execute_batch(self, req_id, ops, resolved) -> list[MutationRecord]:
+        affine = ("scale_kv", "affine_kv")
         records = []
         idx = 0
         while idx < len(ops):
