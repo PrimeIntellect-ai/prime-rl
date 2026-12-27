@@ -88,6 +88,17 @@ def segment_computed_tokens(seg: TurnSegment) -> list[int]:
     return list(seg.input_token_ids) + list(seg.generated_token_ids)
 
 
+def _parked_length(program: MutationProgram, seg: TurnSegment) -> int:
+    """Columns actually available to edits and forks apart from the trainer's query stream."""
+    n = _computed_length(seg)
+    # A terminal sample is included to align RL labels, but the controller
+    # parks before processing it. Earlier bridged turns already exclude it.
+    if (program.metadata.get("parked_excludes_last_sample") and seg.generated_token_ids
+            and not seg.dropped_trailing_token):
+        n -= 1
+    return n
+
+
 def program_total_computed_tokens(program: MutationProgram) -> int:
     if program.is_multi_agent():
         return sum(
@@ -614,7 +625,8 @@ def compile_inkling2_mvcc_plan(
                             sconv_src_np[lag, seg_start + lag : seg_end] = np.arange(
                                 seg_start, seg_end - lag, dtype=np.int64
                             )
-                    live = np.concatenate((live, sconv_src_np[0, seg_start:seg_end]))
+                    parked_end = seg_start + _parked_length(prog, segs_by_key[(aid, t_idx)])
+                    live = np.concatenate((live, sconv_src_np[0, seg_start:parked_end]))
                 live_sconv_by_agent[aid] = live
                 if needs_history:
                     sconv_ckpts[(aid, t_idx, 0)] = live
@@ -869,10 +881,15 @@ def compile_inkling2_mvcc_plan(
                         aid, t_idx = ev[1], ev[2]
                         live = live_cols_by_agent.get(aid, empty)
                         seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
+                        parked_len = len(live) + _parked_length(prog, segs_by_key[(aid, t_idx)])
                         live = np.concatenate((live, np.arange(seg_start, seg_end, dtype=np.int64)))
-                        live_cols_by_agent[aid] = live
                         if len(live):
                             epoch_live_slices.append((e_id, seg_start, seg_end, live))
+                        # Keep training queries (including padding) in this epoch only.
+                        # Future edits and DAG consumers see the real parked prefix.
+                        if parked_len < len(live):
+                            live = live[:parked_len]
+                        live_cols_by_agent[aid] = live
                         if needs_history:
                             cols_ckpts[(aid, t_idx, 0)] = live
                     elif kind == "edit":

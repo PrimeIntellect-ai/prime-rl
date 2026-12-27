@@ -1119,3 +1119,31 @@ def test_trace_decodes_single_branch_default_program_once(monkeypatch):
     monkeypatch.setattr(MutationProgram, "from_json", count)
     assert len(trace_to_samples(trace)) == 1
     assert len(decoded) == 1
+
+
+@pytest.mark.parametrize("pad", [0, 67])
+@pytest.mark.parametrize("parked", [False, True])
+def test_fork_checkpoint_excludes_padding_and_uncached_final_sample(pad, parked):
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram, ForkSpec
+
+    # Reverse declaration order makes the producer the final (padded) turn.
+    # Its final token is a real training target but was never decoded into parked KV.
+    source = TurnSegment(0, [10] * 5, [11, 12], [-0.1, -0.1], dropped_trailing_token=False)
+    child = TurnSegment(0, [13, 14], [], [])
+    program = MutationProgram(
+        "padded",
+        agents=[
+            AgentTraceProgram("child", fork_from=ForkSpec("root", 0), segments=[child]),
+            AgentTraceProgram("root", segments=[source]),
+        ],
+        metadata={"parked_excludes_last_sample": parked},
+    )
+    config = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0])
+    plan = compile_inkling2_mvcc_plan([program], [9 + pad], config, device="cpu")
+    n = 7 - int(parked)
+    assert plan.position_ids[0, :2].tolist() == [n, n + 1]
+    assert plan.sconv_src_idx[1, 0, 0].item() == 2 + n - 1
+    for layer in plan.layer_plans:
+        assert layer.kv_phys_pos[0, 0, 2 : 2 + n].tolist() == list(range(n))
+        assert (layer.kv_phys_pos[0, 0, 2 + n :] == -1).all()
+        assert layer.kv_phys_pos[0, 1, 8].item() == 6
