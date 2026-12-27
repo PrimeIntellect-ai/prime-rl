@@ -102,7 +102,7 @@ def copy_slots(cache: torch.Tensor, coords, heads, alpha: float, addresses=None)
 @triton.jit
 def _fill_pages(
     CACHE, ADDRESSES, PAGES, SLOTS, n_heads, stride_b, stride_s, stride_h, stride_kv,
-    PAGE_SIZE: tl.constexpr, CHANNELS: tl.constexpr, WIDTH: tl.constexpr,
+    PAGE_SIZE: tl.constexpr, CHANNELS: tl.constexpr, WIDTH: tl.constexpr, WHOLE_PAGES: tl.constexpr,
 ):
     row = tl.program_id(0)
     if ADDRESSES is not None:
@@ -111,7 +111,10 @@ def _fill_pages(
         cache = CACHE
     pos = row // n_heads
     dst = tl.load(PAGES + pos // PAGE_SIZE)
-    src = tl.load(SLOTS + pos).to(tl.int64)
+    if WHOLE_PAGES:
+        src = tl.load(SLOTS + pos // PAGE_SIZE) * PAGE_SIZE + pos % PAGE_SIZE
+    else:
+        src = tl.load(SLOTS + pos).to(tl.int64)
     # -1 is a hole. Never access the null sentinel, even for a masked load.
     safe = tl.maximum(src, 0)
     inner = (row % n_heads) * stride_h + tl.arange(0, WIDTH)
@@ -122,10 +125,10 @@ def _fill_pages(
         tl.store(cache + write + i * stride_kv, values)
 
 
-def fill_pages(cache: torch.Tensor, pages, slots, addresses=None):
-    grid = (slots.numel() * cache.shape[2], 1 if addresses is None else addresses.numel())
+def fill_pages(cache: torch.Tensor, pages, slots, addresses=None, *, whole_pages=False):
+    grid = (pages.numel() * cache.shape[1] * cache.shape[2], 1 if addresses is None else addresses.numel())
     _fill_pages[grid](
         cache, addresses, pages, slots, cache.shape[2], *cache.stride()[:4],
-        cache.shape[1], cache.shape[-2], cache.shape[-1],
+        cache.shape[1], cache.shape[-2], cache.shape[-1], whole_pages,
         num_warps=1 if cache.shape[-1] <= 128 else 2,
     )

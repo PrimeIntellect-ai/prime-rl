@@ -399,20 +399,16 @@ def worker_cow_copy_blocks(
     """Copy `(old_block_id -> new_block_id)` on this worker's GPU across `layer_metas`."""
     if not copy_pairs or not layer_metas:
         return 0
-    indices = None
-    for meta in layer_metas:
-        for view in _block_views(worker, meta):
-            blocks = view.movedim(int(meta["block_axis"]), 0)
-            if len(copy_pairs) == 1:
-                old, new = copy_pairs[0]
+    if len(copy_pairs) == 1:
+        # The common private tail costs less as a direct device copy.
+        old, new = copy_pairs[0]
+        for meta in layer_metas:
+            for view in _block_views(worker, meta):
+                blocks = view.movedim(int(meta["block_axis"]), 0)
                 blocks[new].copy_(blocks[old])
-                continue
-            if indices is None:
-                indices = torch.tensor(copy_pairs, dtype=torch.long, device=blocks.device)
-            # All destinations are newly allocated. Bound gather scratch to 16 MiB per launch.
-            chunk = max(1, (16 << 20) // (blocks[0].numel() * blocks.element_size()))
-            for pairs in indices.split(chunk):
-                blocks[pairs[:, 1]] = blocks[pairs[:, 0]]
+    else:
+        sources, fresh = np.asarray(copy_pairs, dtype=np.int64).T.copy()
+        _fill_fresh_pages(worker, layer_metas, fresh, sources, whole_pages=True)
     torch.cuda.synchronize()
     return len(copy_pairs)
 
@@ -558,28 +554,44 @@ def worker_copy_span(
     return {"tp_rank": tp_rank, "layers_mutated": layers_mutated}
 
 
-def _fill_fresh_pages(worker, cp) -> int:
-    """Copy each slot into new, disjoint pages once, zeroing unassigned slots."""
-    fresh = np.asarray(cp["fresh_block_ids"], dtype=np.int64)
-    sources = np.asarray(cp["source_slots"])
-    if fresh.ndim != 1 or sources.ndim != 2 or len(sources) != len(fresh) or sources.dtype.kind != "i":
-        raise ValueError("Expected signed [new pages, block size] source slots")
+def _fill_fresh_pages(worker, metas, fresh, sources, *, whole_pages: bool = False) -> int:
+    """Populate disjoint pages, directly from old pages or a dense slot map."""
+    fresh = np.asarray(fresh, dtype=np.int64)
+    sources = np.asarray(sources)
+    if (
+        fresh.ndim != 1 or sources.ndim != (1 if whole_pages else 2)
+        or len(sources) != len(fresh) or sources.dtype.kind != "i"
+    ):
+        raise ValueError("Invalid KV page mapping")
     if not len(fresh):
         return 0
-    if not sources.shape[1] or sources.min() < -1 or fresh.min() < 0:
+    bs = 1 if whole_pages else sources.shape[1]
+    if not bs or sources.min() < (0 if whole_pages else -1) or fresh.min() < 0:
         raise IndexError("Invalid page or source slot")
-    bs = sources.shape[1]
-    if len(np.unique(fresh)) != len(fresh) or np.isin(sources // bs, fresh).any():
-        raise ValueError("Compaction requires unique destinations disjoint from sources")
-    highest = max(int(fresh.max()), int(sources.max()) // bs)
+    src_pages = sources if whole_pages else sources // bs
+    if len(fresh) == 1:
+        conflict = np.any(src_pages == fresh[0])
+    else:
+        conflict = len(np.unique(fresh)) != len(fresh) or np.isin(src_pages, fresh).any()
+    if conflict:
+        raise ValueError("Page copies require unique destinations disjoint from sources")
+    highest = max(int(fresh.max()), int(src_pages.max()))
     layers = []
-    for meta in cp["layers"]:
+    for meta in metas:
         layer, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
         if raw is None:
             raise RuntimeError(f"Missing KV tensor for {meta['layer_name']}")
-        cache = _paired_cache_view(layer, raw, meta)
-        if cache.shape[1] != bs or highest >= cache.shape[0]:
-            raise IndexError(f"Invalid compaction layout for {meta['layer_name']}")
+        # Copy both halves of a packed K/V vector in one contiguous access.
+        # For whole pages only the page axis matters.
+        if raw.ndim == 4:
+            cache = raw.movedim(int(meta["block_axis"]), 0) if whole_pages else raw.permute(tuple(meta["axes"]))
+            cache = cache.unsqueeze(-2)
+        elif whole_pages and raw.ndim == 5 and (raw.shape[0] == 2 or raw.shape[1] == 2):
+            cache = raw.movedim(0 if raw.shape[0] == 2 else 1, -2).movedim(int(meta["block_axis"]), 0)
+        else:
+            cache = _paired_cache_view(layer, raw, meta)
+        if (not whole_pages and cache.shape[1] != bs) or highest >= cache.shape[0]:
+            raise IndexError(f"Invalid page layout for {meta['layer_name']}")
         if layers and layers[0][0].device != cache.device:
             raise ValueError("Mixed devices in KV cache group")
         layers.append((cache, None))
@@ -593,7 +605,13 @@ def _fill_fresh_pages(worker, cp) -> int:
 
             if slots is None:
                 slots = torch.from_numpy(np.ascontiguousarray(sources)).to(cache.device, non_blocking=True)
-            fill_pages(cache, pages, slots, addresses)
+            fill_pages(cache, pages, slots, addresses, whole_pages=whole_pages)
+        elif whole_pages:
+            if slots is None:
+                slots = torch.from_numpy(sources).to(cache.device, non_blocking=True)
+            chunk = max(1, (16 << 20) // (cache[0].numel() * cache.element_size()))
+            for dst, src in zip(pages.split(chunk), slots.split(chunk), strict=True):
+                cache[dst] = cache[src]
         else:
             if moves is None:
                 rows, dst = np.nonzero(sources >= 0)
@@ -603,7 +621,7 @@ def _fill_fresh_pages(worker, cp) -> int:
             db, ds, sb, ss = moves
             cache.index_fill_(0, pages, 0)
             cache[db, ds] = cache[sb, ss]
-    return int(np.count_nonzero(sources >= 0))
+    return len(fresh) if whole_pages else int(np.count_nonzero(sources >= 0))
 
 
 def worker_compact_groups(
@@ -616,7 +634,7 @@ def worker_compact_groups(
 
     for cp in compact_payloads:
         if "source_slots" in cp:
-            total_slots += _fill_fresh_pages(worker, cp)
+            total_slots += _fill_fresh_pages(worker, cp["layers"], cp["fresh_block_ids"], cp["source_slots"])
             continue
         src_b_list = cp["src_block_ids"]
         src_s_list = cp["src_slot_ids"]
