@@ -1,20 +1,20 @@
-"""Live 2x H100 Async RL + KV-Programming Production Glue E2E Verification.
+"""Live two-GPU Async RL + KV-Programming Production Glue E2E Verification.
 
 Exercises the exact production prime-rl + verifiers async-RL path:
-  1. Launches `prime_rl.inference.vllm.server.server(InferenceConfig(enable_kv_mutations=True, ...))`
+  1. Launches `prime_rl.inference.vllm.server.server(config.engine_config())`
      on GPU 0 with a 16-visit looped `Inkling2LoopForCausalLM` BF16 checkpoint.
   2. Connects using production `InferenceClient(..., kv_programming=True)` + `AdminPlane` +
      `verifiers` `KVTrainClient` + `KVRolloutRegistry`.
   3. Runs Turn 0 under policy v0, parks session, applies live KV edits (`scale_kv` +
      `evict_and_compact_tokens`), and takes a live CoW snapshot (`clone_session`).
   4. WHILE BOTH THE KV SESSION AND COW SNAPSHOT ARE PARKED ON GPU 0:
-     - Runs a real `Inkling2LoopForCausalLM` trainer step on GPU 1, exports HF `step_1` weights.
+     - Perturbs the policy on GPU 1 and exports HF `step_1` weights.
      - Calls `AdminPlane.update_weights(step_1, transport="filesystem", step=1)` -> real
        `/pause(mode="keep", clear_cache=False)` -> `/update_weights` -> `/resume`!
      - Asserts `/pause` does NOT hang and GPU KV blocks stay intact across the weight swap.
   5. Resumes the SAME parked KV session for Turn 1 under policy v1, verifying:
      - `MessageNode[Turn 0].weight_versions` == v0 and `MessageNode[Turn 1].weight_versions` == v1!
-     - `prime_rl.orchestrator.utils.node_policy_versions(...)` reads exact per-turn policy versions!
+     - `prime_rl.env.heads._versions(...)` reads exact per-turn policy versions!
   6. Closes rollout via `KVRolloutRegistry.close()` (asserting 0 leaked KV blocks!), lowers Trace
      via `trace_to_samples` -> `compile_inkling2_mvcc_plan` (16 visits) -> runs finite MVCC+R3
      trainer forward+backward+AdamW step on GPU 1!
@@ -39,15 +39,28 @@ import numpy as np
 import torch
 from safetensors.torch import save_file
 
-_VERIFIERS_ROOT = Path("/path/to/workspace/verifiers-kv-mut")
-if str(_VERIFIERS_ROOT) not in sys.path:
-    sys.path.insert(0, str(_VERIFIERS_ROOT))
+REPORT_PATH = Path(os.environ.get("ASYNC_KV_REPORT_PATH", "results/async_rl_kv_weight_sync_e2e_report.json"))
+VOCAB_SIZE = 8192
 
-TOKENIZER_SRC = Path(
-    "/path/to/workspace/.cache/huggingface/hub/models--Qwen--Qwen3.8-Flash-Next/"
-    "snapshots/812d96e10a0dd82b69d749e68693698cf6c36daa"
-)
-REPORT_PATH = Path("/path/to/workspace/prime-rl-kv-mut/results/async_rl_kv_weight_sync_e2e_report.json")
+
+def _save_tokenizer(ckpt_dir: Path) -> None:
+    """A local tokenizer with ChatML delimiters and round-trippable generated tokens."""
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    special = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<tool_call>", "</tool_call>",
+               "<tool_response>", "</tool_response>", "<think>", "</think>", "<unk>"]
+    words = special + "system assistant user alpha beta gamma delta".split()
+    words += [f"t{i}" for i in range(len(words), VOCAB_SIZE)]
+    tokenizer = Tokenizer(models.WordLevel({word: i for i, word in enumerate(words)}, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.add_special_tokens(special)
+    fast = PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer, eos_token="<|im_end|>", bos_token="<|im_start|>", pad_token="<|endoftext|>",
+        unk_token="<unk>", chat_template=SIMPLE_CHATML_TEMPLATE, model_max_length=2048,
+    )
+    fast.save_pretrained(ckpt_dir)
+
 
 SIMPLE_CHATML_TEMPLATE = (
     "{% for message in messages %}"
@@ -69,10 +82,7 @@ def _save_hf_weights(model: torch.nn.Module, ckpt_dir: Path, mm_cfg: Any) -> Non
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     mm_cfg.save_pretrained(ckpt_dir)
     if not (ckpt_dir / "tokenizer.json").exists():
-        shutil.copy2(TOKENIZER_SRC / "tokenizer.json", ckpt_dir / "tokenizer.json")
-        tok_cfg = json.loads((TOKENIZER_SRC / "tokenizer_config.json").read_text())
-        tok_cfg["chat_template"] = SIMPLE_CHATML_TEMPLATE
-        (ckpt_dir / "tokenizer_config.json").write_text(json.dumps(tok_cfg, indent=2))
+        _save_tokenizer(ckpt_dir)
 
     keep_in_fp32 = model.keep_in_fp32_for_weight_transfer
     sd = {
@@ -90,7 +100,8 @@ def _build_looped_inkling2(ckpt_dir: Path) -> tuple[Any, Any, torch.nn.Module]:
     from prime_rl.trainer.models.inkling2.modeling_inkling2 import Inkling2LoopForCausalLM
 
     base_text_cfg: dict[str, Any] = dict(
-        vocab_size=248128,
+        vocab_size=VOCAB_SIZE,
+        eos_token_id=2,
         hidden_size=512,
         num_hidden_layers=8,
         num_attention_heads=8,
@@ -133,19 +144,22 @@ def _build_looped_inkling2(ckpt_dir: Path) -> tuple[Any, Any, torch.nn.Module]:
 
 def _launch_prime_rl_server(ckpt_dir: Path, port: int, log_path: Path) -> subprocess.Popen:
     runner_code = f"""
-from prime_rl.configs.inference import InferenceConfig, ServerConfig, VllmConfig, WeightBroadcastConfig
+from prime_rl.configs.entrypoints.inference import InferenceConfig
+from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 from prime_rl.inference.vllm.server import server
 
 cfg = InferenceConfig(
-    server=ServerConfig(host="127.0.0.1", port={port}),
+    server=ServerConfig(host="127.0.0.1", port={port}, admin_token_var="KV_E2E_LOCAL_ADMIN_TOKEN"),
     enable_kv_mutations=True,
-    kv_session_idle_ttl_s=60.0,
-    weight_broadcast=WeightBroadcastConfig(type="filesystem"),
+    kv_session_idle_ttl_s=300.0,
     vllm=VllmConfig(
         model={str(ckpt_dir)!r},
         max_model_len=2048,
         gpu_memory_utilization=0.35,
         enforce_eager=True,
+        tokenizer_mode="hf",
+        block_size=64,
+        max_num_seqs=8,
         enable_return_routed_experts=True,
         tool_call_parser=None,
         reasoning_parser=None,
@@ -153,23 +167,20 @@ cfg = InferenceConfig(
     ),
 )
 assert cfg.router is None, f"Expected router=None for single-node KV mutations, got {{cfg.router}}"
-server(cfg)
+server(cfg.engine_config("filesystem", require_admin_token=True))
 """
     env = dict(os.environ)
-    env["CUDA_VISIBLE_DEVICES"] = "0"
+    env["CUDA_VISIBLE_DEVICES"] = env.get("CUDA_VISIBLE_DEVICES", "0").split(",")[0]
+    env.pop("VLLM_API_KEY", None)
     env["VLLM_USE_V1"] = "1"
     env["VLLM_NO_USAGE_STATS"] = "1"
-    env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     env["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
     env["HF_HUB_OFFLINE"] = "1"
     env.pop("PRIME_RL_KV_ONLY_PLUGIN", None)
-    log_f = open(log_path, "w")
-    return subprocess.Popen(
-        [sys.executable, "-c", runner_code],
-        env=env,
-        stdout=log_f,
-        stderr=subprocess.STDOUT,
-    )
+    with log_path.open("w") as log_f:
+        return subprocess.Popen(
+            [sys.executable, "-c", runner_code], env=env, stdout=log_f, stderr=subprocess.STDOUT,
+        )
 
 
 async def _wait_for_server(base_url: str, proc: subprocess.Popen, timeout_s: float = 180.0) -> None:
@@ -203,19 +214,23 @@ async def _run_e2e() -> dict[str, Any]:
     from verifiers.v1.task import TaskData
     from verifiers.v1.trace import AgentInfo, Trace, TraceTask
 
-    from prime_rl.configs.shared import PolicyClientConfig
+    from prime_rl.configs.blocks.client import PolicyClientConfig
+    from prime_rl.env.heads import _versions
     from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationProgram
-    from prime_rl.orchestrator.batch import packed_samples_into_micro_bs, pad_micro_batch, prepare_sample
     from prime_rl.orchestrator.clients import AdminPlane, InferenceClient
     from prime_rl.orchestrator.trajectories import trace_to_samples
-    from prime_rl.orchestrator.utils import node_policy_versions
     from prime_rl.trainer.models.inkling2.mvcc import compile_inkling2_mvcc_plan
     from prime_rl.trainer.rl.data import DataLoader
     from prime_rl.trainer.rl.loss import shift_tensor_left
-    from prime_rl.transports.batch.types import MicroBatch, encode_array
+    from prime_rl.transports.batch.materialize import materialize_bin, pad_micro_batch, prepare_sample
+    from prime_rl.transports.batch.types import MicroBatchPlan, SampleBody, SampleRef
+    from prime_rl.transports.payload import build_sample
+    from prime_rl.transports.payload_hook import encode_sample
 
     assert torch.cuda.device_count() >= 2, f"Need 2 GPUs, found {torch.cuda.device_count()}"
 
+    os.environ["KV_E2E_LOCAL_ADMIN_TOKEN"] = os.urandom(32).hex()
+    torch.cuda.set_device(1)
     tmp = Path(tempfile.mkdtemp(prefix="async_rl_kv_e2e_"))
     ckpt_v0 = tmp / "ckpt_v0"
     ckpt_v1 = tmp / "ckpt_v1"
@@ -245,7 +260,8 @@ async def _run_e2e() -> dict[str, Any]:
         policy_cfg = PolicyClientConfig(
             base_url=v1_url,
             admin_base_url=[v1_url],
-            admin_token_var=None,
+            admin_token_var="KV_E2E_LOCAL_ADMIN_TOKEN",
+            api_key_var="KV_E2E_LOCAL_API_KEY",
         )
         inf_client = InferenceClient(
             policy_cfg,
@@ -306,10 +322,10 @@ async def _run_e2e() -> dict[str, Any]:
             node0 = trace.nodes[node0_id]
             reg.record_agent_leaf("root", node0_id)
             wv0 = [(s.version, s.start, s.end) for s in (node0.weight_versions or [])]
-            runs0 = list(node_policy_versions(node0, fallback=999))
+            runs0 = _versions(trace)
             print(f"[ASYNC-KV-E2E] Turn 0 complete: {len(resp0.tokens.completion_ids)} tok, weight_versions={wv0}")
             assert wv0 and all(v == "0" for v, _, _ in wv0), f"Expected v0 on Turn 0, got {wv0}"
-            assert all(ver == 0 for _, _, ver in runs0), f"Expected policy step 0, got {runs0}"
+            assert runs0 == {0: len(resp0.tokens.completion_ids)}
 
             # ---- Live KV mutations + CoW snapshot while parked ----
             await reg.handle_rpc(
@@ -334,9 +350,10 @@ async def _run_e2e() -> dict[str, Any]:
                 },
             )
             commit_res = await reg.handle_rpc("commit", {"_caller_id": "root"})
+            assert commit_res["committed_ops"] >= 2 and commit_res["tokens_evicted"] == len(evict_pos), commit_res
             snap_res = await reg.handle_rpc("snapshot", {"_caller_id": "root"})
             print(
-                f"[ASYNC-KV-E2E] Committed KV edits ({commit_res.get('ops_applied')} ops) + "
+                f"[ASYNC-KV-E2E] Committed KV edits ({commit_res['committed_ops']} ops) + "
                 f"CoW snapshot {snap_res['snapshot_id']!r} while parked!"
             )
 
@@ -388,10 +405,10 @@ async def _run_e2e() -> dict[str, Any]:
             node1 = trace.nodes[node1_id]
             reg.record_agent_leaf("root", node1_id)
             wv1 = [(s.version, s.start, s.end) for s in (node1.weight_versions or [])]
-            runs1 = list(node_policy_versions(node1, fallback=999))
+            runs1 = _versions(trace)
             print(f"[ASYNC-KV-E2E] Turn 1 complete: {len(resp1.tokens.completion_ids)} tok, weight_versions={wv1}")
             assert wv1 and all(v == "1" for v, _, _ in wv1), f"Expected v1 on Turn 1, got {wv1}"
-            assert all(ver == 1 for _, _, ver in runs1), f"Expected policy step 1, got {runs1}"
+            assert runs1 == {0: len(resp0.tokens.completion_ids), 1: len(resp1.tokens.completion_ids)}
 
             # Verify /kv_lab/sessions sees the active session before close
             active_before_close = (await http.get("/kv_lab/sessions")).json()["result"]
@@ -410,23 +427,24 @@ async def _run_e2e() -> dict[str, Any]:
             assert pool_after["active_snapshots"] == 0
 
         # ---- Trainer 16-visit MVCC + R3 RL step on GPU 1 from the mixed-version (v0 + v1) Trace ----
-        samples = trace_to_samples(trace, env_name="async_kv_e2e")
+        samples = trace_to_samples(trace)
         print(f"[ASYNC-KV-E2E] trace.branches={len(trace.branches)}, trace_to_samples={len(samples)}")
         assert len(samples) == 1, f"Expected 1 sample, got {len(samples)}"
         sample = samples[0]
         assert sample.mutation_program is not None
 
-        # Also check routed_experts from Trace branch!
-        re_arr = trace.branches[0].routed_experts
-        sample.advantages = np.ones(len(sample.token_ids), dtype=np.float32)
-        sample.temperatures = np.full(len(sample.token_ids), 1.0, dtype=np.float32)
-
-        mb_single = prepare_sample(sample, seq_len=1024)
-        packed = packed_samples_into_micro_bs([mb_single], max_seq_len=1024, num_train_workers=1, bin_cost=sum)
-        padded = pad_micro_batch(packed[0], pad_to_multiple_of=16)
-        wire = msgspec.msgpack.encode(padded, enc_hook=encode_array)
-        decoded = msgspec.msgpack.decode(wire, type=MicroBatch)
-        micro_batch = DataLoader._micro_batch_to_tensor(None, decoded)  # type: ignore[arg-type]
+        body, summary = encode_sample(sample)
+        body = msgspec.msgpack.decode(msgspec.msgpack.encode(body), type=SampleBody)
+        assert body.routed_experts is not None
+        ref = SampleRef(
+            url=root_url, id="e2e", num_tokens=summary["num_tokens"], env_name="async_kv_e2e",
+            trace_id=trace.id, branch_index=sample.branch.index, temperature=1.0, advantage=1.0,
+            kv_unit_block_size=summary.get("kv_unit_block_size"),
+        )
+        ready = build_sample(body, ref, MicroBatchPlan(samples=[ref], trained_version=1, min_version=0))
+        packed = materialize_bin([prepare_sample(ready)])
+        padded = pad_micro_batch(packed, padding_size=(-len(packed.input_ids)) % 16)
+        micro_batch = DataLoader._micro_batch_to_tensor(None, padded)  # type: ignore[arg-type]
 
         raw_progs = micro_batch["mutation_programs"]
         parsed_progs = [MutationProgram.from_json(p) if isinstance(p, str) else p for p in raw_progs]
@@ -438,22 +456,16 @@ async def _run_e2e() -> dict[str, Any]:
             device=trainer_device,
         )
         assert len(mvcc_plan.layer_plans) == text_cfg.num_layer_visits == 16
+        assert any(plan.has_shadow_steps for plan in mvcc_plan.layer_plans)
 
         input_ids = micro_batch["input_ids"].to(trainer_device)
         position_ids = micro_batch["position_ids"].to(trainer_device)
         labels = shift_tensor_left(input_ids)
-        loss_mask = micro_batch["loss_mask"].to(trainer_device)
-        routed_experts = (
-            micro_batch["routed_experts"].to(trainer_device)
-            if micro_batch.get("routed_experts") is not None
-            else None
-        )
-        if routed_experts is None and re_arr is not None:
-            S = input_ids.shape[1]
-            arr = np.asarray(re_arr, dtype=np.int64)
-            if arr.shape[0] < S:
-                arr = np.concatenate([arr, np.zeros((S - arr.shape[0], *arr.shape[1:]), dtype=np.int64)], axis=0)
-            routed_experts = torch.from_numpy(arr[:S]).unsqueeze(0).to(trainer_device)
+        loss_mask = shift_tensor_left(micro_batch["loss_mask"].to(trainer_device))
+        assert int(loss_mask.sum()) == sum(runs1.values())
+        assert micro_batch["routed_experts"] is not None
+        routed_experts = micro_batch["routed_experts"].to(trainer_device).int()
+        assert routed_experts.shape == (1, input_ids.shape[1], 16, 4)
 
         optimizer.zero_grad(set_to_none=True)
         out = trainer_model(
@@ -475,7 +487,7 @@ async def _run_e2e() -> dict[str, Any]:
             f"[ASYNC-KV-E2E] 16-visit MVCC+R3 trainer step succeeded: "
             f"loss={loss.item():.4f}, grad_norm={grad_norm:.4f}, routed_experts={None if routed_experts is None else tuple(routed_experts.shape)}"
         )
-        assert np.isfinite(loss.item()) and grad_norm > 0.0
+        assert np.isfinite(loss.item()) and np.isfinite(grad_norm) and grad_norm > 0.0
 
         await kv_client.close()
         await inf_client.aclose()
@@ -502,7 +514,7 @@ async def _run_e2e() -> dict[str, Any]:
         REPORT_PATH.write_text(json.dumps(report, indent=2))
         print("\n=== ASYNC RL KV-PROGRAMMING WEIGHT SYNC E2E REPORT ===")
         print(json.dumps(report, indent=2))
-        print("\n[ASYNC-KV-E2E] PASSED 100%!")
+        print("\n[ASYNC-KV-E2E] PASSED")
         return report
     except Exception:
         if log_path.exists():
@@ -515,6 +527,7 @@ async def _run_e2e() -> dict[str, Any]:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                proc.wait(timeout=10)
         shutil.rmtree(tmp, ignore_errors=True)
 
 
