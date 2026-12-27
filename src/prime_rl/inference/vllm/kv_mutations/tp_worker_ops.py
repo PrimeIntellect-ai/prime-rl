@@ -247,6 +247,17 @@ def worker_inspect_layers(
     }
 
 
+def _block_views(worker: Any, meta: dict[str, Any]) -> tuple[torch.Tensor, ...]:
+    """Move packed K/V together. Split out the extra K/V axis for 5D caches."""
+    layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
+    if raw is None:
+        raise RuntimeError(f"Missing KV tensor for {meta['layer_name']}")
+    if raw.ndim == 4:
+        return (raw,)
+    k, v = get_layer_kv_views(layer_obj, raw, meta["head_size"])
+    return (k,) if v is None else (k, v)
+
+
 def worker_cow_copy_blocks(
     worker: Any,
     layer_metas: list[dict[str, Any]],
@@ -255,16 +266,20 @@ def worker_cow_copy_blocks(
     """Copy `(old_block_id -> new_block_id)` on this worker's GPU across `layer_metas`."""
     if not copy_pairs or not layer_metas:
         return 0
+    indices = None
     for meta in layer_metas:
-        layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
-        if raw is None:
-            continue
-        k_view, v_view = get_layer_kv_views(layer_obj, raw, meta["head_size"])
-        b_ax = int(meta["block_axis"])
-        for old_bid, new_bid in copy_pairs:
-            k_view.select(b_ax, new_bid).copy_(k_view.select(b_ax, old_bid))
-            if v_view is not None:
-                v_view.select(b_ax, new_bid).copy_(v_view.select(b_ax, old_bid))
+        for view in _block_views(worker, meta):
+            blocks = view.movedim(int(meta["block_axis"]), 0)
+            if len(copy_pairs) == 1:
+                old, new = copy_pairs[0]
+                blocks[new].copy_(blocks[old])
+                continue
+            if indices is None:
+                indices = torch.tensor(copy_pairs, dtype=torch.long, device=blocks.device)
+            # All destinations are newly allocated. Bound gather scratch to 16 MiB per launch.
+            chunk = max(1, (16 << 20) // (blocks[0].numel() * blocks.element_size()))
+            for pairs in indices.split(chunk):
+                blocks[pairs[:, 1]] = blocks[pairs[:, 0]]
     torch.cuda.synchronize()
     return len(copy_pairs)
 
@@ -423,31 +438,21 @@ def worker_compact_groups(
         fresh_block_ids = cp["fresh_block_ids"]
         if not src_b_list and not fresh_block_ids:
             continue
-        src_b = src_s = dst_b = dst_s = None
+        moves = fresh = None
         for meta in cp["layers"]:
-            layer_obj, raw = _get_worker_raw_tensor(worker, meta["layer_name"])
-            if raw is None:
-                continue
-            k_view, v_view = get_layer_kv_views(layer_obj, raw, int(meta["head_size"]))
-            axes = tuple(meta["axes"])
-            k_bnhd = _permute_to_bnhd(k_view, axes)
-            for nb in fresh_block_ids:
-                k_bnhd[nb].zero_()
-            if src_b_list:
-                if src_b is None:
-                    dev = k_view.device
-                    src_b = torch.tensor(src_b_list, dtype=torch.long, device=dev)
-                    src_s = torch.tensor(src_s_list, dtype=torch.long, device=dev)
-                    dst_b = torch.tensor(dst_b_list, dtype=torch.long, device=dev)
-                    dst_s = torch.tensor(dst_s_list, dtype=torch.long, device=dev)
-                k_bnhd[dst_b, dst_s] = k_bnhd[src_b, src_s]
-
-            if v_view is not None:
-                v_bnhd = _permute_to_bnhd(v_view, axes)
-                for nb in fresh_block_ids:
-                    v_bnhd[nb].zero_()
+            for view in _block_views(worker, meta):
+                cache = _permute_to_bnhd(view, tuple(meta["axes"]))
+                if fresh_block_ids:
+                    if fresh is None:
+                        fresh = torch.tensor(fresh_block_ids, dtype=torch.long, device=cache.device)
+                    cache.index_fill_(0, fresh, 0)
                 if src_b_list:
-                    v_bnhd[dst_b, dst_s] = v_bnhd[src_b, src_s]
+                    if moves is None:
+                        moves = torch.tensor(
+                            [src_b_list, src_s_list, dst_b_list, dst_s_list], dtype=torch.long, device=cache.device
+                        ).unbind()
+                    src_b, src_s, dst_b, dst_s = moves
+                    cache[dst_b, dst_s] = cache[src_b, src_s]
         total_slots += len(src_b_list)
 
     torch.cuda.synchronize()

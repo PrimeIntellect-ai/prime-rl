@@ -469,3 +469,95 @@ def test_aux_output_reanchor_updates_vllm035_buffer_start_and_head_rows():
         assert skip == 0, f"stale buffer_start={state.buffer_start} caused non-zero skip={skip} for target={target}"
         assert req_id not in aux._prime_rl_head_rows
         buf.capture(req_id, target + skip, np.ones((bs * 2, 2), dtype=np.int32))
+
+
+@pytest.mark.parametrize("layout", ["packed", "split", "conv"])
+def test_block_moves_preserve_sources_and_clear_unwritten_slots(monkeypatch, layout):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (0, 1))
+    data = torch.arange(8 * 4 * 3 * 8, dtype=torch.float32).reshape(8, 4, 3, 8)
+    worker = _make_fake_worker(data, data + 1000)
+    raw = worker.model_runner.kv_caches_by_layer["layer_0"]
+    axes = (0, 1, 2, 3)
+    block_axis = 1
+    if layout != "split":
+        raw = (torch.cat(raw.unbind(), -1) if layout == "packed" else data).transpose(1, 2)
+        worker.model_runner.kv_caches_by_layer["layer_0"] = raw
+        axes = (0, 2, 1, 3)
+        block_axis = 0
+    meta = dict(layer_name="layer_0", head_size=8, axes=axes, block_axis=0)
+    original = raw.clone()
+    tp_worker_ops.worker_cow_copy_blocks(worker, [meta], [(0, 6), (2, 7)])
+    torch.testing.assert_close(raw.select(block_axis, 6), original.select(block_axis, 0))
+    torch.testing.assert_close(raw.select(block_axis, 7), original.select(block_axis, 2))
+    moves = dict(
+        src_block_ids=[2, 2, 0],
+        src_slot_ids=[3, 1, 1],
+        dst_block_ids=[4, 4, 5],
+        dst_slot_ids=[0, 3, 0],
+        fresh_block_ids=[4, 5],
+        layers=[meta],
+    )
+    empty = dict(
+        src_block_ids=[],
+        src_slot_ids=[],
+        dst_block_ids=[],
+        dst_slot_ids=[],
+        fresh_block_ids=[3],
+        layers=[meta],
+    )
+    result = tp_worker_ops.worker_compact_groups(worker, [moves, empty])
+    assert result["total_slots_copied"] == 3
+    expected = original.clone()
+    blocks = expected.movedim(block_axis, 0)
+    blocks[3:6].zero_()
+    slots = blocks.moveaxis(2, 1)
+    slots[4, 0] = slots[2, 3]
+    slots[4, 3] = slots[2, 1]
+    slots[5, 0] = slots[0, 1]
+    blocks[6] = blocks[0]
+    blocks[7] = blocks[2]
+    torch.testing.assert_close(raw, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("failure", ["cow", "compact_allocate", "compact_copy"])
+def test_block_reservation_rollback(failure):
+    def block(idx):
+        return SimpleNamespace(block_id=idx, is_null=False)
+
+    originals = [[block(0), block(1)], [block(2), block(3)]]
+    managers = [
+        SimpleNamespace(block_size=4, req_to_blocks={"r": pages.copy()}, _null_block=None) for pages in originals
+    ]
+    free = [block(i) for i in range(4, 6 if failure == "compact_allocate" else 8)]
+    initial = free.copy()
+
+    def allocate(n):
+        if n > len(free):
+            raise ValueError("out of blocks")
+        return [free.pop() for _ in range(n)]
+
+    def fail_copy(*args, **kwargs):
+        raise RuntimeError("worker failure")
+
+    editor = object.__new__(KVSessionEditor)
+    editor.coordinator = SimpleNamespace(single_type_managers=managers)
+    editor.block_pool = SimpleNamespace(
+        is_block_writable=lambda b: False,
+        get_new_blocks=allocate,
+        free_blocks=free.extend,
+        get_num_free_blocks=lambda: len(free),
+    )
+    editor.anatomy = SimpleNamespace(groups=[SimpleNamespace(layer_names=[]) for _ in managers])
+    editor._assert_parked = lambda rid: SimpleNamespace(num_computed_tokens=7, num_tokens=8)
+    editor.is_distributed = True
+    editor._collective_rpc_checked = fail_copy
+    if failure == "cow":
+        with pytest.raises(RuntimeError, match="worker failure"):
+            editor._cow_isolate_blocks("r", 0, [0, 1])
+    else:
+        error = ValueError if failure == "compact_allocate" else RuntimeError
+        with pytest.raises(error, match="out of blocks|worker failure"):
+            editor.evict_and_compact_tokens("r", [1])
+    assert sorted(free, key=lambda b: b.block_id) == initial
+    assert [m.req_to_blocks["r"] for m in managers] == originals

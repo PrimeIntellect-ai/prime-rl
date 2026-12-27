@@ -132,28 +132,6 @@ def _write_4d_slots(
         view_bnhd[block_ids[:, None], slot_ids[:, None], head_idx[None, :]] = vals
 
 
-def _copy_block_in_tensor(raw: torch.Tensor, info: LayerCacheInfo, src_blk_id: int, dst_blk_id: int) -> None:
-    """Copy one physical block `src_blk_id -> dst_blk_id` in raw layer KV tensor on GPU."""
-    # Find the block axis in the raw tensor (which may have a leading/second dim of 2 for K/V).
-    if raw.ndim == 4:
-        b_ax = info.block_axis
-    elif raw.ndim == 5:
-        if raw.shape[0] == 2:
-            b_ax = info.block_axis + 1
-        elif raw.shape[1] == 2:
-            b_ax = 0 if info.block_axis == 0 else info.block_axis + 1
-        else:
-            raise ValueError(f"Unexpected 5D raw KV shape {tuple(raw.shape)}")
-    else:
-        raise ValueError(f"Unsupported raw KV ndim={raw.ndim}, shape={tuple(raw.shape)}")
-
-    src_slice = [slice(None)] * raw.ndim
-    dst_slice = [slice(None)] * raw.ndim
-    src_slice[b_ax] = src_blk_id
-    dst_slice[b_ax] = dst_blk_id
-    raw[tuple(dst_slice)].copy_(raw[tuple(src_slice)])
-
-
 def _make_mutated_block_hash(prev_hash: bytes | None, req_id: str, mutation_seq: int, block_idx: int) -> bytes:
     """Generate a collision-free BlockHash for mutated blocks so they never alias clean prefix blocks."""
     h = hashlib.sha256()
@@ -577,56 +555,41 @@ class KVSessionEditor:
         mgr = self.coordinator.single_type_managers[group_id]
         req_blocks = mgr.req_to_blocks[req_id]
         group_info = self.anatomy.groups[group_id]
-        cloned: list[tuple[int, int, int]] = []
+        targets = [
+            idx for idx in sorted(set(logical_block_indices))
+            if 0 <= idx < len(req_blocks)
+            and not req_blocks[idx].is_null
+            and not self.block_pool.is_block_writable(req_blocks[idx])
+        ]
+        if not targets:
+            return []
 
-        copy_pairs: list[tuple[int, int]] = []
-        old_blocks_to_free: list[Any] = []
-        for lidx in sorted(set(logical_block_indices)):
-            if lidx < 0 or lidx >= len(req_blocks):
-                continue
-            blk = req_blocks[lidx]
-            if blk.is_null:
-                continue
-            if self.block_pool.is_block_writable(blk):
-                continue
-
-            # Allocate a private unhashed block and copy GPU KV tensors across all layers in group
-            new_blk = self.block_pool.get_new_blocks(1)[0]
+        layer_metas = [
+            {
+                "layer_name": lname,
+                "head_size": int(self.anatomy.layers[lname].head_size),
+                "block_axis": int(self.anatomy.layers[lname].block_axis),
+            }
+            for lname in group_info.layer_names
+            if lname in self.anatomy.layers
+        ]
+        old_blocks = [req_blocks[idx] for idx in targets]
+        # Reserve the whole group before publishing any replacement. A failed copy
+        # must leave all live references on their original, initialized pages.
+        fresh = self.block_pool.get_new_blocks(len(targets))
+        try:
+            pairs = [(int(old.block_id), int(new.block_id)) for old, new in zip(old_blocks, fresh, strict=True)]
             if self.is_distributed:
-                copy_pairs.append((int(blk.block_id), int(new_blk.block_id)))
+                self._collective_rpc_checked(worker_cow_copy_blocks, args=(layer_metas, pairs))
             else:
-                for lname in group_info.layer_names:
-                    if lname not in self.anatomy.layers:
-                        continue
-                    raw = self._get_raw_tensor(lname)
-                    info = self.anatomy.layers[lname]
-                    _copy_block_in_tensor(raw, info, blk.block_id, new_blk.block_id)
-
-            req_blocks[lidx] = new_blk
-            old_blocks_to_free.append(blk)
-            cloned.append((lidx, blk.block_id, new_blk.block_id))
-
-        if cloned:
-            if self.is_distributed:
-                layer_metas = [
-                    {
-                        "layer_name": lname,
-                        "head_size": int(self.anatomy.layers[lname].head_size),
-                        "block_axis": int(self.anatomy.layers[lname].block_axis),
-                    }
-                    for lname in group_info.layer_names
-                    if lname in self.anatomy.layers
-                ]
-                self._collective_rpc_checked(
-                    worker_cow_copy_blocks, args=(layer_metas, copy_pairs)
-                )
-            else:
-                torch.cuda.synchronize()
-            # Release refs on old shared/cached blocks AFTER GPU copies complete so unhashed
-            # blocks (LIFO-reused by BlockPool.free_blocks) can never be re-allocated before copy.
-            if old_blocks_to_free:
-                self.block_pool.free_blocks(old_blocks_to_free)
-        return cloned
+                worker_cow_copy_blocks(self.worker, layer_metas, pairs)
+        except BaseException:
+            self.block_pool.free_blocks(fresh)
+            raise
+        for idx, block in zip(targets, fresh, strict=True):
+            req_blocks[idx] = block
+        self.block_pool.free_blocks(old_blocks)
+        return [(idx, old, new) for idx, (old, new) in zip(targets, pairs, strict=True)]
 
     def _invalidate_prefix_hashes_from_token(
         self, req: Any, first_mutated_token: int, *, shrank: bool = False, grew: bool = False
@@ -1773,57 +1736,59 @@ class KVSessionEditor:
         compact_payloads: list[dict[str, Any]] = []
         pending_swaps: list[tuple[Any, list[Any], list[Any]]] = []
 
-        # Compact each HMA group independently (handles per-group block_size & SWA/sconv _null_blocks!)
-        for gid, mgr in enumerate(self.coordinator.single_type_managers):
-            bs = mgr.block_size
-            group_info = self.anatomy.groups[gid]
-            old_blocks = mgr.req_to_blocks[req_id]
+        reserved: list[Any] = []
+        try:
+            # Compact each HMA group independently (handles per-group block_size & SWA/sconv _null_blocks!)
+            for gid, mgr in enumerate(self.coordinator.single_type_managers):
+                bs = mgr.block_size
+                group_info = self.anatomy.groups[gid]
+                old_blocks = mgr.req_to_blocks[req_id]
 
-            prefix_blks_kept = first_dropped_pos // bs
-            # New total logical blocks needed by vLLM for `new_computed` tokens (+ 1 uncomputed token slot)
-            new_total_tokens = new_computed + (req.num_tokens - old_computed)
-            new_num_blks = max(1, math.ceil(new_total_tokens / bs))
+                prefix_blks_kept = first_dropped_pos // bs
+                # New total logical blocks needed by vLLM for `new_computed` tokens (+ 1 uncomputed token slot)
+                new_total_tokens = new_computed + (req.num_tokens - old_computed)
+                new_num_blks = max(1, math.ceil(new_total_tokens / bs))
 
-            # Build mapping of surviving token moves from suffix `[prefix_blks_kept * bs .. new_computed)`
-            start_new_pos = prefix_blks_kept * bs
-            # Determine which new suffix blocks actually receive at least one non-null source token
-            dst_blk_needs_alloc: set[int] = set()
-            src_blk_ids_list: list[int] = []
-            src_slot_ids_list: list[int] = []
-            dst_local_blk_idx_list: list[int] = []
-            dst_slot_ids_list: list[int] = []
+                # Build mapping of surviving token moves from suffix `[prefix_blks_kept * bs .. new_computed)`
+                start_new_pos = prefix_blks_kept * bs
+                # Determine which new suffix blocks actually receive at least one non-null source token
+                dst_blk_needs_alloc: set[int] = set()
+                src_blk_ids_list: list[int] = []
+                src_slot_ids_list: list[int] = []
+                dst_local_blk_idx_list: list[int] = []
+                dst_slot_ids_list: list[int] = []
 
-            for new_pos in range(start_new_pos, new_computed):
-                old_pos = keep_positions[new_pos]
-                s_lidx = old_pos // bs
-                if s_lidx >= len(old_blocks) or old_blocks[s_lidx].is_null:
-                    continue
-                d_lidx = new_pos // bs
-                dst_blk_needs_alloc.add(d_lidx)
-                src_blk_ids_list.append(int(old_blocks[s_lidx].block_id))
-                src_slot_ids_list.append(int(old_pos % bs))
-                dst_local_blk_idx_list.append(d_lidx)
-                dst_slot_ids_list.append(int(new_pos % bs))
+                for new_pos in range(start_new_pos, new_computed):
+                    old_pos = keep_positions[new_pos]
+                    s_lidx = old_pos // bs
+                    if s_lidx >= len(old_blocks) or old_blocks[s_lidx].is_null:
+                        continue
+                    d_lidx = new_pos // bs
+                    dst_blk_needs_alloc.add(d_lidx)
+                    src_blk_ids_list.append(int(old_blocks[s_lidx].block_id))
+                    src_slot_ids_list.append(int(old_pos % bs))
+                    dst_local_blk_idx_list.append(d_lidx)
+                    dst_slot_ids_list.append(int(new_pos % bs))
 
-            # Ensure the final block covering `new_total_tokens - 1` is allocated so Turn 2 has a live block
-            last_blk_idx = new_num_blks - 1
-            if last_blk_idx >= prefix_blks_kept:
-                dst_blk_needs_alloc.add(last_blk_idx)
+                # Ensure the final block covering `new_total_tokens - 1` is allocated so Turn 2 has a live block
+                last_blk_idx = new_num_blks - 1
+                if last_blk_idx >= prefix_blks_kept:
+                    dst_blk_needs_alloc.add(last_blk_idx)
 
-            # Allocate fresh private blocks for needed suffix blocks
-            alloc_indices = sorted(dst_blk_needs_alloc)
-            fresh_blocks = self.block_pool.get_new_blocks(len(alloc_indices)) if alloc_indices else []
-            alloc_map = {lidx: blk for lidx, blk in zip(alloc_indices, fresh_blocks)}
+                # Allocate fresh private blocks for needed suffix blocks
+                alloc_indices = sorted(dst_blk_needs_alloc)
+                fresh_blocks = self.block_pool.get_new_blocks(len(alloc_indices)) if alloc_indices else []
+                reserved.extend(fresh_blocks)
+                alloc_map = {lidx: blk for lidx, blk in zip(alloc_indices, fresh_blocks)}
 
-            # Assemble new logical block list for this group
-            new_blocks = list(old_blocks[:prefix_blks_kept])
-            for lidx in range(prefix_blks_kept, new_num_blks):
-                new_blocks.append(alloc_map.get(lidx, mgr._null_block))
+                # Assemble new logical block list for this group
+                new_blocks = list(old_blocks[:prefix_blks_kept])
+                for lidx in range(prefix_blks_kept, new_num_blks):
+                    new_blocks.append(alloc_map.get(lidx, mgr._null_block))
 
-            dst_blk_ids_list = [int(alloc_map[lidx].block_id) for lidx in dst_local_blk_idx_list]
-            fresh_block_ids = [int(nb.block_id) for nb in fresh_blocks]
+                dst_blk_ids_list = [int(alloc_map[lidx].block_id) for lidx in dst_local_blk_idx_list]
+                fresh_block_ids = [int(nb.block_id) for nb in fresh_blocks]
 
-            if self.is_distributed:
                 if src_blk_ids_list or fresh_block_ids:
                     compact_payloads.append(
                         {
@@ -1849,54 +1814,30 @@ class KVSessionEditor:
                             ],
                         }
                     )
-            else:
-                # Vectorized GPU gather/scatter across all layers in this group
-                if src_blk_ids_list:
-                    first_layer_name = next(ln for ln in group_info.layer_names if ln in self.anatomy.layers)
-                    dev = self._get_raw_tensor(first_layer_name).device
 
-                    src_b = torch.tensor(src_blk_ids_list, dtype=torch.long, device=dev)
-                    src_s = torch.tensor(src_slot_ids_list, dtype=torch.long, device=dev)
-                    dst_b = torch.tensor(dst_blk_ids_list, dtype=torch.long, device=dev)
-                    dst_s = torch.tensor(dst_slot_ids_list, dtype=torch.long, device=dev)
+                old_suffix_non_null = [b for b in old_blocks[prefix_blks_kept:] if not b.is_null]
+                pending_swaps.append((mgr, new_blocks, old_suffix_non_null))
 
-                    for lname in group_info.layer_names:
-                        if lname not in self.anatomy.layers:
-                            continue
-                        info = self.anatomy.layers[lname]
-                        k_view, v_view = self._get_kv_views(lname)
-                        # Zero newly allocated destination blocks first to avoid stale garbage in partial tail slots
-                        perm = (info.block_axis, info.slot_axis, info.head_axis, info.dim_axis)
-                        k_bnhd = k_view.permute(perm)
-                        for nb in fresh_blocks:
-                            k_bnhd[nb.block_id].zero_()
-                        k_vals = k_bnhd[src_b, src_s]
-                        k_bnhd[dst_b, dst_s] = k_vals
+                group_stats[gid] = {
+                    "old_logical_blocks": len(old_blocks),
+                    "new_logical_blocks": len(new_blocks),
+                    "prefix_blocks_reused": prefix_blks_kept,
+                    "allocated_blocks": len(fresh_blocks),
+                    "freed_blocks": len(old_suffix_non_null),
+                    "slots_copied": len(src_blk_ids_list),
+                }
 
-                        if v_view is not None:
-                            v_bnhd = v_view.permute(perm)
-                            for nb in fresh_blocks:
-                                v_bnhd[nb.block_id].zero_()
-                            v_vals = v_bnhd[src_b, src_s]
-                            v_bnhd[dst_b, dst_s] = v_vals
-
-            old_suffix_non_null = [b for b in old_blocks[prefix_blks_kept:] if not b.is_null]
-            pending_swaps.append((mgr, new_blocks, old_suffix_non_null))
-
-            group_stats[gid] = {
-                "old_logical_blocks": len(old_blocks),
-                "new_logical_blocks": len(new_blocks),
-                "prefix_blocks_reused": prefix_blks_kept,
-                "allocated_blocks": len(fresh_blocks),
-                "freed_blocks": len(old_suffix_non_null),
-                "slots_copied": len(src_blk_ids_list),
-            }
-
-        if self.is_distributed:
             if compact_payloads:
-                self._collective_rpc_checked(worker_compact_groups, args=(compact_payloads,))
-        else:
-            torch.cuda.synchronize()
+                if self.is_distributed:
+                    self._collective_rpc_checked(worker_compact_groups, args=(compact_payloads,))
+                else:
+                    worker_compact_groups(self.worker, compact_payloads)
+
+        except BaseException:
+            # No new pages are visible in req_to_blocks until every group has copied.
+            if reserved:
+                self.block_pool.free_blocks(reserved)
+            raise
 
         # Swap block lists and free ALL old suffix blocks AFTER GPU copies complete on all ranks!
         for mgr, new_blocks, old_suffix_non_null in pending_swaps:
