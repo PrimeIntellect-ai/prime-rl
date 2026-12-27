@@ -26,10 +26,13 @@ class PretrainAdamWConfig(AdamWConfig):
 
 
 class PretrainMuonConfig(MuonConfig):
-    """Muon optimizer, with a peak learning rate for pretraining."""
+    """Muon optimizer, with a peak learning rate and momentum for pretraining."""
 
     lr: float = Field(1e-3, ge=0)
     """Peak learning rate."""
+
+    mu: float = Field(0.95, ge=0)
+    """Momentum factor for the Muon algorithm."""
 
 
 class PretrainDimuonConfig(DimuonConfig):
