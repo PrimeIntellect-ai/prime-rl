@@ -674,13 +674,17 @@ class Inkling2PreTrainedModel(PreTrainedModelPrimeRL):
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
         # The Ulysses constraint, on the global and the sliding-window attention.
+        if cp <= 0:
+            return f"cp={cp} must be positive"
         text_config = getattr(config, "text_config", config)
         for prefix in ("", "swa_"):
             q_heads = getattr(text_config, f"{prefix}num_attention_heads")
             kv_heads = getattr(text_config, f"{prefix}num_key_value_heads")
             if q_heads % cp != 0 or (kv_heads % cp != 0 and cp % kv_heads != 0):
+                attention = "sliding-window" if prefix else "global"
                 return (
-                    f"cp={cp} must divide the {q_heads} {prefix}num_attention_heads and divide or be a multiple of "
+                    f"For {attention} attention, cp={cp} must divide the {q_heads} {prefix}num_attention_heads "
+                    f"and divide or be a multiple of "
                     f"the {kv_heads} {prefix}num_key_value_heads"
                 )
         return None

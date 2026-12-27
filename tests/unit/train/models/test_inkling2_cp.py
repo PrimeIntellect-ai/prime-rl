@@ -449,7 +449,7 @@ def test_inkling2_cp_blocker() -> None:
     )
     for cp in (1, 2, 4, 8, 24):
         assert Inkling2LoopForCausalLM.cp_blocker(mini_cfg, cp) is None
-    for cp in (3, 5, 6, 12, 16):
+    for cp in (-1, 0, 3, 5, 6, 12, 16):
         assert Inkling2LoopForCausalLM.cp_blocker(mini_cfg, cp) is not None
 
     small_cfg = Inkling2Config(
