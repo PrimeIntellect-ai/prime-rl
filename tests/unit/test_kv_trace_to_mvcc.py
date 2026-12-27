@@ -598,6 +598,7 @@ def test_mvcc_honors_program_metadata_unit_block_size_and_warns_on_noop_evict_bl
 def _dense_mvcc_flex_attention(query, key, value, score_mod, block_mask, scale, enable_gqa, return_lse=False, return_aux=None):
     """Exact CPU reference for `mvcc_flex_attention` supporting `KV_LEN >= Q_LEN`."""
     from types import SimpleNamespace
+
     import torch
 
     batch, heads, q_len, _ = query.shape
@@ -967,11 +968,6 @@ def test_trace_to_samples_guards_mismatched_and_multiagent_fallback_programs():
     assert trace_to_samples(trace_incomplete) == []
 
 
-
-
-
-
-
 def test_mvcc_rejects_ambiguous_event_keys():
     from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram, ForkSpec
 
@@ -1041,3 +1037,32 @@ def test_shadow_edits_round_like_live_bf16_cache_and_bound_gradients():
     (k[:, :, 8:12] - v[:, :, 8:12]).sum().backward()
     assert torch.all(x.grad[:, :, :4] == 4)
     assert torch.all(x.grad[:, :, 4:] == 0)
+
+
+@pytest.mark.parametrize("detach", [False, True])
+def test_shadow_sparse_backward_matches_native_history(detach):
+    """Repeated reads, overlapping copy, local CP heads, null imports and a gradient barrier."""
+    import torch
+
+    torch.manual_seed(321)
+    x = torch.randn((2, 11, 2, 4), dtype=torch.bfloat16).transpose(1, 2).requires_grad_()
+    src = torch.tensor([3, 2, 5, 9])
+    mask = torch.tensor([True, False]).view(1, 2, 1, 1)
+    steps = [
+        _mvcc.ShadowStep("affine", src_indices=src, k_scale=1.75, k_bias=-0.1, heads=(2,), unique_indices=True),
+        _mvcc.ShadowStep("copy_blend", src_indices=src + 5, dst_indices=src, alpha=0.31, unique_indices=True),
+        _mvcc.ShadowStep("zero", zero_count=1),
+        _mvcc.ShadowStep("import_append", src_indices=torch.tensor([17, 17, 17, -1]), detach=detach, heads=(2,)),
+    ]
+
+    base = x.index_select(2, src)
+    expected = torch.cat([x, torch.where(mask, base * 1.75 - 0.1, base)], dim=2)
+    copied = 0.69 * expected.index_select(2, src) + 0.31 * expected.index_select(2, src + 5)
+    expected = torch.cat([expected, copied, torch.zeros_like(x[:, :, :1])], dim=2)
+    imported = expected.index_select(2, torch.tensor([17, 17, 17]))
+    imported = torch.where(mask, imported.detach() if detach else imported, 0.0)
+    expected = torch.cat([expected, imported, torch.zeros_like(x[:, :, :3])], dim=2)
+    actual, _ = _mvcc._materialize_shadow_kv_eager(x, x, steps, expected.shape[2], (2, 3))
+    grad = torch.randn_like(expected)
+    assert torch.equal(actual, expected)
+    assert torch.equal(torch.autograd.grad(actual, x, grad)[0], torch.autograd.grad(expected, x, grad)[0])

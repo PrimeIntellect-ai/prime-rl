@@ -109,17 +109,108 @@ class ShadowStep:
     heads: tuple[int, ...] | None = None  # None => all KV heads
     detach: bool = False  # Option B stop-gradient toggle for cross-agent KV reads
     zero_count: int = 0  # used when kind == "zero"
+    unique_indices: bool = False  # each gather has unique positions (checked on CPU by the planner)
 
 
-def _replay_affine(x: Tensor, scale: float, bias: float) -> Tensor:
-    """Round each operation at cache precision, as in worker_apply_affine."""
-    y = x * scale
-    if bias != 0.0:
-        y = y + bias
-    if abs(scale) > 2.0:
-        # Preserve the live forward value and cap only the backward gain.
-        return y.detach() + (x - x.detach()) * (2.0 if scale > 0 else -2.0)
-    return y
+def _accumulate_shadow_grad(prefix: Tensor, indices: Tensor, values: Tensor, unique: bool) -> None:
+    if unique:
+        prefix.index_add_(2, indices, values)
+    else:
+        # Match index_select backward for repeats. Adding directly to a nonzero prefix
+        # would round the old gradient multiple times in low precision.
+        prefix.add_(torch.zeros_like(prefix).index_add_(2, indices, values))
+
+
+class _ReplayShadow(torch.autograd.Function):
+    """Append linear KV edits once, then propagate gradients over their edges in reverse.
+
+    A full-length cat/index_select graph for every edit copies or zeroes the entire
+    original cache per step. The Jacobians here are constant, so the reverse pass only
+    needs the index program, not the values of the original KV or the edited columns.
+    """
+
+    @staticmethod
+    def forward(ctx, x: Tensor, steps, total: int, is_key: bool, head_masks) -> Tensor:
+        b, h, n, d = x.shape
+        result = x.new_empty(b, h, total, d)
+        result[:, :, :n].copy_(x)
+        ctx.steps, ctx.is_key, ctx.head_masks, ctx.base_len = steps, is_key, head_masks, n
+        for step in steps:
+            if step.kind == "zero":
+                result[:, :, n : n + step.zero_count].zero_()
+                n += step.zero_count
+                continue
+            mask = head_masks.get(step.heads)
+            src = step.src_indices.to(x.device)
+            prefix = result[:, :, :n]
+            if step.kind == "import_append":
+                valid = (src >= 0).view(1, 1, -1, 1)
+                if mask is not None:
+                    valid = valid & mask
+                values = torch.where(valid, prefix.index_select(2, src.clamp_min(0)), 0.0)
+            elif step.kind == "affine":
+                base = prefix.index_select(2, src)
+                scale = step.k_scale if is_key else step.v_scale
+                bias = step.k_bias if is_key else step.v_bias
+                values = base * scale
+                if bias != 0.0:
+                    values = values + bias
+                if mask is not None:
+                    values = torch.where(mask, values, base)
+            else:
+                values = prefix.index_select(2, src)
+                if step.alpha != 1.0 or mask is not None:
+                    dst = prefix.index_select(2, step.dst_indices.to(x.device))
+                    if step.alpha != 1.0:
+                        values = (1.0 - step.alpha) * dst + step.alpha * values
+                    if mask is not None:
+                        values = torch.where(mask, values, dst)
+            result[:, :, n : n + src.numel()].copy_(values)
+            n += src.numel()
+        result[:, :, n:].zero_()
+        ctx.raw_len = n
+        return result
+
+    @staticmethod
+    def backward(ctx, grad: Tensor):
+        n = ctx.raw_len
+        adjoint = grad[:, :, :n].clone(memory_format=torch.contiguous_format)
+        for step in reversed(ctx.steps):
+            if step.kind == "zero":
+                n -= step.zero_count
+                continue
+            mask = ctx.head_masks.get(step.heads)
+            src = step.src_indices.to(grad.device)
+            n -= src.numel()
+            delta = adjoint[:, :, n : n + src.numel()]
+            prefix = adjoint[:, :, :n]
+            if step.kind == "affine":
+                scale = step.k_scale if ctx.is_key else step.v_scale
+                # Bound per-edit backward gain across the looped layers, preserving the forward value.
+                update = delta * max(-2.0, min(2.0, scale))
+                if mask is not None:
+                    update = torch.where(mask, update, delta)
+                _accumulate_shadow_grad(prefix, src, update, step.unique_indices)
+            elif step.kind == "import_append":
+                if not step.detach:
+                    valid = (src >= 0).view(1, 1, -1, 1)
+                    if mask is not None:
+                        valid = valid & mask
+                    _accumulate_shadow_grad(
+                        prefix, src.clamp_min(0), torch.where(valid, delta, 0.0), step.unique_indices
+                    )
+            else:
+                if step.alpha != 1.0 or mask is not None:
+                    update = delta * (1.0 - step.alpha)
+                    if mask is not None:
+                        update = torch.where(mask, update, delta)
+                    _accumulate_shadow_grad(prefix, step.dst_indices.to(grad.device), update, step.unique_indices)
+                if not step.detach:
+                    update = delta * step.alpha
+                    if mask is not None:
+                        update = torch.where(mask, update, 0.0)
+                    _accumulate_shadow_grad(prefix, src, update, step.unique_indices)
+        return adjoint[:, :, : ctx.base_len], None, None, None, None
 
 
 @torch.compiler.disable
@@ -130,102 +221,19 @@ def _materialize_shadow_kv_eager(
     total_kv_len: int,
     kv_head_indices: tuple[int, ...] | None = None,
 ) -> tuple[Tensor, Tensor]:
-    """Eagerly append differentiable shadow columns (and optional zero padding up to `total_kv_len`).
-
-    Marked `@torch.compiler.disable` so arbitrary Python `shadow_steps` lists (length, `kind`,
-    `k_scale`, `v_scale`, `heads`, `alpha`, `detach`) never cause Dynamo guard failures or
-    recompiles of the outer compiled decoder layers.
-    """
-    B, H_kv, _, D = k.shape
-    device = k.device
-    dtype = k.dtype
-    if kv_head_indices is not None and len(kv_head_indices) != H_kv:
-        raise ValueError(f"kv_head_indices length ({len(kv_head_indices)}) != local H_kv ({H_kv})")
-    local_global_heads = kv_head_indices if kv_head_indices is not None else tuple(range(H_kv))
-
-    def _head_mask(step_heads: tuple[int, ...]) -> Tensor:
-        head_set = set(step_heads)
-        return torch.tensor(
-            [gh in head_set for gh in local_global_heads],
-            dtype=torch.bool,
-            device=device,
-        ).view(1, H_kv, 1, 1)
-
-    k_cur = k
-    v_cur = v
-
-    for step in shadow_steps:
-        if step.kind == "zero":
-            k_new = torch.zeros((B, H_kv, step.zero_count, D), device=device, dtype=dtype)
-            v_new = torch.zeros((B, H_kv, step.zero_count, D), device=device, dtype=dtype)
-            k_cur = torch.cat([k_cur, k_new], dim=2)
-            v_cur = torch.cat([v_cur, v_new], dim=2)
-            continue
-
-        assert step.src_indices is not None
-        src_idx = step.src_indices
-        if src_idx.device != device:
-            src_idx = src_idx.to(device)
-
-        if step.kind == "affine":
-            k_base = k_cur.index_select(2, src_idx)
-            v_base = v_cur.index_select(2, src_idx)
-            k_mut = _replay_affine(k_base, step.k_scale, step.k_bias)
-            v_mut = _replay_affine(v_base, step.v_scale, step.v_bias)
-            if step.heads is not None:
-                h_mask = _head_mask(step.heads)
-                k_new = torch.where(h_mask, k_mut, k_base)
-                v_new = torch.where(h_mask, v_mut, v_base)
-            else:
-                k_new, v_new = k_mut, v_mut
-        elif step.kind == "import_append":
-            valid_mask = (src_idx >= 0).view(1, 1, -1, 1)
-            safe_idx = src_idx.clamp(min=0)
-            k_src = k_cur.index_select(2, safe_idx)
-            v_src = v_cur.index_select(2, safe_idx)
-            if step.detach:
-                k_src = k_src.detach()
-                v_src = v_src.detach()
-            if step.heads is not None:
-                valid_mask = valid_mask & _head_mask(step.heads)
-            k_new = torch.where(valid_mask, k_src, 0.0)
-            v_new = torch.where(valid_mask, v_src, 0.0)
-        else:
-            assert step.dst_indices is not None
-            dst_idx = step.dst_indices
-            if dst_idx.device != device:
-                dst_idx = dst_idx.to(device)
-            k_src = k_cur.index_select(2, src_idx)
-            v_src = v_cur.index_select(2, src_idx)
-            if step.detach:
-                k_src = k_src.detach()
-                v_src = v_src.detach()
-            a = float(step.alpha)
-            if a != 1.0 or step.heads is not None:
-                k_dst = k_cur.index_select(2, dst_idx)
-                v_dst = v_cur.index_select(2, dst_idx)
-            if a == 1.0:
-                k_mut, v_mut = k_src, v_src
-            else:
-                k_mut = (1.0 - a) * k_dst + a * k_src
-                v_mut = (1.0 - a) * v_dst + a * v_src
-            if step.heads is not None:
-                h_mask = _head_mask(step.heads)
-                k_new = torch.where(h_mask, k_mut, k_dst)
-                v_new = torch.where(h_mask, v_mut, v_dst)
-            else:
-                k_new, v_new = k_mut, v_mut
-
-        k_cur = torch.cat([k_cur, k_new], dim=2)
-        v_cur = torch.cat([v_cur, v_new], dim=2)
-
-    pad_cols = total_kv_len - k_cur.shape[2]
-    if pad_cols > 0:
-        pad = torch.zeros((B, H_kv, pad_cols, D), device=device, dtype=dtype)
-        k_cur = torch.cat([k_cur, pad], dim=2)
-        v_cur = torch.cat([v_cur, pad], dim=2)
-
-    return k_cur, v_cur
+    """Keep data-dependent edit histories outside compiled decoder graphs."""
+    heads = k.shape[1]
+    if kv_head_indices is not None and len(kv_head_indices) != heads:
+        raise ValueError(f"kv_head_indices length ({len(kv_head_indices)}) != local H_kv ({heads})")
+    local = kv_head_indices if kv_head_indices is not None else tuple(range(heads))
+    masks = {
+        selected: torch.tensor([h in selected for h in local], device=k.device).view(1, heads, 1, 1)
+        for selected in {s.heads for s in shadow_steps if s.heads is not None}
+    }
+    return (
+        _ReplayShadow.apply(k, shadow_steps, total_kv_len, True, masks),
+        _ReplayShadow.apply(v, shadow_steps, total_kv_len, False, masks),
+    )
 
 
 @dataclass
@@ -851,6 +859,7 @@ def compile_inkling2_mvcc_plan(
                         shadow_steps.append(
                             ShadowStep(
                                 kind="import_append",
+                                unique_indices=len(set(src_cols)) == m,
                                 src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                                 heads=heads_tuple,
                                 detach=detach_cross,
@@ -874,6 +883,7 @@ def compile_inkling2_mvcc_plan(
                         shadow_steps.append(
                             ShadowStep(
                                 kind="copy_blend",
+                                unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
                                 src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                                 dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
                                 alpha=float(op.alpha),
@@ -899,6 +909,7 @@ def compile_inkling2_mvcc_plan(
                     shadow_steps.append(
                         ShadowStep(
                             kind="affine",
+                            unique_indices=True,
                             src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                             k_scale=float(op.k_scale),
                             v_scale=float(op.v_scale),
@@ -927,6 +938,7 @@ def compile_inkling2_mvcc_plan(
                     shadow_steps.append(
                         ShadowStep(
                             kind="copy_blend",
+                            unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
                             src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
                             dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
                             alpha=float(op.alpha),
@@ -969,6 +981,7 @@ def compile_inkling2_mvcc_plan(
                             shadow_steps.append(
                                 ShadowStep(
                                     kind="import_append",
+                                    unique_indices=True,
                                     src_indices=torch.as_tensor(live, device=dev),
                                     detach=True,
                                 )
