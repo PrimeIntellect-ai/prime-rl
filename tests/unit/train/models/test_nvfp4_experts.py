@@ -69,18 +69,13 @@ def test_sm90_nvfp4_experts_match_float64():
     """On SM90 the NVFP4 GEMMs equal a float64 GEMM of the same NVFP4 operands up to their FP32 accumulation, and the
     BF16 backward equals the straight-through estimator's: dgrad on the weights the forward computed with, wgrad on
     the BF16 input."""
-    from prime_rl.trainer.models.layers.activations import Silu
-    from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute, _NVFP4GatedLinear, _NVFP4GroupedLinear
+    from prime_rl.trainer.models.layers.nvfp4_experts import _SM90Linear
 
     torch.manual_seed(0)
-    compute = NVFP4ExpertCompute(
-        None, four_over_six=True, flashinfer_env=NVFP4MoEComputeConfig().flashinfer_env, backward="bf16"
-    )
     counts = torch.tensor(COUNTS, dtype=torch.int32, device="cuda")
     offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
     bounds = [0, *offsets.tolist()]
     tokens, experts = bounds[-1] + TAIL, len(COUNTS)
-    routing = compute.routing(offsets, tokens)
     x = torch.randn(tokens, DIM, device="cuda", dtype=torch.bfloat16)
     x[:4] *= 30  # tokens with far larger scales than the rest
     x[bounds[1] - 3 : bounds[1]] = 0  # padding rows, as the token dispatcher fills each group with
@@ -90,7 +85,7 @@ def test_sm90_nvfp4_experts_match_float64():
 
     # GEMM1 and its SwiGLU on the FP32 result
     x1, w1 = x.clone().requires_grad_(), gate_up.clone().requires_grad_()
-    hidden = _NVFP4GatedLinear.apply(x1, w1, offsets, routing, compute, Silu)
+    hidden = _SM90Linear.apply(x1, w1, offsets, True, None)
     preact = reference(x, gate_up, bounds)
     gate, up = preact.chunk(2, dim=-1)
     torch.testing.assert_close(hidden, (torch.nn.functional.silu(gate) * up).bfloat16(), rtol=2**-7, atol=1e-6)
@@ -108,7 +103,7 @@ def test_sm90_nvfp4_experts_match_float64():
     # GEMM2 and its BF16 backward
     h = hidden.detach().requires_grad_()
     w = down.clone().requires_grad_()
-    out = _NVFP4GroupedLinear.apply(h, w, offsets, routing, compute)
+    out = _SM90Linear.apply(h, w, offsets, False, None)
     torch.testing.assert_close(out, reference(h.detach(), down, bounds).bfloat16(), rtol=2**-7, atol=1e-6)
     grad = torch.randn_like(out)
     grad[bounds[-1] :] = 0  # the tail's outputs are dropped
@@ -116,3 +111,31 @@ def test_sm90_nvfp4_experts_match_float64():
     grad_h, grad_w = straight_through(grad.double(), h.detach(), down, bounds)
     torch.testing.assert_close(h.grad, grad_h.bfloat16(), rtol=2**-7, atol=1e-6)
     torch.testing.assert_close(w.grad, grad_w.bfloat16(), rtol=2**-7, atol=1e-6)
+
+
+def test_sm90_nvfp4_experts_compile_without_graph_breaks():
+    """The SM90 experts trace into a compiled region whole, with the eager results."""
+    from prime_rl.trainer.models.fusions import fuse_gate_up_projections
+    from prime_rl.trainer.models.layers.moe import GroupedExperts
+    from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute
+
+    torch.manual_seed(0)
+    compute = NVFP4ExpertCompute(
+        None, four_over_six=True, flashinfer_env=NVFP4MoEComputeConfig().flashinfer_env, backward="bf16"
+    )
+    experts = GroupedExperts(DIM, HIDDEN, len(COUNTS), compute=compute).cuda()
+    experts.init_weights(0.05)
+    fuse_gate_up_projections(experts)
+    counts = torch.tensor(COUNTS, dtype=torch.int32, device="cuda")
+    x = torch.randn(sum(COUNTS), DIM, device="cuda", dtype=torch.bfloat16)
+    grad = torch.randn_like(x)
+
+    def run(fn):
+        experts.zero_grad(set_to_none=True)
+        x_ = x.clone().requires_grad_()
+        out = fn(x_, counts)
+        out.backward(grad)
+        return out, x_.grad, experts.gate_up_proj.grad, experts.down_proj.grad
+
+    for eager, compiled in zip(run(experts), run(torch.compile(experts, fullgraph=True))):
+        assert torch.equal(eager, compiled)

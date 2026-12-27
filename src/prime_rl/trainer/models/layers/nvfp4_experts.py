@@ -13,7 +13,6 @@ straight from their packed form; ``bf16`` runs BF16 dgrad on the weights the for
 the BF16 inputs. Both go straight through the quantizers.
 """
 
-import functools
 import importlib
 import os
 from types import ModuleType
@@ -118,11 +117,6 @@ def _nvfp4_gemm(x, weight, bounds: list[int], out, gate_up_out=None, limit=None)
         nvfp4_epilogue(result, token_scales[rows], expert_scales, expert, out[rows], gate_up_rows, limit)
 
     _nvfp4_grouped_mm(x, weight, bounds, epilogue)
-
-
-def _host_bounds(offsets: torch.Tensor, num_rows: int) -> list[int]:
-    """SM100's routing: the expert groups' row bounds on the host."""
-    return [0, *offsets.tolist()]
 
 
 def _hopper_routing(offsets: torch.Tensor, num_rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -236,15 +230,102 @@ def _bf16_backward(grad_output, x, weight, offsets, need_input: bool, need_weigh
     return grad_input, grad_weight
 
 
+@torch.library.custom_op("prime_rl::nvfp4_sm90_gemm", mutates_args=())
+def _sm90_gemm(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_block_scales: torch.Tensor,
+    w_expert_scales: torch.Tensor,
+    offsets: torch.Tensor,
+    gated: bool,
+    limit: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SM90: ``x @ weight[e].T`` per expert group of the rows grouped at ``offsets``, from the BF16 input and the
+    weight's NVFP4 operands. With ``gated``, the SwiGLU of the gate and up halves and the BF16 gate/up (else empty)."""
+    n = w_packed.shape[1] // 2 if gated else w_packed.shape[1]
+    out = x.new_empty(x.shape[0], n)
+    gate_up_out = x.new_empty(x.shape[0], 2 * n) if gated else x.new_empty(0)
+    _hopper_gemm(
+        _hopper_quantize(x),
+        (w_packed, w_block_scales, w_expert_scales),
+        _hopper_routing(offsets, x.shape[0]),
+        out,
+        gate_up_out if gated else None,
+        limit,
+    )
+    return out, gate_up_out
+
+
+@_sm90_gemm.register_fake
+def _sm90_gemm_fake(x, w_packed, w_block_scales, w_expert_scales, offsets, gated, limit):
+    n = w_packed.shape[1] // 2 if gated else w_packed.shape[1]
+    return x.new_empty(x.shape[0], n), x.new_empty(x.shape[0], 2 * n) if gated else x.new_empty(0)
+
+
+@torch.library.custom_op("prime_rl::nvfp4_sm90_backward", mutates_args=())
+def _sm90_backward(
+    grad_output: torch.Tensor,
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    w_block_scales: torch.Tensor,
+    w_expert_scales: torch.Tensor,
+    offsets: torch.Tensor,
+    gate_up_out: torch.Tensor | None,
+    limit: float | None,
+    need_input: bool,
+    need_weight: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_bf16_backward` of `_sm90_gemm`, through the SwiGLU on the BF16 gate/up when given; empty where not needed."""
+    grad_output = grad_output.bfloat16().contiguous()
+    if gate_up_out is not None:
+        grad_output = swiglu_backward(gate_up_out, grad_output, limit)
+    weight = (w_packed, w_block_scales, w_expert_scales)
+    grad_input, grad_weight = _bf16_backward(grad_output, x, weight, offsets, need_input, need_weight)
+    return grad_input if need_input else x.new_empty(0), grad_weight if need_weight else x.new_empty(0)
+
+
+@_sm90_backward.register_fake
+def _sm90_backward_fake(
+    grad_output, x, w_packed, w_block_scales, w_expert_scales, offsets, gate_up_out, limit, need_input, need_weight
+):
+    num_experts, n, half_k = w_packed.shape
+    return (
+        x.new_empty(x.shape) if need_input else x.new_empty(0),
+        x.new_empty(num_experts, n, 2 * half_k) if need_weight else x.new_empty(0),
+    )
+
+
+class _SM90Linear(torch.autograd.Function):
+    """SM90: ``x @ weight[e].T`` per expert group, or with ``gated`` its SwiGLU, on custom ops the compiled decoder
+    layer runs as they are."""
+
+    @staticmethod
+    def forward(ctx, x, weight, offsets, gated, limit):
+        w_quantized = _weight_operands(weight)
+        out, gate_up_out = torch.ops.prime_rl.nvfp4_sm90_gemm(x, *w_quantized, offsets, gated, limit)
+        _save(ctx, weight, w_quantized, x, offsets, *((gate_up_out,) if gated else ()))
+        ctx.gated, ctx.limit = gated, limit
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        (x, offsets, *gate_up_out), w_quantized = _saved(ctx, 3 if ctx.gated else 2)
+        need_input, need_weight = ctx.needs_input_grad[:2]
+        grad_input, grad_weight = torch.ops.prime_rl.nvfp4_sm90_backward(
+            grad_output, x, *w_quantized, offsets, *(gate_up_out or [None]), ctx.limit, need_input, need_weight
+        )
+        return grad_input if need_input else None, grad_weight if need_weight else None, None, None, None
+
+
 class _NVFP4GroupedLinear(torch.autograd.Function):
     """``x @ weight[e].T`` per expert group, BF16 out."""
 
     @staticmethod
-    def forward(ctx, x, weight, offsets, routing, compute):
-        x_quantized = compute.quantize(x)
+    def forward(ctx, x, weight, offsets, bounds, compute):
+        x_quantized = quantize_activations(x, compute.four_over_six)
         w_quantized = _weight_operands(weight)
         out = x.new_empty(x.shape[0], weight.shape[1])
-        compute.gemm(x_quantized, w_quantized, routing, out)
+        _nvfp4_gemm(x_quantized, w_quantized, bounds, out)
         saved = compute.backward_input(x, x_quantized)
         _save(ctx, weight, w_quantized, *saved, offsets)
         ctx.compute, ctx.num_input = compute, len(saved)
@@ -264,13 +345,13 @@ class _NVFP4GatedLinear(torch.autograd.Function):
     result, which only the forward has to see in FP32."""
 
     @staticmethod
-    def forward(ctx, x, gate_up, offsets, routing, compute, activation):
-        x_quantized = compute.quantize(x)
+    def forward(ctx, x, gate_up, offsets, bounds, compute, activation):
+        x_quantized = quantize_activations(x, compute.four_over_six)
         w_quantized = _weight_operands(gate_up)
         limit = _swiglu_limit(activation)
         gate_up_out = x.new_empty(x.shape[0], gate_up.shape[1])
         out = x.new_empty(x.shape[0], gate_up.shape[1] // 2)
-        compute.gemm(x_quantized, w_quantized, routing, out, gate_up_out, limit)
+        _nvfp4_gemm(x_quantized, w_quantized, bounds, out, gate_up_out, limit)
         saved = compute.backward_input(x, x_quantized)
         _save(ctx, gate_up, w_quantized, *saved, offsets, gate_up_out)
         ctx.compute, ctx.num_input, ctx.limit = compute, len(saved), limit
@@ -298,14 +379,12 @@ class NVFP4ExpertCompute:
                     "(the sm90 quantizer always picks block scales with 4/6, as the H200 engines do)."
                 )
             hopper_kernels()
-            self.quantize, self.routing, self.gemm = _hopper_quantize, _hopper_routing, _hopper_gemm
         elif major == 10:
             # FlashInfer's quantizer reads its division mode from the environment, as on the engines.
             os.environ.update(flashinfer_env)
-            self.quantize = functools.partial(quantize_activations, four_over_six=four_over_six)
-            self.routing, self.gemm = _host_bounds, _nvfp4_gemm
         else:
             raise RuntimeError(f"NVFP4 expert compute requires an SM90 or SM100 GPU, not SM{major}x.")
+        self.sm90 = major == 9
         self.four_over_six = four_over_six
         self.backward_mode = backward
         if backward == "mxfp8":
@@ -340,8 +419,6 @@ class NVFP4ExpertCompute:
                 f"{dim} and {experts.hidden_dim}."
             )
 
-    # Eager kernels with a host-side group loop: nothing for the compiler to fuse.
-    @torch.compiler.disable
     def __call__(
         self,
         experts: "GroupedExperts",
@@ -350,14 +427,21 @@ class NVFP4ExpertCompute:
         host_aligned_rows_per_expert: torch.Tensor | None = None,
     ) -> torch.Tensor:
         offsets = torch.cumsum(num_tokens_per_expert, dim=0, dtype=torch.int32)
-        routing = self.routing(offsets, x.shape[0])
         if experts.gate_up_proj is not None:
             gate_up_proj = to_local(experts.gate_up_proj)
         else:
             # vLLM quantizes gate and up as one w13 weight with one scale per expert.
             gate_up_proj = torch.cat((to_local(experts.gate_proj), to_local(experts.up_proj)), dim=1)
-        hidden = _NVFP4GatedLinear.apply(
-            x.bfloat16(), gate_up_proj.bfloat16(), offsets, routing, self, experts.activation
-        )
         down_proj = to_local(experts.down_proj).bfloat16()
-        return _NVFP4GroupedLinear.apply(hidden, down_proj, offsets, routing, self).type_as(x)
+        if self.sm90:
+            limit = _swiglu_limit(experts.activation)
+            hidden = _SM90Linear.apply(x.bfloat16(), gate_up_proj.bfloat16(), offsets, True, limit)
+            return _SM90Linear.apply(hidden, down_proj, offsets, False, None).type_as(x)
+        return self._sm100(x, gate_up_proj, down_proj, offsets, experts.activation)
+
+    # Eager kernels with a host-side group loop: nothing for the compiler to fuse.
+    @torch.compiler.disable
+    def _sm100(self, x, gate_up_proj, down_proj, offsets, activation) -> torch.Tensor:
+        bounds = [0, *offsets.tolist()]
+        hidden = _NVFP4GatedLinear.apply(x.bfloat16(), gate_up_proj.bfloat16(), offsets, bounds, self, activation)
+        return _NVFP4GroupedLinear.apply(hidden, down_proj, offsets, bounds, self).type_as(x)
