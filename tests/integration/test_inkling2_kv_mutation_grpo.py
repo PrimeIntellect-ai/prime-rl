@@ -40,13 +40,12 @@ import multiprocessing as mp
 import os
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 import numpy as np
 import torch
-
 
 # ---------------------------------------------------------------------------
 # Model & Task Configuration
@@ -156,7 +155,6 @@ def _inference_worker_main(gpu_id: str | int, model_dir_str: str, conn: Any) -> 
     os.environ["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
 
     from safetensors.torch import load_file
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
     from vllm import LLM, ModelRegistry, SamplingParams
     from vllm.distributed.parallel_state import cleanup_dist_env_and_memory
     from vllm.plugins import load_general_plugins
@@ -186,6 +184,7 @@ def _inference_worker_main(gpu_id: str | int, model_dir_str: str, conn: Any) -> 
         model=model_dir_str,
         load_format="dummy",
         skip_tokenizer_init=True,
+        tokenizer_mode="hf",
         dtype="bfloat16",
         block_size=64,
         max_model_len=512,
@@ -369,14 +368,14 @@ def _inference_worker_main(gpu_id: str | int, model_dir_str: str, conn: Any) -> 
 # GPU 1: Trainer Process (Native PrimeRL Inkling2ForCausalLM + MVCC + R3 GRPO)
 # ---------------------------------------------------------------------------
 def _build_trainer_model(model_dir: Path, seed: int = 101) -> torch.nn.Module:
-    from prime_rl.configs.trainer import ModelConfig
+    from prime_rl.configs.components.trainer.model import TrainerModelConfig
     from prime_rl.trainer.model import get_model, resolve_auto_attn
     from prime_rl.trainer.models.fusions import apply_model_fusions
     from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 
-    config = ModelConfig(name=model_dir.as_posix(), compile=None, ac=None)
+    config = TrainerModelConfig(name=model_dir.as_posix(), compile=None, ac=None)
     resolve_auto_attn(config)
-    model = get_model(config, device=torch.device("meta"), dtype=torch.float32)
+    model = get_model(config, dtype=torch.float32)
     apply_model_fusions(model, config.fusions.enabled)
     inject_prime_lm_head(model, chunk_size=config.fused_lm_head_token_chunk_size)
     model.to_empty(device="cuda")
@@ -432,6 +431,20 @@ def _smoke_test_http_kv_lab_rpc_route() -> dict[str, Any]:
     return {"registered_routes": paths, "has_kv_lab_rpc": True}
 
 
+def _stop_inference_worker(process: mp.Process, conn: Any) -> None:
+    """Also clean up when model construction or the initial weight sync fails."""
+    if process.is_alive():
+        with suppress(EOFError, BrokenPipeError, ConnectionResetError):
+            conn.send(("shutdown", {}))
+            if conn.poll(10):
+                conn.recv()
+    conn.close()
+    process.join(timeout=30)
+    if process.is_alive():
+        process.terminate()
+        process.join(timeout=5)
+
+
 def run_step_b_grpo(
     *,
     num_steps: int = 64,
@@ -449,7 +462,7 @@ def run_step_b_grpo(
 
     cfg = make_step_b_inkling2_config()
 
-    with tempfile.TemporaryDirectory(prefix="step_b_inkling2_grpo_") as tmp_str:
+    with tempfile.TemporaryDirectory(prefix="step_b_inkling2_grpo_") as tmp_str, ExitStack() as workers:
         tmp_dir = Path(tmp_str)
         model_dir = tmp_dir / "model"
         model_dir.mkdir()
@@ -463,6 +476,8 @@ def run_step_b_grpo(
         parent_conn, child_conn = ctx.Pipe()
         inf_proc = ctx.Process(target=_inference_worker_main, args=(inf_gpu_str, model_dir.as_posix(), child_conn))
         inf_proc.start()
+        child_conn.close()  # Receive EOF if the child fails before the ready message.
+        workers.callback(_stop_inference_worker, inf_proc, parent_conn)
 
         # Parent binds exclusively to GPU 1 for native PrimeRL Inkling2ForCausalLM training
         torch.cuda.set_device(1)
@@ -715,9 +730,7 @@ def run_step_b_grpo(
                     f"sync={sync_resp['sync_ms']:.0f}ms | {step_s:.1f}s"
                 )
         finally:
-            parent_conn.send(("shutdown", {}))
-            parent_conn.recv()
-            inf_proc.join(timeout=30)
+            workers.close()
 
     # Use a 6-step window (exact 2x period of the 3-regime rotation) for unbiased final metrics
     win = min(6, len(step_logs))
@@ -732,8 +745,19 @@ def run_step_b_grpo(
     avg_naive_diff = float(np.mean([s["naive_flat_mean_abs_diff"] for s in step_logs]))
     avg_kl = float(np.mean([s["mvcc_r3_mismatch_kl"] for s in step_logs]))
 
+    # Report every failed gate and never write a success before evaluating them.
+    checks = [
+        (total_leaks == 0, f"KV block leak detected: {total_leaks}"),
+        (nan_steps == 0, f"NaN gradient steps detected: {nan_steps}"),
+        (avg_mvcc_diff < 0.015, f"MVCC+R3 mean|Δ| too high across RL run: {avg_mvcc_diff}"),
+        (last_rew > first_rew + 0.8, f"Reward did not climb cleanly: {first_rew:.3f} -> {last_rew:.3f}"),
+        (last_act > 0.85, f"KV-action accuracy did not converge: {last_act:.3f}"),
+        (last_ans > 0.70, f"Turn-1 post-mutation answer accuracy did not climb: {first_ans:.3f} -> {last_ans:.3f}"),
+    ]
+    failed_gates = [message for passed, message in checks if not passed]
     summary = {
-        "status": "PASSED",
+        "status": "FAILED" if failed_gates else "PASSED",
+        "failed_gates": failed_gates,
         "elapsed_s": round(time.perf_counter() - t_total, 2),
         "num_steps": num_steps,
         "episodes_per_step": 4 * group_size,
@@ -762,13 +786,8 @@ def run_step_b_grpo(
         Path(report_path).write_text(json.dumps(summary, indent=2))
         print(f"[Step B] Saved full GRPO report to {report_path}")
 
-    # Strict acceptance gates!
-    assert total_leaks == 0, f"KV block leak detected: {total_leaks}"
-    assert nan_steps == 0, f"NaN gradient steps detected: {nan_steps}"
-    assert avg_mvcc_diff < 0.015, f"MVCC+R3 mean|Δ| too high across RL run: {avg_mvcc_diff}"
-    assert last_rew > first_rew + 0.8, f"Reward did not climb cleanly: {first_rew:.3f} -> {last_rew:.3f}"
-    assert last_act > 0.85, f"KV-action accuracy did not converge: {last_act:.3f}"
-    assert last_ans > 0.70, f"Turn-1 post-mutation answer accuracy did not climb: {first_ans:.3f} -> {last_ans:.3f}"
+    if failed_gates:
+        raise AssertionError(" | ".join(failed_gates))
 
     print("\n=== STEP B NATIVE INKLING-2 CLOSED-LOOP 2x H100 GRPO SUMMARY ===")
     print(f"  Reward:          {first_rew:.3f} -> {last_rew:.3f} / 2.00 (+{last_rew - first_rew:.3f})")
@@ -782,7 +801,7 @@ def run_step_b_grpo(
 if __name__ == "__main__":
     out_path = os.environ.get(
         "STEP_B_REPORT_PATH",
-        "/path/to/workspace/prime-rl-kv-mut/results/step_b_inkling2_grpo_report.json",
+        "results/step_b_inkling2_grpo_report.json",
     )
     run_step_b_grpo(
         num_steps=int(os.environ.get("STEP_B_STEPS", "64")),
