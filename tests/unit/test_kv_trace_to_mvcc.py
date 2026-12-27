@@ -1465,3 +1465,25 @@ def test_packed_batch_rejects_missing_or_invalid_targets(lp):
                                      cfg, device="cpu")
     with pytest.raises(ValueError, match="computed"):
         _mvcc.build_packed_mvcc_batch([MutationProgram("no-turns")], cfg, device="cpu")
+
+
+@pytest.mark.parametrize("kind", ["copy_span_kv", "import_span_kv"])
+def test_vectorized_spans_filter_pairs_and_accumulate_repeated_source_gradients(kind):
+    import torch
+
+    # Missing sources/destinations must never shift pairs. A non-representable
+    # index must not wrap into a valid source, and the final destination is unpaired.
+    op = MutationOp(kind, src_positions=[1, 2**90, 3, 1, -1], positions=[0, 1, 8, 3, 2, 4], alpha=1.0)
+    prog = MutationProgram("pairs", segments=[
+        TurnSegment(0, [1] * 5, [], [], edits_after_turn=[op]),
+        TurnSegment(1, [1], [], []),
+    ])
+    config = Inkling2TextConfig(num_hidden_layers=1, local_layer_ids=[])
+    layer = compile_inkling2_mvcc_plan([prog], [6], config, device="cpu", pad_to_buckets=False).layer_plans[0]
+    x = torch.arange(1, 7, dtype=torch.float32).view(1, 1, 6, 1).requires_grad_()
+    keys, _ = layer.materialize_kv(x, x)
+    order = layer.kv_phys_pos[0, 1]
+    visible = keys.flatten()[order[:, None].eq(torch.arange(6)).int().argmax(dim=0)]
+    assert visible.tolist() == [2, 2, 3, 2, 5, 6]
+    visible.sum().backward()
+    assert x.grad.flatten().tolist() == [0, 3, 1, 0, 1, 1]

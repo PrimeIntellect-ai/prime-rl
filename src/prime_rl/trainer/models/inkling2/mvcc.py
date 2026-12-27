@@ -686,16 +686,31 @@ def _mvcc_block_mask(
         alive = (q_doc[b, q_idx] == kv_doc[b, kv_idx]) & (k >= 0) & (q >= k)
         return alive if window is None else alive & (q - k < window)
 
-    def ordered(mask: np.ndarray) -> tuple[Tensor, Tensor]:
-        tiles = torch.from_numpy(mask).to(device=q_epoch.device, dtype=torch.int32)
-        counts = tiles.sum(-1, dtype=torch.int32)
-        indices = torch.argsort(tiles, dim=-1, descending=True, stable=True).to(torch.int32)
+    def ordered(tiles: Tensor) -> tuple[Tensor, Tensor]:
+        # Stable order preserves the exact reduction order of FlexAttention.
+        if tiles.device.type == "cpu":
+            mask = tiles.numpy()
+            counts = torch.from_numpy(mask.sum(axis=-1, dtype=np.int32))
+            indices = torch.from_numpy(np.argsort(~mask, axis=-1, kind="stable").astype(np.int32))
+        else:
+            counts = tiles.sum(-1, dtype=torch.int32)
+            indices = torch.argsort(tiles, dim=-1, descending=True, stable=True).to(
+                torch.int32, memory_format=torch.contiguous_format
+            )
         return counts[None, None], indices[None, None]
 
     lengths = (q_epoch.shape[1], kv_phys.shape[2])
-    partial, full = _mvcc_tiles(live_slices, *lengths, window)
-    return BlockMask.from_kv_blocks(
-        *ordered(partial), *ordered(full), BLOCK_SIZE=_MVCC_TILE, mask_mod=mask_mod, seq_lengths=lengths
+    partial, full = (
+        torch.from_numpy(mask).to(device=q_epoch.device, non_blocking=True)
+        for mask in _mvcc_tiles(live_slices, *lengths, window)
+    )
+    if q_epoch.device.type != "cpu":
+        partial, full = partial.int(), full.int()
+    # We have both dense tile maps here. Construct the backward layout
+    # directly before discarding them, avoiding a sparse-to-dense round trip.
+    return BlockMask(
+        lengths, *ordered(partial), *ordered(full), *ordered(partial.T), *ordered(full.T),
+        BLOCK_SIZE=(_MVCC_TILE, _MVCC_TILE), mask_mod=mask_mod,
     )
 
 
@@ -1202,9 +1217,9 @@ def compile_inkling2_mvcc_plan(
         shared = _plan_sconv_taps(sconv_src_np, [], total_seq, 1, cp_size, cp_rank, dev)
         sconv_overrides = [shared] * len(visit_specs)
 
-    q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
-    q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
-    q_doc_ids_gpu = q_doc_ids_cpu.unsqueeze(0).to(dev)
+    q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev, non_blocking=True)
+    q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev, non_blocking=True)
+    q_doc_ids_gpu = q_doc_ids_cpu.unsqueeze(0).to(dev, non_blocking=True)
 
     layout_cache: dict[tuple, tuple[Tensor, Tensor, list[ShadowStep], int, int, list[tuple[int, int, int, np.ndarray]]]] = {}
     plan_cache: dict[tuple, LayerMVCCPlan] = {}
@@ -1241,11 +1256,19 @@ def compile_inkling2_mvcc_plan(
             )
             bucketed_epochs = _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs
             total_kv_len = _bucket_kv_len(raw_kv_len, total_seq) if pad_to_buckets else raw_kv_len
-            kv_phys_pos_np = np.full((bucketed_epochs, total_kv_len), -1, dtype=np.int32)
+            host_epochs = max_epochs if dev.type == "cuda" else bucketed_epochs
+            kv_phys_pos_np = np.full((host_epochs, total_kv_len), -1, dtype=np.int32)
             for e_idx, _, _, cols_arr in epoch_live_slices:
                 kv_phys_pos_np[e_idx, cols_arr] = np.arange(cols_arr.size, dtype=np.int32)
 
-            kv_phys_pos_gpu = torch.from_numpy(kv_phys_pos_np).unsqueeze(0).to(dev)
+            # Padding epochs stabilize compiler guards but never contain
+            # positions. Initialize them locally instead of transferring them.
+            positions = torch.from_numpy(kv_phys_pos_np).unsqueeze(0)
+            if host_epochs < bucketed_epochs:
+                kv_phys_pos_gpu = torch.full((1, bucketed_epochs, total_kv_len), -1, dtype=torch.int32, device=dev)
+                kv_phys_pos_gpu[:, :host_epochs].copy_(positions, non_blocking=True)
+            else:
+                kv_phys_pos_gpu = positions.to(dev, non_blocking=True)
             if total_kv_len == total_seq:
                 kv_doc_ids_gpu = q_doc_ids_gpu
             else:
@@ -1255,7 +1278,7 @@ def compile_inkling2_mvcc_plan(
                 for doc, count in shadow_docs:
                     docs[offset : offset + count] = doc
                     offset += count
-                kv_doc_ids_gpu = torch.from_numpy(docs).unsqueeze(0).to(dev)
+                kv_doc_ids_gpu = torch.from_numpy(docs).unsqueeze(0).to(dev, non_blocking=True)
             layout_cache[layout_sig] = (kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len, epoch_live_slices)
 
         win = sliding_window if is_s else None
@@ -1286,8 +1309,8 @@ def compile_inkling2_mvcc_plan(
         layer_plans.append(lp)
 
     return Inkling2MVCCPlan(
-        position_ids=q_phys_pos_cpu.to(torch.long).unsqueeze(0).to(dev),
-        sconv_src_idx=sconv_src_cpu.unsqueeze(1).to(dev),  # [K, 1, S]
+        position_ids=q_phys_pos_cpu.to(torch.long).unsqueeze(0).to(dev, non_blocking=True),
+        sconv_src_idx=sconv_src_cpu.unsqueeze(1).to(dev, non_blocking=True),  # [K, 1, S]
         layer_plans=layer_plans,
         sconv_is_identity=sconv_is_identity,
         sconv_overrides=sconv_overrides,
