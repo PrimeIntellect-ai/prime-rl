@@ -3,11 +3,10 @@
 Forward: the GEMM operands are bit-identical to the engines'. Activations go through FlashInfer's per-token NVFP4
 quantizer (the kernel the engines run on the GEMM1 input and, after SwiGLU, on the GEMM2 input), weights through
 vLLM's load-time NVFP4 quantizer (one FP32 scale per expert, E4M3 scales per 16 values). The GEMMs run on the FP4
-tensor cores (cuBLASLt block-scaled NVFP4, one expert group at a time) on SM100. SM90 has none: it runs the H200
-engines' own grouped GEMM, which multiplies the operands dequantized exactly into FP16 (E2M1 times E4M3 has at most 6
-significant bits) with FP32 accumulation, so only the accumulation order differs. Either way the per-token and
-per-expert scales and, after GEMM1, the activation apply to the FP32 result before the single BF16 rounding, as in
-the engine's GEMM epilogue.
+tensor cores (cuBLASLt block-scaled NVFP4, one expert group at a time) on SM100. SM90 has none and multiplies the
+operands dequantized exactly into FP16 (E2M1 times E4M3 has at most 6 significant bits) with FP32 accumulation, as the
+H200 engines do, so only the accumulation order differs. Either way the per-token and per-expert scales and, after
+GEMM1, the activation apply to the FP32 result before the single BF16 rounding, as in the engine's GEMM epilogue.
 
 Backward (``backward``): ``mxfp8`` runs MXFP8 dgrad and wgrad on the forward's NVFP4 operands, requantized to MXFP8
 straight from their packed form; ``bf16`` runs BF16 dgrad on the weights the forward computed with and BF16 wgrad on
@@ -22,6 +21,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from prime_rl.trainer.models.kernels.nvfp4_epilogue import nvfp4_epilogue, swiglu_backward, zero_rows_from
+from prime_rl.trainer.models.kernels.nvfp4_grouped_gemm import BLOCK_M, nvfp4_grouped_gemm
 from prime_rl.trainer.models.kernels.nvfp4_to_mxfp8 import nvfp4_to_bf16, nvfp4_to_mxfp8_columns
 from prime_rl.trainer.models.layers.activations import ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
@@ -37,8 +37,6 @@ if TYPE_CHECKING:
 
 # FlashInfer's per-token recipe: per-token decode scale = row amax / (448 * 6).
 _PER_TOKEN_GLOBAL_SCALE_INV = 1.0 / (448.0 * 6.0)
-# Rows per block of the SM90 grouped GEMM (its WGMMA path on FP16 activations)
-_HOPPER_BLOCK_M = 128
 
 
 def quantize_activations(x: torch.Tensor, four_over_six: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -129,41 +127,35 @@ def _host_bounds(offsets: torch.Tensor, num_rows: int) -> list[int]:
     return [0, *offsets.tolist()]
 
 
-def _hopper_routing(offsets: torch.Tensor, num_rows: int) -> tuple[torch.Tensor, ...]:
-    """The SM90 grouped GEMM's routing for ``num_rows`` rows grouped by expert at ``offsets``: each expert's rows in
-    blocks of ``_HOPPER_BLOCK_M`` (``num_rows`` pads a block), the expert of each block (-1 past the last), the rows
-    the blocks cover, and the grouped rows' end."""
-    num_experts, block = offsets.numel(), _HOPPER_BLOCK_M
+def _hopper_routing(offsets: torch.Tensor, num_rows: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """SM90's routing, without the host: each expert group's rows in blocks of ``BLOCK_M`` rows, with the first row and
+    the expert of each block (-1 past the last), and the groups' ends."""
+    num_experts = offsets.numel()
     counts = torch.diff(offsets, prepend=offsets.new_zeros(1))
-    blocks_per_expert = (counts + block - 1) // block
+    blocks_per_expert = (counts + BLOCK_M - 1) // BLOCK_M
     block_ends = torch.cumsum(blocks_per_expert, dim=0, dtype=torch.int32)
-    blocks = torch.arange(-(-num_rows // block) + num_experts, device=offsets.device, dtype=torch.int32)
+    blocks = torch.arange(-(-num_rows // BLOCK_M) + num_experts, device=offsets.device, dtype=torch.int32)
     expert = torch.searchsorted(block_ends, blocks, right=True, out_int32=True)
     in_range = expert < num_experts
     expert = expert.clamp(max=num_experts - 1)
-    first_block = (block_ends - blocks_per_expert)[expert]
-    rows = (offsets - counts)[expert, None] + (blocks - first_block)[:, None] * block
-    rows = rows + torch.arange(block, device=offsets.device, dtype=torch.int32)
-    valid = in_range[:, None] & (rows < offsets[expert, None])
-    sorted_rows = torch.where(valid, rows, num_rows).flatten()
-    return sorted_rows, torch.where(in_range, expert, -1), block_ends[-1:] * block, offsets[-1:]
+    starts = (offsets - counts)[expert] + (blocks - (block_ends - blocks_per_expert)[expert]) * BLOCK_M
+    return starts, torch.where(in_range, expert, -1), offsets
+
+
+def _dequantize(packed: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor:
+    """``[rows, K]`` NVFP4 values times 2^-7, exactly in FP16."""
+    return torch.ops.hopper_nvfp4.dequant_act(packed.view(torch.uint8), block_scales.view(torch.uint8))
 
 
 def _hopper_gemm(x, weight, routing, out, gate_up_out=None, limit=None) -> None:
-    """SM90: `_nvfp4_gemm` with the H200 engines' grouped GEMM, which applies the scales and the SwiGLU in its
-    epilogue. It returns only the SwiGLU, so a second pass without it stores the gate/up."""
-    kernels = hopper_kernels()
-    *rows_and_experts, end = routing
-    w = (*kernels.repack_weight(weight[0].view(torch.uint8), weight[1].view(torch.uint8)), weight[2])
-    a = (x[0].view(torch.uint8), x[1].view(torch.uint8), x[2])
-    # The rows are grouped by expert already: one route per row (top_k 1)
-    if gate_up_out is not None:
-        kernels.moe_gemm(a, w, out, *rows_and_experts, 1, True, True, _HOPPER_BLOCK_M)
-        kernels.moe_gemm(a, w, gate_up_out, *rows_and_experts, 1, False, False, _HOPPER_BLOCK_M)
-        zero_rows_from(gate_up_out, end)
-    else:
-        kernels.moe_gemm(a, w, out, *rows_and_experts, 1, False, False, _HOPPER_BLOCK_M)
-    zero_rows_from(out, end)
+    """SM90: `_nvfp4_gemm` on the NVFP4 values dequantized exactly into FP16."""
+    w_packed, w_block_scales, expert_scales = weight
+    num_experts, n, half_k = w_packed.shape
+    w_values = _dequantize(w_packed.reshape(-1, half_k), w_block_scales).view(num_experts, n, 2 * half_k)
+    nvfp4_grouped_gemm(_dequantize(x[0], x[1]), x[2], w_values, expert_scales, *routing, out, gate_up_out, limit)
+    for buffer in (out, gate_up_out):
+        if buffer is not None:
+            zero_rows_from(buffer, routing[-1][-1:])
 
 
 def _weight_operands(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -337,8 +329,7 @@ class NVFP4ExpertCompute:
             raise ValueError("NVFP4 expert compute supports gated experts only.")
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("NVFP4 expert compute does not support expert biases.")
-        if _swiglu_limit(experts.activation) is not None and self.gemm is _hopper_gemm:
-            raise ValueError("NVFP4 expert compute on SM90 has no SwiGLU clamp, as the H200 engines.")
+        _swiglu_limit(experts.activation)
         # Whole 128x4 scale tiles for the weights, whole 64-value tiles for the MXFP8 requantization
         dim = experts.down_proj.shape[-2]
         if dim % 128 or experts.hidden_dim % 64:
