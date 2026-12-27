@@ -177,10 +177,6 @@ def test_kv_stats_and_probe_attention_reduce_modes_tp_parity_and_compact_json() 
     import json
     from types import SimpleNamespace
 
-    from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import (
-        worker_kv_stats,
-        worker_probe_attention,
-    )
 
     torch.manual_seed(42)
     num_blocks = 8
@@ -225,16 +221,6 @@ def test_kv_stats_and_probe_attention_reduce_modes_tp_parity_and_compact_json() 
             "head_size": head_dim,
             "axes": (0, 1, 2, 3),
         }
-        payload = [
-            {
-                "group_id": 0,
-                "block_ids": [p // block_size for p in positions],
-                "slot_ids": [p % block_size for p in positions],
-                "valid_indices": list(range(len(positions))),
-                "layers": [layer_meta],
-            }
-        ]
-
         # Build a minimal KVSessionEditor wired to the 2 mock TP workers
         editor = KVSessionEditor.__new__(KVSessionEditor)
         editor.anatomy = SimpleNamespace(select_layers=lambda **kw: [SimpleNamespace(**layer_meta)])
@@ -325,7 +311,9 @@ def test_aux_output_reanchor_handles_forward_jump_over_incomplete_tail_block():
     while async scheduling already advanced scheduled_cursor > capture_cursor."""
     from dataclasses import dataclass
     from types import SimpleNamespace
+
     import numpy as np
+
     from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import reanchor_aux_worker_request_locked
 
     @dataclass
@@ -403,7 +391,9 @@ def test_aux_output_reanchor_updates_vllm035_buffer_start_and_head_rows():
     skip = 1440 - 1326 = 114 and call buffer.capture(req_id, 1440, ...) while tail expected 1324."""
     from dataclasses import dataclass
     from types import SimpleNamespace
+
     import numpy as np
+
     from prime_rl.inference.vllm.kv_mutations.tp_worker_ops import reanchor_aux_worker_request_locked
 
     @dataclass

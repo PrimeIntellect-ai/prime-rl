@@ -25,12 +25,12 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 import torch.nn as nn
-
 from torch.nn.attention.flex_attention import flex_attention as _eager_flex_attention
 
 from prime_rl.inference.vllm.kv_mutations.mutation_program import MutationOp, MutationProgram, TurnSegment
 from prime_rl.trainer.distributed.collectives import cp_prepend_left_halo
-from prime_rl.trainer.models.inkling2 import modeling_inkling2, mvcc as mvcc_mod
+from prime_rl.trainer.models.inkling2 import modeling_inkling2
+from prime_rl.trainer.models.inkling2 import mvcc as mvcc_mod
 from prime_rl.trainer.models.inkling2.configuration_inkling2 import (
     Inkling2Config,
     Inkling2LoopConfig,
