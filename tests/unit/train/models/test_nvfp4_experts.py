@@ -34,12 +34,11 @@ def dequantize(packed: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor
 def reference(x: torch.Tensor, weight: torch.Tensor, bounds: list[int]) -> torch.Tensor:
     """``x @ weight[e].T`` per expert group in float64 on the NVFP4 operands the experts multiply, with their per-token
     and per-expert scales; zero past the groups."""
-    from prime_rl.trainer.models.layers.nvfp4_experts import quantize_activations
-    from prime_rl.trainer.models.layers.nvfp4_weights import quantize_weights
+    from prime_rl.trainer.models.layers.nvfp4_weights import hopper_kernels, quantize_weights
 
-    packed, block_scales, token_scales = quantize_activations(x, four_over_six=True)
+    packed, block_scales, token_scales = hopper_kernels().quantize_act(x)
     w_packed, w_block_scales, expert_scales = quantize_weights(weight)
-    x_values = dequantize(packed, block_scales) * token_scales.double().unsqueeze(-1)
+    x_values = dequantize(packed, block_scales.view(torch.float8_e4m3fn)) * token_scales.double().unsqueeze(-1)
     w_values = dequantize(w_packed, w_block_scales) * expert_scales.double().view(-1, 1, 1)
     out = x_values.new_zeros(x.shape[0], weight.shape[1])
     for expert, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):

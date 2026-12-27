@@ -13,6 +13,7 @@ straight from their packed form; ``bf16`` runs BF16 dgrad on the weights the for
 the BF16 inputs. Both go straight through the quantizers.
 """
 
+import functools
 import importlib
 import os
 from types import ModuleType
@@ -42,10 +43,7 @@ _PER_TOKEN_GLOBAL_SCALE_INV = 1.0 / (448.0 * 6.0)
 def quantize_activations(x: torch.Tensor, four_over_six: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlashInfer's per-token NVFP4 quantizer, as ``quantize_nvfp4_per_token_input`` and the TRT-LLM MoE's GEMM2
     requantization run it: packed E2M1 ``[M, K // 2]``, E4M3 block scales ``[M, K // 16]``, FP32 decode scales
-    ``[M]``. On SM90 the sm90 quantizer gives the same bits (with 4/6, the only scaling it has)."""
-    if torch.cuda.get_device_capability(x.device)[0] == 9:
-        packed, block_scales, token_scales = hopper_kernels().quantize_act(x.contiguous())
-        return packed, block_scales.view(torch.float8_e4m3fn), token_scales
+    ``[M]``."""
     from flashinfer import SfLayout, nvfp4_quantize
     from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 
@@ -142,17 +140,20 @@ def _hopper_routing(offsets: torch.Tensor, num_rows: int) -> tuple[torch.Tensor,
     return starts, torch.where(in_range, expert, -1), offsets
 
 
-def _dequantize(packed: torch.Tensor, block_scales: torch.Tensor) -> torch.Tensor:
-    """``[rows, K]`` NVFP4 values times 2^-7, exactly in FP16."""
-    return torch.ops.hopper_nvfp4.dequant_act(packed.view(torch.uint8), block_scales.view(torch.uint8))
+def _hopper_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """SM90: `quantize_activations` with the sm90 quantizer (bit-identical, 4/6 its only scaling), its values
+    dequantized exactly into FP16 (times 2^-7), and the per-token decode scales."""
+    return hopper_kernels().quantize_act_f16(x.contiguous())
 
 
 def _hopper_gemm(x, weight, routing, out, gate_up_out=None, limit=None) -> None:
     """SM90: `_nvfp4_gemm` on the NVFP4 values dequantized exactly into FP16."""
     w_packed, w_block_scales, expert_scales = weight
     num_experts, n, half_k = w_packed.shape
-    w_values = _dequantize(w_packed.reshape(-1, half_k), w_block_scales).view(num_experts, n, 2 * half_k)
-    nvfp4_grouped_gemm(_dequantize(x[0], x[1]), x[2], w_values, expert_scales, *routing, out, gate_up_out, limit)
+    w_values = hopper_kernels().dequant_act(
+        w_packed.view(torch.uint8).reshape(-1, half_k), w_block_scales.view(torch.uint8).reshape(num_experts * n, -1)
+    )
+    nvfp4_grouped_gemm(x[0], x[1], w_values.view(num_experts, n, -1), expert_scales, *routing, out, gate_up_out, limit)
     for buffer in (out, gate_up_out):
         if buffer is not None:
             zero_rows_from(buffer, routing[-1][-1:])
@@ -240,7 +241,7 @@ class _NVFP4GroupedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, weight, offsets, routing, compute):
-        x_quantized = quantize_activations(x, compute.four_over_six)
+        x_quantized = compute.quantize(x)
         w_quantized = _weight_operands(weight)
         out = x.new_empty(x.shape[0], weight.shape[1])
         compute.gemm(x_quantized, w_quantized, routing, out)
@@ -264,7 +265,7 @@ class _NVFP4GatedLinear(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x, gate_up, offsets, routing, compute, activation):
-        x_quantized = quantize_activations(x, compute.four_over_six)
+        x_quantized = compute.quantize(x)
         w_quantized = _weight_operands(gate_up)
         limit = _swiglu_limit(activation)
         gate_up_out = x.new_empty(x.shape[0], gate_up.shape[1])
@@ -297,10 +298,11 @@ class NVFP4ExpertCompute:
                     "(the sm90 quantizer always picks block scales with 4/6, as the H200 engines do)."
                 )
             hopper_kernels()
-            self.routing, self.gemm = _hopper_routing, _hopper_gemm
+            self.quantize, self.routing, self.gemm = _hopper_quantize, _hopper_routing, _hopper_gemm
         elif major == 10:
             # FlashInfer's quantizer reads its division mode from the environment, as on the engines.
             os.environ.update(flashinfer_env)
+            self.quantize = functools.partial(quantize_activations, four_over_six=four_over_six)
             self.routing, self.gemm = _host_bounds, _nvfp4_gemm
         else:
             raise RuntimeError(f"NVFP4 expert compute requires an SM90 or SM100 GPU, not SM{major}x.")
