@@ -680,6 +680,236 @@ def compile_inkling2_mvcc_plan(
         # Never share a full-attention layout with a masked sliding-window copy.
         return (sliding if has_window_edits else None, applied)
 
+    def _compile_columns(
+        layer_idx: int, pass_idx: int,
+    ) -> tuple[list[ShadowStep], int, list[tuple[int, int]], list[tuple[int, int, int, np.ndarray]]]:
+        """Replay the DAG into immutable live column lists, one per turn."""
+        is_s = layer_is_sliding[layer_idx]
+        shadow_steps: list[ShadowStep] = []
+        next_col = total_seq
+
+        shadow_docs: list[tuple[int, int]] = []
+        epoch_live_slices: list[tuple[int, int, int, np.ndarray]] = []
+
+        def _reserve_shadow(doc: int, count: int) -> np.ndarray:
+            nonlocal next_col
+            shadow_docs.append((doc, count))
+            next_col += count
+            return np.arange(next_col - count, next_col, dtype=np.int64)
+
+        def _apply_layer_op(
+            live_cols: np.ndarray,
+            op: MutationOp,
+            doc_idx: int,
+            detach_cross: bool,
+            cols_ckpts: dict[tuple[str, int, int], np.ndarray],
+            segs_by_key: dict[tuple[str, int], TurnSegment],
+            doc_ubs: int,
+        ) -> np.ndarray:
+            starts = op.swa_starts if is_s else None
+            src_min, dst_min, after_min = starts or (0, 0, 0)
+            if op.op in ("evict_blocks", "evict_and_compact_tokens"):
+                keep = _keep(op, len(live_cols), doc_ubs)
+                out = live_cols[keep]
+                if dst_min:
+                    # A surviving token from a retired page is zero when
+                    # compaction or a window shift makes it readable again.
+                    missing_end = int(np.count_nonzero(keep[:dst_min]))
+                    first = min(after_min, max(0, len(out) - sliding_window + 1))
+                    if first < missing_end:
+                        count = missing_end - first
+                        shadow_steps.append(ShadowStep(kind="zero", zero_count=count))
+                        out[first:missing_end] = _reserve_shadow(doc_idx, count)
+                return out
+
+            if op.op == "import_span_kv":
+                src_pos = [int(p) for p in (op.src_positions or [])]
+                if not src_pos:
+                    return live_cols
+                if op.src_agent_id is not None and op.src_turn_idx is not None:
+                    src_seg = segs_by_key[(op.src_agent_id, int(op.src_turn_idx))]
+                    ec = len(src_seg.edits_after_turn) if op.src_edit_idx is None else int(op.src_edit_idx)
+                    src_live = cols_ckpts[(op.src_agent_id, int(op.src_turn_idx), ec)]
+                else:
+                    src_live = live_cols
+                is_append = bool(op.append or op.positions is None)
+                applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx)
+
+                if is_append:
+                    m = len(src_pos)
+                    if not applies:
+                        shadow_steps.append(ShadowStep(kind="zero", zero_count=m))
+                        return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
+                    # Older journals did not record physical cache residency.
+                    swa_min_alive = src_min
+                    if starts is None and is_s and sliding_window > 0 and len(src_live) > sliding_window:
+                        swa_min_alive = max(0, ((len(src_live) - sliding_window) // doc_ubs) * doc_ubs)
+                    src_cols = [
+                        src_live[sp] if (0 <= sp < len(src_live) and sp >= swa_min_alive) else -1
+                        for sp in src_pos
+                    ]
+                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                    shadow_steps.append(
+                        ShadowStep(
+                            kind="import_append",
+                            unique_indices=len(set(src_cols)) == m,
+                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                            heads=heads_tuple,
+                            detach=detach_cross,
+                        )
+                    )
+                    return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
+                else:
+                    if not applies:
+                        return live_cols
+                    dst_pos = [int(p) for p in (op.positions or [])]
+                    pairs = [
+                        (sp, dp)
+                        for sp, dp in zip(src_pos, dst_pos)
+                        if src_min <= sp < len(src_live) and dst_min <= dp < len(live_cols)
+                    ]
+                    if not pairs:
+                        return live_cols
+                    src_cols = [src_live[sp] for sp, _ in pairs]
+                    dst_cols = [live_cols[dp] for _, dp in pairs]
+                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                    shadow_steps.append(
+                        ShadowStep(
+                            kind="copy_blend",
+                            unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
+                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                            dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
+                            alpha=float(op.alpha),
+                            heads=heads_tuple,
+                            detach=detach_cross,
+                        )
+                    )
+                    out = live_cols.copy()
+                    out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
+                    return out
+
+            if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx):
+                return live_cols
+
+            if op.op in ("scale_kv", "affine_kv"):
+                pos_list = sorted(set(int(p) for p in (op.positions or []) if dst_min <= int(p) < len(live_cols)))
+                if not pos_list:
+                    return live_cols
+                src_cols = live_cols[pos_list]
+                k_bias = float(op.k_bias) if op.op == "affine_kv" else 0.0
+                v_bias = float(op.v_bias) if op.op == "affine_kv" else 0.0
+                heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                shadow_steps.append(
+                    ShadowStep(
+                        kind="affine",
+                        unique_indices=True,
+                        src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                        k_scale=float(op.k_scale),
+                        v_scale=float(op.v_scale),
+                        k_bias=k_bias,
+                        v_bias=v_bias,
+                        heads=heads_tuple,
+                    )
+                )
+                out = live_cols.copy()
+                out[pos_list] = _reserve_shadow(doc_idx, len(pos_list))
+                return out
+
+            if op.op == "copy_span_kv":
+                src_pos = [int(p) for p in (op.src_positions or [])]
+                dst_pos = [int(p) for p in (op.positions or [])]
+                pairs = [
+                    (sp, dp)
+                    for sp, dp in zip(src_pos, dst_pos)
+                    if src_min <= sp < len(live_cols) and dst_min <= dp < len(live_cols)
+                ]
+                if not pairs:
+                    return live_cols
+                src_cols = [live_cols[sp] for sp, _ in pairs]
+                dst_cols = [live_cols[dp] for _, dp in pairs]
+                heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
+                shadow_steps.append(
+                    ShadowStep(
+                        kind="copy_blend",
+                        unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
+                        src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                        dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
+                        alpha=float(op.alpha),
+                        heads=heads_tuple,
+                    )
+                )
+                out = live_cols.copy()
+                out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
+                return out
+
+            return live_cols
+
+        for doc_idx, (prog, sl, sched) in enumerate(zip(programs, seq_lens, doc_schedules)):
+            base = doc_offsets[doc_idx]
+            sl = int(sl)
+
+            if sched is None or prog is None:
+                if sl > 0:
+                    epoch_live_slices.append((0, base, base + sl, np.arange(base, base + sl, dtype=np.int64)))
+                continue
+
+            ordered_events, turn_layout, agents_by_id, segs_by_key, _ = sched
+            doc_ubs = _program_unit_block_size(prog, unit_block_size)
+            detach_cross = bool(prog.detach_cross_agent_kv)
+            needs_history = _needs_history(prog)
+            live_cols_by_agent: dict[str, np.ndarray] = {}
+            cols_ckpts: dict[tuple[str, int, int], np.ndarray] = {}
+
+            for ev in ordered_events:
+                kind = ev[0]
+                if kind == "fork":
+                    aid = ev[1]
+                    fspec = agents_by_id[aid].fork_from
+                    assert fspec is not None
+                    p_seg = segs_by_key[(fspec.parent_agent_id, int(fspec.parent_turn_idx))]
+                    ec = len(p_seg.edits_after_turn) if fspec.parent_edit_idx is None else int(fspec.parent_edit_idx)
+                    live = cols_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)]
+                    if detach_cross and len(live):
+                        # Option B stop-gradient across fork edge
+                        shadow_steps.append(
+                            ShadowStep(
+                                kind="import_append",
+                                unique_indices=True,
+                                src_indices=torch.as_tensor(live, device=dev),
+                                detach=True,
+                            )
+                        )
+                        live = _reserve_shadow(doc_idx, len(live))
+                    for fop in fspec.fork_edits:
+                        live = _apply_layer_op(live, fop, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs)
+                    live_cols_by_agent[aid] = live
+                elif kind == "turn":
+                    aid, t_idx = ev[1], ev[2]
+                    live = live_cols_by_agent.get(aid, empty)
+                    seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
+                    parked_len = len(live) + _parked_length(prog, segs_by_key[(aid, t_idx)])
+                    live = np.concatenate((live, np.arange(seg_start, seg_end, dtype=np.int64)))
+                    if len(live):
+                        epoch_live_slices.append((e_id, seg_start, seg_end, live))
+                    # Keep training queries (including padding) in this epoch only.
+                    # Future edits and DAG consumers see the real parked prefix.
+                    if parked_len < len(live):
+                        live = live[:parked_len]
+                    live_cols_by_agent[aid] = live
+                    if needs_history:
+                        cols_ckpts[(aid, t_idx, 0)] = live
+                elif kind == "edit":
+                    aid, t_idx, e_i = ev[1], ev[2], ev[3]
+                    op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
+                    live = _apply_layer_op(
+                        live_cols_by_agent[aid], op, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs
+                    )
+                    live_cols_by_agent[aid] = live
+                    if needs_history:
+                        cols_ckpts[(aid, t_idx, e_i + 1)] = live
+
+        return shadow_steps, next_col, shadow_docs, epoch_live_slices
+
     q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
     q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)
     q_doc_ids_gpu = q_doc_ids_cpu.unsqueeze(0).to(dev)
@@ -699,230 +929,7 @@ def compile_inkling2_mvcc_plan(
         if layout_sig in layout_cache:
             kv_phys_pos_gpu, kv_doc_ids_gpu, shadow_steps, total_kv_len, raw_kv_len, epoch_live_slices = layout_cache[layout_sig]
         else:
-            shadow_steps: list[ShadowStep] = []
-            next_col = total_seq
-
-            shadow_docs: list[tuple[int, int]] = []
-            epoch_live_slices: list[tuple[int, int, int, np.ndarray]] = []
-
-            def _reserve_shadow(doc: int, count: int) -> np.ndarray:
-                nonlocal next_col
-                shadow_docs.append((doc, count))
-                next_col += count
-                return np.arange(next_col - count, next_col, dtype=np.int64)
-
-            def _apply_layer_op(
-                live_cols: np.ndarray,
-                op: MutationOp,
-                doc_idx: int,
-                detach_cross: bool,
-                cols_ckpts: dict[tuple[str, int, int], np.ndarray],
-                segs_by_key: dict[tuple[str, int], TurnSegment],
-                doc_ubs: int,
-            ) -> np.ndarray:
-                starts = op.swa_starts if is_s else None
-                src_min, dst_min, after_min = starts or (0, 0, 0)
-                if op.op in ("evict_blocks", "evict_and_compact_tokens"):
-                    keep = _keep(op, len(live_cols), doc_ubs)
-                    out = live_cols[keep]
-                    if dst_min:
-                        # A surviving token from a retired page is zero when
-                        # compaction or a window shift makes it readable again.
-                        missing_end = int(np.count_nonzero(keep[:dst_min]))
-                        first = min(after_min, max(0, len(out) - sliding_window + 1))
-                        if first < missing_end:
-                            count = missing_end - first
-                            shadow_steps.append(ShadowStep(kind="zero", zero_count=count))
-                            out[first:missing_end] = _reserve_shadow(doc_idx, count)
-                    return out
-
-                if op.op == "import_span_kv":
-                    src_pos = [int(p) for p in (op.src_positions or [])]
-                    if not src_pos:
-                        return live_cols
-                    if op.src_agent_id is not None and op.src_turn_idx is not None:
-                        src_seg = segs_by_key[(op.src_agent_id, int(op.src_turn_idx))]
-                        ec = len(src_seg.edits_after_turn) if op.src_edit_idx is None else int(op.src_edit_idx)
-                        src_live = cols_ckpts[(op.src_agent_id, int(op.src_turn_idx), ec)]
-                    else:
-                        src_live = live_cols
-                    is_append = bool(op.append or op.positions is None)
-                    applies = _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx)
-
-                    if is_append:
-                        m = len(src_pos)
-                        if not applies:
-                            shadow_steps.append(ShadowStep(kind="zero", zero_count=m))
-                            return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
-                        # Older journals did not record physical cache residency.
-                        swa_min_alive = src_min
-                        if starts is None and is_s and sliding_window > 0 and len(src_live) > sliding_window:
-                            swa_min_alive = max(0, ((len(src_live) - sliding_window) // doc_ubs) * doc_ubs)
-                        src_cols = [
-                            src_live[sp] if (0 <= sp < len(src_live) and sp >= swa_min_alive) else -1
-                            for sp in src_pos
-                        ]
-                        heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                        shadow_steps.append(
-                            ShadowStep(
-                                kind="import_append",
-                                unique_indices=len(set(src_cols)) == m,
-                                src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                                heads=heads_tuple,
-                                detach=detach_cross,
-                            )
-                        )
-                        return np.concatenate((live_cols, _reserve_shadow(doc_idx, m)))
-                    else:
-                        if not applies:
-                            return live_cols
-                        dst_pos = [int(p) for p in (op.positions or [])]
-                        pairs = [
-                            (sp, dp)
-                            for sp, dp in zip(src_pos, dst_pos)
-                            if src_min <= sp < len(src_live) and dst_min <= dp < len(live_cols)
-                        ]
-                        if not pairs:
-                            return live_cols
-                        src_cols = [src_live[sp] for sp, _ in pairs]
-                        dst_cols = [live_cols[dp] for _, dp in pairs]
-                        heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                        shadow_steps.append(
-                            ShadowStep(
-                                kind="copy_blend",
-                                unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
-                                src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                                dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
-                                alpha=float(op.alpha),
-                                heads=heads_tuple,
-                                detach=detach_cross,
-                            )
-                        )
-                        out = live_cols.copy()
-                        out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
-                        return out
-
-                if not _op_applies_to_layer(op, layer_idx, is_s, pass_idx=pass_idx):
-                    return live_cols
-
-                if op.op in ("scale_kv", "affine_kv"):
-                    pos_list = sorted(set(int(p) for p in (op.positions or []) if dst_min <= int(p) < len(live_cols)))
-                    if not pos_list:
-                        return live_cols
-                    src_cols = live_cols[pos_list]
-                    k_bias = float(op.k_bias) if op.op == "affine_kv" else 0.0
-                    v_bias = float(op.v_bias) if op.op == "affine_kv" else 0.0
-                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                    shadow_steps.append(
-                        ShadowStep(
-                            kind="affine",
-                            unique_indices=True,
-                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                            k_scale=float(op.k_scale),
-                            v_scale=float(op.v_scale),
-                            k_bias=k_bias,
-                            v_bias=v_bias,
-                            heads=heads_tuple,
-                        )
-                    )
-                    out = live_cols.copy()
-                    out[pos_list] = _reserve_shadow(doc_idx, len(pos_list))
-                    return out
-
-                if op.op == "copy_span_kv":
-                    src_pos = [int(p) for p in (op.src_positions or [])]
-                    dst_pos = [int(p) for p in (op.positions or [])]
-                    pairs = [
-                        (sp, dp)
-                        for sp, dp in zip(src_pos, dst_pos)
-                        if src_min <= sp < len(live_cols) and dst_min <= dp < len(live_cols)
-                    ]
-                    if not pairs:
-                        return live_cols
-                    src_cols = [live_cols[sp] for sp, _ in pairs]
-                    dst_cols = [live_cols[dp] for _, dp in pairs]
-                    heads_tuple = tuple(int(h) for h in op.heads) if op.heads is not None else None
-                    shadow_steps.append(
-                        ShadowStep(
-                            kind="copy_blend",
-                            unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
-                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                            dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
-                            alpha=float(op.alpha),
-                            heads=heads_tuple,
-                        )
-                    )
-                    out = live_cols.copy()
-                    out[[dp for _, dp in pairs]] = _reserve_shadow(doc_idx, len(pairs))
-                    return out
-
-                return live_cols
-
-            for doc_idx, (prog, sl, sched) in enumerate(zip(programs, seq_lens, doc_schedules)):
-                base = doc_offsets[doc_idx]
-                sl = int(sl)
-
-                if sched is None or prog is None:
-                    if sl > 0:
-                        epoch_live_slices.append((0, base, base + sl, np.arange(base, base + sl, dtype=np.int64)))
-                    continue
-
-                ordered_events, turn_layout, agents_by_id, segs_by_key, _ = sched
-                doc_ubs = _program_unit_block_size(prog, unit_block_size)
-                detach_cross = bool(prog.detach_cross_agent_kv)
-                needs_history = _needs_history(prog)
-                live_cols_by_agent: dict[str, np.ndarray] = {}
-                cols_ckpts: dict[tuple[str, int, int], np.ndarray] = {}
-
-                for ev in ordered_events:
-                    kind = ev[0]
-                    if kind == "fork":
-                        aid = ev[1]
-                        fspec = agents_by_id[aid].fork_from
-                        assert fspec is not None
-                        p_seg = segs_by_key[(fspec.parent_agent_id, int(fspec.parent_turn_idx))]
-                        ec = len(p_seg.edits_after_turn) if fspec.parent_edit_idx is None else int(fspec.parent_edit_idx)
-                        live = cols_ckpts[(fspec.parent_agent_id, int(fspec.parent_turn_idx), ec)]
-                        if detach_cross and len(live):
-                            # Option B stop-gradient across fork edge
-                            shadow_steps.append(
-                                ShadowStep(
-                                    kind="import_append",
-                                    unique_indices=True,
-                                    src_indices=torch.as_tensor(live, device=dev),
-                                    detach=True,
-                                )
-                            )
-                            live = _reserve_shadow(doc_idx, len(live))
-                        for fop in fspec.fork_edits:
-                            live = _apply_layer_op(live, fop, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs)
-                        live_cols_by_agent[aid] = live
-                    elif kind == "turn":
-                        aid, t_idx = ev[1], ev[2]
-                        live = live_cols_by_agent.get(aid, empty)
-                        seg_start, seg_end, e_id = turn_layout[(aid, t_idx)]
-                        parked_len = len(live) + _parked_length(prog, segs_by_key[(aid, t_idx)])
-                        live = np.concatenate((live, np.arange(seg_start, seg_end, dtype=np.int64)))
-                        if len(live):
-                            epoch_live_slices.append((e_id, seg_start, seg_end, live))
-                        # Keep training queries (including padding) in this epoch only.
-                        # Future edits and DAG consumers see the real parked prefix.
-                        if parked_len < len(live):
-                            live = live[:parked_len]
-                        live_cols_by_agent[aid] = live
-                        if needs_history:
-                            cols_ckpts[(aid, t_idx, 0)] = live
-                    elif kind == "edit":
-                        aid, t_idx, e_i = ev[1], ev[2], ev[3]
-                        op = segs_by_key[(aid, t_idx)].edits_after_turn[e_i]
-                        live = _apply_layer_op(
-                            live_cols_by_agent[aid], op, doc_idx, detach_cross, cols_ckpts, segs_by_key, doc_ubs
-                        )
-                        live_cols_by_agent[aid] = live
-                        if needs_history:
-                            cols_ckpts[(aid, t_idx, e_i + 1)] = live
-
-            raw_kv_len = next_col
+            shadow_steps, raw_kv_len, shadow_docs, epoch_live_slices = _compile_columns(layer_idx, pass_idx)
             bucketed_epochs = _bucket_epochs(max_epochs) if pad_to_buckets else max_epochs
             total_kv_len = _bucket_kv_len(raw_kv_len, total_seq) if pad_to_buckets else raw_kv_len
             kv_phys_pos_np = np.full((bucketed_epochs, total_kv_len), -1, dtype=np.int32)
