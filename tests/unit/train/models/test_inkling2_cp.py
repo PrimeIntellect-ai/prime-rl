@@ -337,7 +337,9 @@ def _model_cp_worker(
         mvcc_plan = None
         if use_mvcc:
             programs = _build_mvcc_programs(input_ids_full, seq_lens)
-            mvcc_plan = compile_inkling2_mvcc_plan(programs, seq_lens, model.config, unit_block_size=4, device="cpu")
+            mvcc_plan = compile_inkling2_mvcc_plan(
+                programs, seq_lens, model.config, unit_block_size=4, device="cpu", cp_rank=rank, cp_size=world_size
+            )
 
         input_ids_local = shard_for_cp(input_ids_full, cp_rank=rank, cp_world_size=world_size)
         position_ids_local = shard_for_cp(position_ids_full, cp_rank=rank, cp_world_size=world_size)
@@ -628,3 +630,55 @@ def test_short_sequences_keep_convolution_shape_and_do_not_wrap(tokens):
         torch.testing.assert_close(tap, padded[:, 3 - lag : 3 - lag + tokens])
     sum(taps).sum().backward()
     assert x.grad.flatten().tolist() == list(range(tokens, 0, -1))
+
+
+def _compare_sparse_sconv(rank: int, size: int, port: int) -> None:
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    dist.init_process_group("gloo", rank=rank, world_size=size)
+    try:
+        cp = CPContext(dist.group.WORLD, rank, size)
+        cfg = Inkling2TextConfig(num_hidden_layers=1, local_layer_ids=[], num_key_value_heads=2)
+        n = 256
+        gen = torch.Generator().manual_seed(831 + rank)
+        x = torch.randn(1, n // size, 16, generator=gen)
+        weights = torch.randn(4, *x.shape, generator=gen)
+        for edits in [
+            [MutationOp("evict_and_compact_tokens", scope="all", positions=[125, 127])],
+            [MutationOp("import_span_kv", scope="all", src_positions=[126, 125, 126], append=True)],
+            [
+                MutationOp("scale_kv", scope="sconv", positions=[121, 126], heads=[1], k_scale=1.71),
+                MutationOp("copy_span_kv", scope="sconv", src_positions=[126, 124], positions=[125, 127], alpha=0.38),
+                MutationOp("import_span_kv", scope="all", src_positions=[20, 126, 126], append=True),
+            ],
+        ]:
+            prog = MutationProgram("row", segments=[
+                TurnSegment(0, list(range(128)), [], [], edits_after_turn=edits),
+                TurnSegment(1, list(range(128, n)), [], []),
+            ])
+            dense = compile_inkling2_mvcc_plan([prog], [n], cfg, device="cpu").sconv_for_visit(0)
+            sparse = compile_inkling2_mvcc_plan(
+                [prog], [n], cfg, cp_size=size, cp_rank=rank, device="cpu"
+            ).sconv_for_visit(0)
+            assert isinstance(sparse, mvcc_mod.SConvCPTaps)
+            assert 0 < sparse.send_idx.numel() <= 8
+            for dtype in (torch.float32, torch.bfloat16):
+                def run(source):
+                    z = x.clone().requires_grad_()
+                    taps = torch.stack(modeling_inkling2._mvcc_sconv_taps(z, source, 4, cp, dtype))
+                    (taps * weights).sum().backward()
+                    return taps.detach(), z.grad
+
+                actual = run(sparse)
+                expected = run(dense)
+                for a, b in zip(actual, expected, strict=True):
+                    torch.testing.assert_close(a, b, rtol=0, atol=0)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("cp_size", [2, 4])
+def test_sparse_sconv_matches_full_gather_with_repeated_and_remote_reads(cp_size: int) -> None:
+    mp.start_processes(
+        _compare_sparse_sconv, args=(cp_size, _free_port()), nprocs=cp_size, join=True, start_method="spawn"
+    )

@@ -23,7 +23,7 @@ single-pass differentiable `FlexAttention` forward + backward pass:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, Sequence
 
 import numpy as np
@@ -322,8 +322,6 @@ class SConvReplay:
         K-shaped cache. Rank-local head IDs repeat across K/V shards.
         A replicated hidden vector instead spans just one rank's heads.
         """
-        from dataclasses import replace
-
         b, n, width = x.shape
         h = self.num_heads
         cols = x.view(b, n, h, width // h).transpose(1, 2)
@@ -347,6 +345,86 @@ class SConvReplay:
 
 
 @dataclass
+class SConvCPTaps:
+    """Local tap indices into [local shard, gathered rows, optional shadow values]."""
+
+    send_idx: Tensor
+    local: Tensor | SConvReplay
+    rank: int
+    size: int
+
+
+def _plan_sconv_taps(
+    indices: np.ndarray,
+    steps: list[ShadowStep],
+    raw: int,
+    heads: int,
+    size: int,
+    rank: int,
+    device: torch.device,
+) -> Tensor | SConvReplay | SConvCPTaps:
+    """All-gather only rows read by another shard or by a replicated shadow program.
+
+    All consumers of a shared column, including its owner, read the gathered
+    copy. Backward therefore still reduces the complete per-rank gradient in
+    the original communication dtype. Negative indices remain zero taps.
+    """
+    total = indices.shape[-1]
+    mapping = None
+    send = None
+    if size > 1:
+        length = total // size
+        shared = np.zeros(total, dtype=np.bool_)
+        for owner in range(size):
+            start = owner * length
+            end = start + length
+            cols = indices[:, start:end]
+            shared[cols[((cols < start) | (cols >= end)) & (cols >= 0) & (cols < total)]] = True
+        for step in steps:
+            for vec in (step.src_indices, step.dst_indices):
+                if vec is not None:
+                    cols = vec.numpy()
+                    shared[cols[(cols >= 0) & (cols < total)]] = True
+
+        counts = shared.reshape(size, length).sum(axis=1)
+        maximum = int(counts.max())
+        width = 1 << (maximum - 1).bit_length() if maximum else 0
+        # Keep the dense path for unusually broad dependencies and tiny shards.
+        if width * size + length < total:
+            offset = rank * length
+            send = np.zeros(width, dtype=np.int64)
+            send[:counts[rank]] = np.flatnonzero(shared[offset:offset + length])
+            mapping = np.full(raw + 1, -1, dtype=np.int64)
+            mapping[offset:offset + length] = np.arange(length)
+            for owner in range(size):
+                start = owner * length
+                rows = np.flatnonzero(shared[start:start + length])
+                mapping[start + rows] = length + owner * width + np.arange(len(rows))
+            base = length + size * width
+            mapping[total:raw] = base + np.arange(raw - total)
+            raw = base + raw - total
+            indices = mapping[indices[:, offset:offset + length]]
+
+    def remap(vec: Tensor | None) -> Tensor | None:
+        if vec is None:
+            return None
+        if mapping is not None:
+            vec = torch.from_numpy(mapping[vec.numpy()])
+        return vec.to(device)
+
+    local = torch.from_numpy(indices).unsqueeze(1).to(device)
+    if steps:
+        steps = [
+            replace(step, src_indices=remap(step.src_indices), dst_indices=remap(step.dst_indices))
+            for step in steps
+        ]
+        local = SConvReplay(local, steps, raw, heads)
+    if send is not None:
+        return SConvCPTaps(torch.from_numpy(send).to(device), local, rank, size)
+    return local
+
+
+@dataclass
 class Inkling2MVCCPlan:
     """Complete compiled MVCC plan attached to one packed `Inkling2ForCausalLM` / `Inkling2LoopForCausalLM` forward call."""
 
@@ -356,9 +434,9 @@ class Inkling2MVCCPlan:
     metadata: dict[str, Any] = field(default_factory=dict)
     sconv_is_identity: bool = False  # True iff sconv_src_idx is bit-identical to sequential (t - lag) within each doc
 
-    sconv_overrides: list[SConvReplay] = field(default_factory=list)
+    sconv_overrides: list[SConvReplay | SConvCPTaps | Tensor | None] = field(default_factory=list)
 
-    def sconv_for_visit(self, visit: int) -> SConvReplay | Tensor | None:
+    def sconv_for_visit(self, visit: int) -> SConvReplay | SConvCPTaps | Tensor | None:
         return self.sconv_overrides[visit] if self.sconv_overrides else self.effective_sconv_src_idx
 
     @property
@@ -525,12 +603,16 @@ def compile_inkling2_mvcc_plan(
     unit_block_size: int = 64,
     device: torch.device | str = "cuda",
     pad_to_buckets: bool = True,
+    cp_size: int = 1,
+    cp_rank: int = 0,
 ) -> Inkling2MVCCPlan:
     """Compile packed single- or multi-agent DAG `MutationProgram`s into a single-pass `Inkling2MVCCPlan`."""
     if len(programs) != len(seq_lens):
         raise ValueError(f"Expected one program per document, got {len(programs)} programs and {len(seq_lens)} lengths")
     dev = torch.device(device)
     total_seq = int(sum(seq_lens))
+    if cp_size < 1 or not 0 <= cp_rank < cp_size or total_seq % cp_size:
+        raise ValueError(f"Invalid CP shard: {cp_rank=} {cp_size=} {total_seq=}")
     num_layers = int(config.num_hidden_layers)
     sconv_k = int(config.sconv_kernel_size)
     sliding_window = int(config.sliding_window_size)
@@ -764,6 +846,8 @@ def compile_inkling2_mvcc_plan(
         layer_idx: int, pass_idx: int, *, sconv: bool = False, bindings: list[tuple[int, int]] | None = None,
     ) -> tuple[list[ShadowStep], int, list[tuple[int, int]], list[tuple[int, int, int, np.ndarray]]]:
         """Replay the DAG into immutable live column lists, one per turn."""
+        # Sparse convolution remapping uses CPU indices before a single transfer.
+        index_device = torch.device("cpu") if sconv else dev
         is_s = layer_is_sliding[layer_idx] and not sconv
         window = sconv_k if sconv else sliding_window
         shadow_steps: list[ShadowStep] = []
@@ -841,7 +925,7 @@ def compile_inkling2_mvcc_plan(
                         ShadowStep(
                             kind="import_append",
                             unique_indices=len(set(src_cols)) == m,
-                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
+                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
                             heads=heads_tuple,
                             sconv_tp_layout=layout,
                             detach=detach_cross,
@@ -866,8 +950,8 @@ def compile_inkling2_mvcc_plan(
                         ShadowStep(
                             kind="copy_blend",
                             unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
-                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                            dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
+                            src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
+                            dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=index_device),
                             alpha=float(op.alpha),
                             heads=heads_tuple,
                             sconv_tp_layout=layout,
@@ -890,7 +974,7 @@ def compile_inkling2_mvcc_plan(
                     return live_cols
                 if bindings is not None:
                     bindings.append((len(shadow_steps), ordinal))
-                indices = torch.as_tensor(live_cols[pos_list], device=dev)
+                indices = torch.as_tensor(live_cols[pos_list], device=index_device)
                 shadow_steps.append(_affine_step(op, indices, layout))
                 out = live_cols.copy()
                 out[pos_list] = _reserve_shadow(doc_idx, len(pos_list))
@@ -913,8 +997,8 @@ def compile_inkling2_mvcc_plan(
                     ShadowStep(
                         kind="copy_blend",
                         unique_indices=len(set(src_cols)) == len(pairs) and len(set(dst_cols)) == len(pairs),
-                        src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=dev),
-                        dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=dev),
+                        src_indices=torch.as_tensor(np.asarray(src_cols, dtype=np.int64), device=index_device),
+                        dst_indices=torch.as_tensor(np.asarray(dst_cols, dtype=np.int64), device=index_device),
                         alpha=float(op.alpha),
                         heads=heads_tuple,
                         sconv_tp_layout=layout,
@@ -957,7 +1041,7 @@ def compile_inkling2_mvcc_plan(
                             ShadowStep(
                                 kind="import_append",
                                 unique_indices=True,
-                                src_indices=torch.as_tensor(live, device=dev),
+                                src_indices=torch.as_tensor(live, device=index_device),
                                 detach=True,
                             )
                         )
@@ -1002,7 +1086,7 @@ def compile_inkling2_mvcc_plan(
         )
         for op in value_ops
     ) or any(prog and prog.detach_cross_agent_kv and _needs_history(prog) for prog in programs)
-    sconv_overrides: list[SConvReplay] = []
+    sconv_overrides: list[SConvReplay | SConvCPTaps | Tensor | None] = []
     if needs_conv_values:
         conv_cache = {}
         for layer_idx, pass_idx in visit_specs:
@@ -1019,8 +1103,11 @@ def compile_inkling2_mvcc_plan(
                         for j in range(min(lag, end - start)):
                             source = before + j - lag
                             indices[lag, start + j] = live[source] if source >= 0 else -1
-                conv_cache[sig] = SConvReplay(torch.from_numpy(indices).unsqueeze(1).to(dev), steps, raw, n_heads)
+                conv_cache[sig] = _plan_sconv_taps(indices, steps, raw, n_heads, cp_size, cp_rank, dev)
             sconv_overrides.append(conv_cache[sig])
+    elif cp_size > 1 and not sconv_is_identity:
+        shared = _plan_sconv_taps(sconv_src_np, [], total_seq, 1, cp_size, cp_rank, dev)
+        sconv_overrides = [shared] * len(visit_specs)
 
     q_epoch_gpu = q_epoch_cpu.unsqueeze(0).to(dev)
     q_phys_pos_gpu = q_phys_pos_cpu.unsqueeze(0).to(dev)

@@ -596,6 +596,8 @@ def train(config: TrainerConfig):
                     getattr(model.config, "text_config", model.config),
                     unit_block_size=int(micro_batch.get("kv_unit_block_size", 64)),
                     device=input_ids.device,
+                    cp_size=cp_size,
+                    cp_rank=cp_rank,
                 )
 
             # Forward pass with per-token temperatures

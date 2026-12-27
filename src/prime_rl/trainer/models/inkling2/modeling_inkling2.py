@@ -56,7 +56,7 @@ from prime_rl.utils.cp import CPContext, gather_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
 if TYPE_CHECKING:
-    from prime_rl.trainer.models.inkling2.mvcc import Inkling2MVCCPlan, LayerMVCCPlan, SConvReplay
+    from prime_rl.trainer.models.inkling2.mvcc import Inkling2MVCCPlan, LayerMVCCPlan, SConvCPTaps, SConvReplay
 
 # Eager flex_attention materializes the full [heads, seq, seq] score matrix through the vmap
 # reference path (48 x 8192 x 8192 fp32 = 24 GiB at 8K). The compiled kernel fuses score_mod
@@ -139,17 +139,30 @@ def _shifted_within_documents(x: Tensor, before: Tensor, lag: int, positions: Te
 
 
 def _mvcc_sconv_taps(
-    x: Tensor, sconv_src_idx: Tensor | SConvReplay, kernel_size: int, cp: CPContext, comm_dtype: torch.dtype,
+    x: Tensor, sconv_src_idx: Tensor | SConvReplay | SConvCPTaps, kernel_size: int, cp: CPContext, comm_dtype: torch.dtype,
     *, hidden_stream: bool = False,
 ) -> list[Tensor]:
     """Gather surviving source tokens, including jumps across context-parallel shards."""
+    from prime_rl.trainer.models.inkling2.mvcc import SConvCPTaps
+
     local_tokens = x.shape[1]
-    if cp.cp_enabled:
+    sparse = isinstance(sconv_src_idx, SConvCPTaps)
+    if sparse:
+        if sconv_src_idx.rank != cp.cp_rank or sconv_src_idx.size != cp.cp_world_size:
+            raise ValueError("Convolution tap plan was built for a different context-parallel shard")
+        local = x.to(comm_dtype)
+        if sconv_src_idx.send_idx.numel():
+            send = local.index_select(1, sconv_src_idx.send_idx)
+            shared = gather_for_cp(send, cp.cp_group)
+            local = torch.cat((local, shared), dim=1)
+        x = local.to(x.dtype)
+        sconv_src_idx = sconv_src_idx.local
+    elif cp.cp_enabled:
         x = gather_for_cp(x.to(comm_dtype), cp.cp_group).to(x.dtype)
     if not isinstance(sconv_src_idx, Tensor):
         x = sconv_src_idx.materialize(x.to(comm_dtype), hidden_stream=hidden_stream).to(x.dtype)
         sconv_src_idx = sconv_src_idx.src_idx
-    if cp.cp_enabled:
+    if cp.cp_enabled and not sparse:
         start = cp.cp_rank * local_tokens
         sconv_src_idx = sconv_src_idx[:, :, start : start + local_tokens]
     taps = []
@@ -178,7 +191,7 @@ class Inkling2ShortConvolution(nn.Module):
         self.scale = 1.0 / math.sqrt(kernel_size + 1)
 
     def forward(
-        self, hidden_states: Tensor, positions: Tensor, sconv_src_idx: Tensor | SConvReplay | None = None
+        self, hidden_states: Tensor, positions: Tensor, sconv_src_idx: Tensor | SConvReplay | SConvCPTaps | None = None
     ) -> Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
@@ -215,7 +228,7 @@ class Inkling2DynamicShortConvolution(nn.Module):
         self.scale = 1.0 / math.sqrt(2 * kernel_size + 1)
 
     def forward(
-        self, hidden_states: Tensor, dynamic_input: Tensor, positions: Tensor, sconv_src_idx: Tensor | SConvReplay | None = None
+        self, hidden_states: Tensor, dynamic_input: Tensor, positions: Tensor, sconv_src_idx: Tensor | SConvReplay | SConvCPTaps | None = None
     ) -> Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
@@ -308,7 +321,7 @@ class Inkling2Attention(nn.Module):
         block_mask: BlockMask | None,
         layer_mvcc_plan: LayerMVCCPlan | None = None,
         mvcc_positions: Tensor | None = None,
-        sconv_src_idx: Tensor | SConvReplay | None = None,
+        sconv_src_idx: Tensor | SConvReplay | SConvCPTaps | None = None,
     ) -> Tensor:
         """``positions [T]`` counts tokens inside each document. ``block_mask`` covers the whole row,
         which under context parallelism is longer than this rank's ``T`` tokens."""
@@ -541,7 +554,7 @@ class Inkling2DecoderLayer(nn.Module):
         message_queries: Tensor | None = None,
         layer_mvcc_plan: LayerMVCCPlan | None = None,
         mvcc_positions: Tensor | None = None,
-        sconv_src_idx: Tensor | SConvReplay | None = None,
+        sconv_src_idx: Tensor | SConvReplay | SConvCPTaps | None = None,
         **kwargs,
     ) -> tuple[Tensor, Tensor]:
         """``bank`` (``[B, S, n, H]``) and ``message_queries`` (``[4, H]``) are given to a loop core
