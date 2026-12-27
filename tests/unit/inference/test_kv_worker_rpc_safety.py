@@ -743,8 +743,33 @@ def test_compact_wire_coordinates_are_lossless_at_storage_boundaries():
     from prime_rl.inference.vllm.kv_mutations.editor import _wire_ids
 
     for maximum in (15, 255, 256, 65535, 65536, 2**31 + 1):
-        raw = np.asarray([maximum, 0, 1], dtype=np.int64)
+        raw = np.asarray([maximum, 0, 1] * 128, dtype=np.int64)
         wire = pickle.loads(pickle.dumps(_wire_ids(raw), protocol=5))
         assert np.array_equal(wire, raw)
     with pytest.raises(ValueError, match="null KV page"):
         _wire_ids(np.asarray([-1]))
+
+
+@pytest.mark.parametrize(
+    "device",
+    ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA"))],
+)
+def test_copy_last_writer_is_deterministic_even_when_source_changes(monkeypatch, device):
+    if device == "cpu":
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(tp_worker_ops, "_get_tp_rank_and_size", lambda worker: (0, 1))
+    data = torch.randn((6, 8, 4, 64), device=device, dtype=torch.bfloat16)
+    worker = _make_fake_worker(data, data + 1)
+    raw = worker.model_runner.kv_caches_by_layer["layer_0"]
+    expected = raw.clone()
+    expected[:, 0, 2] = raw[:, 0, 3]
+    expected[:, 0, 3] = raw[:, 0, 2]
+    gp = dict(
+        src_block_ids=[0] * 3,
+        src_slot_ids=[1, 2, 3],
+        dst_block_ids=[0] * 3,
+        dst_slot_ids=[2, 3, 2],
+        layers=[dict(layer_name="layer_0", head_size=64, num_kv_heads=4, kind="full_attn", axes=(0, 1, 2, 3))],
+    )
+    tp_worker_ops.worker_copy_span(worker, [gp])
+    assert torch.equal(raw, expected)

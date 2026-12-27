@@ -190,7 +190,13 @@ def _edit_indices(cache: torch.Tensor, *indices: list[int]):
         raise IndexError("KV block or slot index outside the cache")
     # Repeated destinations require gather-before-scatter, even for an affine.
     dst = coords[-2] * cache.shape[1] + coords[-1]
-    unique = len(np.unique(dst)) == len(dst)
+    unique = bool(np.all(dst[1:] > dst[:-1])) or len(np.unique(dst)) == len(dst)
+    if not unique and len(indices) == 4:
+        # Match the trainer's last writer for overlapping destinations. A
+        # CUDA scatter with duplicates has undefined ordering.
+        _, last = np.unique(dst[::-1], return_index=True)
+        coords = np.ascontiguousarray(coords[:, np.sort(len(dst) - 1 - last)])
+        unique = True
     return torch.from_numpy(coords).to(cache.device, non_blocking=True).unbind(), unique
 
 
@@ -386,7 +392,7 @@ def worker_apply_affine(
     heads_mutated = 0
 
     for gp in group_payloads:
-        if not gp["block_ids"]:
+        if not len(gp["block_ids"]):
             continue
         layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size))
         if not layers:
@@ -439,8 +445,8 @@ def worker_copy_span(
     layers_mutated = 0
 
     for gp in group_payloads:
-        copy = bool(gp.get("src_block_ids") and gp.get("dst_block_ids"))
-        zero = bool(gp.get("zero_dst_block_ids"))
+        copy = len(gp.get("src_block_ids", ())) > 0 and len(gp.get("dst_block_ids", ())) > 0
+        zero = len(gp.get("zero_dst_block_ids", ())) > 0
         if not copy and not zero:
             continue
         layers = list(_edit_layers(worker, gp["layers"], global_heads, tp_rank, tp_size))
@@ -454,7 +460,7 @@ def worker_copy_span(
             coords, unique = _edit_indices(
                 layers[0][0], gp["src_block_ids"], gp["src_slot_ids"], gp["dst_block_ids"], gp["dst_slot_ids"]
             )
-        n = len(gp["src_block_ids"]) if copy else 0
+        n = len(coords[0]) if coords is not None else 0
         for cache, heads, addresses, count in _edit_batches(layers, unique=unique, snapshot_slots=n):
             if _use_slot_kernel(cache) and (not copy or unique):
                 from .slot_kernels import copy_slots, edit_slots
@@ -532,7 +538,7 @@ def worker_read_kv_checksum(
     for gp in group_payloads:
         b_ids = gp["block_ids"]
         s_ids = gp["slot_ids"]
-        if not b_ids:
+        if not len(b_ids):
             continue
         b_t = s_t = None
         for meta in gp["layers"]:
@@ -794,7 +800,7 @@ def worker_kv_stats(
     for gp in group_payloads:
         b_ids = gp["block_ids"]
         s_ids = gp["slot_ids"]
-        if not b_ids:
+        if not len(b_ids):
             continue
         b_t = s_t = None
         for meta in gp["layers"]:
@@ -916,7 +922,7 @@ def worker_probe_attention(
     for q_gp in query_group_payloads:
         gid = q_gp["group_id"]
         k_gp = key_by_group.get(gid)
-        if k_gp is None or not q_gp["block_ids"] or not k_gp["block_ids"]:
+        if k_gp is None or not len(q_gp["block_ids"]) or not len(k_gp["block_ids"]):
             continue
 
         qb_t = qs_t = kb_t = ks_t = None

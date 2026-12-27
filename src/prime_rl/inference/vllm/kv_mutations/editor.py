@@ -142,10 +142,12 @@ def _make_mutated_block_hash(prev_hash: bytes | None, req_id: str, mutation_seq:
     return h.digest()
 
 
-def _wire_ids(ids: np.ndarray) -> np.ndarray:
+def _wire_ids(ids: np.ndarray) -> np.ndarray | list[int]:
     """Send nonnegative physical coordinates at the narrowest lossless width."""
     if ids.size and ids.min() < 0:
         raise ValueError("A null KV page cannot be included in a worker payload")
+    if ids.size < 96:
+        return ids.tolist()
     return ids.astype(np.min_scalar_type(int(ids.max(initial=0))), copy=False)
 
 
@@ -820,59 +822,125 @@ class KVSessionEditor:
         self.sessions[req_id].mutations.append(rec)
         return rec
 
+    @staticmethod
+    def _edit_positions(req: Any, positions: Sequence[int] | slice) -> np.ndarray:
+        limit = req.num_computed_tokens
+        if isinstance(positions, slice):
+            return np.arange(*positions.indices(limit), dtype=np.int64)
+        if isinstance(positions, range):
+            pos = np.arange(positions.start, positions.stop, positions.step, dtype=np.int64)
+        else:
+            pos = np.asarray(positions, dtype=np.int64)
+        if pos.ndim != 1:
+            raise ValueError("Expected a flat sequence of KV positions")
+        if pos.size and (pos.min() < 0 or pos.max() >= limit):
+            first = int(pos[(pos < 0) | (pos >= limit)][0])
+            raise IndexError(f"Token position {first} out of range [0, {limit})")
+        return pos
+
+    @staticmethod
+    def _group_layers(layers: Iterable[LayerCacheInfo]) -> dict[int, list[dict[str, Any]]]:
+        by_gid: dict[int, list[dict[str, Any]]] = {}
+        for info in layers:
+            by_gid.setdefault(info.group_id, []).append(
+                {
+                    "layer_name": info.layer_name,
+                    "layer_id": int(info.layer_id) if info.layer_id is not None else -1,
+                    "pass_idx": int(info.pass_idx),
+                    "head_size": int(info.head_size),
+                    "num_kv_heads": int(info.num_kv_heads),
+                    "kind": info.kind,
+                    "axes": (int(info.block_axis), int(info.slot_axis), int(info.head_axis), int(info.dim_axis)),
+                }
+            )
+        return by_gid
+
     def _build_group_layer_payloads(
         self,
         req_id: str,
-        pos_list: list[int],
+        pos_list: list[int] | np.ndarray,
         layers: list[LayerCacheInfo],
+        *,
+        include_indices: bool = True,
     ) -> list[dict[str, Any]]:
-        by_gid: dict[int, list[LayerCacheInfo]] = {}
-        for info in layers:
-            by_gid.setdefault(info.group_id, []).append(info)
-
-        payloads: list[dict[str, Any]] = []
-        for gid, grp_layers in sorted(by_gid.items()):
+        positions = np.asarray(pos_list, dtype=np.int64)
+        payloads = []
+        for gid, metas in sorted(self._group_layers(layers).items()):
             mgr = self.coordinator.single_type_managers[gid]
-            req_blocks = mgr.req_to_blocks[req_id]
+            pages = mgr.req_to_blocks[req_id]
             bs = self.anatomy.groups[gid].block_size
-            b_ids: list[int] = []
-            s_ids: list[int] = []
-            valid_indices: list[int] = []
-            for idx, p in enumerate(pos_list):
-                bidx = p // bs
-                if bidx >= len(req_blocks) or req_blocks[bidx].is_null:
+            gp: dict[str, Any] = {"group_id": gid, "layers": metas}
+            if positions.size < 96:
+                # For sparse edits, avoid materializing all page IDs or pickling
+                # short NumPy views for every group.
+                page_ids, slot_ids, indices = [], [], []
+                for i, pos in enumerate(positions.tolist()):
+                    idx, slot = divmod(pos, bs)
+                    if idx < len(pages) and not pages[idx].is_null:
+                        page_ids.append(int(pages[idx].block_id))
+                        slot_ids.append(slot)
+                        if include_indices:
+                            indices.append(i)
+                if not page_ids:
                     continue
-                b_ids.append(int(req_blocks[bidx].block_id))
-                s_ids.append(int(p % bs))
-                valid_indices.append(idx)
-            if not b_ids:
+                gp.update(block_ids=page_ids, slot_ids=slot_ids)
+                if include_indices:
+                    gp["valid_indices"] = indices
+            else:
+                blocks, slots = self._physical_slots(pages, bs, positions)
+                valid = blocks >= 0
+                if not valid.any():
+                    continue
+                gp.update(block_ids=_wire_ids(blocks[valid]), slot_ids=_wire_ids(slots[valid]))
+                if include_indices:
+                    gp["valid_indices"] = range(len(positions)) if valid.all() else np.flatnonzero(valid).tolist()
+            payloads.append(gp)
+        return payloads
+
+    def _copy_payloads(
+        self,
+        src_id: str,
+        dst_id: str,
+        source: np.ndarray,
+        target: np.ndarray,
+        layers: list[LayerCacheInfo],
+        *,
+        dest_tables: dict[int, list[Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        payloads = []
+        for gid, metas in sorted(self._group_layers(layers).items()):
+            mgr = self.coordinator.single_type_managers[gid]
+            bs = self.anatomy.groups[gid].block_size
+            target_pages = dest_tables[gid] if dest_tables is not None else mgr.req_to_blocks[dst_id]
+            sb, ss = self._physical_slots(mgr.req_to_blocks[src_id], bs, source)
+            db, ds = self._physical_slots(target_pages, bs, target)
+            valid = (sb >= 0) & (db >= 0)
+            if not valid.any():
                 continue
             payloads.append(
                 {
                     "group_id": gid,
-                    "block_ids": b_ids,
-                    "slot_ids": s_ids,
-                    "valid_indices": valid_indices,
-                    "layers": [
-                        {
-                            "layer_name": info.layer_name,
-                            "layer_id": int(info.layer_id) if info.layer_id is not None else -1,
-                            "pass_idx": int(info.pass_idx),
-                            "head_size": int(info.head_size),
-                            "num_kv_heads": int(info.num_kv_heads),
-                            "kind": info.kind,
-                            "axes": (
-                                int(info.block_axis),
-                                int(info.slot_axis),
-                                int(info.head_axis),
-                                int(info.dim_axis),
-                            ),
-                        }
-                        for info in grp_layers
-                    ],
+                    "src_block_ids": _wire_ids(sb[valid]),
+                    "src_slot_ids": _wire_ids(ss[valid]),
+                    "dst_block_ids": _wire_ids(db[valid]),
+                    "dst_slot_ids": _wire_ids(ds[valid]),
+                    "layers": metas,
                 }
             )
         return payloads
+
+    def _isolate_positions(self, req_id: str, positions: np.ndarray, layers: list[LayerCacheInfo]) -> dict[int, int]:
+        clones = {}
+        touched = {}
+        for gid in sorted({layer.group_id for layer in layers}):
+            bs = self.anatomy.groups[gid].block_size
+            if bs not in touched:
+                if positions.size < 96:
+                    touched[bs] = {p // bs for p in positions.tolist()}
+                else:
+                    touched[bs] = np.unique(positions // bs).tolist()
+            clones[gid] = len(self._cow_isolate_blocks(req_id, gid, touched[bs]))
+        return clones
 
     def read_kv_checksum(
         self,
@@ -1308,25 +1376,18 @@ class KVSessionEditor:
         name = op_name or f"affine_kv(ks={k_scale},kb={k_bias},vs={v_scale},vb={v_bias})"
         t0 = time.perf_counter()
         req = self._assert_parked(req_id)
-        pos_list = self._resolve_positions(req, positions)
-        if not pos_list:
+        pos_list = self._edit_positions(req, positions)
+        if not pos_list.size:
             return MutationRecord(op=name, req_id=req_id, elapsed_ms=0.0, details={"num_positions": 0})
 
         layers = self.anatomy.select_layers(scope=scope, layer_ids=layer_ids, passes=passes)
-        touched_groups = sorted({l.group_id for l in layers})
-        cow_clones_by_group: dict[int, int] = {}
-        for gid in touched_groups:
-            bs = self.anatomy.groups[gid].block_size
-            touched_blks = {p // bs for p in pos_list}
-            cloned = self._cow_isolate_blocks(req_id, gid, touched_blks)
-            cow_clones_by_group[gid] = len(cloned)
-
-        payloads = self._build_group_layer_payloads(req_id, pos_list, layers)
+        cow_clones_by_group = self._isolate_positions(req_id, pos_list, layers)
+        payloads = self._build_group_layer_payloads(req_id, pos_list, layers, include_indices=False)
         heads_list = [int(h) for h in heads] if heads is not None else None
         rank_results = self._run_edit(
             worker_apply_affine, payloads, float(k_scale), float(v_scale), float(k_bias), float(v_bias), heads_list
         )
-        self._invalidate_prefix_hashes_from_token(req, min(pos_list))
+        self._invalidate_prefix_hashes_from_token(req, int(pos_list.min()))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rec = MutationRecord(
             op=name,
@@ -1334,8 +1395,8 @@ class KVSessionEditor:
             elapsed_ms=elapsed_ms,
             details={
                 "num_positions": len(pos_list),
-                "min_pos": min(pos_list),
-                "max_pos": max(pos_list),
+                "min_pos": int(pos_list.min()),
+                "max_pos": int(pos_list.max()),
                 "layers_mutated": max((r["layers_mutated"] for r in rank_results), default=0),
                 "rank_results": rank_results,
                 "cow_clones_by_group": cow_clones_by_group,
@@ -1361,11 +1422,11 @@ class KVSessionEditor:
         """TP-safe span copy/blend `(1-alpha)*dst + alpha*src` within a session."""
         t0 = time.perf_counter()
         req = self._assert_parked(req_id)
-        src_list = self._resolve_positions(req, src_positions)
-        dst_list = self._resolve_positions(req, dst_positions)
+        src_list = self._edit_positions(req, src_positions)
+        dst_list = self._edit_positions(req, dst_positions)
         if len(src_list) != len(dst_list):
             raise ValueError(f"copy_span_kv length mismatch: {len(src_list)} vs {len(dst_list)}")
-        if not dst_list:
+        if not dst_list.size:
             return MutationRecord(
                 op=f"copy_span_kv(alpha={alpha})",
                 req_id=req_id,
@@ -1374,67 +1435,11 @@ class KVSessionEditor:
             )
 
         layers = self.anatomy.select_layers(scope=scope, layer_ids=layer_ids, passes=passes)
-        touched_groups = sorted({l.group_id for l in layers})
-        cow_clones_by_group: dict[int, int] = {}
-        for gid in touched_groups:
-            bs = self.anatomy.groups[gid].block_size
-            touched_blks = {p // bs for p in dst_list}
-            cloned = self._cow_isolate_blocks(req_id, gid, touched_blks)
-            cow_clones_by_group[gid] = len(cloned)
-
-        by_gid: dict[int, list[LayerCacheInfo]] = {}
-        for info in layers:
-            by_gid.setdefault(info.group_id, []).append(info)
-
-        group_payloads: list[dict[str, Any]] = []
-        for gid, grp_layers in sorted(by_gid.items()):
-            mgr = self.coordinator.single_type_managers[gid]
-            req_blocks = mgr.req_to_blocks[req_id]
-            bs = self.anatomy.groups[gid].block_size
-            sb, ss, db, ds = [], [], [], []
-            for sp, dp in zip(src_list, dst_list):
-                s_bidx, d_bidx = sp // bs, dp // bs
-                if (
-                    s_bidx >= len(req_blocks)
-                    or d_bidx >= len(req_blocks)
-                    or req_blocks[s_bidx].is_null
-                    or req_blocks[d_bidx].is_null
-                ):
-                    continue
-                sb.append(int(req_blocks[s_bidx].block_id))
-                ss.append(int(sp % bs))
-                db.append(int(req_blocks[d_bidx].block_id))
-                ds.append(int(dp % bs))
-            if not sb:
-                continue
-            group_payloads.append(
-                {
-                    "group_id": gid,
-                    "src_block_ids": sb,
-                    "src_slot_ids": ss,
-                    "dst_block_ids": db,
-                    "dst_slot_ids": ds,
-                    "layers": [
-                        {
-                            "layer_name": info.layer_name,
-                            "head_size": int(info.head_size),
-                            "num_kv_heads": int(info.num_kv_heads),
-                            "kind": info.kind,
-                            "axes": (
-                                int(info.block_axis),
-                                int(info.slot_axis),
-                                int(info.head_axis),
-                                int(info.dim_axis),
-                            ),
-                        }
-                        for info in grp_layers
-                    ],
-                }
-            )
-
+        cow_clones_by_group = self._isolate_positions(req_id, dst_list, layers)
+        group_payloads = self._copy_payloads(req_id, req_id, src_list, dst_list, layers)
         heads_list = [int(h) for h in heads] if heads is not None else None
         rank_results = self._run_edit(worker_copy_span, group_payloads, float(alpha), heads_list)
-        self._invalidate_prefix_hashes_from_token(req, min(dst_list))
+        self._invalidate_prefix_hashes_from_token(req, int(dst_list.min()))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         rec = MutationRecord(
             op=f"copy_span_kv(alpha={alpha})",
@@ -1442,8 +1447,8 @@ class KVSessionEditor:
             elapsed_ms=elapsed_ms,
             details={
                 "num_positions": len(dst_list),
-                "min_pos": min(dst_list),
-                "max_pos": max(dst_list),
+                "min_pos": int(dst_list.min()),
+                "max_pos": int(dst_list.max()),
                 "layers_mutated": max((r["layers_mutated"] for r in rank_results), default=0),
                 "rank_results": rank_results,
                 "cow_clones_by_group": cow_clones_by_group,
@@ -1569,6 +1574,8 @@ class KVSessionEditor:
     @staticmethod
     def _physical_slots(blocks: list[Any], bs: int, positions: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return physical page IDs (-1 for absent pages) and slots, in caller order."""
+        if positions.size and positions.min() < 0:
+            raise IndexError("Negative KV position")
         logical, slots = np.divmod(positions, bs)
         if len(logical) * 4 < len(blocks):
             ids = np.fromiter(
@@ -1675,8 +1682,8 @@ class KVSessionEditor:
         t0 = time.perf_counter()
         req = self._assert_parked(req_id)
         old_computed = req.num_computed_tokens
-        drop_list = self._resolve_positions(req, drop_positions)
-        if not drop_list:
+        drop_list = self._edit_positions(req, drop_positions)
+        if not drop_list.size:
             return MutationRecord(
                 op="evict_and_compact_tokens", req_id=req_id, elapsed_ms=0.0, details={"tokens_evicted": 0}
             )
@@ -1688,7 +1695,7 @@ class KVSessionEditor:
         if new_computed == 0:
             raise ValueError("Cannot evict all computed tokens; leave at least 1 token in the session.")
 
-        first_dropped_pos = min(drop_list)
+        first_dropped_pos = int(drop_list.min())
         free_before = self.get_free_block_count()
         group_stats: dict[int, dict[str, int]] = {}
         compact_payloads: list[dict[str, Any]] = []
