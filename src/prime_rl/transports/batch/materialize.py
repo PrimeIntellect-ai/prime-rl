@@ -123,12 +123,28 @@ def _pack_routed_experts(samples: Sequence[MicroBatch]) -> RoutedExperts | None:
         # checkpoint taken before router replay was on) drops it for the whole micro batch: the
         # trainer then routes those tokens with its own gate.
         return None
-    assert all(r.dtype == routed[0].dtype and r.shape[1:] == routed[0].shape[1:] for r in routed)
-    return RoutedExperts(
-        data=b"".join(r.data for r in routed),
-        shape=[sum(r.shape[0] for r in routed), *routed[0].shape[1:]],
-        dtype=routed[0].dtype,
-    )
+    return _concat_routing(routed) if routed else None
+
+
+def _concat_routing(routed: Sequence[RoutedExperts]) -> RoutedExperts:
+    """Pack complete router rows, promoting mixed integer widths without reinterpreting bytes."""
+    shape = routed[0].shape[1:]
+    if len(shape) != 2 or min(shape) < 1 or any(r.shape[1:] != shape for r in routed):
+        raise ValueError("Routed experts must agree on layer and top-k dimensions")
+    dtypes = {r.dtype: np.dtype(r.dtype) for r in routed}
+    dtype = np.result_type(*dtypes.values())
+    if dtype.kind not in "iu" or any(d.kind not in "iu" for d in dtypes.values()):
+        raise ValueError("Routed expert IDs require compatible integer dtypes")
+    row_items = shape[0] * shape[1]
+    for r in routed:
+        expected = r.shape[0] * row_items * dtypes[r.dtype].itemsize
+        assert len(r.data) == expected, f"routed_experts: {len(r.data)} bytes for {r.shape} ({r.dtype})"
+    if len(dtypes) == 1 and next(iter(dtypes.values())).isnative:
+        data = b"".join(r.data for r in routed)
+    else:
+        buffers = [np.frombuffer(r.data, dtype=dtypes[r.dtype]) for r in routed]
+        data = np.concatenate(buffers, dtype=dtype, casting="safe").tobytes()
+    return RoutedExperts(data=data, shape=[sum(r.shape[0] for r in routed), *shape], dtype=dtype.name)
 
 
 def _pack_sampler_support(samples: Sequence[MicroBatch]) -> SamplerSupport | None:

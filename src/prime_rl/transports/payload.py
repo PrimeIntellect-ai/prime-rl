@@ -56,6 +56,7 @@ import numpy as np
 import verifiers.v1 as vf
 
 from prime_rl.transports.batch.materialize import (
+    _concat_routing,
     assert_token_arrays_aligned,
     fill_routing,
     make_dummy_batch,
@@ -697,10 +698,15 @@ def _fill_missing_routing(samples: list[TrainingSample], refs: list[SampleRef]) 
     routed = next((ref for ref in refs if "routed_experts" in ref.fields), None)
     if routed is None:
         return
-    rows = b"".join(sample.routed_experts.data for sample in samples if sample.routed_experts is not None)
+    donors = [sample.routed_experts for sample in samples if sample.routed_experts is not None]
+    if donors:
+        packed = _concat_routing(donors)
+        shape, dtype, rows = packed.shape[1:], packed.dtype, packed.data
+    else:
+        shape, dtype, rows = routed.routed_shape, routed.routed_dtype, b""
     for sample in samples:
         if sample.routed_experts is None:
-            sample.routed_experts = fill_routing(len(sample.token_ids), routed.routed_shape, routed.routed_dtype, rows)
+            sample.routed_experts = fill_routing(len(sample.token_ids), shape, dtype, rows)
 
 
 @dataclass
