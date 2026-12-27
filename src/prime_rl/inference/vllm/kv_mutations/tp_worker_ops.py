@@ -120,19 +120,56 @@ def _permute_to_bnhd(t: torch.Tensor, axes: tuple[int, int, int, int]) -> torch.
     return t.permute(axes)
 
 
+class _HostRows:
+    """Collect FP32 results with one device synchronization per bounded chunk."""
+
+    def __init__(self) -> None:
+        self.rows: list[dict[str, Any]] = []
+        self.pending: list[tuple[dict[str, Any], str, torch.Tensor]] = []
+        self.count = 0
+
+    def append(self, row: dict[str, Any]) -> None:
+        self.rows.append(row)
+        for key, value in row.items():
+            if isinstance(value, torch.Tensor):
+                self.pending.append((row, key, value))
+                self.count += value.numel()
+        if self.count >= 1024 * 1024:  # 4 MiB or one layer, whichever is larger
+            self.flush()
+
+    def flush(self) -> list[dict[str, Any]]:
+        if self.pending:
+            values = torch.cat([t.reshape(-1) for _, _, t in self.pending]).detach().cpu().numpy()
+            start = 0
+            for row, key, t in self.pending:
+                end = start + t.numel()
+                row[key] = values[start:end].reshape(t.shape).tolist()
+                start = end
+            self.pending.clear()
+            self.count = 0
+        return self.rows
+
+
+def _read_heads(
+    indices: dict, heads: list[int] | None, device: torch.device
+) -> torch.Tensor | None:
+    if heads is None:
+        return None
+    key = (device, tuple(heads))
+    if key not in indices:
+        indices[key] = torch.tensor(heads, dtype=torch.long, device="cpu").to(device, non_blocking=True)
+    return indices[key]
+
+
 def _select_slots_bnhd(
     t: torch.Tensor,
     axes: tuple[int, int, int, int],
     block_ids: torch.Tensor,
     slot_ids: torch.Tensor,
-    local_heads: list[int] | None,
+    local_heads: torch.Tensor | None,
 ) -> torch.Tensor:
-    bnhd = _permute_to_bnhd(t, axes)
-    sel = bnhd[block_ids, slot_ids]  # [T, H_local, D]
-    if local_heads is not None:
-        h_idx = torch.tensor(local_heads, dtype=torch.long, device=t.device)
-        sel = sel.index_select(1, h_idx)
-    return sel
+    # Select only the requested heads, without a [T, all_heads, D] temporary.
+    return _permute_to_bnhd(t, axes)[_slot_index(block_ids, slot_ids, local_heads)]
 
 
 def _paired_cache_view(layer: Any, raw: torch.Tensor, meta: dict[str, Any]) -> torch.Tensor:
@@ -536,7 +573,8 @@ def worker_read_kv_checksum(
     total_k_sq = 0.0
     total_v_sum = 0.0
     total_v_sq = 0.0
-    num_layers = 0
+    totals = []
+    selectors = {}
 
     for gp in group_payloads:
         b_ids = gp["block_ids"]
@@ -563,19 +601,28 @@ def worker_read_kv_checksum(
                 b_t = torch.tensor(b_ids, dtype=torch.long, device=dev)
                 s_t = torch.tensor(s_ids, dtype=torch.long, device=dev)
             axes = tuple(meta["axes"])
-            kf = _select_slots_bnhd(k_view, axes, b_t, s_t, local_heads).float()
-            total_k_sum += float(kf.sum().item())
-            total_k_sq += float((kf * kf).sum().item())
+            selected = _read_heads(selectors, local_heads, k_view.device)
+            kf = _select_slots_bnhd(k_view, axes, b_t, s_t, selected).float()
+            totals.extend((kf.sum(), (kf * kf).sum()))
             if v_view is not None:
-                vf = _select_slots_bnhd(v_view, axes, b_t, s_t, local_heads).float()
-                total_v_sum += float(vf.sum().item())
-                total_v_sq += float((vf * vf).sum().item())
-            num_layers += 1
+                vf = _select_slots_bnhd(v_view, axes, b_t, s_t, selected).float()
+                totals.extend((vf.sum(), (vf * vf).sum()))
+            else:
+                zero = kf.new_zeros(())
+                totals.extend((zero, zero))
+
+    if totals:
+        # Keep the original per-layer reductions and Python FP64 summation order.
+        for k_sum, k_sq, v_sum, v_sq in torch.stack(totals).view(-1, 4).tolist():
+            total_k_sum += k_sum
+            total_k_sq += k_sq
+            total_v_sum += v_sum
+            total_v_sq += v_sq
 
     return {
         "tp_rank": tp_rank,
         "tp_size": tp_size,
-        "num_layers": num_layers,
+        "num_layers": len(totals) // 4,
         "k_sum": total_k_sum,
         "k_sq": total_k_sq,
         "v_sum": total_v_sum,
@@ -792,13 +839,14 @@ def worker_kv_stats(
     """Compute per-(layer, position, head) K/V L2 norm, mean, and std on GPU.
 
     When `reduce` is `"summary"` or `"mean_heads"`, head-dimension reductions are
-    computed directly on GPU before `.cpu().tolist()` so large spans stay tiny
+    computed directly on GPU before `` so large spans stay tiny
     and fast across TP ranks. When `reduce == "none"`, full `[T, H_local]`
     matrices are returned.
     """
     tp_rank, tp_size = _get_tp_rank_and_size(worker)
     reduce_heads = reduce in ("summary", "mean_heads")
-    layer_stats: list[dict[str, Any]] = []
+    layer_stats = _HostRows()
+    selectors = {}
 
     for gp in group_payloads:
         b_ids = gp["block_ids"]
@@ -806,6 +854,7 @@ def worker_kv_stats(
         if not len(b_ids):
             continue
         b_t = s_t = None
+        valid_indices = list(gp.get("valid_indices", range(len(b_ids))))
         for meta in gp["layers"]:
             local_num_heads = int(meta["num_kv_heads"])
             should_run, local_heads = _filter_local_heads(
@@ -827,13 +876,14 @@ def worker_kv_stats(
                 s_t = torch.tensor(s_ids, dtype=torch.long, device=dev)
 
             axes = tuple(meta["axes"])
-            kf = _select_slots_bnhd(k_view, axes, b_t, s_t, local_heads).float()  # [T, H_sel, D]
+            selected = _read_heads(selectors, local_heads, k_view.device)
+            kf = _select_slots_bnhd(k_view, axes, b_t, s_t, selected).float()  # [T, H_sel, D]
             k_norm = kf.norm(dim=-1)  # [T, H_sel]
             k_mean = kf.mean(dim=-1)
             k_std = kf.std(dim=-1, unbiased=False)
 
             if v_view is not None:
-                vf = _select_slots_bnhd(v_view, axes, b_t, s_t, local_heads).float()
+                vf = _select_slots_bnhd(v_view, axes, b_t, s_t, selected).float()
                 v_norm = vf.norm(dim=-1)
                 v_mean = vf.mean(dim=-1)
                 v_std = vf.std(dim=-1, unbiased=False)
@@ -852,19 +902,19 @@ def worker_kv_stats(
                     "layer_id": int(meta["layer_id"]),
                     "pass_idx": int(meta["pass_idx"]),
                     "kind": meta["kind"],
-                    "valid_indices": list(gp.get("valid_indices", range(len(b_ids)))),
+                    "valid_indices": valid_indices,
                     "global_head_ids": owned_global_heads,
                     "reduced": True,
-                    "k_norm_sum": k_norm.sum(dim=-1).cpu().tolist(),
-                    "k_norm_min": float(k_norm.min().item()),
-                    "k_norm_max": float(k_norm.max().item()),
-                    "k_mean_sum": float(k_mean.sum().item()),
-                    "k_std_sum": float(k_std.sum().item()),
-                    "v_norm_sum": v_norm.sum(dim=-1).cpu().tolist() if v_norm is not None else None,
-                    "v_norm_min": float(v_norm.min().item()) if v_norm is not None else None,
-                    "v_norm_max": float(v_norm.max().item()) if v_norm is not None else None,
-                    "v_mean_sum": float(v_mean.sum().item()) if v_mean is not None else None,
-                    "v_std_sum": float(v_std.sum().item()) if v_std is not None else None,
+                    "k_norm_sum": k_norm.sum(dim=-1),
+                    "k_norm_min": k_norm.min(),
+                    "k_norm_max": k_norm.max(),
+                    "k_mean_sum": k_mean.sum(),
+                    "k_std_sum": k_std.sum(),
+                    "v_norm_sum": v_norm.sum(dim=-1) if v_norm is not None else None,
+                    "v_norm_min": v_norm.min() if v_norm is not None else None,
+                    "v_norm_max": v_norm.max() if v_norm is not None else None,
+                    "v_mean_sum": v_mean.sum() if v_mean is not None else None,
+                    "v_std_sum": v_std.sum() if v_std is not None else None,
                 }
                 layer_stats.append(item)
             else:
@@ -874,22 +924,22 @@ def worker_kv_stats(
                         "layer_id": int(meta["layer_id"]),
                         "pass_idx": int(meta["pass_idx"]),
                         "kind": meta["kind"],
-                        "valid_indices": list(gp.get("valid_indices", range(len(b_ids)))),
+                        "valid_indices": valid_indices,
                         "global_head_ids": owned_global_heads,
                         "reduced": False,
-                        "k_norm": k_norm.cpu().tolist(),
-                        "k_mean": k_mean.cpu().tolist(),
-                        "k_std": k_std.cpu().tolist(),
-                        "v_norm": v_norm.cpu().tolist() if v_norm is not None else None,
-                        "v_mean": v_mean.cpu().tolist() if v_mean is not None else None,
-                        "v_std": v_std.cpu().tolist() if v_std is not None else None,
+                        "k_norm": k_norm,
+                        "k_mean": k_mean,
+                        "k_std": k_std,
+                        "v_norm": v_norm if v_norm is not None else None,
+                        "v_mean": v_mean if v_mean is not None else None,
+                        "v_std": v_std if v_std is not None else None,
                     }
                 )
 
     return {
         "tp_rank": tp_rank,
         "tp_size": tp_size,
-        "layers": layer_stats,
+        "layers": layer_stats.flush(),
     }
 
 
@@ -919,7 +969,8 @@ def worker_probe_attention(
     tp_rank, tp_size = _get_tp_rank_and_size(worker)
     reduce_heads = reduce in ("summary", "mean_heads")
     key_by_group = {gp["group_id"]: gp for gp in key_group_payloads}
-    layer_out: list[dict[str, Any]] = []
+    layer_out = _HostRows()
+    selectors = {}
     temp = max(float(temperature), 1e-6)
 
     for q_gp in query_group_payloads:
@@ -929,6 +980,7 @@ def worker_probe_attention(
             continue
 
         qb_t = qs_t = kb_t = ks_t = None
+        valid_indices = list(k_gp.get("valid_indices", range(len(k_gp["block_ids"]))))
         for meta in q_gp["layers"]:
             if meta["kind"] == "sconv":
                 continue
@@ -954,8 +1006,9 @@ def worker_probe_attention(
                 ks_t = torch.tensor(k_gp["slot_ids"], dtype=torch.long, device=dev)
 
             axes = tuple(meta["axes"])
+            selected = _read_heads(selectors, local_heads, k_view.device)
             with torch.no_grad():
-                kk = _select_slots_bnhd(k_view, axes, kb_t, ks_t, local_heads).float()  # [Tk, H, D]
+                kk = _select_slots_bnhd(k_view, axes, kb_t, ks_t, selected).float()  # [Tk, H, D]
                 n_q = int(qb_t.shape[0])
                 n_k = int(kk.shape[0])
                 n_h = int(kk.shape[1])
@@ -977,7 +1030,7 @@ def worker_probe_attention(
                 for q0 in range(0, n_q, q_chunk):
                     q1 = min(q0 + q_chunk, n_q)
                     kq_c = _select_slots_bnhd(
-                        k_view, axes, qb_t[q0:q1], qs_t[q0:q1], local_heads
+                        k_view, axes, qb_t[q0:q1], qs_t[q0:q1], selected
                     ).float()  # [q_c, H, D]
                     if metric == "cosine":
                         kq_c = torch.nn.functional.normalize(kq_c, dim=-1, eps=1e-6)
@@ -997,7 +1050,7 @@ def worker_probe_attention(
                 assert max_scores is not None
 
                 if value_weighted and v_view is not None:
-                    vk = _select_slots_bnhd(v_view, axes, kb_t, ks_t, local_heads).float()  # [Tk, H, D]
+                    vk = _select_slots_bnhd(v_view, axes, kb_t, ks_t, selected).float()  # [Tk, H, D]
                     v_norm = vk.norm(dim=-1).transpose(0, 1)  # [H, Tk], >= 0 so commutes with mean/max
                     mean_scores = mean_scores * v_norm
                     max_scores = max_scores * v_norm
@@ -1015,11 +1068,11 @@ def worker_probe_attention(
                         "layer_id": int(meta["layer_id"]),
                         "pass_idx": int(meta["pass_idx"]),
                         "kind": meta["kind"],
-                        "valid_key_indices": list(k_gp.get("valid_indices", range(len(k_gp["block_ids"])))),
+                        "valid_key_indices": valid_indices,
                         "global_head_ids": owned_global_heads,
                         "reduced": True,
-                        "sum_over_heads": mean_scores.sum(dim=0).cpu().tolist(),
-                        "max_over_heads": max_scores.max(dim=0).values.cpu().tolist(),
+                        "sum_over_heads": mean_scores.sum(dim=0),
+                        "max_over_heads": max_scores.max(dim=0).values,
                     }
                 )
             else:
@@ -1029,11 +1082,11 @@ def worker_probe_attention(
                         "layer_id": int(meta["layer_id"]),
                         "pass_idx": int(meta["pass_idx"]),
                         "kind": meta["kind"],
-                        "valid_key_indices": list(k_gp.get("valid_indices", range(len(k_gp["block_ids"])))),
+                        "valid_key_indices": valid_indices,
                         "global_head_ids": owned_global_heads,
                         "reduced": False,
-                        "mean_scores": mean_scores.cpu().tolist(),
-                        "max_scores": max_scores.cpu().tolist(),
+                        "mean_scores": mean_scores,
+                        "max_scores": max_scores,
                     }
                 )
 
@@ -1042,7 +1095,7 @@ def worker_probe_attention(
         "tp_size": tp_size,
         "metric": metric,
         "value_weighted": bool(value_weighted),
-        "layers": layer_out,
+        "layers": layer_out.flush(),
     }
 
 
