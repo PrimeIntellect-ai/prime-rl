@@ -1354,3 +1354,42 @@ def test_cross_agent_stop_gradient_preserves_import_from_self(checkpoint):
     replay = plan.sconv_for_visit(0)
     if isinstance(replay, _mvcc.SConvReplay):
         assert not any(step.detach for step in replay.steps)
+
+
+def test_convolution_keeps_only_transitive_fork_values_needed_by_future_taps():
+    import torch
+
+    from prime_rl.inference.vllm.kv_mutations.mutation_program import AgentTraceProgram, ForkSpec
+
+    cfg = Inkling2TextConfig(num_hidden_layers=1, local_layer_ids=[], num_key_value_heads=2)
+    prog = MutationProgram("trim", detach_cross_agent_kv=True, agents=[
+        AgentTraceProgram("parent", segments=[TurnSegment(0, list(range(1024)), [], [])]),
+        AgentTraceProgram("child", fork_from=ForkSpec("parent", 0, fork_edits=[
+            MutationOp("affine_kv", scope="sconv", positions=[1017, 1018, 1020], k_scale=0.5, k_bias=4.0),
+            MutationOp("copy_span_kv", scope="sconv", src_positions=[1020], positions=[1023]),
+        ]), segments=[TurnSegment(0, [6, 7], [], [])]),
+    ])
+    plan = compile_inkling2_mvcc_plan([prog], [1026], cfg, device="cpu")
+    replay = plan.sconv_for_visit(0)
+    assert replay.total < 1026 + 10
+    x = torch.arange(1026 * 4, dtype=torch.float32).view(1, 1026, 4).requires_grad_()
+    tap = replay.materialize(x)[:, replay.src_idx[:, 0, 1024]]
+    assert torch.equal(tap[:, 1], 0.5 * x[:, 1020] + 4.0)
+    assert torch.equal(tap[:, 2:], x[:, [1022, 1021]])
+    tap.sum().backward()
+    assert x.grad.count_nonzero() == 4
+    assert x.grad[:, 1024].eq(1).all()
+
+
+def test_unobserved_convolution_edits_use_the_normal_local_halo():
+    cfg = Inkling2TextConfig(num_hidden_layers=2, local_layer_ids=[0])
+    prog = MutationProgram("trim", segments=[
+        TurnSegment(0, list(range(32)), [], [], edits_after_turn=[
+            MutationOp("scale_kv", scope="sconv", positions=[27], k_scale=0.5),
+            MutationOp("scale_kv", scope="sconv", positions=[31], k_scale=0.25, layer_ids=[1]),
+        ]),
+        TurnSegment(1, [33, 34], [], []),
+    ])
+    plan = compile_inkling2_mvcc_plan([prog], [34], cfg, device="cpu")
+    assert plan.sconv_for_visit(0) is None
+    assert plan.sconv_for_visit(1).total == 35

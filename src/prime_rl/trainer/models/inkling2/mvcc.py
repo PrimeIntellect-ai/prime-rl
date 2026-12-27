@@ -354,6 +354,50 @@ class SConvCPTaps:
     size: int
 
 
+def _trim_sconv_steps(
+    indices: np.ndarray, steps: list[ShadowStep], raw: int
+) -> tuple[np.ndarray, list[ShadowStep], int]:
+    """Keep only shadow values feeding convolution boundaries, including their dependencies.
+
+    A detached fork may contain tens of thousands of columns. Only the last
+    kernel_size - 1 are normally consumed, but any intervening edits can
+    redirect a boundary tap to an older value.
+    """
+    if not steps:
+        return indices, steps, raw
+    base = indices.shape[1]
+    needed = np.zeros(raw + 1, dtype=np.bool_)
+    needed[indices[indices >= base]] = True
+    kept = []
+    end = raw
+    for step in reversed(steps):
+        count = step.zero_count if step.kind == "zero" else step.src_indices.numel()
+        start = end - count
+        rows = np.flatnonzero(needed[start:end])
+        if rows.size:
+            kept.append((step, rows))
+            for vec in (step.src_indices, step.dst_indices):
+                if vec is not None:
+                    deps = vec.numpy()[rows]
+                    needed[deps[deps >= base]] = True
+        end = start
+    used = np.flatnonzero(needed)
+    if len(used) == raw - base:
+        return indices, steps, raw
+    mapping = np.arange(raw + 1, dtype=np.int64)
+    mapping[used] = base + np.arange(len(used))
+    mapping[-1] = -1
+    result = []
+    for step, rows in reversed(kept):
+        if step.kind == "zero":
+            result.append(replace(step, zero_count=int(rows.size)))
+        else:
+            src = torch.from_numpy(mapping[step.src_indices.numpy()[rows]])
+            dst = None if step.dst_indices is None else torch.from_numpy(mapping[step.dst_indices.numpy()[rows]])
+            result.append(replace(step, src_indices=src, dst_indices=dst))
+    return mapping[indices], result, base + len(used)
+
+
 def _plan_sconv_taps(
     indices: np.ndarray,
     steps: list[ShadowStep],
@@ -1106,7 +1150,11 @@ def compile_inkling2_mvcc_plan(
                         for j in range(min(lag, end - start)):
                             source = before + j - lag
                             indices[lag, start + j] = live[source] if source >= 0 else -1
-                conv_cache[sig] = _plan_sconv_taps(indices, steps, raw, n_heads, cp_size, cp_rank, dev)
+                indices, steps, raw = _trim_sconv_steps(indices, steps, raw)
+                if not steps and sconv_is_identity and np.array_equal(indices, sconv_src_np):
+                    conv_cache[sig] = None
+                else:
+                    conv_cache[sig] = _plan_sconv_taps(indices, steps, raw, n_heads, cp_size, cp_rank, dev)
             sconv_overrides.append(conv_cache[sig])
     elif cp_size > 1 and not sconv_is_identity:
         shared = _plan_sconv_taps(sconv_src_np, [], total_seq, 1, cp_size, cp_rank, dev)
