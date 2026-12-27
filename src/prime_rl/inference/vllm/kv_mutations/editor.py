@@ -1819,6 +1819,37 @@ class KVSessionEditor:
     # ------------------------------------------------------------------
     # CoW Snapshots, Fork Hydration, and Cross-Session KV Splicing
     # ------------------------------------------------------------------
+    def _share_prefix(self, src_id: str, dst_id: str, length: int, *, private_tail: bool) -> dict[int, int]:
+        """Attach live pages and unwind every group if a later tail copy fails."""
+        attached = []
+        counts = {}
+        try:
+            for gid, mgr in enumerate(self.coordinator.single_type_managers):
+                bs = self.anatomy.groups[gid].block_size
+                n = math.ceil(length / bs)
+                if dst_id in mgr.req_to_blocks:
+                    raise ValueError(f"KV pages already registered for {dst_id!r}")
+                pages = mgr.req_to_blocks[src_id][:n]
+                if len(pages) != n:
+                    raise ValueError(f"Missing prefix pages for {src_id!r} in cache group {gid}")
+                live = [b for b in pages if not b.is_null]
+                self.block_pool.touch(live)
+                mgr.req_to_blocks[dst_id] = pages
+                attached.append(mgr)
+                mgr.num_cached_block[dst_id] = (
+                    length // bs if private_tail else min(int(mgr.num_cached_block.get(src_id, 0)), length // bs)
+                )
+                counts[gid] = len(live)
+                if private_tail and length % bs:
+                    self._cow_isolate_blocks(dst_id, gid, [n - 1])
+        except BaseException:
+            for mgr in reversed(attached):
+                pages = mgr.req_to_blocks.pop(dst_id)
+                mgr.num_cached_block.pop(dst_id, None)
+                self.block_pool.free_blocks([b for b in pages if not b.is_null])
+            raise
+        return counts
+
     def clone_session(self, src_req_id: str, snapshot_id: str) -> dict[str, Any]:
         """Create an editable zero-copy CoW snapshot of a parked session or snapshot."""
         import copy as _copy
@@ -1838,32 +1869,20 @@ class KVSessionEditor:
         snap_req.external_req_id = snapshot_id
         snap_req.status = RequestStatus.WAITING_FOR_STREAMING_REQ
 
-        computed_toks = list(src_req._all_token_ids[:num_computed])
-        trailing_toks = list(src_req._all_token_ids[num_computed : src_req.num_tokens])
-        snap_req.prompt_token_ids = TokenBuffer(computed_toks)
+        token_ids = np.asarray(src_req._all_token_ids, dtype=np.int32)
+        snap_req.prompt_token_ids = TokenBuffer(token_ids[:num_computed])
         snap_req.num_prompt_tokens = num_computed
-        snap_req._output_token_ids = list(trailing_toks)
-        snap_req._all_token_ids = TokenBuffer(computed_toks + trailing_toks)
+        snap_req._output_token_ids = token_ids[num_computed:].tolist()
+        snap_req.output_token_ids = ConstantList(snap_req._output_token_ids)
+        snap_req._all_token_ids = TokenBuffer(token_ids)
+        # Shrinking a snapshot can advance its R3 cursor independently.
+        snap_req.sampling_params = _copy.copy(src_req.sampling_params)
         snap_req.all_token_ids = ConstantList(snap_req._all_token_ids)
         snap_req.num_computed_tokens = num_computed
         snap_req.block_hashes = list(src_req.block_hashes)
         snap_req.cache_salt = f"{(src_req.cache_salt or '').split('::kv_lab_snap::')[0]}::kv_lab_snap::{snapshot_id}"
 
-        # Share physical KVCacheBlocks via CoW refcount increment (zero GPU memory copy!)
-        shared_blocks_by_group: dict[int, int] = {}
-        for gid, mgr in enumerate(self.coordinator.single_type_managers):
-            bs = self.anatomy.groups[gid].block_size
-            need_blks = math.ceil(num_computed / bs) if num_computed > 0 else 0
-            src_blocks = list(mgr.req_to_blocks.get(src_req_id, [])[:need_blks])
-            non_null = [b for b in src_blocks if not b.is_null]
-            self.block_pool.touch(non_null)
-            mgr.req_to_blocks[snapshot_id] = src_blocks
-            mgr.num_cached_block[snapshot_id] = min(
-                int(mgr.num_cached_block.get(src_req_id, 0)),
-                num_computed // bs,
-            )
-            shared_blocks_by_group[gid] = len(non_null)
-
+        shared_blocks_by_group = self._share_prefix(src_req_id, snapshot_id, num_computed, private_tail=False)
         self._snapshot_reqs[snapshot_id] = snap_req
         self.sessions[snapshot_id] = KVSession(req_id=snapshot_id)
         return {
@@ -1877,10 +1896,10 @@ class KVSessionEditor:
     def release_snapshot(self, snapshot_id: str) -> dict[str, Any]:
         """Release a CoW snapshot and decrement all of its block refcounts."""
         snap_req = self._snapshot_reqs.pop(snapshot_id, None)
-        self.sessions.pop(snapshot_id, None)
-        for ext_id in [k for k, v in self._pending_forks.items() if v == snapshot_id]:
-            self._pending_forks.pop(ext_id, None)
         if snap_req is not None:
+            self.sessions.pop(snapshot_id, None)
+            for ext_id in [k for k, v in self._pending_forks.items() if v == snapshot_id]:
+                self._pending_forks.pop(ext_id, None)
             self.kv_mgr.free(snap_req)
         return {
             "snapshot_id": snapshot_id,
@@ -1931,33 +1950,20 @@ class KVSessionEditor:
         snap_computed = int(snap_req.num_computed_tokens)
         req_id = request.request_id
 
-        # Attach CoW blocks across every HMA group
-        for gid, mgr in enumerate(self.coordinator.single_type_managers):
-            bs = self.anatomy.groups[gid].block_size
-            need_blks = math.ceil(snap_computed / bs) if snap_computed > 0 else 0
-            src_blocks = list(mgr.req_to_blocks.get(snapshot_id, [])[:need_blks])
-            non_null = [b for b in src_blocks if not b.is_null]
-            self.block_pool.touch(non_null)
-            mgr.req_to_blocks[req_id] = src_blocks
-            mgr.num_cached_block[req_id] = snap_computed // bs
-            # If the snapshot ends mid-block, CoW-clone that partial tail block immediately
-            # so appending the child's own prompt tokens never overwrites sibling/snapshot slots!
-            if snap_computed % bs != 0 and need_blks > 0:
-                self._cow_isolate_blocks(req_id, gid, [need_blks - 1])
-
-        # Prepend snapshot computed tokens in front of the child's own prompt tokens
-        snap_toks = list(snap_req._all_token_ids[:snap_computed])
-        child_prompt = list(request._all_token_ids)
-        combined = snap_toks + child_prompt
+        # Prepare the child metadata before acquiring any references.
+        combined = np.concatenate(
+            (
+                np.asarray(snap_req._all_token_ids, dtype=np.int32)[:snap_computed],
+                np.asarray(request._all_token_ids, dtype=np.int32),
+            )
+        )
 
         request._all_token_ids = TokenBuffer(combined)
         request.all_token_ids = ConstantList(request._all_token_ids)
         request.prompt_token_ids = TokenBuffer(combined)
         request.num_prompt_tokens = len(combined)
         request.num_computed_tokens = snap_computed
-        if request.sampling_params is not None and hasattr(
-            request.sampling_params, "routed_experts_prompt_start"
-        ):
+        if request.sampling_params is not None and hasattr(request.sampling_params, "routed_experts_prompt_start"):
             request.sampling_params.routed_experts_prompt_start = max(
                 int(getattr(request.sampling_params, "routed_experts_prompt_start", 0) or 0),
                 snap_computed,
@@ -1978,6 +1984,7 @@ class KVSessionEditor:
         request.update_block_hashes()
         request.prefix_cache_hit_limit = request.get_prefix_cache_hit_limit()
 
+        self._share_prefix(snapshot_id, req_id, snap_computed, private_tail=True)
         self.sessions[req_id] = KVSession(req_id=req_id)
         return True
 

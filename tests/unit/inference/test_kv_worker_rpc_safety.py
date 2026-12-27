@@ -858,3 +858,54 @@ def test_import_preserves_uncomputed_token_and_handles_same_request(monkeypatch)
     assert not cache[:, 2, 3].any()
     assert not cache[:, 3, :2, 0].any()
     assert torch.equal(cache[:, 3, :2, 1], before[:, 2, 1:3, 1])
+
+
+def test_fork_rolls_back_every_reference_when_a_later_group_runs_out(monkeypatch):
+    editor, _ = _parked_editor(monkeypatch)
+    original = [SimpleNamespace(block_id=i, is_null=False, ref_cnt=1) for i in range(6)]
+    first = editor.coordinator.single_type_managers[0]
+    first.req_to_blocks["r"] = original[:3]
+    first.num_cached_block = {"r": 2}
+    second = SimpleNamespace(block_size=4, req_to_blocks={"r": original[3:]}, num_cached_block={"r": 2})
+    editor.coordinator.single_type_managers.append(second)
+    editor.anatomy.groups.append(SimpleNamespace(block_size=4, layer_names=[]))
+    private = SimpleNamespace(block_id=7, is_null=False, ref_cnt=0)
+    free = [private]
+
+    def touch(pages):
+        for page in pages:
+            page.ref_cnt += 1
+
+    def release(pages):
+        for page in pages:
+            page.ref_cnt -= 1
+            if page.ref_cnt == 0:
+                free.append(page)
+
+    def allocate(n):
+        if n > len(free):
+            raise ValueError("out of pages")
+        pages = [free.pop() for _ in range(n)]
+        touch(pages)
+        return pages
+
+    editor.block_pool = SimpleNamespace(
+        is_block_writable=lambda b: b.ref_cnt == 1,
+        get_new_blocks=allocate,
+        free_blocks=release,
+        touch=touch,
+    )
+    with pytest.raises(ValueError, match="out of pages"):
+        editor._share_prefix("r", "child", 10, private_tail=True)
+    assert free == [private] and private.ref_cnt == 0
+    assert all(page.ref_cnt == 1 for page in original)
+    assert all("child" not in m.req_to_blocks and "child" not in m.num_cached_block for m in (first, second))
+
+
+def test_unknown_snapshot_release_does_not_forget_an_active_session(monkeypatch):
+    editor, _ = _parked_editor(monkeypatch)
+    editor._snapshot_reqs = {}
+    editor._pending_forks = {}
+    editor.get_free_block_count = lambda: 12
+    assert not editor.release_snapshot("r")["released"]
+    assert "r" in editor.sessions
