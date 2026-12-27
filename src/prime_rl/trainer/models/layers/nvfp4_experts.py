@@ -3,12 +3,14 @@
 Forward: the GEMM operands are bit-identical to the engines'. Activations go through FlashInfer's per-token NVFP4
 quantizer (the kernel the engines run on the GEMM1 input and, after SwiGLU, on the GEMM2 input), weights through
 vLLM's load-time NVFP4 quantizer (one FP32 scale per expert, E4M3 scales per 16 values). The GEMMs run on the FP4
-tensor cores (cuBLASLt block-scaled NVFP4) with FP32 output, one expert group at a time; the per-token and per-expert
-scales and, after GEMM1, the activation apply to the FP32 result before the single BF16 rounding, as in the engine's
-GEMM epilogue.
+tensor cores (cuBLASLt block-scaled NVFP4) on SM100; SM90 has none, and multiplies the operands dequantized exactly
+into BF16 (E2M1 times E4M3 has at most 6 significant bits) with FP32 accumulation, so only the accumulation order
+differs. Either way the result is FP32, one expert group at a time; the per-token and per-expert scales and, after
+GEMM1, the activation apply to it before the single BF16 rounding, as in the engine's GEMM epilogue.
 
-Backward: MXFP8 dgrad and wgrad on the forward's NVFP4 operands, requantized to MXFP8 straight from their packed form
-(straight through the quantizers).
+Backward (``backward``): ``mxfp8`` runs MXFP8 dgrad and wgrad on the forward's NVFP4 operands, requantized to MXFP8
+straight from their packed form; ``bf16`` runs BF16 dgrad on the weights the forward computed with and BF16 wgrad on
+the BF16 inputs. Both go straight through the quantizers.
 """
 
 import importlib
@@ -22,7 +24,13 @@ from prime_rl.trainer.models.kernels.nvfp4_epilogue import nvfp4_epilogue, swigl
 from prime_rl.trainer.models.kernels.nvfp4_to_mxfp8 import nvfp4_to_mxfp8_columns
 from prime_rl.trainer.models.layers.activations import ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
-from prime_rl.trainer.models.layers.nvfp4_weights import NVFP4ExpertMaster, NVFP4ExpertWeight, quantize_weights
+from prime_rl.trainer.models.layers.nvfp4_weights import (
+    NVFP4ExpertMaster,
+    NVFP4ExpertWeight,
+    dequantize,
+    hopper_kernels,
+    quantize_weights,
+)
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
@@ -34,7 +42,10 @@ _PER_TOKEN_GLOBAL_SCALE_INV = 1.0 / (448.0 * 6.0)
 def quantize_activations(x: torch.Tensor, four_over_six: bool) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """FlashInfer's per-token NVFP4 quantizer, as ``quantize_nvfp4_per_token_input`` and the TRT-LLM MoE's GEMM2
     requantization run it: packed E2M1 ``[M, K // 2]``, E4M3 block scales ``[M, K // 16]``, FP32 decode scales
-    ``[M]``."""
+    ``[M]``. On SM90 the sm90 quantizer gives the same bits (with 4/6, the only scaling it has)."""
+    if torch.cuda.get_device_capability(x.device)[0] == 9:
+        packed, block_scales, token_scales = hopper_kernels().quantize_act(x.contiguous())
+        return packed, block_scales.view(torch.float8_e4m3fn), token_scales
     from flashinfer import SfLayout, nvfp4_quantize
     from flashinfer.quantization.nvfp4_quantization_utils import NVFP44Over6Config
 
@@ -93,6 +104,16 @@ def _nvfp4_grouped_mm(x, weight, bounds: list[int], epilogue) -> None:
                 out=result,
             )
             epilogue(result, expert, start)
+
+
+def _dequantized_grouped_mm(x, weight, bounds: list[int], epilogue) -> None:
+    """`_nvfp4_grouped_mm` on SM90: per expert group, ``x @ weight[e].T`` on the NVFP4 values, dequantized exactly into
+    BF16, with an FP32 result."""
+    x_values = dequantize(x[0], x[1], torch.bfloat16)
+    w_values = dequantize(weight[0], weight[1], torch.bfloat16)
+    for expert, (start, end) in enumerate(zip(bounds[:-1], bounds[1:])):
+        if end > start:
+            epilogue(torch.mm(x_values[start:end], w_values[expert].T, out_dtype=torch.float32), expert, start)
 
 
 def _weight_operands(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -162,12 +183,24 @@ def _mxfp8_backward(grad_output, x, weight, offsets, mx, need_input: bool, need_
     return grad_input, grad_weight
 
 
+def _bf16_backward(grad_output, x, weight, offsets, need_input: bool, need_weight: bool):
+    """BF16 dgrad on the weights the forward computed with (rounded once to BF16) and BF16 wgrad on the BF16 input."""
+    grad_input = grad_weight = None
+    if need_input:
+        w_packed, w_block_scales, expert_scales = weight
+        values = dequantize(w_packed, w_block_scales, torch.float32) * expert_scales.view(-1, 1, 1)
+        grad_input = torch._grouped_mm(grad_output, values.bfloat16(), offs=offsets)
+    if need_weight:
+        grad_weight = torch._grouped_mm(grad_output.transpose(0, 1), x, offs=offsets)
+    return grad_input, grad_weight
+
+
 class _NVFP4GroupedLinear(torch.autograd.Function):
     """``x @ weight[e].T`` per expert group, BF16 out."""
 
     @staticmethod
-    def forward(ctx, x, weight, offsets, bounds, four_over_six, mxfp8):
-        x_quantized = quantize_activations(x, four_over_six)
+    def forward(ctx, x, weight, offsets, bounds, compute):
+        x_quantized = quantize_activations(x, compute.four_over_six)
         w_quantized = _weight_operands(weight)
         token_scales, expert_scales = x_quantized[2], w_quantized[2]
         out = x.new_empty(x.shape[0], weight.shape[1])
@@ -177,23 +210,18 @@ class _NVFP4GroupedLinear(torch.autograd.Function):
             rows = slice(start, start + len(result))
             nvfp4_epilogue(result, token_scales[rows], expert_scales, expert, out[rows])
 
-        _nvfp4_grouped_mm(x_quantized, w_quantized, bounds, epilogue)
-        _save(ctx, weight, w_quantized, *x_quantized, offsets)
-        ctx.mxfp8 = mxfp8
+        compute.grouped_mm(x_quantized, w_quantized, bounds, epilogue)
+        saved = compute.backward_input(x, x_quantized)
+        _save(ctx, weight, w_quantized, *saved, offsets)
+        ctx.compute, ctx.num_input = compute, len(saved)
         return out
 
     @staticmethod
     def backward(ctx, grad_output):
-        (*x_quantized, offsets), w_quantized = _saved(ctx, 4)
-        grads = _mxfp8_backward(
-            grad_output.bfloat16().contiguous(),
-            x_quantized,
-            w_quantized,
-            offsets,
-            ctx.mxfp8,
-            *ctx.needs_input_grad[:2],
-        )
-        return *grads, None, None, None, None
+        (*saved, offsets), w_quantized = _saved(ctx, ctx.num_input + 1)
+        grad_output = grad_output.bfloat16().contiguous()
+        grads = ctx.compute.backward(grad_output, saved, w_quantized, offsets, *ctx.needs_input_grad[:2])
+        return *grads, None, None, None
 
 
 class _NVFP4GatedLinear(torch.autograd.Function):
@@ -202,8 +230,8 @@ class _NVFP4GatedLinear(torch.autograd.Function):
     result, which only the forward has to see in FP32."""
 
     @staticmethod
-    def forward(ctx, x, gate_up, offsets, bounds, four_over_six, mxfp8, activation):
-        x_quantized = quantize_activations(x, four_over_six)
+    def forward(ctx, x, gate_up, offsets, bounds, compute, activation):
+        x_quantized = quantize_activations(x, compute.four_over_six)
         w_quantized = _weight_operands(gate_up)
         token_scales, expert_scales = x_quantized[2], w_quantized[2]
         limit = _swiglu_limit(activation)
@@ -216,32 +244,60 @@ class _NVFP4GatedLinear(torch.autograd.Function):
             rows = slice(start, start + len(result))
             nvfp4_epilogue(result, token_scales[rows], expert_scales, expert, out[rows], gate_up_out[rows], limit)
 
-        _nvfp4_grouped_mm(x_quantized, w_quantized, bounds, epilogue)
-        _save(ctx, gate_up, w_quantized, *x_quantized, offsets, gate_up_out)
-        ctx.mxfp8, ctx.limit = mxfp8, limit
+        compute.grouped_mm(x_quantized, w_quantized, bounds, epilogue)
+        saved = compute.backward_input(x, x_quantized)
+        _save(ctx, gate_up, w_quantized, *saved, offsets, gate_up_out)
+        ctx.compute, ctx.num_input, ctx.limit = compute, len(saved), limit
         return out
 
     @staticmethod
     def backward(ctx, grad_hidden):
-        (*x_quantized, offsets, gate_up_out), w_quantized = _saved(ctx, 5)
+        (*saved, offsets, gate_up_out), w_quantized = _saved(ctx, ctx.num_input + 2)
         grad_gate_up = swiglu_backward(gate_up_out, grad_hidden.bfloat16(), ctx.limit)
-        grads = _mxfp8_backward(grad_gate_up, x_quantized, w_quantized, offsets, ctx.mxfp8, *ctx.needs_input_grad[:2])
-        return *grads, None, None, None, None, None
+        grads = ctx.compute.backward(grad_gate_up, saved, w_quantized, offsets, *ctx.needs_input_grad[:2])
+        return *grads, None, None, None, None
 
 
 class NVFP4ExpertCompute:
-    """Routed experts as vLLM's online ``nvfp4_per_token`` MoE computes them, MXFP8 backward."""
+    """Routed experts as vLLM's online ``nvfp4_per_token`` MoE computes them, with an MXFP8 or a BF16 backward."""
 
-    def __init__(self, mxfp8_kernel: ModuleType, four_over_six: bool, flashinfer_env: dict[str, str]) -> None:
-        if torch.cuda.get_device_capability()[0] != 10:
-            raise RuntimeError("NVFP4 expert compute requires a Blackwell (SM100/SM103) GPU.")
-        # FlashInfer's quantizer reads its division mode from the environment, as on the engines.
-        os.environ.update(flashinfer_env)
-        # The MXFP8 grouped GEMM's own quantizers and scale layouts.
-        self.mxfp8 = importlib.import_module(f"{mxfp8_kernel.__name__}.grouped_gemm")
+    def __init__(
+        self, mxfp8_kernel: ModuleType | None, four_over_six: bool, flashinfer_env: dict[str, str], backward: str
+    ) -> None:
+        major = torch.cuda.get_device_capability()[0]
+        if major == 9:
+            if backward != "bf16" or not four_over_six:
+                raise ValueError(
+                    'NVFP4 expert compute on SM90 needs model.moe.compute.backward = "bf16" and four_over_six = true '
+                    "(the sm90 quantizer always picks block scales with 4/6, as the H200 engines do)."
+                )
+            hopper_kernels()
+            self.grouped_mm = _dequantized_grouped_mm
+        elif major == 10:
+            # FlashInfer's quantizer reads its division mode from the environment, as on the engines.
+            os.environ.update(flashinfer_env)
+            self.grouped_mm = _nvfp4_grouped_mm
+        else:
+            raise RuntimeError(f"NVFP4 expert compute requires an SM90 or SM100 GPU, not SM{major}x.")
         self.four_over_six = four_over_six
-        self.token_group_alignment = mxfp8_kernel.TOKEN_GROUP_ALIGNMENT
+        self.backward_mode = backward
+        if backward == "mxfp8":
+            # The MXFP8 grouped GEMM's own quantizers and scale layouts.
+            self.mxfp8 = importlib.import_module(f"{mxfp8_kernel.__name__}.grouped_gemm")
+            self.token_group_alignment = mxfp8_kernel.TOKEN_GROUP_ALIGNMENT
+        else:
+            # BF16 grouped GEMMs: 16-byte aligned groups
+            self.token_group_alignment = 8
         self.quantized_master_cls = NVFP4ExpertMaster
+
+    def backward_input(self, x: torch.Tensor, x_quantized: tuple[torch.Tensor, ...]) -> tuple[torch.Tensor, ...]:
+        """What the backward reads of a GEMM's input: its NVFP4 operands (MXFP8), or the BF16 input itself."""
+        return x_quantized if self.backward_mode == "mxfp8" else (x,)
+
+    def backward(self, grad_output, saved, w_quantized, offsets, need_input: bool, need_weight: bool):
+        if self.backward_mode == "mxfp8":
+            return _mxfp8_backward(grad_output, saved, w_quantized, offsets, self.mxfp8, need_input, need_weight)
+        return _bf16_backward(grad_output, saved[0], w_quantized, offsets, need_input, need_weight)
 
     def validate(self, experts: "GroupedExperts") -> None:
         if experts.gate_proj is None and experts.gate_up_proj is None:
@@ -274,7 +330,7 @@ class NVFP4ExpertCompute:
             # vLLM quantizes gate and up as one w13 weight with one scale per expert.
             gate_up_proj = torch.cat((to_local(experts.gate_proj), to_local(experts.up_proj)), dim=1)
         hidden = _NVFP4GatedLinear.apply(
-            x.bfloat16(), gate_up_proj.bfloat16(), offsets, bounds, self.four_over_six, self.mxfp8, experts.activation
+            x.bfloat16(), gate_up_proj.bfloat16(), offsets, bounds, self, experts.activation
         )
         down_proj = to_local(experts.down_proj).bfloat16()
-        return _NVFP4GroupedLinear.apply(hidden, down_proj, offsets, bounds, self.four_over_six, self.mxfp8).type_as(x)
+        return _NVFP4GroupedLinear.apply(hidden, down_proj, offsets, bounds, self).type_as(x)

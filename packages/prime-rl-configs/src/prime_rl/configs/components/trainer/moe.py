@@ -104,10 +104,16 @@ class MXFP8MoEComputeConfig(MoEComputeConfigBase):
 
 class NVFP4MoEComputeConfig(MoEComputeConfigBase):
     """Run routed experts with the numerics of vLLM's online ``nvfp4_per_token`` MoE: NVFP4 forward with per-token
-    activation scales and the engines' load-time weight quantizer, MXFP8 backward on the dequantized operands (SM100).
-    In ``rl`` the engines must run ``quantization = "online"`` with ``quantization_config.moe = "nvfp4_per_token"``."""
+    activation scales and the engines' load-time weight quantizer. On SM100 the GEMMs run on the FP4 tensor cores; on
+    SM90 (H200), which has none, on the exactly dequantized operands (E2M1 times E4M3 is exact in BF16) with FP32
+    accumulation, so only the accumulation order differs. In ``rl`` the engines must run ``quantization = "online"``
+    with ``quantization_config.moe = "nvfp4_per_token"``."""
 
     type: Literal["nvfp4"] = "nvfp4"
+    backward: Literal["mxfp8", "bf16"] = "mxfp8"
+    """``mxfp8``: MXFP8 dgrad and wgrad on the forward's NVFP4 operands (SM100). ``bf16``: BF16 dgrad on the weights
+    the forward computed with and BF16 wgrad on the BF16 inputs, straight through the quantizers (SM100 and SM90; SM90
+    needs it)."""
     four_over_six: bool = False
     """Choose each activation block's scale with 4/6 (the lower-error of the max-6 and max-4 scales), as FlashInfer's
     ``FLASHINFER_NVFP4_4OVER6``. ``rl`` applies the same setting to the engines. Weights never use it."""
