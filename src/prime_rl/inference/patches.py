@@ -208,6 +208,11 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
     ``monkey_patch_nixl_bidirectional_turn_start_state``) and the KV up to it, and prefill recomputes the turn's
     output. Without a copy, they hand back nothing. Reporting ``num_tokens`` instead does not help when routed experts
     are returned, because vLLM refuses a load that covers the final token, whose routing rows the caller still needs.
+
+    With Mamba prefix caching and drafts, a turn without a step in flight can lack its final state too. vLLM hands back
+    the state block at a fixed distance from the end of the block table, but the table has a block too many when an
+    earlier step allocated for drafts that were then rejected. And when the accepted drafts end on a block boundary,
+    the state there overwrites the one at the turn's end. Such turns near a boundary also use the copy.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -218,6 +223,16 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
     if getattr(original, "_prime_rl_spec_decode_coverage", False):
         return
 
+    def state_slot_uncertain(self, block_ids, valid: int) -> bool:
+        """Whether the last step's drafts may have moved or overwritten the state after ``valid`` tokens."""
+        for group, blocks in zip(self.kv_cache_config.kv_cache_groups, block_ids):
+            if not issubclass(group.manager_cls, MambaManager):
+                continue
+            drafts, size = group.manager_config.params.num_speculative_blocks, group.block_size
+            if drafts and (len(blocks) - drafts != -(-valid // size) or (valid + drafts) // size * size >= valid):
+                return True
+        return False
+
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
         valid = request.num_tokens - 1
@@ -226,7 +241,8 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
             and params
             and not params.get("do_remote_decode")
             and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
-            and 0 < valid < request.num_computed_tokens
+            and 0 < valid
+            and (valid < request.num_computed_tokens or state_slot_uncertain(self, block_ids, valid))
         ):
             if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
                 state = turn_start_state(self, request.request_id)
@@ -271,8 +287,10 @@ def monkey_patch_nixl_bidirectional_turn_start_state():
     has a state that matches the turn's tokens. The state that prefill sent does: it covers the prompt but its last
     token. Copy it, and any ring buffer that is overwritten the same way, in the step that finishes the prompt, with
     vLLM's own copy-on-write block copies, which run before that step's forward. A copy takes one block per such
-    group for as long as decode keeps the request's other blocks. It is skipped when the KV cache has no free block,
-    and for models with other kinds of cache groups (a sliding window has dropped the blocks an earlier position needs).
+    group for as long as decode keeps the request's other blocks. When the KV cache has no free block, the next step
+    tries again if the first output is still in flight, but not with drafts, whose tokens the state does not hold yet.
+    Models with other kinds of cache groups get no copy (a sliding window has dropped the blocks an earlier position
+    needs).
     """
     from vllm.distributed.kv_transfer.kv_connector.utils import clip_ssm_state_blocks
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
@@ -296,6 +314,8 @@ def monkey_patch_nixl_bidirectional_turn_start_state():
             or not params.get("_remote_blocks_processed")
             or num_new_computed_tokens
             or request.num_output_tokens
+            # Drafts in flight count as computed before they are verified, and the state does not hold them.
+            or request.num_output_placeholders > 1
             or not request.num_computed_tokens
             or request.num_computed_tokens + num_new_tokens < request.num_prompt_tokens
         ):
@@ -1068,8 +1088,7 @@ def _warn_pd_decode_load_refused(request, load_end: int) -> None:
         f"Refused {_PD_DECODE_LOADS_REFUSED['count']} P/D decode KV load(s) since the last warning (e.g. "
         f"routed_experts_prompt_start {request.sampling_params.routed_experts_prompt_start} before the loaded prompt "
         f"end {load_end}), so this decode instance recomputes the prompt for its routing rows. The router is not "
-        "sending routed_experts_prompt_start = prefill start + prefill rows; upgrade vllm-router to "
-        "0.2.9 or later."
+        "sending routed_experts_prompt_start = prefill start + prefill rows."
     )
     _PD_DECODE_LOADS_REFUSED.update(count=0, last_warning=now)
 
