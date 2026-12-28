@@ -89,7 +89,15 @@ class FakeDataLoader:
     def commit(self, step: int, release: bool) -> None:
         pass
 
-    def __init__(self, config: FakeDataLoaderConfig, seq_len: int, dp_world_size: int):
+    def __init__(
+        self,
+        config: FakeDataLoaderConfig,
+        seq_len: int,
+        dp_world_size: int,
+        *,
+        score_centering_topk: int | None = None,
+        vocab_size: int = 120000,
+    ):
         self.world = get_world()
         self.dp_world_size = dp_world_size
         self.non_dp_world_size = self.world.world_size // self.dp_world_size
@@ -100,7 +108,33 @@ class FakeDataLoader:
         self.seq_len = seq_len
         self.generate_samples = config.generate_samples
         self.doc_len = config.doc_len
+        self.score_centering_topk = score_centering_topk
+        self.vocab_size = vocab_size
         self.batch_counter = 0
+
+    def _fake_score_centering_support(self, num_tokens: int, generator: torch.Generator) -> dict[str, object]:
+        if self.score_centering_topk is None:
+            return {
+                "support_ids": None,
+                "support_logprobs": None,
+                "support_offsets": None,
+                "support_replayed": None,
+            }
+        k = min(self.score_centering_topk, self.vocab_size)
+        first = torch.randint(0, self.vocab_size, (num_tokens, 1), generator=generator, dtype=torch.int32)
+        support_ids = ((first + torch.arange(k, dtype=torch.int32)) % self.vocab_size).flatten()
+        # Nonpositive logprobs whose per-token probabilities sum to <= 1.0 (head mass of an unnormalized tail)
+        logits = torch.randn(num_tokens, k, generator=generator)
+        support_logprobs = (torch.log_softmax(logits, dim=-1) - 0.1).flatten()
+        support_offsets = torch.arange(0, num_tokens * k + 1, k, dtype=torch.long)
+        support_replayed = torch.zeros(num_tokens, dtype=torch.bool)
+        return {
+            "support_ids": support_ids,
+            "support_logprobs": support_logprobs,
+            "support_offsets": support_offsets,
+            "support_replayed": support_replayed,
+            "sparse_head_backward": False,
+        }
 
     def wait_for_batch(self) -> None:
         return
@@ -165,10 +199,7 @@ class FakeDataLoader:
             "loss_mask": loss_mask.unsqueeze(0),
             "seq_lens": torch.tensor(sequence_lengths, dtype=torch.long),
             "routed_experts": None,
-            "support_ids": None,
-            "support_logprobs": None,
-            "support_offsets": None,
-            "support_replayed": None,
+            **self._fake_score_centering_support(input_ids.shape[0], generator),
             "mm_refs": None,
             "mm_token_type_ids": None,
             "rl_weights": None,
@@ -201,10 +232,7 @@ class FakeDataLoader:
             "loss_mask": torch.ones(self.seq_len, dtype=torch.bool).unsqueeze(0),
             "seq_lens": torch.tensor([self.seq_len], dtype=torch.long),
             "routed_experts": None,
-            "support_ids": None,
-            "support_logprobs": None,
-            "support_offsets": None,
-            "support_replayed": None,
+            **self._fake_score_centering_support(self.seq_len, generator),
             "mm_refs": None,
             "mm_token_type_ids": None,
             "rl_weights": None,

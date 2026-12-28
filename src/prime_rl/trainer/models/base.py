@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import chain
@@ -74,6 +75,8 @@ class PreTrainedModelPrimeRL(nn.Module):
     supports_tied_word_embeddings: ClassVar[bool] = False
     # Whether the model's n-gram tables must be frozen (`model.freeze_engram_tables`) to train.
     requires_frozen_engram_tables: ClassVar[bool] = False
+    # Regex -> replacement for the submodules of LoRA adapter keys that HF names differently (`convert_adapter_to_hf`).
+    adapter_key_renames: ClassVar[dict[str, str]] = {}
 
     def __init__(self, config) -> None:
         super().__init__()
@@ -220,12 +223,17 @@ class PreTrainedModelPrimeRL(nn.Module):
         Unlike convert_to_hf, this operates on a partial state dict containing only LoRA
         adapter parameters (e.g. `model.layers.N.<submodule>.<proj>.lora_A.weight`). Models
         whose HF naming differs from PrimeRL naming at the submodule level (e.g. NemotronH's
-        unified `mixer` attribute) should override this to perform the rename.
+        unified `mixer` attribute) list the renames in `adapter_key_renames`. vLLM ignores a
+        key it does not know, so a missing rename silently drops that part of the adapter.
 
-        Implementations may mutate state_dict in-place or return a new dict; callers must
-        use the returned value. Default implementation is a no-op.
+        Callers must use the returned value.
         """
-        return state_dict
+        renamed = {}
+        for name, tensor in state_dict.items():
+            for pattern, replacement in cls.adapter_key_renames.items():
+                name = re.sub(pattern, replacement, name)
+            renamed[name] = tensor
+        return renamed
 
     def _init_weights(self, module: nn.Module) -> None:
         """Initialize the parameters and buffers `module` owns directly."""

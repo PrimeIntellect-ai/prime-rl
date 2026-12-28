@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from array import array
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -305,7 +305,7 @@ class TraceMetrics(StatGroup):
         for record in self.records:
             groups.setdefault(episode_group_id(record.episode), []).append(record.trace)
         return solve_counts(
-            group_passed([verdict(trace) for trace in group], [trace.reward for trace in group])
+            group_verdicts([(trace.passed, trace.reward, trace.has_error) for trace in group])
             for group in groups.values()
         )
 
@@ -456,11 +456,16 @@ class TrainMetrics(EpisodeMetrics):
         return out
 
 
-def verdict(trace) -> bool | None:
-    """A trace's pass verdict for the solve metrics: an errored trace the env did not judge did not pass."""
-    if trace.passed is not None:
-        return trace.passed
-    return False if trace.has_error else None
+def group_verdicts(entries: Sequence[tuple[bool | None, float, bool]]) -> list[bool] | None:
+    """Pass verdicts for one group's traces: an errored trace the env did not judge counts as
+    not passed so it does not hide its siblings' verdicts, unless every trace in the group
+    errored without a verdict."""
+    if all(passed is None and has_error for passed, _, has_error in entries):
+        return None
+    return group_passed(
+        [False if passed is None and has_error else passed for passed, _, has_error in entries],
+        [reward for _, reward, _ in entries],
+    )
 
 
 def solve_counts(groups: Iterable[list[bool] | None]) -> tuple[dict[str, float], int]:
@@ -482,7 +487,7 @@ def pass_at_k(records: list[TraceRecord]) -> dict[str, float]:
     for record in records:
         by_example.setdefault(episode_group_id(record.episode), []).append(record.trace)
     verdicts = (
-        group_passed([verdict(trace) for trace in group], [trace.reward for trace in group])
+        group_verdicts([(trace.passed, trace.reward, trace.has_error) for trace in group])
         for group in by_example.values()
     )
     per_example = [compute_pass_metrics(passed) for passed in verdicts if passed is not None]
@@ -735,8 +740,8 @@ class EvalAccumulator:
         self.effective_trace_ids: list[str] = []
         self.policy_versions: set[int] = set()
         self.missing_policy = False
-        # agent -> group id -> (verdict, reward) of each trace
-        self._all_groups: dict[str, dict[str, list[tuple[bool | None, float]]]] = {}
+        # agent -> group id -> (passed, reward, has_error) / (passed, reward) of each trace
+        self._all_groups: dict[str, dict[str, list[tuple[bool | None, float, bool]]]] = {}
         self._eff_groups: dict[str, dict[str, list[tuple[bool | None, float]]]] = {}
         self._agents_all: set[str] = set()
         self._agents_eff: set[str] = set()
@@ -775,7 +780,7 @@ class EvalAccumulator:
             self._all_timeout[1] += 1
             if group_id is not None:
                 self._all_groups.setdefault(trace.agent.name, {}).setdefault(group_id, []).append(
-                    (verdict(trace), reward)
+                    (trace.passed, reward, trace.has_error)
                 )
 
             # Mirror prime_runs.metrics.from_episodes (trainable bucket, else all).
@@ -802,7 +807,7 @@ class EvalAccumulator:
             self._eff_truncated[0] += float(trace.is_truncated)
             self._eff_truncated[1] += 1
             if group_id is not None:
-                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append((verdict(trace), reward))
+                self._eff_groups.setdefault(agent, {}).setdefault(group_id, []).append((trace.passed, reward))
 
     def add_failure(self, failure: DispatchFailure) -> None:
         self.num_failures += 1
@@ -831,7 +836,7 @@ class EvalAccumulator:
             prefix = f"{self.prefix}/all/{agent}"
             out[f"{prefix}/avg@{self.group_size}"] = Stat(self.window.distributions.get(f"{prefix}/reward", ())).mean()
             counts, num_groups = solve_counts(
-                group_passed(*zip(*pairs, strict=True)) for pairs in self._all_groups.get(agent, {}).values()
+                group_verdicts(entries) for entries in self._all_groups.get(agent, {}).values()
             )
             if num_groups:
                 for key, count in counts.items():

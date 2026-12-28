@@ -139,7 +139,7 @@ def test_an_engine_starts_its_per_rank_servers_as_rank_servers(monkeypatch):
     server = engine_module.RankServer(config, [0], {})
     monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
     monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
-    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes: None)
+    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes, timeout=None: None)
     monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
     assert engine_module.serve_per_rank(config) == 1
     [command] = commands
@@ -194,7 +194,7 @@ def test_a_rank_server_takes_its_nearest_nic_unless_its_launcher_or_config_sets_
     server = engine_module.RankServer(config, [0], {})
     monkeypatch.setattr(engine_module, "rank_servers", lambda config, wiring, gpus: [server])
     monkeypatch.setattr(engine_module, "get_physical_gpu_ids", lambda: [0])
-    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes: None)
+    monkeypatch.setattr(engine_module, "stop_process_groups", lambda processes, timeout=None: None)
     monkeypatch.setattr(engine_module, "nic_env", lambda gpu: {"UCX_NET_DEVICES": "mlx5_0:1", "UCX_MAX_RMA_RAILS": "1"})
     monkeypatch.setattr(engine_module.subprocess, "Popen", Exited)
     engine_module.serve_per_rank(config)
