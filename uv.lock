@@ -5631,7 +5631,7 @@ requires-dist = [
     { name = "pybase64", specifier = ">=1.4.2" },
     { name = "pyzmq", specifier = ">=27.1.0" },
     { name = "pyzstd", specifier = ">=0.16.2" },
-    { name = "quack-kernels", marker = "sys_platform == 'linux' and extra == 'quack'", git = "https://github.com/S1ro1/quack?rev=f62009f" },
+    { name = "quack-kernels", marker = "sys_platform == 'linux' and extra == 'quack'", git = "https://github.com/Dao-AILab/quack?rev=77a750c" },
     { name = "renderers", extras = ["multimodal"], editable = "deps/renderers" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "setproctitle", specifier = ">=1.3.0" },
@@ -6438,13 +6438,12 @@ wheels = [
 [[package]]
 name = "quack-kernels"
 version = "0.6.5"
-source = { git = "https://github.com/S1ro1/quack?rev=f62009f#f62009fae5bf325c50d2a17adc7e3397be672dd6" }
+source = { git = "https://github.com/Dao-AILab/quack?rev=77a750c#77a750c0d9548d4a6e23c0f64062d61b3ea420ff" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "einops" },
     { name = "nvidia-cutlass-dsl" },
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
-    { name = "torch-c-dlpack-ext" },
 ]
 
 [[package]]
