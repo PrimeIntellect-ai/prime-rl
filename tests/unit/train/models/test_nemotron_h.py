@@ -7,8 +7,9 @@ from transformers import AutoConfig
 from prime_rl.trainer.models import get_custom_causal_lm_cls
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime, view_mapping
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
-from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHForCausalLM, NemotronHOmniConfig
+from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHOmniConfig
 from prime_rl.trainer.models.nemotron_h.mamba import NemotronHMamba2
+from prime_rl.trainer.models.nemotron_h.modeling_nemotron_h import NemotronHForCausalLM
 from prime_rl.utils.cp import CPContext
 from prime_rl.utils.utils import default_dtype
 

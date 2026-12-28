@@ -7,7 +7,7 @@ from prime_rl.utils.process import set_proc_title
 def main():
     set_proc_title("Pretrain")
     check_mode("pretrain")
-    launch(cli(PretrainConfig), "pretrain")
+    launch(cli(PretrainConfig))
 
 
 if __name__ == "__main__":

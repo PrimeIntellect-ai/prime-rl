@@ -62,12 +62,12 @@ def _logger():
 
 def routes_group(kv_cache_config) -> int:
     """The KV-cache group whose slot mapping addresses the routes: the first full-attention group on the device."""
-    from vllm.v1.kv_cache_interface import is_full_attention_spec
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
     for i, group in enumerate(kv_cache_config.kv_cache_groups):
         if getattr(group, "host_resident", False):
             continue
-        if is_full_attention_spec(group.kv_cache_spec):
+        if issubclass(group.manager_cls, FullAttentionManager):
             return i
     raise ValueError("routed_experts_in_kv_cache needs a full-attention KV cache group")
 
@@ -147,7 +147,7 @@ class RoutesKVSchedulerConnector:
     def __init__(self, kv_cache_manager, requests: dict, kv_connector=None, block_size: int | None = None):
         config = kv_cache_manager.kv_cache_config
         self.group = routes_group(config)
-        self.block_size = config.kv_cache_groups[self.group].kv_cache_spec.block_size
+        self.block_size = config.kv_cache_groups[self.group].block_size
         if partial_block_hits(kv_cache_manager, self.group):
             raise ValueError(
                 "routed_experts_in_kv_cache: this model's prefix-cache hits can end inside a KV-cache block (vLLM "
@@ -510,9 +510,9 @@ class RoutesKVWorkerConnector:
 
     def initialize_output_storage(self, kv_cache_config):
         g = routes_group(kv_cache_config)
-        spec = kv_cache_config.kv_cache_groups[g].kv_cache_spec
-        self.group, self.block_size = g, spec.block_size
-        n_slots = kv_cache_config.num_blocks * spec.block_size
+        block_size = kv_cache_config.kv_cache_groups[g].block_size
+        self.group, self.block_size = g, block_size
+        n_slots = kv_cache_config.num_blocks * block_size
         L, K = self.capturer.shape_per_token
         dev = torch.device("cuda", torch.cuda.current_device())
         if self.capturer.routes is None or self.capturer.routes.shape[0] != n_slots + 1:
@@ -539,7 +539,7 @@ class RoutesKVWorkerConnector:
         _logger().info(
             "routes in KV cache: KV cache group %d (block size %d), routes table %s = %.2f GiB (%d B per token), %s",
             g,
-            spec.block_size,
+            block_size,
             tuple(self.capturer.routes.shape),
             nbytes / 2**30,
             L * K,

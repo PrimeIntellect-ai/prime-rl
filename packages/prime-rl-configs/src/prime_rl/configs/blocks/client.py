@@ -61,6 +61,27 @@ def has_default_base_url(client: BaseClientConfig) -> bool:
     return client.base_url == type(client).model_fields["base_url"].default
 
 
+def reject_derived_endpoints(client: ClientConfig, roles: list[str] | None, client_path: str, roles_path: str) -> None:
+    """Reject the endpoints that a user set while the run starts its own inference: its processes derive the URLs
+    of ``client`` and the P/D ``roles`` of its admin URLs from the run's hosts (``PRL_HOSTS``). The paths name
+    the fields in the error."""
+    hand_set = [
+        name
+        for name, is_set in (
+            (f"{client_path}.base_url", not has_default_base_url(client)),
+            (f"{client_path}.admin_base_url", client.admin_base_url is not None),
+            (roles_path, roles is not None),
+        )
+        if is_set
+    ]
+    if hand_set:
+        raise ValueError(
+            f"{', '.join(hand_set)} cannot be set with [inference]: the run starts the inference servers and its "
+            "processes find them on their own. Remove these fields, or remove [inference] to use a server that "
+            "the run does not start."
+        )
+
+
 def resolve_client_roles(num_clients: int, roles: list[str | None] | None) -> list[str | None]:
     """Collapse uniform per-rank P/D role blocks when one admin client fronts all ranks of a pod."""
     if roles is None:

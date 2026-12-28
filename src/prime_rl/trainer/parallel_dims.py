@@ -225,6 +225,14 @@ class ParallelDims:
             return self._submeshes[name]
         return mesh[name]
 
+    def dense_fsdp_shards(self) -> int:
+        """The FSDP ranks a dense weight is sharded over."""
+        return self.get_mesh("dp_shard_cp").size()
+
+    def expert_fsdp_shards(self) -> int:
+        """The FSDP ranks a routed-expert weight is sharded over."""
+        return self.get_mesh("dp_shard_mod_ep" if self.ep_enabled else "dp_shard_cp").size()
+
     @property
     def data_parallel(self) -> tuple[int, int]:
         """This rank's data-parallel rank and the data-parallel size. Ranks of different data-parallel ranks read

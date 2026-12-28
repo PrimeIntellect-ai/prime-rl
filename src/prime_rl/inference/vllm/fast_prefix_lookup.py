@@ -42,9 +42,9 @@ ACTIVE = True
 VERIFY = os.environ.get(VERIFY_ENV) == "1"
 
 # sha256 (first 16 hex) of the vLLM sources this patch mirrors.
-_FIND_SRC = "8aafda11cf9b0256"
+_FIND_SRC = "20085f4e02e2c518"
 _GET_SRC = "900b7434e95c66f6"
-_SWA_FIND_SRC = "1be2b9cb791af273"
+_SWA_FIND_SRC = "61df37ab496c9ac3"
 
 _FIRST_CHUNK = 16
 _MAX_CHUNK = 1024
@@ -140,21 +140,8 @@ def monkey_patch_fast_prefix_lookup() -> None:
     get_cached_block.__wrapped__ = orig_get
     BlockPool.get_cached_block = get_cached_block
 
-    FA = stm.FullAttentionManager
-    orig_find = FA.__dict__["find_longest_cache_hit"].__func__
-    if _src_hash(orig_find) != _FIND_SRC:
-        logger.warning(
-            "Fast prefix lookup: FullAttentionManager.find_longest_cache_hit source changed, "
-            "patching get_cached_block only"
-        )
-        return
-
-    Sequence = stm.Sequence
     cdiv = stm.cdiv
     resolve_block_hashes = stm.resolve_block_hashes
-    BlockHashListWithBlockSize = stm.BlockHashListWithBlockSize
-    FullAttentionSpec = stm.FullAttentionSpec
-    ChunkedLocalAttentionSpec = stm.ChunkedLocalAttentionSpec
     add = operator.add
     repeat = itertools.repeat
 
@@ -189,17 +176,13 @@ def monkey_patch_fast_prefix_lookup() -> None:
         max_length,
         kv_cache_group_ids,
         block_pool,
-        kv_cache_spec,
-        drop_eagle_block,
+        block_size,
+        manager_config,
         alignment_tokens,
-        dcp_world_size=1,
-        pcp_world_size=1,
+        dcp_world_size,
+        num_request_tokens,
     ):
         # Mirrors FullAttentionManager.find_longest_cache_hit (source hash _FIND_SRC); only Phase 1 differs.
-        assert isinstance(kv_cache_spec, FullAttentionSpec | ChunkedLocalAttentionSpec), (
-            "FullAttentionManager can only be used for full attention and chunked local attention groups"
-        )
-        block_size = kv_cache_spec.block_size
         if dcp_world_size > 1:
             block_size *= dcp_world_size
         block_hashes = resolve_block_hashes(
@@ -211,8 +194,8 @@ def monkey_patch_fast_prefix_lookup() -> None:
         )
         fine_grained = alignment_tokens < block_size and block_size % alignment_tokens == 0
         if fine_grained:
-            assert isinstance(block_hashes, Sequence)
-            full_block_hashes = BlockHashListWithBlockSize(block_hashes, alignment_tokens, block_size)
+            assert isinstance(block_hashes, stm.Sequence)
+            full_block_hashes = stm.BlockHashListWithBlockSize(block_hashes, alignment_tokens, block_size)
         else:
             full_block_hashes = block_hashes
 
@@ -227,7 +210,6 @@ def monkey_patch_fast_prefix_lookup() -> None:
         hit_length = len(computed_blocks[0]) * block_size
 
         if fine_grained:
-            assert isinstance(block_hashes, Sequence)
             scale_factor = block_size // alignment_tokens
             first_partial_idx = len(computed_blocks[0]) * scale_factor
             max_partial_idx = min(
@@ -244,80 +226,11 @@ def monkey_patch_fast_prefix_lookup() -> None:
                 hit_length = (fine_idx + 1) * alignment_tokens
                 break
 
-        if drop_eagle_block and hit_length > 0:
-            hit_length -= min(alignment_tokens, block_size)
         hit_length -= hit_length % alignment_tokens
         num_blocks = cdiv(hit_length, block_size)
         for computed in computed_blocks:
             del computed[num_blocks:]
         return computed_blocks, hit_length
-
-    def find_longest_cache_hit(
-        cls,
-        block_hashes,
-        max_length,
-        kv_cache_group_ids,
-        block_pool,
-        kv_cache_spec,
-        drop_eagle_block,
-        alignment_tokens,
-        dcp_world_size=1,
-        pcp_world_size=1,
-    ):
-        args = (
-            block_hashes,
-            max_length,
-            kv_cache_group_ids,
-            block_pool,
-            kv_cache_spec,
-            drop_eagle_block,
-            alignment_tokens,
-            dcp_world_size,
-            pcp_world_size,
-        )
-        if not (
-            ACTIVE
-            and kv_cache_group_ids
-            and _fast_map(block_pool) is not None
-            and type(block_pool).get_cached_block is get_cached_block
-        ):
-            return orig_find(cls, *args)
-        out = _find_fast(cls, *args)
-        with _LOCK:
-            _STATS["calls"] += 1
-            _STATS["blocks"] += len(out[0][0]) if out[0] else 0
-        if VERIFY:
-            ref = orig_find(cls, *args)
-            same = _block_ids(ref) == _block_ids(out)
-            with _LOCK:
-                _STATS["verified"] += 1
-                if not same:
-                    _STATS["mismatch"] += 1
-                    logger.error(
-                        "Fast prefix lookup verify: find_longest_cache_hit mismatch (%s: hit %d vs %d)",
-                        cls.__name__,
-                        ref[1],
-                        out[1],
-                    )
-            out = ref
-        _log_stats()
-        return out
-
-    find_longest_cache_hit._prime_fast = True
-    find_longest_cache_hit.__wrapped__ = orig_find
-    FA.find_longest_cache_hit = classmethod(find_longest_cache_hit)
-    logger.info(
-        "Fast prefix lookup: patched BlockPool.get_cached_block and FullAttentionManager.find_longest_cache_hit"
-    )
-
-    SWA = stm.SlidingWindowManager
-    orig_swa = SWA.__dict__["find_longest_cache_hit"].__func__
-    if _src_hash(orig_swa) != _SWA_FIND_SRC:
-        logger.warning(
-            "Fast prefix lookup: SlidingWindowManager.find_longest_cache_hit source changed, not patching it"
-        )
-        return
-    SlidingWindowSpec = stm.SlidingWindowSpec
 
     def _swa_find_fast(
         cls,
@@ -325,29 +238,27 @@ def monkey_patch_fast_prefix_lookup() -> None:
         max_length,
         kv_cache_group_ids,
         block_pool,
-        kv_cache_spec,
-        drop_eagle_block,
+        block_size,
+        manager_config,
         alignment_tokens,
-        dcp_world_size=1,
-        pcp_world_size=1,
+        dcp_world_size,
+        num_request_tokens,
     ):
         # Mirrors SlidingWindowManager.find_longest_cache_hit (source hash _SWA_FIND_SRC): the same right-to-left
         # scan over "is block i cached in every group", on block ids looked up a chunk at a time.
-        assert isinstance(kv_cache_spec, SlidingWindowSpec), (
+        assert isinstance(manager_config.params, stm.SlidingWindowManager.Params), (
             "SlidingWindowManager can only be used for sliding window groups"
         )
         assert dcp_world_size == 1, "DCP not support sliding window attn now."
-        assert pcp_world_size == 1, "PCP not support sliding window attn now."
         block_hashes = resolve_block_hashes(
             block_hashes,
             block_pool.hash_block_size,
-            kv_cache_spec.block_size,
+            block_size,
             supports_fine_grained_hash_lookup=cls.supports_fine_grained_hash_lookup,
             alignment_tokens=alignment_tokens,
         )
-        need = cls._contiguous_blocks_for_hit(kv_cache_spec.sliding_window, kv_cache_spec.block_size, drop_eagle_block)
-        max_num_blocks = max_length // kv_cache_spec.block_size
-        block_size = kv_cache_spec.block_size
+        need = cdiv(manager_config.params.sliding_window - 1, block_size)
+        max_num_blocks = max_length // block_size
         m = block_pool.cached_block_hash_to_block
         get = m._cache.get
         suffixes = [_suffix(g) for g in kv_cache_group_ids]
@@ -369,11 +280,8 @@ def monkey_patch_fast_prefix_lookup() -> None:
                 if ids[k] is None:
                     run = 0
                     continue
-                if run == 0 and check_align:
-                    i = lo + k
-                    post_pop_blocks = i if drop_eagle_block else i + 1
-                    if (post_pop_blocks * block_size) % alignment_tokens != 0:
-                        continue
+                if run == 0 and check_align and ((lo + k + 1) * block_size) % alignment_tokens != 0:
+                    continue
                 run += 1
                 if run >= need:
                     match_at = lo + k
@@ -389,69 +297,74 @@ def monkey_patch_fast_prefix_lookup() -> None:
             for s in suffixes
         )
         if match_at < 0:
-            while block_size != alignment_tokens and len(computed_blocks[0]) * block_size % alignment_tokens != 0:
+            while check_align and len(computed_blocks[0]) * block_size % alignment_tokens != 0:
                 for computed in computed_blocks:
                     computed.pop()
-        if drop_eagle_block and computed_blocks[0]:
-            for computed in computed_blocks:
-                computed.pop()
-            while block_size != alignment_tokens and len(computed_blocks[0]) * block_size % alignment_tokens != 0:
-                for computed in computed_blocks:
-                    computed.pop()
-        hit_length = len(computed_blocks[0]) * block_size
-        return computed_blocks, hit_length
+        return computed_blocks, len(computed_blocks[0]) * block_size
 
-    def swa_find_longest_cache_hit(
-        cls,
-        block_hashes,
-        max_length,
-        kv_cache_group_ids,
-        block_pool,
-        kv_cache_spec,
-        drop_eagle_block,
-        alignment_tokens,
-        dcp_world_size=1,
-        pcp_world_size=1,
-    ):
-        args = (
+    def _install(manager, src_hash: str, find_fast, stat: str) -> None:
+        orig = manager.__dict__["find_longest_cache_hit"].__func__
+        if _src_hash(orig) != src_hash:
+            logger.warning(
+                f"Fast prefix lookup: {manager.__name__}.find_longest_cache_hit source changed, not patching it"
+            )
+            return
+
+        def find_longest_cache_hit(
+            cls,
             block_hashes,
             max_length,
             kv_cache_group_ids,
             block_pool,
-            kv_cache_spec,
-            drop_eagle_block,
+            block_size,
+            manager_config,
             alignment_tokens,
-            dcp_world_size,
-            pcp_world_size,
-        )
-        if not (
-            ACTIVE
-            and kv_cache_group_ids
-            and _fast_map(block_pool) is not None
-            and type(block_pool).get_cached_block is get_cached_block
+            dcp_world_size=1,
+            num_request_tokens=None,
         ):
-            return orig_swa(cls, *args)
-        out = _swa_find_fast(cls, *args)
-        with _LOCK:
-            _STATS["swa_calls"] += 1
-        if VERIFY:
-            ref = orig_swa(cls, *args)
-            same = _block_ids(ref) == _block_ids(out)
+            args = (
+                block_hashes,
+                max_length,
+                kv_cache_group_ids,
+                block_pool,
+                block_size,
+                manager_config,
+                alignment_tokens,
+                dcp_world_size,
+                num_request_tokens,
+            )
+            if not (
+                ACTIVE
+                and kv_cache_group_ids
+                and _fast_map(block_pool) is not None
+                and type(block_pool).get_cached_block is get_cached_block
+            ):
+                return orig(cls, *args)
+            out = find_fast(cls, *args)
             with _LOCK:
-                _STATS["verified"] += 1
-                if not same:
-                    _STATS["mismatch"] += 1
-                    logger.error(
-                        "Fast prefix lookup verify: sliding-window find_longest_cache_hit mismatch (%s: hit %d vs %d)",
-                        cls.__name__,
-                        ref[1],
-                        out[1],
-                    )
-            out = ref
-        _log_stats()
-        return out
+                _STATS[stat] += 1
+                _STATS["blocks"] += len(out[0][0]) if out[0] else 0
+            if VERIFY:
+                ref = orig(cls, *args)
+                same = _block_ids(ref) == _block_ids(out)
+                with _LOCK:
+                    _STATS["verified"] += 1
+                    if not same:
+                        _STATS["mismatch"] += 1
+                        logger.error(
+                            "Fast prefix lookup verify: find_longest_cache_hit mismatch (%s: hit %d vs %d)",
+                            cls.__name__,
+                            ref[1],
+                            out[1],
+                        )
+                out = ref
+            _log_stats()
+            return out
 
-    swa_find_longest_cache_hit._prime_fast = True
-    swa_find_longest_cache_hit.__wrapped__ = orig_swa
-    SWA.find_longest_cache_hit = classmethod(swa_find_longest_cache_hit)
-    logger.info("Fast prefix lookup: patched SlidingWindowManager.find_longest_cache_hit")
+        find_longest_cache_hit._prime_fast = True
+        find_longest_cache_hit.__wrapped__ = orig
+        manager.find_longest_cache_hit = classmethod(find_longest_cache_hit)
+        logger.info(f"Fast prefix lookup: patched {manager.__name__}.find_longest_cache_hit")
+
+    _install(stm.FullAttentionManager, _FIND_SRC, _find_fast, "calls")
+    _install(stm.SlidingWindowManager, _SWA_FIND_SRC, _swa_find_fast, "swa_calls")

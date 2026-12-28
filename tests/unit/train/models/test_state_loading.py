@@ -32,7 +32,6 @@ from prime_rl.trainer.models import (
     Inkling2LoopTextConfig,
     Inkling2TextConfig,
     LagunaConfig,
-    LagunaForCausalLM,
     MiniMaxM2Config,
     MuseGlimmerConfig,
     MuseGlimmerTextConfig,
@@ -54,6 +53,7 @@ from prime_rl.trainer.models.dequantize import Dequantize, dequantize_weight
 from prime_rl.trainer.models.gpt_oss.converting_gpt_oss import conversion_chain as gpt_oss_chain
 from prime_rl.trainer.models.inkling2.converting_inkling2 import conversion_chain as inkling2_chain
 from prime_rl.trainer.models.laguna.converting_laguna import conversion_chain as laguna_chain
+from prime_rl.trainer.models.laguna.modeling_laguna import LagunaForCausalLM
 from prime_rl.trainer.models.qwen3_8_flash_next.converting_qwen3_8_flash_next import (
     conversion_chain as ngram_chain,
 )

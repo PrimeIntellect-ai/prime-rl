@@ -20,10 +20,16 @@ LINK_TIMEOUT_S = 300.0
 LINK_POLL_S = 0.5
 
 
+def _attempt_key(log_dir: str | Path | None) -> str | None:
+    """How the record names an attempt: its resolved log dir, so that a relative path or a ``latest`` link of the
+    launcher matches the absolute one of its components."""
+    return str(Path(log_dir).resolve()) if log_dir else None
+
+
 def _entry(record: dict[str, Any], monitor: str, expected: int) -> dict[str, Any]:
     """This attempt's entry for ``monitor``, started over when the record holds a
     previous attempt's."""
-    attempt = os.getenv(ATTEMPT_VAR)
+    attempt = _attempt_key(os.getenv(ATTEMPT_VAR))
     entry = record.get(monitor)
     if entry is None or entry.get("attempt") != attempt:
         entry = record[monitor] = {"attempt": attempt, "expected": expected, "links": {}}
@@ -66,7 +72,7 @@ def wait_for_links(
     (a component failed, or the run ended) or ``timeout`` passes, and returns what is
     in by then."""
     path = get_links_path(output_dir)
-    attempt = str(attempt_log_dir)
+    attempt = _attempt_key(attempt_log_dir)
     deadline = time.monotonic() + timeout
     while True:
         try:

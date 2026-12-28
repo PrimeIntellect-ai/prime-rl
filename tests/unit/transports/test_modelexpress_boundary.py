@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[3]
 @pytest.mark.parametrize(
     "relative_path",
     [
-        "src/prime_rl/transports/weights/modelexpress.py",
+        "src/prime_rl/transports/weights/sender/modelexpress.py",
+        "src/prime_rl/transports/weights/receiver/modelexpress.py",
         "src/prime_rl/inference/vllm/worker/modelexpress.py",
     ],
 )
@@ -49,7 +50,7 @@ def test_modelexpress_adapter_uses_only_public_clients(relative_path):
                     continue
                 assert (owner.attr, node.attr) == ("_trainer", "worker_id")
 
-    if relative_path == "src/prime_rl/transports/weights/modelexpress.py":
+    if relative_path == "src/prime_rl/transports/weights/sender/modelexpress.py":
         mesh = next(
             node
             for node in ast.walk(source)
@@ -107,7 +108,6 @@ def test_modelexpress_worker_initializes_once_per_worker_id(monkeypatch):
     import torch
 
     import prime_rl.inference.vllm.worker.modelexpress as worker_module
-    import prime_rl.trainer.models  # noqa: F401  (its import reads GPU properties, which the stub below lacks)
 
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(uuid="gpu-a"))
     monkeypatch.setattr(worker_module, "os", SimpleNamespace(getpid=lambda: 100))
@@ -214,7 +214,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     import torch
     from torch import nn
 
-    import prime_rl.transports.weights.modelexpress as sender_module
+    import prime_rl.transports.weights.sender.modelexpress as sender_module
     from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
 
     class PackedModel(nn.Module):
@@ -307,7 +307,7 @@ def test_modelexpress_worker_forwards_generator_buffer_config():
 def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome):
     from prime_rl.utils.pathing import marker_exists
 
-    source = ast.parse((ROOT / "src/prime_rl/transports/weights/modelexpress.py").read_text())
+    source = ast.parse((ROOT / "src/prime_rl/transports/weights/sender/modelexpress.py").read_text())
     sender = next(
         node for node in source.body if isinstance(node, ast.ClassDef) and node.name == "ModelExpressWeightSender"
     )

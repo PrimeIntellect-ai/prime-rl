@@ -1,0 +1,24 @@
+# INTELLECT-4 SFT at 256k context with the DeepSeek V4 Flash GPU overlays.
+#
+#   uv run sft @ recipes/intellect-4/sft.toml @ recipes/intellect-4/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/intellect-4/sft.toml @ recipes/intellect-4/gpu/sft/b200.toml @ recipes/data/sft/math.toml
+#   uv run sft @ recipes/intellect-4/sft.toml @ recipes/intellect-4/gpu/sft/b300.toml @ recipes/data/sft/math.toml
+
+[slurm]
+
+[model]
+name = "PrimeIntellect/INTELLECT-4-bf16"
+fused_lm_head_token_chunk_size = 2048
+
+[optim]
+type = "muon"
+
+[data]
+seq_len = 262144
+
+[renderer]
+name = "intellect-4"
+
+[ckpt]
+interval = 100
+keep_last = 3

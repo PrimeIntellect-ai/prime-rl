@@ -20,7 +20,7 @@ from prime_rl.control.types import (
     StepActionRequest,
     TransferProgress,
 )
-from prime_rl.trainer.ckpt_sync import get_remote_steps
+from prime_rl.utils.ckpt_store import get_remote_steps
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_step_path
 
 

@@ -10,6 +10,8 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.clients import InferenceClient, connect_frozen_client
+from prime_rl.orchestrator.utils import group_passed
+from prime_rl.utils.logger import get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
@@ -39,16 +41,50 @@ def iter_trainable_traces(episodes: list[vf.Episode] | list[EpisodeHead]):
                 yield episode, trace
 
 
-def is_solved_all(traces: Iterable[TraceHead]) -> bool:
-    """Whether every trace in the group solved the task (``reward >= 1``)."""
-    items = list(traces)
-    return bool(items) and all(trace.reward >= 1.0 for trace in items)
+def has_uniform_reward(traces: Iterable[TraceHead]) -> bool:
+    """Whether every trace in the group has the same reward, so the group carries no signal."""
+    return len({trace.reward for trace in traces}) == 1
 
 
-def is_solved_none(traces: Iterable[TraceHead]) -> bool:
-    """Whether no trace in the group achieved a positive reward (``reward <= 0``)."""
-    items = list(traces)
-    return bool(items) and all(trace.reward <= 0.0 for trace in items)
+_WARNED_NO_VERDICT: set[str] = set()
+
+
+def shaping_passed(traces: Iterable[TraceHead], env_name: str) -> list[bool]:
+    """Whether each trace passed, for the length penalty, the pass-rate window and the difficulty pool.
+
+    A group without a verdict (``group_passed`` is None) counts ``reward >= 1`` as passed for the traces
+    the env did not judge, the rule these used before ``Task.passed``, and warns once per env."""
+    traces = list(traces)
+    passed = group_passed([trace.passed for trace in traces], [trace.reward for trace in traces])
+    if passed is not None:
+        return passed
+    if env_name not in _WARNED_NO_VERDICT:
+        _WARNED_NO_VERDICT.add(env_name)
+        get_logger().warning(
+            f"Env {env_name!r} gives no verdict (Task.passed) and its rewards are not all 0 or 1, so the length "
+            "penalty, pass-rate window and difficulty pool count reward >= 1 as passed. Define Task.passed for "
+            "its tasks."
+        )
+    return [trace.reward >= 1.0 if trace.passed is None else trace.passed for trace in traces]
+
+
+def pass_rate(traces: list[TraceHead], env_name: str) -> float:
+    """Fraction of a nonempty group's trainable traces that passed (``shaping_passed``)."""
+    passed = shaping_passed(traces, env_name)
+    return sum(passed) / len(passed)
+
+
+def pass_rate_skip_reason(
+    rate: float, min_pass_rate: float, max_pass_rate: float, *, skip_solved_all: bool
+) -> str | None:
+    """Shared eligibility check for training groups and subsequent task draws."""
+    if skip_solved_all and rate == 1.0:
+        return "solved all"
+    if rate < min_pass_rate:
+        return "below min_pass_rate"
+    if rate > max_pass_rate:
+        return "above max_pass_rate"
+    return None
 
 
 class Algorithm:
@@ -61,15 +97,18 @@ class Algorithm:
     - :meth:`score_group`: cohort-relative credit on the orchestrator, one advantage per trace.
     """
 
+    skip_uniform_reward = False
+    """Whether groups whose traces all have the same reward are excluded from training: true for
+    algorithms whose credit is relative to the group, where such a group earns no advantage."""
+
+    pool_by_default = False
+    """Whether a finite taskset defaults to the difficulty-pool sampler, which stops drawing tasks
+    every rollout passed: true for the group-relative algorithms."""
+
     def __init__(self, config: AlgoConfig, clients: InferenceClient):
         self.action_loss_type = config.action_loss_type
         self.clients = clients
         self.connected: InferenceClient | None = None
-
-    @property
-    def skip_solved_all_and_none(self) -> bool:
-        """Whether solved-all and solved-none groups are excluded from training."""
-        return self.action_loss_type == "rl"
 
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""

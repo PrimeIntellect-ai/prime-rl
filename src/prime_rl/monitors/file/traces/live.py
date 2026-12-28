@@ -20,13 +20,16 @@ import json
 import sys
 import threading
 import time
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import msgspec
-from verifiers.v1.delta import EpisodeAssembly
 
 from prime_rl.monitors.file.traces import get_trace_dir
+
+if TYPE_CHECKING:
+    from verifiers.v1.delta import EpisodeAssembly
 
 STAGES = ("pending", "boot", "setup", "running", "finalize", "scoring", "done", "error")
 
@@ -67,7 +70,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
     for line in data[:end].splitlines():
         if not line.strip():
             continue
-        delta = msgspec.json.decode(line)
+        delta = msgspec.json.decode(line, type=getattr(assembly, "delta_type", dict))
         dispatch = delta.pop("dispatch", dispatch)
         # KeyError("open") when a file lost its header line, IndexError when it lost a
         # delta that later links point into (the live buffer drops the oldest under load)
@@ -78,6 +81,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
 def read_live(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """``(dispatch, trace)`` folded from one live file, None when the file vanished
     (its episode finished), nothing has landed in it yet, or it does not fold."""
+    EpisodeAssembly = import_module("verifiers.v1.delta").EpisodeAssembly
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -98,7 +102,8 @@ class LiveFolds:
     since the last one and applies them to the assembly it already holds. Kept per process
     by a long-lived reader (the dashboard); the CLI folds from scratch."""
 
-    def __init__(self) -> None:
+    def __init__(self, factory=None) -> None:
+        self.factory = factory if factory is not None else import_module("verifiers.v1.delta").EpisodeAssembly
         self._folds: dict[Path, tuple[int, dict[str, Any], EpisodeAssembly]] = {}
         # the list and the single-trace endpoints serve from one cache on a thread pool:
         # a delta must fold once, and a caller serializes a copy, never the growing fold
@@ -111,9 +116,9 @@ class LiveFolds:
             except FileNotFoundError:
                 self._folds.pop(path, None)
                 return None
-            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, EpisodeAssembly())
+            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, self.factory())
             if size < consumed:  # the file was replaced
-                consumed, dispatch, assembly = 0, {}, EpisodeAssembly()
+                consumed, dispatch, assembly = 0, {}, self.factory()
             if size > consumed:
                 try:
                     with path.open("rb") as f:

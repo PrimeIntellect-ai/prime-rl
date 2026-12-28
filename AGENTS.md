@@ -8,6 +8,10 @@
 - **Context parallelism**: a module that needs CP state holds a `CPContext` (`models/base.py`) as `self.cp_context`, defaulting to `CPContext()`, which is the non-CP case; `PreTrainedModelPrimeRL` supplies that default. `setup_context_parallel` in `utils/cp.py` builds one `CPContext` and assigns it to every module that has the field, so each module holds the same frozen object.
 - **Compiled decoder layers**: each decoder layer is compiled on its own, and Dynamo guards on the `_base` (the tensor a view was created from) of each layer's input, so every layer's input must share the same base layout. A layer must not return a view of a differently shaped buffer (allocate custom-op outputs in their final shape), and layer 0's input must not be a view of a larger tensor. Make per-layer slices of a stacked tensor contiguous before passing them in (e.g. `routed_experts[:, :, layer_idx].contiguous()`): activation offloading copies saved tensors densely, so a strided view fails the compiled backward's stride check. Pass args named in `DYNAMIC_INT_ARGS` and `DYNAMIC_TENSOR_ARG_DIMS` (`trainer/model.py`) by keyword. With `TORCH_LOGS=recompiles`, each layer type of a new model should compile once.
 - **NCCL communicators**: every process group holds its own communicator, about 0.1 GiB per GPU idle and several GiB once used. Reuse a group with the same rank set (a one-dimension `_flatten` creates a new one unless it spans the world). Collectives on one communicator run one at a time and every rank must issue them in the same order, so two users of a shared group need a data dependency that fixes their order. Give a group its own communicator only when a latency-critical collective would otherwise queue behind large collectives running on another stream (FSDP all-gather prefetch, reduce-scatter, HSDP all-reduce).
+- **Back-compat**: unless a change says otherwise:
+  - Keep checkpoints back-compatible for three release cycles, so that a run from an older prime-rl version can still resume. The same applies to the other run-directory files that prime-rl reads, such as the saved config that `tools/convert_dcp_to_bf16.py` exports from. Mark each shim with a `# TODO(<version>): remove ...` note that says what to remove and why the shim exists. `<version>` is three minor releases after the first release that ships the shim (first shipped in 0.13.x: `TODO(0.16.0)`). Each release removes the shims whose version has come.
+  - Don't keep configs or CLI flags back-compatible. Users migrate their configs. List each renamed or removed field under the PR's breaking changes, with its migration.
+  - No code outside prime-rl calls its Python APIs: change an API together with its callers, without a shim.
 - **Zen of Python**: remember the Zen of Python when writing code.
 ```
 Beautiful is better than ugly.
@@ -69,8 +73,9 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 `prime-rl` owns run config resolution and process launch; external orchestrators (such as `prime-factory-operator`) only materialize infrastructure.
 
 - Put role-specific vLLM flags, parallelism, kernel workarounds, role env vars, and router/transport settings in `prime-rl-configs` (`InferenceSection.engine_config(role=...)`, `components()`, `dump_components`), never only in SLURM templates.
-- Ship `[project.scripts]` entrypoints (like `router` and `engine`) for non-trivial role/service startup, reading mounted JSON configs plus minimal pod inputs (`POD_IP`, `JOB_COMPLETION_INDEX`, peer URLs).
-- Keep orchestrator helpers (like `resolve_client_roles`) compatible with both SLURM per-rank external LB and Kubernetes per-pod internal DP.
+- Ship `[project.scripts]` entrypoints (like `router` and `engine`) for non-trivial role/service startup. Each reads its mounted JSON config plus the wiring env (`PRL_HOSTS`, `PRL_COMPONENT`, `PRL_NODE_RANK`), and derives every peer address from them. Never add a launcher-specific env var or CLI flag for an address.
+- Every launcher runs engines the same way: `engine @ engine.json` once per node, which starts one API server per local data parallel rank.
+- Put how a component starts in its config class (`command`, `kind`, `admin_token_use()`), where it runs in `placement()`, and its startup (env defaults, token, limits) in the process itself (`prime_rl.utils.startup.start_component`). A launcher only runs `launch.json` (`dump_launch`): the init step, then `<command> @ <key>.json` on each node. The node agent (`prime_rl.entrypoints.node_agent`) does this for the local and SLURM launchers; never give it a component-specific rule.
 
 ## Git
 
@@ -79,6 +84,6 @@ Write tests as plain functions with pytest fixtures. Don't use class-based tests
 ## GitHub
 
 - **Draft PRs**: always create PRs as drafts (`gh pr create --draft`) to avoid triggering CI unnecessarily.
-- **GPU CI**: pushes to a draft PR don't run GPU tests. Pushes to a non-draft PR run only the fast `Tiny (GPU)` job. The full GPU suite runs on the PR's current commit when someone applies the `gpu-ci` label. Only when the user asks, request a run with `gh pr edit <num> --add-label gpu-ci`. The workflow removes the label, so re-add it after new pushes.
+- **GPU CI**: pushes to a draft PR don't run GPU tests. Pushes to a non-draft PR run the fast `Tiny (GPU)` job. The full GPU suite runs on the PR's current commit when someone applies the `gpu-ci` label. Both run only the test groups the PR's changes can break (`scripts/gpu_ci.py`). Only when the user asks, request a run with `gh pr edit <num> --add-label gpu-ci`. The workflow removes the label, so re-add it after new pushes.
 - **Pull requests**: do not include a "test plan" section in PR descriptions unless you actually ran tests to verify the changes or the user explicitly asked for one.
 - **Keep PR descriptions in sync**: every time you push commits to a PR, also update the PR description (`gh pr edit <num> --body-file ...`) so it reflects the current state of the branch — not just what was true when the PR was opened. Preserve any auto-generated blocks (e.g. `<!-- CURSOR_SUMMARY -->`).

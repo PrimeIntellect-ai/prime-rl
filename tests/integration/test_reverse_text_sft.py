@@ -7,7 +7,14 @@ from torch.distributed.checkpoint.format_utils import dcp_to_torch_save
 
 from tests.conftest import ProcessResult
 from tests.integration.dashboard_smoke import make_dashboard_test
-from tests.utils import check_hf_load, check_loss_goes_down, check_no_error, convert_checkpoint, strip_escape_codes
+from tests.utils import (
+    check_hf_load,
+    check_loss_goes_down,
+    check_no_error,
+    convert_checkpoint,
+    shared_gpu_args,
+    strip_escape_codes,
+)
 
 pytestmark = [pytest.mark.slow, pytest.mark.gpu]
 
@@ -157,6 +164,7 @@ def rl_from_checkpoint_process(
         output_dir.as_posix(),
         "--run.name",
         RL_FROM_CHECKPOINT_RUN_NAME,
+        *shared_gpu_args(),
     ]
     return run_process(cmd, timeout=RL_TIMEOUT)
 
@@ -227,10 +235,10 @@ def test_convert_final_checkpoint(sft_resume_process: ProcessResult, run_dir: Pa
     """The final DCP checkpoint converts to bf16 and fp8, and the exports reload in HF."""
     assert sft_resume_process.returncode == 0
     step_dir = run_dir / "checkpoints" / "step_10"
-    convert_checkpoint("dcp_to_bf16", step_dir)
-    convert_checkpoint("dcp_to_fp8", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_bf16.py", step_dir)
+    convert_checkpoint("tools/convert_dcp_to_fp8.py", step_dir)
     check_hf_load(step_dir / "weights")
-    convert_checkpoint("fp8_to_bf16", step_dir / "weights-FP8", tmp_path / "dequant")
+    convert_checkpoint("tools/convert_fp8_to_bf16.py", step_dir / "weights-FP8", tmp_path / "dequant")
     check_hf_load(tmp_path / "dequant")
 
 

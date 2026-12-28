@@ -25,11 +25,12 @@ _stock_init = kernel_sm90.FlashAttentionDSABackwardSm90.__init__
 _sm100_topk_clamp: int | None = None
 _sm100_stock_init = kernel_sm100.FlashAttentionDSABackwardSm100.__init__
 # The `generic_m64` backend's kernels: the stock one and, since cuDNN frontend 1.32, one deterministic subclass per
-# dKV shard count or relay cluster size.
+# dKV shard count, relay cluster size or (1.33) conflict-rank dKV layout.
 _SM100_GENERIC_KERNELS = (
     kernel_sm100.FlashAttentionDSABackwardSm100,
     *kernel_sm100_deterministic._DETERMINISTIC_KERNELS.values(),
     *kernel_sm100_deterministic._DETERMINISTIC_RELAY_KERNELS.values(),
+    *kernel_sm100_deterministic._RANK_KERNELS.values(),
 )
 
 
@@ -43,16 +44,15 @@ def topk_clamp(max_slots: int) -> int:
 
 
 def main_kernel_key(key: tuple) -> tuple:
-    *static_key, have_topk_length, max_topk = key
-    if not isinstance(have_topk_length, bool) or not isinstance(max_topk, int):
-        raise RuntimeError(f"the cuDNN DSA main-kernel key no longer ends in (have_topk_length, max_topk): {key}")
-    if not have_topk_length:
+    if not isinstance(key, interface_sm90._Sm90MainCompileKey):
+        raise RuntimeError(f"unexpected cuDNN SM90 DSA main-kernel key type {type(key).__name__}: {key}")
+    if not key.have_topk_length:
         return key
     if _topk_clamp is None:
         raise RuntimeError("a cuDNN DSA backward call with topk_length must go through cudnn_dsa_patch")
-    if max_topk > _topk_clamp:
-        raise ValueError(f"slot width {max_topk} exceeds the cuDNN DSA backward's compiled clamp {_topk_clamp}")
-    return (*static_key, have_topk_length, _topk_clamp)
+    if key.max_topk > _topk_clamp:
+        raise ValueError(f"slot width {key.max_topk} exceeds the cuDNN DSA backward's compiled clamp {_topk_clamp}")
+    return key._replace(max_topk=_topk_clamp)
 
 
 def _init_with_clamped_max_topk(self, *args, have_topk_length: bool, max_topk: int, **kwargs) -> None:
@@ -135,10 +135,12 @@ def sm100_main_kernel_key(key: tuple) -> tuple:
     return (backend, *static_key, _sm100_topk_clamp, has_topk_length)
 
 
-def _sm100_init_with_clamped_max_topk(self, element_dtype, head_dim, head_dim_v, block_tile, max_topk=0) -> None:
+def _sm100_init_with_clamped_max_topk(
+    self, element_dtype, head_dim, head_dim_v, block_tile, max_topk=0, pool_size=0
+) -> None:
     if _sm100_topk_clamp is not None and type(self) in _SM100_GENERIC_KERNELS:
         max_topk = _sm100_topk_clamp
-    _sm100_stock_init(self, element_dtype, head_dim, head_dim_v, block_tile, max_topk)
+    _sm100_stock_init(self, element_dtype, head_dim, head_dim_v, block_tile, max_topk, pool_size)
 
 
 def patch_sm100_compile_cache() -> None:

@@ -184,7 +184,8 @@ def checkpoint_snapshots(trace: dict) -> list[dict]:
     """The snapshots the checkpoint a saved trace continues from holds: the box's and
     those of the VMs stopped with it."""
     entry = restore_entry(trace)
-    # TODO: remove the fallback once verifiers without `Checkpoint.snapshots` is gone.
+    # TODO(0.15.0): remove the fallback and `legacy_point` in its test. It reads traces
+    # saved by verifiers without `Checkpoint.snapshots`.
     if "snapshots" not in entry:
         return [entry["snapshot"]]
     return list(entry["snapshots"].values())
@@ -235,8 +236,10 @@ class EnvWorker:
         config: EnvConfig,
         address: str,
         max_concurrent: int | None,
+        owner: str | None = None,
     ) -> None:
         self.address = address
+        self.owner = owner
         self.taskset_id = config.taskset.id
         self.env = load_environment(config)
         self.task_cls = type(self.env.taskset).task_type()
@@ -445,7 +448,7 @@ class EnvWorker:
             route = method.decode()
             raw = msgpack.unpackb(payload, raw=False)
             if route == "health":
-                response: BaseResponse = HealthResponse()
+                response: BaseResponse = HealthResponse(owner=self.owner)
             elif route == "run":
                 # Registered in the dispatch loop, before this task first runs
                 try:

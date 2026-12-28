@@ -10,12 +10,14 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
+from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.orchestrator.algo.base import Algorithm
 from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.types import Progress
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
-from prime_rl.transports.payload import PayloadHook, sample_payload_urls, wait_for_deletes
+from prime_rl.transports.payload import sample_payload_urls, wait_for_deletes
+from prime_rl.transports.payload_hook import PayloadHook
 from tests.unit.orchestrator.test_train_sink import episode, trace, whole_episode
 
 
@@ -31,7 +33,7 @@ def kept(hook: PayloadHook, **kwargs) -> vf.Trace:
 def payload_sink(*, constant=True, batch_size=100) -> TrainSink:
     config = OrchestratorConfig(batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1)
     env = SimpleNamespace(
-        config=SimpleNamespace(group_size=1),
+        config=SimpleNamespace(group_size=1, curriculum=CurriculumConfig()),
         sampling_at=lambda step: SimpleNamespace(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,

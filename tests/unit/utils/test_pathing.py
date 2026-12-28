@@ -75,10 +75,12 @@ def test_dir_with_checkpoints_cleaned_when_flag_set(tmp_path):
     (run_dir / "checkpoints").mkdir()
     (run_dir / "checkpoints" / "step_0").mkdir()
     (run_dir / "logs").mkdir()
+    (run_dir / "launcher").mkdir()
 
     validate_run_dir(run_dir, output_dir=tmp_path, resuming=False, clean=True)
 
-    assert not run_dir.exists()
+    # The launch that cleans keeps its own files in launcher/.
+    assert [entry.name for entry in run_dir.iterdir()] == ["launcher"]
 
 
 def test_clean_on_nonexistent_dir_is_noop(tmp_path):
@@ -174,3 +176,18 @@ def test_resolve_latest_ckpt_step_skips_incomplete_trainer_checkpoint(tmp_path):
     assert resolve_latest_ckpt_step(tmp_path) == 2
     (get_step_path(tmp_path, 3) / "trainer" / ".metadata").touch()
     assert resolve_latest_ckpt_step(tmp_path) == 3
+
+
+@pytest.mark.parametrize("run_id", ["..", "../keep", "a/../../keep", ""])
+def test_a_run_id_that_is_not_one_path_component_deletes_nothing(tmp_path, monkeypatch, run_id):
+    # The bundle of a submission is replaced by run ID; these IDs would name launcher/keep, outside the bundles.
+    from prime_rl.configs.entrypoints.inference import InferenceConfig
+    from prime_rl.entrypoints.attempt import write_bundle
+
+    run_dir = tmp_path / "run"
+    keep = run_dir / "launcher" / "keep"
+    keep.mkdir(parents=True)
+    monkeypatch.setenv("PRL_RUN_ID", run_id)
+    with pytest.raises(ValueError, match="is not a run ID"):
+        write_bundle(InferenceConfig(output_dir=run_dir), run_dir)
+    assert keep.exists()

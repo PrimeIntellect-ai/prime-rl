@@ -6,7 +6,7 @@ from transformers.models.llama.configuration_llama import LlamaConfig
 
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
-from prime_rl.trainer.models.llama import LlamaForCausalLM as PrimeRLLlamaForCausalLM
+from prime_rl.trainer.models.llama.modeling_llama import LlamaForCausalLM as PrimeRLLlamaForCausalLM
 from prime_rl.utils.utils import default_dtype
 
 pytestmark = [pytest.mark.gpu]

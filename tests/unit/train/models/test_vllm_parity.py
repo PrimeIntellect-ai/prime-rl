@@ -9,10 +9,12 @@ prime-rl, so any difference becomes trainer/inference mismatch.
 - MoE cases first require that at least 85% of (token, MoE layer) pairs pick the same top-k experts, then compare
   logprobs with the trainer replaying vLLM's routing. A looped model routes once per layer visit, and replays by visit.
 - Tolerances are 2.4-3.5x the clean value measured on Hopper and SM120 (Hopper only where SM120 lacks the kernels),
-  and at least 0.02 and 1e-5.
+  and at least 0.02 and 1e-5. vLLM picks other kernels on SM100: the cases that miss these tolerances there name the
+  cause in `known_bug_sm100`, or set `sm100_tolerance` where the trainer models the cause only approximately.
 - Adding an arch is one `Case`: a tiny config with every layer kind of the arch and the architecture vLLM serves it as.
 """
 
+import dataclasses
 import gc
 import re
 from collections.abc import Callable, Iterator
@@ -62,6 +64,7 @@ pytestmark = [pytest.mark.gpu]
 
 TOKENIZER = "Qwen/Qwen3-0.6B"
 NUM_ROWS = 2
+IS_SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
 MIN_ROUTE_AGREEMENT = 0.85
 """Share of (token, MoE layer) pairs whose top-k expert sets agree. Near-tie flips cost up to 6%."""
 
@@ -120,6 +123,13 @@ class Case:
     tiny: bool = False
     known_bug: str | None = None
     """Why the case fails today. It runs as a strict xfail, so a fix shows up as a failure until this is removed."""
+    known_bug_sm100: str | None = None
+    """`known_bug` of a case that fails on SM100 only."""
+    sm100_tolerance: tuple[float, float] | None = None
+    """`(max_abs, mismatch_kl)` on SM100, at least 2x the largest measured over 5 seeds. There vLLM keeps the KV cache in
+    FP8, which the trainer rounds from inputs that differ in their last bits, so some values round the other way."""
+    sm100_only: bool = False
+    conversations_per_row: int = 2
 
 
 @torch.no_grad()
@@ -400,8 +410,9 @@ CASES = [
     Case(
         "deepseek_v4",
         # One layer of each attention type: sliding, compressed sparse (with the indexer) and heavily compressed. Layer 0
-        # is hash-routed. Kernels fix head_dim 512 with a 64-wide RoPE part, 64 heads, and the compress rates 4 and
-        # 128. index_topk is below the compressed entries a row has, so the indexer selects.
+        # is hash-routed. Kernels fix head_dim 512 with a 64-wide RoPE part, 64 heads, the compress rates 4 and 128,
+        # and on SM100 a multiple of 64 for index_topk. The rows are long enough to have more compressed entries than
+        # index_topk, so the indexer selects.
         DeepseekV4Config(
             vocab_size=151936,
             hidden_size=256,
@@ -414,13 +425,13 @@ CASES = [
             q_lora_rank=128,
             o_groups=8,
             o_lora_rank=128,
-            max_position_embeddings=512,
+            max_position_embeddings=1024,
             sliding_window=64,
             layer_types=["sliding_attention", "compressed_sparse_attention", "heavily_compressed_attention"],
             compress_rates={"compressed_sparse_attention": 4, "heavily_compressed_attention": 128},
             index_n_heads=64,
             index_head_dim=128,
-            index_topk=16,
+            index_topk=64,
             n_routed_experts=8,
             num_experts_per_tok=2,
             n_shared_experts=1,
@@ -430,6 +441,7 @@ CASES = [
         max_abs=0.06,
         mismatch_kl=7e-5,
         post_init=hash_routing_table,
+        conversations_per_row=4,
     ),
     Case(
         "deepseek_v41",
@@ -454,7 +466,8 @@ CASES = [
                 kv_source_layer_ids=[1, 3],
                 index_source_layer_ids=[1, 3, 5],
                 candidate_source_layer_id=3,
-                candidate_topk_blocks=4,
+                # vLLM's sparse candidate scoring (on by default) needs at least 64 candidate entries.
+                candidate_topk_blocks=8,
                 candidate_block_size=8,
                 index_head_dim=128,
                 index_topk=16,
@@ -479,12 +492,14 @@ CASES = [
         engine={"language_model_only": True},
         post_init=fp8_engram_tables,
         serve_format=serve_engram_tables_in_fp8,
+        known_bug_sm100="the trainer does not model the NVFP4 KV cache vLLM serves V4.1 with on SM100",
     ),
     Case(
         "glm_moe_dsa",
         # GLM-5: sparse MLA with the lightning indexer, a dense layer, then MoE layers; layer 2 reuses layer 1's
-        # selection (IndexShare). Kernels fix kv_lora_rank 512 with a 64-wide RoPE part and 64 heads, and vLLM's sparse
-        # MLA a multiple of 128 for index_topk. It is below the row lengths, so the indexer selects for later tokens.
+        # selection (IndexShare). Kernels fix kv_lora_rank 512 with a 64-wide RoPE part and 64 heads, on SM100 a
+        # qk_nope_head_dim of 128 or 192, and vLLM's sparse MLA a multiple of 128 for index_topk. It is below the row
+        # lengths, so the indexer selects for later tokens.
         GlmMoeDsaConfig(
             vocab_size=151936,
             hidden_size=256,
@@ -497,7 +512,7 @@ CASES = [
             q_lora_rank=256,
             kv_lora_rank=512,
             qk_rope_head_dim=64,
-            qk_nope_head_dim=64,
+            qk_nope_head_dim=128,
             v_head_dim=64,
             n_routed_experts=8,
             num_experts_per_tok=2,
@@ -519,6 +534,7 @@ CASES = [
         max_abs=0.03,
         mismatch_kl=1e-5,
         tiny=True,
+        sm100_tolerance=(0.06, 2.5e-5),
     ),
     Case(
         "glm5_next",
@@ -566,6 +582,7 @@ CASES = [
         mismatch_kl=1e-5,
         # Prompts shorter than index_topk otherwise take a dense prefill on Hopper, away from the sparse MLA kernel
         engine=dict(attention_config={"sparse_mla_force_mqa": True}),
+        sm100_tolerance=(0.06, 9e-5),
     ),
     Case(
         "qwen3_8_flash_next",
@@ -643,6 +660,8 @@ CASES = [
         ),
         max_abs=0.05,
         mismatch_kl=2e-5,
+        # vLLM's Inkling renderer, its default for this architecture, needs the tokenizer the test skips.
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
     ),
     Case(
@@ -673,6 +692,7 @@ CASES = [
         ),
         max_abs=0.15,
         mismatch_kl=1e-4,
+        engine={"tokenizer_mode": "hf"},
         post_init=shape_inkling2,
         # A flipped route changes the input of every later visit, so agreement falls with depth: 0.87 over these
         # 16 layer visits, and 0.86 for a 16-layer model without a loop.
@@ -694,6 +714,24 @@ CASES = [
         post_init=weigh_sinks,
     ),
 ]
+
+
+def with_bf16_kv(name: str) -> Case:
+    """The case `name` on SM100 with vLLM's KV cache and the trainer in bf16, at the tolerances of other GPUs. FP8 KV
+    rounding widens `sm100_tolerance` past what a regression elsewhere in the model moves."""
+    case = next(case for case in CASES if case.name == name)
+    return dataclasses.replace(
+        case,
+        name=f"{name}-bf16_kv",
+        model={**case.model, "kv_precision": "bf16"},
+        engine={**case.engine, "kv_cache_dtype": "bfloat16"},
+        tiny=False,
+        sm100_tolerance=None,
+        sm100_only=True,
+    )
+
+
+CASES += [with_bf16_kv("glm_moe_dsa"), with_bf16_kv("glm5_next")]
 
 
 @torch.no_grad()
@@ -888,21 +926,28 @@ def vllm_logprobs(
 
 
 @pytest.fixture(scope="module")
-def rows() -> list[list[int]]:
-    """Two pairs of Reverse-Text-SFT conversations, 201 and 175 tokens: longer than the sliding windows, and long
-    enough for DeepSeek-V4's heavily compressed attention (128 tokens per entry)."""
+def conversations() -> list[list[int]]:
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
-    dataset = load_dataset("PrimeIntellect/Reverse-Text-SFT", split=f"train[:{2 * NUM_ROWS}]")
-    conversations = [
-        tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False) for row in dataset
-    ]
-    return [conversations[i] + conversations[i + 1] for i in range(0, len(conversations), 2)]
+    num_conversations = NUM_ROWS * max(case.conversations_per_row for case in CASES)
+    dataset = load_dataset("PrimeIntellect/Reverse-Text-SFT", split=f"train[:{num_conversations}]")
+    return [tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False) for row in dataset]
+
+
+@pytest.fixture
+def rows(case: Case, conversations: list[list[int]]) -> list[list[int]]:
+    """Rows of Reverse-Text-SFT conversations. Two conversations per row give 201 and 175 tokens: longer than the
+    sliding windows, and long enough for DeepSeek-V4's heavily compressed attention (128 tokens per entry)."""
+    size = case.conversations_per_row
+    return [sum(conversations[i * size : (i + 1) * size], []) for i in range(NUM_ROWS)]
 
 
 def case_param(case: Case):
     marks = [pytest.mark.tiny] if case.tiny else []
-    if case.known_bug is not None:
-        marks.append(pytest.mark.xfail(reason=case.known_bug, strict=True))
+    if case.sm100_only:
+        marks.append(pytest.mark.skipif(not IS_SM100, reason="runs the kernels vLLM picks on SM100"))
+    known_bug = case.known_bug or (case.known_bug_sm100 if IS_SM100 else None)
+    if known_bug is not None:
+        marks.append(pytest.mark.xfail(reason=known_bug, strict=True))
     return pytest.param(case, id=case.name, marks=marks)
 
 
@@ -940,5 +985,8 @@ def test_matches_vllm(
     log_ratio = torch.cat(trainer) - torch.cat(vllm)
     max_abs = log_ratio.abs().max().item()
     mismatch_kl = (torch.expm1(log_ratio) - log_ratio).mean().item()
-    assert max_abs <= case.max_abs, f"max |logprob diff| {max_abs:.2e} > {case.max_abs:.0e}"
-    assert mismatch_kl <= case.mismatch_kl, f"mismatch KL {mismatch_kl:.2e} > {case.mismatch_kl:.0e}"
+    max_abs_tolerance, mismatch_kl_tolerance = (
+        case.sm100_tolerance if IS_SM100 and case.sm100_tolerance is not None else (case.max_abs, case.mismatch_kl)
+    )
+    assert max_abs <= max_abs_tolerance, f"max |logprob diff| {max_abs:.2e} > {max_abs_tolerance:.0e}"
+    assert mismatch_kl <= mismatch_kl_tolerance, f"mismatch KL {mismatch_kl:.2e} > {mismatch_kl_tolerance:.0e}"
