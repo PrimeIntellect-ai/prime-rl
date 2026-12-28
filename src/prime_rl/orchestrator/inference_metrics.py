@@ -213,11 +213,15 @@ def engine_values(sample: EngineSample, previous: TimedSnapshot | None) -> dict[
         return values
 
     for name, value in sample.snapshot.counters.items():
-        delta = value - previous.snapshot.counters.get(name, 0.0)
+        if name not in previous.snapshot.counters:
+            continue
+        delta = value - previous.snapshot.counters[name]
         if delta >= 0:
             values[f"{name}:rate"] = delta / dt
     for name, histogram in sample.snapshot.histograms.items():
-        previous_histogram = previous.snapshot.histograms.get(name, HistogramSnapshot())
+        previous_histogram = previous.snapshot.histograms.get(name)
+        if previous_histogram is None:
+            continue
         sum_delta = histogram.sum - previous_histogram.sum
         count_delta = histogram.count - previous_histogram.count
         if count_delta >= 0:
@@ -238,8 +242,10 @@ def bucket_deltas(sample: EngineSample, previous: TimedSnapshot | None) -> dict[
         return {}
     deltas: dict[str, dict[float, float]] = {}
     for name, histogram in sample.snapshot.histograms.items():
-        previous_buckets = previous.snapshot.histograms.get(name, HistogramSnapshot()).buckets
-        delta = {le: count - previous_buckets.get(le, 0.0) for le, count in histogram.buckets.items()}
+        prior = previous.snapshot.histograms.get(name)
+        if prior is None or prior.buckets.keys() != histogram.buckets.keys():
+            continue
+        delta = {le: count - prior.buckets[le] for le, count in histogram.buckets.items()}
         if delta and all(count >= 0 for count in delta.values()):
             deltas[name] = delta
     return deltas
@@ -252,16 +258,16 @@ def counter_delta(sample: EngineSample, previous: TimedSnapshot | None, names: t
         return 0
     delta = 0
     for name in names:
-        if name in sample.snapshot.counters:
-            delta = max(delta, int(sample.snapshot.counters[name] - previous.snapshot.counters.get(name, 0.0)))
+        if name in sample.snapshot.counters and name in previous.snapshot.counters:
+            delta = max(delta, int(sample.snapshot.counters[name] - previous.snapshot.counters[name]))
     return delta
 
 
 def histogram_sum_delta(sample: EngineSample, previous: TimedSnapshot | None, name: str) -> float:
     """Increase of a histogram's ``_sum`` since the previous scrape (0 on the first scrape or a reset)."""
-    if previous is None or name not in sample.snapshot.histograms:
+    if previous is None or name not in sample.snapshot.histograms or name not in previous.snapshot.histograms:
         return 0.0
-    delta = sample.snapshot.histograms[name].sum - previous.snapshot.histograms.get(name, HistogramSnapshot()).sum
+    delta = sample.snapshot.histograms[name].sum - previous.snapshot.histograms[name].sum
     return max(delta, 0.0)
 
 
