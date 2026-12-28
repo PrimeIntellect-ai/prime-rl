@@ -15,7 +15,9 @@ from prime_rl.trainer.models.layers.quantized_weights import QuantizedMaster, Qu
 
 
 def quantize_weights(weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-    """Quantize ``[E, N, K]`` weights to vLLM's packed E2M1, E4M3 block scales and FP32 per-expert decode scales."""
+    """vLLM's load-time NVFP4 quantizer for ``[E, N, K]`` expert weights (`_quantize_moe_weight_to_nvfp4`), with its
+    per-expert scale math batched: packed E2M1, E4M3 block scales and FP32 per-expert decode scales, bit-identical to
+    vLLM's."""
     assert weight.is_cuda, "NVFP4 weight quantization requires CUDA weights"
 
     from vllm.model_executor.layers.quantization.online.nvfp4 import FLOAT8_E4M3_MAX, NVFP4_BLOCK_SIZE
