@@ -1,6 +1,5 @@
 import asyncio
 import gc
-import os
 from argparse import Namespace
 from typing import Literal
 
@@ -259,11 +258,6 @@ vllm.v1.utils.run_api_server_worker_proc = custom_run_api_server_worker_proc
 def server(config: EngineConfig):
     from vllm.entrypoints.cli.serve import run_headless, run_multi_api_server
     from vllm.entrypoints.launchers.api_server.entry import run_server
-
-    # Signal worker processes to disable LoRA on MoE layers when LoRA targets don't include experts
-    lora_target_modules = config.vllm.lora_target_modules
-    if lora_target_modules and not any("expert" in m for m in lora_target_modules):
-        os.environ["PRIME_NO_MOE_LORA"] = "1"
 
     token_var = config.server.admin_token_var
     if config.server.require_admin_token and expected_admin_digest(token_var) is None:

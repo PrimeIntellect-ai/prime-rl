@@ -24,10 +24,10 @@ def _init(rank: int, port: int):
     return dist.new_group(backend="gloo")
 
 
-def _reference(pg, has_unfinished: bool, pending_pause: bool) -> tuple[bool, bool]:
+def _reference(pg, has_unfinished: bool, pending_pause: bool) -> tuple[bool, bool, None]:
     t = torch.tensor([int(has_unfinished), int(pending_pause)], dtype=torch.int32)
     dist.all_reduce(t, group=pg)
-    return bool(t[0] > 0 or t[1] % WORLD != 0), bool(t[1] == WORLD)
+    return bool(t[0] > 0 or t[1] % WORLD != 0), bool(t[1] == WORLD), None
 
 
 def _patched(rank: int, port: int, out):
@@ -50,6 +50,9 @@ def _patched(rank: int, port: int, out):
             time.sleep(rng.random() * 2e-3)  # arrive out of order
         got = ParallelConfig.sync_dp_state(cfg, pg, hu, pp)
         mismatches += int(got != _reference(pg, hu, pp))
+    # A scheduler that gathers its state needs every rank's row, which only gloo carries.
+    states = ParallelConfig.sync_dp_state(cfg, pg, True, False, scheduler_state=[float(rank)])[2]
+    mismatches += int(states != [[float(r)] for r in range(WORLD)])
     impl = next(iter(engine_dp_sync_shm._IMPLS.values()))[1]
     if impl is not None:
         waited, local = impl.counts.get("waited", 0), impl.counts.get("local", 0)

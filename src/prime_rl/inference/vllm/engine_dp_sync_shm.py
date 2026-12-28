@@ -18,8 +18,9 @@ read unless it is ``RING`` rounds (``RING * dp_sync_interval`` steps) ahead, whi
 runners rules out; a rank that finds a slot overwritten raises instead of reading it.
 
 Falls back to gloo (decided identically on every rank) for multi-host DP groups, non-x86 hosts (the lock-free
-publication relies on x86 store ordering) and fault-tolerant DP (``enable_fault_tolerance``). The segment is set up
-at the group's first sync with three gloo collectives and unlinked once mapped.
+publication relies on x86 store ordering), fault-tolerant DP (``enable_fault_tolerance``) and a scheduler that gathers
+its state with the sync (``enable_prefill_hold``: every rank needs the state of all others, every step). The segment is
+set up at the group's first sync with three gloo collectives and unlinked once mapped.
 
 ``PRIME_ENGINE_DP_SYNC_SHM_VERIFY=1`` (debug only) also runs the gloo all-reduce at every sync and compares.
 """
@@ -92,7 +93,7 @@ class ShmDpStateSync:
         self.counts: Counter = Counter()
 
     def sync(self, has_unfinished: bool, pending_pause: bool, timeout: timedelta | None) -> tuple[bool, bool]:
-        """(has_unfinished_global, pause_consensus), as ``ParallelConfig.sync_dp_state`` computes them."""
+        """(has_unfinished_global, pause_consensus), the first two results of ``ParallelConfig.sync_dp_state``."""
         self.seq += 1
         seq, p = self.seq, self.seq % RING
         mine = self.flags[p][self.rank]
@@ -199,14 +200,16 @@ def monkey_patch_engine_dp_sync_shared_memory() -> None:
     vcounts: Counter = Counter()
     last = [time.monotonic()]
 
-    def patched(self, dp_group, has_unfinished: bool, pending_pause: bool) -> tuple[bool, bool]:
+    def patched(self, dp_group, has_unfinished: bool, pending_pause: bool, scheduler_state=None):
+        if scheduler_state is not None:  # on every rank and step, or never
+            return sync_dp_state(self, dp_group, has_unfinished, pending_pause, scheduler_state)
         entry = impls.get(id(dp_group))
         if entry is None or entry[0] is not dp_group:
             entry = impls[id(dp_group)] = (dp_group, _setup(self, dp_group, cpu_all_reduce_))
         impl = entry[1]
         if impl is None or not ACTIVE:
             return sync_dp_state(self, dp_group, has_unfinished, pending_pause)
-        out = impl.sync(has_unfinished, pending_pause, self.cpu_distributed_timeout)
+        out = (*impl.sync(has_unfinished, pending_pause, self.cpu_distributed_timeout), None)
         if VERIFY:
             ref = sync_dp_state(self, dp_group, has_unfinished, pending_pause)
             vcounts["equal" if ref == out else "mismatch"] += 1

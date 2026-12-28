@@ -160,6 +160,35 @@ def test_finished_request_output_is_held_until_its_rows_arrive():
     assert not connector.pending()
 
 
+def test_held_outputs_keep_their_logprobs():
+    """vLLM addresses a step's logprobs by output index: holding or releasing an output moves the others."""
+    from vllm.v1.outputs import LogprobsLists
+
+    def step(*tokens, width):
+        ids = np.array(tokens)[:, None] + np.arange(width)
+        return LogprobsLists(ids, -ids.astype(np.float32), np.array(tokens), list(range(len(tokens))))
+
+    def tokens(eco):
+        rows = [eco.packed_logprobs.slice_request(i) for i in range(len(eco.outputs))]
+        return {
+            out.request_id: (row.logprob_token_ids[:, 0].tolist(), row.sampled_token_ranks.tolist())
+            for out, row in zip(eco.outputs, rows, strict=True)
+        }
+
+    connector = _connector({"r": [3, 7, 1]})
+    connector.request_finished(_request(prompt=8, num_tokens=11))
+    outputs = _outputs(_output(finished=True), _output("a"), _output("b"))
+    outputs[0].packed_logprobs = step(10, 20, 30, width=1)
+    assert tokens(connector.postprocess(outputs, None)[0]) == {"a": ([20], [20]), "b": ([30], [30])}
+
+    # Released next to another step's outputs, whose rows are wider.
+    outputs = _outputs(_output("a"), _output("b"))
+    outputs[0].packed_logprobs = step(40, 50, width=3)
+    eco = connector.postprocess(outputs, _run_worker(connector.build_connector_meta(None, None), _routes_table()))[0]
+    assert tokens(eco) == {"a": ([40], [40]), "b": ([50], [50]), "r": ([10], [10])}
+    assert eco.packed_logprobs.logprob_token_ids[0].tolist() == [40, 41, 42]
+
+
 def test_finished_request_without_rows_to_return_is_not_held():
     connector = _connector({"r": [3]})
     connector.request_finished(_request(prompt=4, num_tokens=5, start=4))

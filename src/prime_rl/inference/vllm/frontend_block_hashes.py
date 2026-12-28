@@ -7,7 +7,7 @@ computed at the GCD of the KV cache groups' block sizes, which is 4 tokens for D
 That thread shares the GIL with the engine's busy loop, so every new request slows that rank's scheduling, and under
 data parallelism every other rank waits for it at the next step's DP sync.
 
-vLLM 0.34 already lets a frontend send the hashes with the request (``EngineCoreRequest.block_hashes``, computed with
+vLLM already lets a frontend send the hashes with the request (``EngineCoreRequest.block_hashes``, computed with
 the ``PrefixHashConfig`` that each engine reports in its ready response); the engine uses them when their count
 matches the prompt and otherwise hashes as before. Its Python frontend never sends them. Opt-in with
 ``PRIME_FRONTEND_BLOCK_HASHES=1``: the frontend keeps each engine's ``PrefixHashConfig`` and, for every request it
