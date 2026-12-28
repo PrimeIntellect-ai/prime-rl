@@ -99,6 +99,10 @@ class BaseOptimizerConfig(BaseConfig):
     max_norm: float | None = Field(1.0, ge=0)
     """Maximum gradient norm to clip to. If None, gradient clipping is disabled."""
 
+    offload_grad_budget_mib: int = Field(4096, ge=0)
+    """Per-rank budget in MiB for gradients awaiting CPU accumulation with model.offload = "full".
+    Zero disables the limit. A single larger gradient can proceed once the queue drains."""
+
 
 class AdamWConfig(BaseOptimizerConfig):
     """AdamW optimizer."""
