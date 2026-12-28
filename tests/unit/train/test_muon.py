@@ -901,7 +901,7 @@ def _resume_no_decay_worker(rank: int, tmp_dir: str) -> None:
             weight_decay=0.1,
         )
         assert len(new_opt.param_groups) == 3
-        _load_app_state(legacy_path, new_model, [new_opt], progress=None, model_only=False)
+        _load_app_state(legacy_path, new_model, [new_opt], progress=None, model_only=False, base_loaded=False)
         assert [g["step"] for g in new_opt.param_groups] == [2, 2, 2]
         assert new_opt.param_groups[1]["weight_decay"] == 0.1
         assert new_opt.param_groups[2]["weight_decay"] == 0.0
@@ -941,7 +941,7 @@ def _resume_no_decay_worker(rank: int, tmp_dir: str) -> None:
             weight_decay=0.1,
         )
         assert len(merged_opt.param_groups) == 2
-        _load_app_state(split_path, merged_model, [merged_opt], progress=None, model_only=False)
+        _load_app_state(split_path, merged_model, [merged_opt], progress=None, model_only=False, base_loaded=False)
         assert [g["step"] for g in merged_opt.param_groups] == [2, 2]
         for (name, ref_p), (_, loaded_p) in zip(split_model.named_parameters(), merged_model.named_parameters()):
             assert torch.equal(ref_p, loaded_p), name
@@ -966,7 +966,9 @@ def _resume_no_decay_worker(rank: int, tmp_dir: str) -> None:
             process_group=get_dcp_group(),
         )
         with pytest.raises(ValueError, match="param groups"):
-            _load_app_state(sinkhorn_path, merged_model, [merged_opt], progress=None, model_only=False)
+            _load_app_state(
+                sinkhorn_path, merged_model, [merged_opt], progress=None, model_only=False, base_loaded=False
+            )
 
         plain_path = Path(tmp_dir) / "plain"
         dcp.save(
@@ -975,7 +977,9 @@ def _resume_no_decay_worker(rank: int, tmp_dir: str) -> None:
             process_group=get_dcp_group(),
         )
         with pytest.raises(ValueError, match="param groups"):
-            _load_app_state(plain_path, sinkhorn_model, [sinkhorn_opt], progress=None, model_only=False)
+            _load_app_state(
+                plain_path, sinkhorn_model, [sinkhorn_opt], progress=None, model_only=False, base_loaded=False
+            )
     finally:
         dist.destroy_process_group()
 

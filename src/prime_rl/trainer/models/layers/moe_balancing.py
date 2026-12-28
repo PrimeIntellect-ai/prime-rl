@@ -27,13 +27,17 @@ except ImportError:
 @torch.library.custom_op("prime_rl::record_quantile_histogram", mutates_args=("hist",))
 def record_quantile_histogram(hist: torch.Tensor, grid: torch.Tensor, values: torch.Tensor) -> None:
     """Add each expert's ``values`` (``(tokens, num_experts)``) to its row of ``hist`` (``(num_experts, bins)``) on
-    ``grid = [lo, hi]``; values outside the grid count in the edge bins."""
+    ``grid = [lo, hi]``; finite/infinite values outside the grid count in the edge bins, and NaN values (or degenerate
+    grids where ``hi <= lo`` or non-finite) are skipped."""
     num_experts, bins = hist.shape
     lo, hi = grid[0], grid[1]
-    index = ((values - lo) * (bins / (hi - lo))).floor().clamp_(0, bins - 1).long()
+    scale = bins / (hi - lo)
+    scaled = (values - lo) * scale
+    valid = ~torch.isnan(scaled) & torch.isfinite(scale) & (scale > 0)
+    index = torch.where(valid, scaled, 0.0).floor().clamp_(0, bins - 1).long()
     index += torch.arange(num_experts, device=index.device) * bins
     # scatter_add_ instead of bincount: CUDA bincount reads its input's maximum to the host, one sync per call.
-    hist.view(-1).scatter_add_(0, index.view(-1), torch.ones_like(index.view(-1), dtype=hist.dtype))
+    hist.view(-1).scatter_add_(0, index.view(-1), valid.view(-1).to(dtype=hist.dtype))
 
 
 @record_quantile_histogram.register_fake
@@ -52,9 +56,11 @@ if _TRITON_AVAILABLE:
         values = tl.load(values_ptr + token.to(tl.int64) * NUM_EXPERTS + experts)
         lo = tl.load(lo_ptr)
         scale = tl.load(scale_ptr)
-        index = tl.floor((values - lo) * scale)
+        scaled = (values - lo) * scale
+        valid = (scaled == scaled) & (scale > 0.0) & (scale < float("inf"))
+        index = tl.floor(tl.where(valid, scaled, 0.0))
         index = tl.minimum(tl.maximum(index, 0.0), BINS - 1.0).to(tl.int32)
-        tl.atomic_add(hist_ptr + experts * BINS + index, 1, sem="relaxed")
+        tl.atomic_add(hist_ptr + experts * BINS + index, 1, mask=valid, sem="relaxed")
 
 
 @torch.library.custom_op("prime_rl::record_quantile_histogram_fused", mutates_args=("hist",))

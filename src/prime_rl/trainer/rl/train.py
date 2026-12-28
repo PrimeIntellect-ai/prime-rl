@@ -75,7 +75,7 @@ from prime_rl.trainer.model import (
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
-from prime_rl.trainer.vlm import setup_processor
+from prime_rl.trainer.vlm import materialize_images, setup_processor
 from prime_rl.trainer.perf import get_perf_counter
 from prime_rl.trainer.utils import (
     GarbageCollection,
@@ -272,18 +272,18 @@ def train(config: TrainerConfig):
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
-    materialize_images = None
+    materialize = None
     if config.model.vlm is not None:
         if not getattr(model, "supports_packed_multimodal_training", False):
             raise ValueError("Packed multimodal training requires model support")
-        materialize_images = partial(model.materialize_images, processor=processor)
+        materialize = partial(materialize_images, process_images=partial(model.process_images, processor=processor))
     # A custom loss may put gradient on any token, so only the built-in losses take the sparse head backward
     sparse_backward_allowed = config.loss.type != "custom"
 
     prep_cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0
 
     def prepare(micro_batch: TensorMicroBatch) -> TensorMicroBatch:
-        micro_batch = prepare_micro_batch(micro_batch, materialize_images)
+        micro_batch = prepare_micro_batch(micro_batch, materialize)
         micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(
             micro_batch, prep_cp_rank, parallel_dims.cp
         )

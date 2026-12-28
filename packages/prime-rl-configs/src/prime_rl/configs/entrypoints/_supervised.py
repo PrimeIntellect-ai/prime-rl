@@ -40,7 +40,7 @@ from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, validate_frozen_engram_tables
 from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
 
 
@@ -348,6 +348,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.inference is not None:
+            validate_frozen_engram_tables(
+                self.model,
+                self.inference.vllm.model,
+                "Export the step with tools/convert_dcp_to_bf16.py and set model.name to the export.",
+            )
             reject_derived_endpoints(
                 self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
             )

@@ -1490,7 +1490,7 @@ def test_shared_model_name_propagates_to_subconfigs():
         {
             "model": {"name": model_name},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {},
         }
     )
@@ -1506,7 +1506,7 @@ def test_shared_tokenizer_propagates_when_subconfigs_unset():
             "model": {"name": "my-model"},
             "tokenizer": {"name": "my-tokenizer"},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.tokenizer.name == "my-tokenizer"
@@ -1522,7 +1522,7 @@ def test_shared_and_sub_tokenizer_name_conflict_raises():
                 "model": {"name": "my-model"},
                 "tokenizer": {"name": "shared-tok"},
                 "trainer": {"tokenizer": {"name": "trainer-tok"}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
             }
         )
 
@@ -1533,7 +1533,7 @@ def test_tokenizer_name_falls_back_to_model_name_when_unset():
             "model": {"name": "my-model"},
             "tokenizer": {"trust_remote_code": True},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.tokenizer.name == "my-model"
@@ -1547,7 +1547,7 @@ def test_explicit_subconfig_tokenizer_name_survives_shared_model_propagation():
         {
             "model": {"name": "M"},
             "trainer": {"tokenizer": {"name": "explicit-trainer-tok"}},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.model.name == "M"
@@ -1560,7 +1560,7 @@ def test_tokenizer_chat_template_mismatch_raises():
         RLConfig.model_validate(
             {
                 "trainer": {"tokenizer": {"chat_template": "A"}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
                 "inference": {"vllm": {"chat_template": "B"}},
             }
         )
@@ -1571,7 +1571,7 @@ def test_shared_seq_len_propagates_to_subconfigs():
         {
             "seq_len": 4096,
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.model.seq_len == 4096
@@ -1587,7 +1587,7 @@ def test_shared_and_sub_seq_len_conflict_raises():
             {
                 "seq_len": 4096,
                 "trainer": {"model": {"seq_len": 8192}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
             }
         )
 
@@ -1599,7 +1599,7 @@ def test_shared_and_sub_model_name_conflict_raises():
             {
                 "model": {"name": "X"},
                 "trainer": {"model": {"name": "Y"}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
             }
         )
 
@@ -1617,7 +1617,7 @@ def test_shared_and_sub_model_name_conflict_raises():
 )
 def test_run_level_fields_are_set_once_for_the_run(component, field):
     """The trainer and the orchestrator always share these, so ``rl`` takes them only at the top level."""
-    sections = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+    sections = {"trainer": {}, "orchestrator": {"renderer": {"name": "qwen3"}}}
     sections[component] = {**sections[component], **field}
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         RLConfig.model_validate(sections)
@@ -1631,7 +1631,7 @@ def test_run_level_fields_reach_trainer_and_orchestrator():
             "rollout_transport": {"port": 6000},
             "monitors": {"wandb": {"project": "p", "entity": "e", "group": "g", "tags": ["a"]}},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     for component in (config.trainer_config(), config.orchestrator_config()):
@@ -1651,7 +1651,7 @@ def test_trainer_chat_template_cascades_to_inference():
         {
             "model": {"name": "Qwen/Qwen3-0.6B"},
             "trainer": {"tokenizer": {"chat_template": "TPL"}},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {},
         }
     )
@@ -1666,7 +1666,7 @@ def test_rl_monitors_disable_and_name_both_components():
         {
             "monitors": {"wandb": "None", "file": "None", "prime": {"name": "shared-prime"}},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     for component in (config.trainer_config(), config.orchestrator_config()):
@@ -1679,7 +1679,7 @@ def test_an_explicit_wandb_name_also_names_the_prime_run():
         {
             "monitors": {"wandb": {"name": "w"}, "prime": {}},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.orchestrator_config().monitors.prime.name == "w"
@@ -1692,7 +1692,7 @@ def test_shared_and_subconfig_disjoint_fields_coexist():
         {
             "model": {"name": "Qwen/Qwen3-0.6B"},
             "trainer": {"model": {"attn": "flash_attention_3"}},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.model.name == "Qwen/Qwen3-0.6B"
@@ -1726,7 +1726,7 @@ def test_run_dir_propagates_through_cli(tmp_path):
 
 def test_orchestrator_renderer_auto_rejects_unmapped_model():
     """Default ``renderer`` (AutoRendererConfig) must reject models not in MODEL_RENDERER_MAP."""
-    with pytest.raises(ValidationError, match="silently fall back to DefaultRenderer"):
+    with pytest.raises(ValidationError, match="no renderer is registered"):
         OrchestratorConfig.model_validate({"model": {"name": "not-a-real-org/not-a-real-model"}})
 
 
@@ -1742,19 +1742,14 @@ def test_sft_renderer_auto_accepts_prime_qwen_model():
     assert config.renderer.name == "auto"
 
 
-def test_sft_rejects_default_renderer_for_real_data():
+def test_sft_rejects_model_without_renderer_for_real_data():
     with pytest.raises(ValidationError, match="requires a typed renderer"):
-        SFTConfig.model_validate({"renderer": {"name": "default"}})
+        SFTConfig.model_validate({"model": {"name": "not-a-real-org/not-a-real-model"}})
 
 
-def test_sft_allows_unused_default_renderer_for_fake_data():
-    config = SFTConfig.model_validate(
-        {
-            "data": {"fake": {}},
-            "renderer": {"name": "default"},
-        }
-    )
-    assert config.renderer.name == "default"
+def test_sft_allows_model_without_renderer_for_fake_data():
+    config = SFTConfig.model_validate({"model": {"name": "not-a-real-org/not-a-real-model"}, "data": {"fake": {}}})
+    assert config.renderer.name == "auto"
 
 
 def test_sft_source_columns_override_data_columns():
@@ -1811,17 +1806,12 @@ def test_orchestrator_renderer_none_rejected():
         )
 
 
-def test_orchestrator_explicit_default_renderer_with_unmapped_model():
-    """renderer.name='default' is an explicit opt-in to DefaultRenderer and must pass."""
+def test_orchestrator_explicit_renderer_with_unmapped_model():
+    """An explicit renderer name is enough for a model that isn't registered."""
     config = OrchestratorConfig.model_validate(
-        {
-            "model": {"name": "not-a-real-org/not-a-real-model"},
-            "renderer": {"name": "default", "tool_parser": "qwen3"},
-        }
+        {"model": {"name": "not-a-real-org/not-a-real-model"}, "renderer": {"name": "qwen3"}}
     )
-    assert config.renderer is not None
-    assert config.renderer.name == "default"
-    assert config.renderer.tool_parser == "qwen3"
+    assert config.renderer.name == "qwen3"
 
 
 def test_shared_model_name_resolves_inference_parsers():
@@ -1833,7 +1823,7 @@ def test_shared_model_name_resolves_inference_parsers():
         {
             "model": {"name": "Qwen/Qwen3-Coder-30B-A3B-Instruct"},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {},
         }
     )
@@ -1849,7 +1839,7 @@ def test_explicit_inference_parser_wins_over_auto():
         {
             "model": {"name": "Qwen/Qwen3-Coder-30B-A3B-Instruct"},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {"vllm": {"tool_call_parser": "hermes"}},
         }
     )
@@ -2422,7 +2412,7 @@ def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
         {
             "ckpt": {"interval": 5},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": rollouts}},
+            "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts": rollouts}},
         }
     )
     assert config.orchestrator_config().ckpt.rollouts is rollouts
@@ -2431,7 +2421,7 @@ def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
 
 
 def test_ckpt_rollouts_is_off_by_default():
-    config = RLConfig.model_validate({"ckpt": {}, "trainer": {}, "orchestrator": {"renderer": {"name": "default"}}})
+    config = RLConfig.model_validate({"ckpt": {}, "trainer": {}, "orchestrator": {"renderer": {"name": "qwen3"}}})
     assert config.orchestrator_config().ckpt.rollouts is False
     assert config.orchestrator_config().ckpt.rollouts_save_timeout == 120
 
@@ -2441,7 +2431,7 @@ def test_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
         {
             "ckpt": {},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": True, "rollouts_save_timeout": 900}},
+            "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts": True, "rollouts_save_timeout": 900}},
         }
     )
     assert config.orchestrator_config().ckpt.rollouts_save_timeout == 900
@@ -2451,7 +2441,7 @@ def test_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
             {
                 "ckpt": {},
                 "trainer": {},
-                "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts_save_timeout": 0}},
+                "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts_save_timeout": 0}},
             }
         )
 
@@ -2463,7 +2453,7 @@ def test_ckpt_takes_shared_settings_at_the_top_and_component_settings_in_the_sec
         {
             "ckpt": {"output_dir": "/ckpts", "keep_last": 3, "keep_interval": 100},
             "trainer": {"ckpt": {"skip_optimizer": True}},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": True}},
+            "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts": True}},
         }
     )
     trainer, orchestrator = config.trainer_config().ckpt, config.orchestrator_config().ckpt
@@ -2502,7 +2492,7 @@ def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
             "ckpt": {"output_dir": str(ckpt_dir)},
             "trainer": {},
             "orchestrator": {
-                "renderer": {"name": "default"},
+                "renderer": {"name": "qwen3"},
                 "ckpt": {"rollouts": True},
                 "train": {"source": [{"env": {"taskset": {"id": "harbor"}}}]},
             },
@@ -2522,7 +2512,7 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
             "output_dir": str(tmp_path / "run"),
             "trainer": {},
             "orchestrator": {
-                "renderer": {"name": "default"},
+                "renderer": {"name": "qwen3"},
                 "train": {
                     "source": [
                         {"env": {"taskset": {"id": "harbor"}}},
@@ -2668,7 +2658,7 @@ def test_dynamo_rejects_score_centering_at_launch():
         )
 
 
-RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "qwen3"}}}
 
 
 def rl_config(**data) -> RLConfig:

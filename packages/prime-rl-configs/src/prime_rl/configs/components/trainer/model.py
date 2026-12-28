@@ -1,8 +1,10 @@
+from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
@@ -47,7 +49,7 @@ class ActivationCheckpointConfig(BaseConfig):
         return targets
 
     token_chunk_size: int | None = Field(None, ge=3)
-    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``. ``None`` checkpoints every block whole."""
+    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``, and ``model.moe_balance`` without ``seq_aux_coeff`` or ``lei_coeff``. ``None`` checkpoints every block whole."""
 
 
 class ActivationOffloadingConfig(BaseConfig):
@@ -216,6 +218,19 @@ FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
 )
 
 
+def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
+    """The trainer leaves frozen n-gram tables out of every update, so inference must load them from HF weights."""
+    if not model.freeze_engram_tables:
+        return
+    # Same rule as the inference server's, on the paths this host sees
+    if is_remote_url(inference_model) or (Path(inference_model) / "trainer").is_dir():
+        raise ValueError(
+            f"model.freeze_engram_tables needs inference to start from HF weights, but its model {inference_model} is a "
+            "checkpoint step directory: the server would start with random n-gram tables, and the trainer leaves "
+            f"frozen tables out of every weight update. {fix}"
+        )
+
+
 class TrainerModelConfig(BaseModelConfig):
     """The model to train, its parallelism, precision and kernels."""
 
@@ -343,6 +358,21 @@ class TrainerModelConfig(BaseModelConfig):
         """Activation offloading requires activation checkpointing, so ``ac = None`` disables both."""
         if self.ac is None:
             self.ac_offloading = None
+        return self
+
+    @model_validator(mode="after")
+    def validate_token_chunk_size_with_moe_balance(self):
+        if (
+            self.ac is not None
+            and self.ac.token_chunk_size is not None
+            and self.moe_balance is not None
+            and (self.moe_balance.seq_aux_coeff > 0 or self.moe_balance.lei_coeff > 0)
+        ):
+            raise ValueError(
+                "model.ac.token_chunk_size does not support model.moe_balance.seq_aux_coeff or lei_coeff: "
+                "those losses couple tokens across the micro-batch, while token chunking runs each MoE layer per chunk. "
+                'Set both to 0 (seq_aux_coeff defaults to 1e-4 for model.moe_balance.type = "quantile").'
+            )
         return self
 
     @model_validator(mode="after")
