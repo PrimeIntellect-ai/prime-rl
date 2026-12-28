@@ -301,12 +301,14 @@ class AdminPlane:
         # The router pauses prefill engines before decode engines, and each group gets the full timeout.
         phases = 2 if path == "/pause" else 1
         engines = await self.engines()
+        if not engines:
+            raise RuntimeError("router reported no engines")
         direct = engines[0].get("direct", False)
         if direct and headers.pop(FANOUT_HEADER, None) == "per-engine":
             kwargs["json"] = kwargs["json"][0]
         results: dict[int, dict] = {}
         async for attempt in AsyncRetrying(
-            retry=retry_if_exception(retry) if retry is not None else retry_never,
+            retry=retry_if_exception(retry) if retry is not None and not allow_failures else retry_never,
             stop=stop_after_delay(retry_for_s or 2 * timeout_s) | stop_after_attempt(10),
             wait=wait_exponential(multiplier=1, min=1, max=10),
             reraise=True,
@@ -343,13 +345,20 @@ class AdminPlane:
         start = time.perf_counter()
         response = await self.client.request(method, path, timeout=timeout_s, **kwargs)
         is_json = response.headers.get("content-type", "").startswith("application/json")
+        if is_json:
+            try:
+                body = response.json()
+            except ValueError:
+                body = response.text
+        else:
+            body = response.text
         return {
             "index": 0,
             "url": engine["url"],
             "role": engine["role"],
             "status": response.status_code,
             "elapsed_s": time.perf_counter() - start,
-            "body": response.json() if is_json else response.text,
+            "body": body,
         }
 
     async def initialize_nccl(
@@ -396,8 +405,8 @@ class AdminPlane:
         """Update every inference engine through its configured weight transport."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
-        pause_times = await self._pause(step)
         try:
+            pause_times = await self._pause(step)
             if on_paused is not None:
                 on_paused()
             transfer_times = _elapsed(
