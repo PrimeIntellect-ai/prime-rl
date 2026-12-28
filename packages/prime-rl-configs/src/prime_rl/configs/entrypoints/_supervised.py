@@ -41,7 +41,7 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
 from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, validate_frozen_engram_tables
-from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
+from prime_rl.configs.entrypoints.inference import InferenceSection
 
 
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
@@ -185,11 +185,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.eval is None:
             return None
         inference = (
-            InferenceEndpoints(
-                router_port=self.inference.server.port,
-                router_host=self.inference.server.host,
-                engines=engine_endpoints(self.engine_configs()),
-            )
+            InferenceEndpoints(router_port=self.inference.server.port, router_host=self.inference.server.host)
             if self.inference is not None
             else None
         )
@@ -353,9 +349,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 self.inference.vllm.model,
                 "Export the step with tools/convert_dcp_to_bf16.py and set model.name to the export.",
             )
-            reject_derived_endpoints(
-                self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
-            )
+            reject_derived_endpoints(self.eval.client, "eval.client")
             self.inference.reject_num_replicas()
             if self.inference.deployment.type == "disaggregated":
                 raise ValueError("Online evals do not support a disaggregated inference.deployment.")
@@ -398,9 +392,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 "Online evals are configured without an [inference] block - the launcher will not "
                 f"start an inference server. Make sure one is running at eval.client.base_url "
                 f"({self.eval.client.base_url}) with weight_broadcast.type = 'filesystem', "
-                "otherwise the online-eval process will hang waiting for it. If a router fronts the "
-                "deployment, set eval.client.admin_base_url to the engine URLs - admin ops "
-                "(pause/update_weights/resume) must bypass the router.",
+                "behind a prl-router, otherwise the online-eval process will hang waiting for it.",
                 stacklevel=2,
             )
             return self

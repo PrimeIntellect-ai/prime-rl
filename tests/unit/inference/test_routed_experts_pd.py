@@ -94,7 +94,7 @@ def _decode_rows(payload) -> np.ndarray:
 
 
 def _router_merge(prefill, decode) -> tuple[int, np.ndarray]:
-    """vllm-router's P/D merge: the prefill rows, then the decode rows from where the prefill rows end (rows of an
+    """prl-router's P/D merge: the prefill rows, then the decode rows from where the prefill rows end (rows of an
     older decode engine that start earlier overlap the prefill rows and are dropped)."""
     prefill_rows, decode_rows = _decode_rows(prefill), _decode_rows(decode)
     prefill_end = prefill["start"] + len(prefill_rows)
