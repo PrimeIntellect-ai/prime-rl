@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import msgspec
 import verifiers.v1 as vf
@@ -73,7 +73,9 @@ class ArchivedEpisode:
 SavedEpisode = vf.WireEpisode | ArchivedEpisode
 
 
-def restored_episodes(episodes: list[vf.Episode | ArchivedEpisode]) -> Iterator[tuple[vf.Episode, int | None]]:
+def restored_episodes(
+    episodes: list[vf.Episode[Any, Any, Any] | ArchivedEpisode],
+) -> Iterator[tuple[vf.Episode[Any, Any, Any], int | None]]:
     """Yield saved episodes and their uncompressed JSON sizes in plan order. Reading a window in offset order
     keeps shuffled completions from decompressing the same frame once per row."""
     episodes.reverse()

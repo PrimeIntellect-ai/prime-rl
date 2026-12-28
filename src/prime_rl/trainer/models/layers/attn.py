@@ -1,6 +1,6 @@
 import functools
 from dataclasses import dataclass
-from typing import Literal
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -10,23 +10,29 @@ from prime_rl.trainer.models.fusions import fuse_qkv_projections
 from .norms import RMSNorm, RMSNormConfig
 from .rotary_emb import apply_rotary_pos_emb
 
-# flash-attention-2
-try:
+if TYPE_CHECKING:
+    from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
     from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
-except ImportError:
-    _flash_attn_varlen_backward = _flash_attn_varlen_forward = None  # type: ignore
-
-# flash-attention-3
-try:
     from flash_attn_interface import _flash_attn_backward as _flash_attn_3_bwd
     from flash_attn_interface import _flash_attn_forward as _flash_attn_3_fwd
-except ImportError:
-    _flash_attn_3_bwd = _flash_attn_3_fwd = None  # type: ignore
+else:
+    # flash-attention-2
+    try:
+        from flash_attn.flash_attn_interface import _flash_attn_varlen_backward, _flash_attn_varlen_forward
+    except ImportError:
+        _flash_attn_varlen_backward = _flash_attn_varlen_forward = None
 
-try:
-    from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
-except ImportError:
-    _flash_attn_bwd = _flash_attn_fwd = None  # type: ignore
+    # flash-attention-3
+    try:
+        from flash_attn_interface import _flash_attn_backward as _flash_attn_3_bwd
+        from flash_attn_interface import _flash_attn_forward as _flash_attn_3_fwd
+    except ImportError:
+        _flash_attn_3_bwd = _flash_attn_3_fwd = None
+
+    try:
+        from flash_attn.cute.interface import _flash_attn_bwd, _flash_attn_fwd
+    except ImportError:
+        _flash_attn_bwd = _flash_attn_fwd = None
 
 
 # Each FlashAttention version's flash_attn_varlen_func is a Python autograd.Function that Dynamo
@@ -480,7 +486,7 @@ class AttentionConfig:
     attention_bias: bool
     use_qk_norm: bool
     rms_norm_eps: float
-    qk_norm_type: Literal["per_head", "per_layer"] = "per_head"
+    qk_norm_type: str = "per_head"
     output_bias: bool = False
 
 

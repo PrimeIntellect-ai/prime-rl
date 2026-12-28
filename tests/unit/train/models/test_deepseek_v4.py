@@ -1,6 +1,7 @@
 import copy
 import os
 import re
+from typing import Any
 
 import pytest
 import torch
@@ -34,7 +35,7 @@ pytestmark = [
 # Deliberately heterogeneous: one layer of every attention type, hash-routed bootstrap
 # layers ahead of standard MoE ones, and a sliding window narrow enough that the compressed
 # branches are what carries any long-range signal.
-MODEL = dict(
+MODEL: dict[str, Any] = dict(
     vocab_size=64,
     hidden_size=128,
     moe_intermediate_size=64,
@@ -519,6 +520,7 @@ def _assert_index_row_lengths_match_device(packed: PackedContext, cp_rank: int) 
     `[ks, ke)` the indexer computes; a longer device range would overwrite the next row's logits unchecked."""
     start = packed.compression_layouts[COMPRESS_RATE].first_entry_of_doc[packed.tok_doc_idx]
     stop = start + (packed.position_ids[0] + 1) // COMPRESS_RATE
+    assert packed.index_row_lengths is not None
     assert torch.equal(packed.index_row_lengths[cp_rank], (stop - start).int().cpu())
 
 
@@ -640,11 +642,15 @@ def test_halo_shards_give_every_entry_and_window_slot_exactly_once(doc_lens, cp_
 
     whole = _packed_for_cp(rotary, doc_lens, 0, 1)
     assert whole.cp_halo is None
+    assert whole.index_row_lengths is not None
     halo = [_packed_for_cp(rotary, doc_lens, rank, cp_world_size) for rank in range(cp_world_size)]
-    rows = halo[0].cp_halo.rows
+    halo0_cp = halo[0].cp_halo
+    assert halo0_cp is not None
+    rows = halo0_cp.rows
     assert rows == 2 * HCA_COMPRESS_RATE - 1
 
     for rank, local in enumerate(halo):
+        assert local.index_row_lengths is not None
         assert torch.equal(local.index_row_lengths, whole.index_row_lengths.view(cp_world_size, n_queries))
         _assert_index_row_lengths_match_device(local, rank)
         key_start = rank * n_queries - rows
@@ -655,11 +661,12 @@ def test_halo_shards_give_every_entry_and_window_slot_exactly_once(doc_lens, cp_
         assert local.window_indices.max() < rows + n_queries
 
     for rate, layout in whole.compression_layouts.items():
-        capacity = halo[0].cp_halo.entry_shards[rate].entry_tok_idx.shape[0]
+        capacity = halo0_cp.entry_shards[rate].entry_tok_idx.shape[0]
         assert capacity >= -(-n_queries // rate), "a rank can own more entries than it has slots for"
         pooled_tok_idx = torch.full((cp_world_size * capacity, rate), -1, device="cuda")
         pooled_local_idx = torch.full((cp_world_size * capacity,), -1, device="cuda")
         for rank, local in enumerate(halo):
+            assert local.cp_halo is not None
             shard = local.cp_halo.entry_shards[rate]
             assert shard.entry_tok_idx.shape == (capacity, rate)
             assert shard.entry_tok_idx.max() < rows + n_queries
@@ -676,8 +683,8 @@ def test_halo_shards_give_every_entry_and_window_slot_exactly_once(doc_lens, cp_
             slots = slice(rank * capacity, (rank + 1) * capacity)
             pooled_tok_idx[slots] = shard.entry_tok_idx + rank * n_queries - rows
             pooled_local_idx[slots] = shard.entry_local_idx
-            assert torch.equal(shard.gathered_row, halo[0].cp_halo.entry_shards[rate].gathered_row)
-        gathered_row = halo[0].cp_halo.entry_shards[rate].gathered_row
+            assert torch.equal(shard.gathered_row, halo0_cp.entry_shards[rate].gathered_row)
+        gathered_row = halo0_cp.entry_shards[rate].gathered_row
         assert gathered_row.unique().numel() == layout.entry_tok_idx.shape[0], "two entries share a slot"
         assert torch.equal(pooled_tok_idx[gathered_row], layout.entry_tok_idx)
         assert torch.equal(pooled_local_idx[gathered_row], layout.entry_local_idx)

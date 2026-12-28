@@ -112,10 +112,10 @@ def _flush_worker(rank: int, world_size: int, cp: int) -> None:
     world = SimpleNamespace(rank=rank, world_size=world_size)
     logged: list[list[dict[str, Any]]] = []
 
-    async def capture(records):
-        logged.append(records)
+    async def capture(updates: list[dict[str, Any]]) -> None:
+        logged.append(updates)
 
-    monitors.log_annotations = capture
+    setattr(monitors, "log_annotations", capture)
 
     writer = AnnotationWriter(_fake_parallel_dims(cp, rank, leaders_group), world, float_decimals=3)
     # CP peers see the same micro batches as their leader.

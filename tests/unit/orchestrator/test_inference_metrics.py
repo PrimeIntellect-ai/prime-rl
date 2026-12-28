@@ -1,3 +1,5 @@
+from typing import Any, cast
+
 import pytest
 
 from prime_rl.orchestrator.inference_metrics import (
@@ -11,7 +13,7 @@ from prime_rl.orchestrator.inference_metrics import (
 
 
 def one_engine_collector() -> InferenceMetricsCollector:
-    collector = InferenceMetricsCollector(admin_plane=None)
+    collector = InferenceMetricsCollector(admin_plane=cast(Any, None))
     collector.bind_endpoints([{"url": "http://localhost:8100", "role": "worker"}])
     return collector
 

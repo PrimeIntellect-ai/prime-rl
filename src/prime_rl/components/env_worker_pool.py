@@ -9,6 +9,7 @@ import uuid
 from contextlib import ExitStack
 from functools import partial
 from multiprocessing.connection import Connection
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 
 from verifiers.v1.configs.agent import agent_config_fields
@@ -33,7 +34,7 @@ SAMPLE_SERVER_STARTUP_TIMEOUT_S = 120
 
 
 def setup_worker(
-    log_level: str | None,
+    log_level: str,
     json_logging: bool,
     sandbox_labels: list[str],
     store: StoreWriter | StoreClient | None,
@@ -72,7 +73,9 @@ def sample_server_hosts(config: EnvWorkerPoolConfig) -> tuple[str, str]:
     return payload_host(bind_address(config))
 
 
-def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> tuple[mp.Process, Connection, str, str]:
+def start_sample_server(
+    config: EnvWorkerPoolConfig, store_dir: Path | None
+) -> tuple[BaseProcess, Connection, str, str]:
     """Spawn the replica's sample server, which holds its sample store (on disk under
     ``store_dir``, else in memory) and scores the samples its env workers keep. Returns the
     process, the pipe end whose closing stops it, the store's URL and the worker's address."""
@@ -106,7 +109,7 @@ def start_sample_server(config: EnvWorkerPoolConfig, store_dir: Path | None) -> 
     return process, death_write, store_url, address
 
 
-def stop_sample_server(process: mp.Process, timeout: float = 10) -> None:
+def stop_sample_server(process: BaseProcess, timeout: float = 10) -> None:
     """End the sample server once its death pipe is closed or it got SIGTERM. It stops on its
     own then; one still running after ``timeout`` is stuck, and is killed so it never outlives
     the pool and its store."""
@@ -117,7 +120,7 @@ def stop_sample_server(process: mp.Process, timeout: float = 10) -> None:
         process.join()
 
 
-def stop_pool_with(process: mp.Process, stopping: threading.Event, crashed: threading.Event) -> None:
+def stop_pool_with(process: BaseProcess, stopping: threading.Event, crashed: threading.Event) -> None:
     """Stop the pool if its sample server dies: its env workers can keep no samples. A crash
     sets ``crashed``, so the pool exits with an error once it has stopped."""
     process.join()

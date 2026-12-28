@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
-from verifiers.v1.configs.client import EvalClientConfig
+from verifiers.v1.configs.client import EvalClientConfig, TrainClientConfig
 
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
@@ -70,7 +70,7 @@ def fake_router(admin_plane: AdminPlane, status: int = 200, body=None, statuses=
         results = [
             {"index": i, **ENGINES[i], "status": engine_status[i], "elapsed_s": 0.5, "body": body} for i in indices
         ]
-        failures = [result["status"] for result in results if result["status"] != 200]
+        failures = [engine_status[i] for i in indices if engine_status[i] != 200]
         return httpx.Response(failures[0] if failures else 200, json={"results": results})
 
     admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=httpx.MockTransport(handle))
@@ -271,6 +271,7 @@ def test_only_the_admin_plane_sends_the_admin_token(monkeypatch):
 
     assert admin_plane.client.headers.get(ADMIN_TOKEN_HEADER) == "secret"
     assert str(admin_plane.client.base_url) == "http://router:8000"
+    assert clients._session_client is not None
     assert clients._session_client.headers.get(ADMIN_TOKEN_HEADER) is None
     asyncio.run(admin_plane.aclose())
     asyncio.run(clients.aclose())
@@ -371,6 +372,7 @@ def test_setup_client_assigns_renderer_model_name():
         renderer_model_name="Qwen/Qwen3-VL-4B-Instruct",
     )
 
+    assert isinstance(client, TrainClientConfig)
     assert client.renderer_model_name == "Qwen/Qwen3-VL-4B-Instruct"
 
 

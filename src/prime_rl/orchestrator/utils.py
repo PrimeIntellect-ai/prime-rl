@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead
 
 
-def episode_env_name(episode: EpisodeHead) -> str:
+def episode_env_name(episode: EpisodeHead | vf.Episode) -> str:
     name = episode.env.name
     if name is None:
         raise ValueError("Orchestrated episode is missing its environment name")
@@ -141,7 +141,7 @@ def group_passed(verdicts: Sequence[bool | None], rewards: Sequence[float]) -> l
     that gives none is inferred only when every reward is 0 or 1 (1 passed); otherwise the group has
     no verdict (None)."""
     if all(verdict is not None for verdict in verdicts):
-        return list(verdicts)
+        return [bool(verdict) for verdict in verdicts]
     if all(reward in (0.0, 1.0) for reward in rewards):
         return [reward == 1.0 if verdict is None else verdict for verdict, reward in zip(verdicts, rewards)]
     return None

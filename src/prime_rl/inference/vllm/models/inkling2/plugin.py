@@ -39,7 +39,7 @@ def _patch_deep_gemm_situ() -> None:
         def _supports_activation(activation, _original=original):
             return _original(activation) or activation == MoEActivation.SITU
 
-        _supports_activation._prime_rl_allows_situ = True
+        setattr(_supports_activation, "_prime_rl_allows_situ", True)
         cls._supports_activation = staticmethod(_supports_activation)
 
 

@@ -26,8 +26,7 @@ from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, OffloadPoli
 from torch.distributed.fsdp._fully_shard._fsdp_common import FSDPMeshInfo, ShardPlacementResult
 from torch.distributed.fsdp._fully_shard._fsdp_init import _get_mesh_info
 from torch.distributed.tensor import DTensor, Shard
-from transformers import AutoConfig, AutoTokenizer, GenerationConfig, PretrainedConfig
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import AutoConfig, AutoTokenizer, GenerationConfig, PretrainedConfig, PreTrainedTokenizerBase
 
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.components.trainer.model import (
@@ -79,6 +78,7 @@ from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
+from prime_rl.trainer.world import get_world
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -421,8 +421,9 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
 
     # Handle list pad_token_id that was already set on the config (not from our
     # fallback above, but directly in the model's config.json).
-    if isinstance(getattr(model_config, "pad_token_id", None), list):
-        model_config.pad_token_id = model_config.pad_token_id[0]
+    existing_pad_token_id = getattr(model_config, "pad_token_id", None)
+    if isinstance(existing_pad_token_id, list):
+        model_config.pad_token_id = existing_pad_token_id[0]
 
     # NOTE: For VLM models, we do NOT propagate dtype to sub_configs.
     # The model should load in its default dtype (bf16) to match vLLM inference.
@@ -499,7 +500,7 @@ def check_ckpt_dir(config: TrainerModelConfig) -> None:
         )
 
 
-def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedTokenizer:
+def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedTokenizerBase:
     logger = get_logger()
     # The tokenizer name defaults to the model name, a folder of which may hold only a config.json (transformers then
     # loads an empty tokenizer).
@@ -508,6 +509,7 @@ def setup_tokenizer(config: TokenizerConfig, model_name: str) -> PreTrainedToken
     if config.name == model_name and model_dir.is_dir() and not any((model_dir / f).exists() for f in tokenizer_files):
         raise FileNotFoundError(f"No tokenizer at model.name {model_name}; set tokenizer.name")
     tokenizer = AutoTokenizer.from_pretrained(config.name, trust_remote_code=config.trust_remote_code)
+    assert tokenizer is not None
     if config.chat_template is not None:
         path = Path(config.chat_template)
         if path.is_file():
@@ -871,7 +873,7 @@ def reshard_module(model: nn.Module):
 def apply_ac(model: nn.Module, ac_config: ActivationCheckpointConfig):
     # FLA's metadata cache must not skip operations during checkpoint replay. A model that uses FLA has imported it.
     if (fla_utils := sys.modules.get("fla.utils")) is not None:
-        fla_utils.FLA_DISABLE_TENSOR_CACHE = True
+        setattr(fla_utils, "FLA_DISABLE_TENSOR_CACHE", True)
     language_model = get_language_model(model)
     matched_module_targets: set[str] = set()
     wrap_block = get_activation_checkpoint_wrapper(ac_config, matched_module_targets)

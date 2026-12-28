@@ -158,7 +158,7 @@ class LagunaConfig(PretrainedConfig):
     def convert_rope_params_to_dict(self, **kwargs):
         return kwargs
 
-    def _validate_yarn_rope_parameters(self, rope_parameters: dict, ignore_keys=None) -> None:
+    def _validate_yarn_rope_parameters(self, rope_parameters: Any, ignore_keys: set[str] | None = None) -> None:
         flat_rope_parameters = self.rope_parameters
         self.rope_parameters = rope_parameters
         try:

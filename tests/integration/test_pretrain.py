@@ -32,6 +32,7 @@ def token_dir(output_dir: Path) -> Path:
     """Reverse-Text-SFT as one datatrove token shard: every conversation one document, ending with Qwen's document
     separator <|endoftext|> (its EOS, <|im_end|>, ends a chat turn)."""
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    assert tokenizer is not None
     separator = tokenizer.convert_tokens_to_ids("<|endoftext|>")
     documents = [
         tokenizer.encode("\n".join(message["content"] for message in row["prompt"] + row["completion"])) + [separator]

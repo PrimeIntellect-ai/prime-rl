@@ -4,7 +4,7 @@ import asyncio
 import fcntl
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -23,7 +23,7 @@ def _label(marker: Path) -> str:
 
 
 @contextmanager
-def register_sandbox_pool(config_dir: Path) -> Iterator[str]:
+def register_sandbox_pool(config_dir: Path) -> Generator[str]:
     """Record the pool before it can provision a VM. Every replica gets its own label."""
     directory = config_dir.resolve() / "sandbox-owners"
     directory.mkdir(exist_ok=True)

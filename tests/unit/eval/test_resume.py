@@ -1,5 +1,6 @@
 import uuid
 from types import SimpleNamespace
+from typing import Any, cast
 
 import msgspec
 import pytest
@@ -62,7 +63,7 @@ def test_plan_keeps_landed_rollouts_up_to_the_target_and_owes_the_rest(
         row["task"]["hash"] = content_hash
         episodes.append(vf.WireEpisode.model_validate(row))
 
-    plan = plan_rollouts(tasks, rollouts, episodes)
+    plan = plan_rollouts(cast(Any, tasks), rollouts, episodes)
 
     assert [task for task, _, _ in plan] == tasks
     assert [[episode.id for episode in kept] for _, kept, _ in plan] == expected_kept
@@ -71,18 +72,19 @@ def test_plan_keeps_landed_rollouts_up_to_the_target_and_owes_the_rest(
 
 
 def test_queued_sources_skip_complete_groups_and_keep_partial_groups():
-    source = EvalSource([_env("done", ["a"]), _env("partial", ["b"], group_size=2), _env("empty", [])])
+    source = EvalSource(cast(Any, [_env("done", ["a"]), _env("partial", ["b"], group_size=2), _env("empty", [])]))
     episodes = [vf.WireEpisode.model_validate(_record(name, key)) for name, key in [("done", "a"), ("partial", "b")]]
     fired, restored = source.trigger(0, completed=episodes)
     assert fired == ["done", "partial"]
     assert restored == episodes
     assert source.queued_sources() == {"partial"}
-    assert source.next_task().rollouts == 1
+    task = source.next_task()
+    assert task is not None and task.rollouts == 1
     assert not source.queued_sources()
 
 
 def test_trigger_queues_only_owed_rollouts() -> None:
-    source = EvalSource([_env("math", ["m0", "m1", "m1"], group_size=2), _env("code", ["m1"])])
+    source = EvalSource(cast(Any, [_env("math", ["m0", "m1", "m1"], group_size=2), _env("code", ["m1"])]))
     episodes = [vf.WireEpisode.model_validate(_record("math", key)) for key in ["m0", "m0", "m1"]]
 
     fired, restored = source.trigger(0, completed=episodes)
@@ -96,7 +98,7 @@ def test_trigger_queues_only_owed_rollouts() -> None:
     ]
     assert restored == episodes
     assert len({request.group_id for request in requests}) == 3
-    assert restored[-1].group.id == requests[1].group_id
+    assert restored[-1].group is not None and restored[-1].group.id == requests[1].group_id
     assert restored[0].group == restored[1].group
     assert restored[0].group != restored[-1].group
     assert all(str(uuid.UUID(request.group_id)) == request.group_id for request in requests)
@@ -135,9 +137,9 @@ def test_take_landed_reads_every_attempt_once(tmp_path, skip_checks, compress) -
     land("m0", "m2")
     landed = resume.take_landed(tmp_path, config)
     assert [episode.id for episode in landed] == ["m0", "m1", "m2"]
-    source = EvalSource([_env("math", ["m2", "m0", "m1"], group_size=2)])
+    source = EvalSource(cast(Any, [_env("math", ["m2", "m0", "m1"], group_size=2)]))
     _, kept = source.trigger(0, completed=landed)
-    restored, sizes = zip(*resume.restored_episodes(kept), strict=True)
+    restored, sizes = zip(*resume.restored_episodes(cast(Any, kept)), strict=True)
     assert all(size > 0 for size in sizes)
     assert [e.id for e in restored] == ["m2", "m0", "m1"]
     assert [e.task.data.prompt for e in restored] == ["m2 from attempt 1", "m0 from attempt 0", "m1 from attempt 0"]
@@ -166,7 +168,7 @@ def test_resume_validates_saved_episodes(tmp_path, ok, traces, valid) -> None:
         return
 
     landed = resume.take_landed(tmp_path, config)
-    source = EvalSource([_env("math", ["m0"], group_size=2)])
+    source = EvalSource(cast(Any, [_env("math", ["m0"], group_size=2)]))
     _, restored = source.trigger(0, completed=landed)
 
     assert [episode.id for episode in restored] == (["saved"] if ok else [])

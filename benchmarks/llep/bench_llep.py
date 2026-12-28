@@ -96,7 +96,11 @@ def method_deepep(ctx, x, scores, topk):
 
     if "deepep" not in ctx.cache:
         ctx.cache["deepep"] = DeepEPTokenDispatcher(
-            num_experts=ctx.num_experts, token_group_alignment=8, group=ctx.group, num_sms=20, token_chunk_size=None
+            num_experts=ctx.num_experts,
+            token_group_alignment=8,
+            group=ctx.group,
+            num_sms=20,
+            hidden_size=ctx.hidden,
         )
     dispatcher = ctx.cache["deepep"]
     out = dispatcher.run(
@@ -259,8 +263,8 @@ def static_bytes(ctx, name: str) -> int:
         slots_bytes = sum(part.buffer.nbytes for part in slots.weights + slots.grads)
     if name in ("mega", "mega_ag"):
         key = "mega" if name == "mega" else "mega_ag"
-        _, buffers, _ = _BUFFER_REGISTRY[cache[key].buffer_key]
-        return buffers.backward.buffer.nbytes
+        _, buffers, _, _ = _BUFFER_REGISTRY[cache[key].buffer_key]
+        return getattr(buffers.backward, "buffer").nbytes
     if name in ("llep_mega", "llep_mega_ag", "llep_mega_ag_repush"):
         state = _STATES[cache["llep_mega_ag"].state_key]
         parts = (
@@ -272,6 +276,7 @@ def static_bytes(ctx, name: str) -> int:
     if name == "deepep":
         from prime_rl.trainer.distributed import deepep
 
+        assert deepep._buffer is not None
         return deepep._buffer.num_nvl_bytes + deepep._buffer.num_rdma_bytes
     return 0
 

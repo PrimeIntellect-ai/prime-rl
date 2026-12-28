@@ -6,7 +6,7 @@ import os
 import sys
 import time
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.monitors import WandbMonitorConfig
@@ -62,7 +62,10 @@ class WandbMonitor(Monitor):
         else:
             run_id = None
             primary = False
-            mode = os.environ.get("WANDB_MODE", "offline" if self.config.offline else "online")
+            mode = cast(
+                Literal["online", "offline", "shared", "disabled", "dryrun", "run"],
+                os.environ.get("WANDB_MODE", "offline" if self.config.offline else "online"),
+            )
             settings = wandb.Settings(mode=mode)
             is_online = mode == "online"
 

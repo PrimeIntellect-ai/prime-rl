@@ -409,9 +409,13 @@ class TrainSink(Reconfigurable):
         if not group and not failures and cancellation is None:
             return
 
-        env_name = (
-            episode_env_name(group[0]) if group else (failures[0].env_name if failures else cancellation.env_name)
-        )
+        if group:
+            env_name = episode_env_name(group[0])
+        elif failures:
+            env_name = failures[0].env_name
+        else:
+            assert cancellation is not None
+            env_name = cancellation.env_name
         env = self.train_envs.get(env_name)
         traces = [trace for episode in group for trace in episode.traces]
         task_idx = next((trace.task.idx for trace in traces), None)
@@ -484,6 +488,7 @@ class TrainSink(Reconfigurable):
         samples_by_trace: dict[str, list[QueuedSample]] = {}
         # The temperature the group sampled with, which a live update may have changed since.
         temperature = env.sampling_at(train_work(group[0]).step).temperature
+        assert temperature is not None
         for episode, trace in iter_trainable_traces(group):
             if trace.id in lost:
                 continue

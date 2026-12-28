@@ -5,6 +5,7 @@ import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -270,7 +271,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     sender = sender_module.ModelExpressWeightSender(
         tmp_path, ModelExpressWeightBroadcastConfig(timeout=5), model_name="model-a"
     )
-    sender.world = SimpleNamespace(is_master=True, local_rank=0)
+    sender.world = cast(Any, SimpleNamespace(is_master=True, local_rank=0))
 
     model = PackedModel()
     for step in (1, 2, 3):
@@ -280,6 +281,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
         (tmp_path / f"step_{step}").mkdir()
         sender._broadcast(model, step, tmp_path / f"step_{step}")
         gc.collect()
+        assert sender._trainer is not None
         assert all(copy() is None for copy in sender._trainer.copies)
 
     for step, tensors in enumerate(published, start=1):
@@ -299,8 +301,9 @@ def test_modelexpress_worker_forwards_generator_buffer_config():
     )
     keywords = {item.arg: item.value for item in config.keywords}
     for name in ("staging_buffer_bytes", "staging_buffers_count"):
-        assert isinstance(keywords[name], ast.Name)
-        assert keywords[name].id == name
+        kw_value = keywords[name]
+        assert isinstance(kw_value, ast.Name)
+        assert kw_value.id == name
 
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
@@ -322,7 +325,9 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     )
     # Execute the real acknowledgment block without importing the GPU runtime.
     module = ast.parse("def acknowledge(self, step_dir, version): pass")
-    module.body[0].body = broadcast.body[publication + 1 :]
+    fn_def = module.body[0]
+    assert isinstance(fn_def, ast.FunctionDef)
+    fn_def.body = broadcast.body[publication + 1 :]
     messages = []
     calls = []
     rank = 0
@@ -333,7 +338,7 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
             return value
         return messages[0]
 
-    namespace = {
+    namespace: dict[str, Any] = {
         "time": time,
         "broadcast_bytes": broadcast_bytes,
         "dist": SimpleNamespace(

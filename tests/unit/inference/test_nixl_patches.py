@@ -86,6 +86,10 @@ def test_trim_block_ids_to_tokens():
 
 
 class _FakeFinish:
+    num_prompt_tokens: int
+    num_output_tokens: int
+    num_output_placeholders: int
+
     def __init__(self, status, num_tokens, num_computed_tokens, params):
         self.request_id = "turn-1"
         self.status = status

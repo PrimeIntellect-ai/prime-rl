@@ -114,7 +114,7 @@ def _remote_checkpoint_status(
     is_committed = step in committed
     url = f"{remote_dir.rstrip('/')}/step_{step}/" if is_committed and remote_dir else None
     direction = progress.get("direction") if progress is not None and progress.get("step") == step else None
-    if direction == "download" or (direction == "upload" and not is_committed):
+    if progress is not None and (direction == "download" or (direction == "upload" and not is_committed)):
         return CheckpointStatus(
             step=step,
             complete=is_committed,

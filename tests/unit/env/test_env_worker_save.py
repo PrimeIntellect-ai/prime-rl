@@ -4,6 +4,7 @@ restore point continues."""
 import asyncio
 import pickle
 from types import SimpleNamespace
+from typing import Any, cast
 
 from verifiers.v1.env import RunSlot
 
@@ -28,9 +29,11 @@ def legacy_point(trace_id: str) -> dict:
     return {"id": trace_id, "checkpoints": [checkpoint]}
 
 
-def episode_point(episode_id: str, *traces: dict) -> dict:
+def episode_point(episode_id: str, *traces: dict[str, Any]) -> dict[str, Any]:
     """An episode's restore point that continues the running calls of `traces`."""
-    calls = [{"seat": "agent", "n": n, "state": "running", "trace": trace} for n, trace in enumerate(traces)]
+    calls: list[dict[str, Any]] = [
+        {"seat": "agent", "n": n, "state": "running", "trace": trace} for n, trace in enumerate(traces)
+    ]
     snapshots = [snapshot for call in calls for snapshot in call["trace"]["checkpoints"][0]["snapshots"].values()]
     return {
         "episode_point": 1,
@@ -73,7 +76,9 @@ def test_save_writes_one_restore_point_per_episode_and_deletes_the_snapshots_of_
     env_worker = EnvWorker.__new__(EnvWorker)
     env_worker.taskset_id = "tasks"
     env_worker._warned_skips = set()
-    env_worker._slots = {f"r{e[1:]}": RunSlot(task=None, id=e, traces=[SimpleNamespace(id="t")]) for e in points}
+    env_worker._slots = {
+        f"r{e[1:]}": RunSlot(task=cast(Any, None), id=e, traces=cast(Any, [SimpleNamespace(id="t")])) for e in points
+    }
 
     directory = tmp_path / "rollouts"
     response = asyncio.run(env_worker._save(SaveRequest(dir=str(directory))))
@@ -158,7 +163,9 @@ def test_an_unencodable_restore_point_is_dropped_without_failing_other_episodes(
     env_worker = EnvWorker.__new__(EnvWorker)
     env_worker.taskset_id = "tasks"
     env_worker._warned_skips = set()
-    env_worker._slots = {f"r{e[1:]}": RunSlot(task=None, id=e, traces=[SimpleNamespace(id="t")]) for e in points}
+    env_worker._slots = {
+        f"r{e[1:]}": RunSlot(task=cast(Any, None), id=e, traces=cast(Any, [SimpleNamespace(id="t")])) for e in points
+    }
 
     directory = tmp_path / "rollouts"
     response = asyncio.run(env_worker._save(SaveRequest(dir=str(directory))))

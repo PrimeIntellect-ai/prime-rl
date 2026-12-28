@@ -118,4 +118,6 @@ def test_sm90_main_kernel_key_clamps_namedtuple(monkeypatch):
     assert isinstance(clamped, i90._Sm90MainCompileKey)
     assert clamped.max_topk == 2048
     assert clamped.have_topk_length is True
-    assert cudnn_dsa_patch.main_kernel_key(key._replace(have_topk_length=False)).max_topk == 512
+    unclamped = cudnn_dsa_patch.main_kernel_key(key._replace(have_topk_length=False))
+    assert isinstance(unclamped, i90._Sm90MainCompileKey)
+    assert unclamped.max_topk == 512

@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -20,7 +21,7 @@ from prime_rl.utils.cp import CPContext
 
 
 def get_text_config(config_cls=Qwen3_5TextConfig) -> Qwen3_5TextConfig:
-    moe_config = {}
+    moe_config: dict[str, Any] = {}
     if config_cls is Qwen3_5MoeTextConfig:
         moe_config = dict(
             moe_intermediate_size=128,
@@ -85,8 +86,10 @@ def get_model(config, device="cuda", attn="auto"):
 def test_tied_word_embeddings_share_lm_head():
     config = get_vlm_config(get_text_config())
     config.tie_word_embeddings = True
+    vlm_cls = get_custom_vlm_cls(config)
+    assert vlm_cls is not None
     with torch.device("meta"):
-        model = get_custom_vlm_cls(config).from_config(config, attn_implementation="flash_attention_2")
+        model = vlm_cls.from_config(config, attn_implementation="flash_attention_2")
     inject_prime_lm_head(model)
     assert model.lm_head.weight is model.get_input_embeddings().weight
 

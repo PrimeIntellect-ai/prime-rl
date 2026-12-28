@@ -159,6 +159,7 @@ class NcclTransport(_Immediate):
         self.rank, self.world = group.rank(), group.size()
 
     def start(self, splits: Splits | None, groups: list[list[Tensor]], write: Writer, reserve: int = 0) -> Tensor:
+        assert splits is not None
         payloads = [t for group in groups for t in group]
         sends = [t.new_empty((splits.send_rows, *t.shape[1:])) for t in payloads]
         write(sends, [None] * len(payloads))

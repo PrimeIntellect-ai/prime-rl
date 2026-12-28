@@ -62,7 +62,9 @@ def test_a_model_name_without_a_tokenizer_asks_for_tokenizer_name(tmp_path):
     Qwen3Config().save_pretrained(tmp_path)
     with pytest.raises(FileNotFoundError, match="set tokenizer.name"):
         setup_tokenizer(TokenizerConfig(name=str(tmp_path)), model_name=str(tmp_path))
-    AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B").backend_tokenizer.save(str(tmp_path / "tokenizer.json"))
+    tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    assert tokenizer is not None
+    tokenizer.backend_tokenizer.save(str(tmp_path / "tokenizer.json"))
     assert len(setup_tokenizer(TokenizerConfig(name=str(tmp_path)), model_name=str(tmp_path))) > 1
 
 
@@ -74,19 +76,19 @@ def test_a_run_from_a_checkpoint_resumes_with_the_files_of_its_own_checkpoint(tm
     assert model.name == tokenizer.name == str(step_dir)
 
 
-def _hide(path: Path, *, until_parent_opened: bool = False) -> None:
+def _hide(target: Path, *, until_parent_opened: bool = False) -> None:
     hidden = True
     exists, is_dir, open_ = Path.exists, Path.is_dir, os.open
 
-    def reopen(file, flags: int, *args, **kwargs) -> int:
+    def reopen(path, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
         nonlocal hidden
-        if until_parent_opened and Path(file) == path.parent:
+        if until_parent_opened and Path(os.fsdecode(path)) == target.parent:
             hidden = False
-        return open_(file, flags, *args, **kwargs)
+        return open_(path, flags, mode, dir_fd=dir_fd)
 
-    Path.exists = lambda self, *args, **kwargs: not (hidden and self == path) and exists(self, *args, **kwargs)
-    Path.is_dir = lambda self, *args, **kwargs: not (hidden and self == path) and is_dir(self, *args, **kwargs)
-    os.open = reopen
+    Path.exists = lambda self, *args, **kwargs: not (hidden and self == target) and exists(self, *args, **kwargs)
+    Path.is_dir = lambda self, *args, **kwargs: not (hidden and self == target) and is_dir(self, *args, **kwargs)
+    setattr(os, "open", reopen)
 
 
 def _start_rank(rank: int, tmp_dir: str, unseen_by_node_1: str | None, stale_for_node_1: str | None) -> None:

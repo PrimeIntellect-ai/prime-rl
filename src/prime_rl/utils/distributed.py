@@ -66,6 +66,7 @@ def broadcast_bytes(
 
     payload = torch.empty(length, dtype=torch.uint8, device=device)
     if is_source:
+        assert data is not None
         payload.copy_(torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device))
     dist.broadcast(payload, src=src, group=group)
     return payload.cpu().numpy().tobytes()

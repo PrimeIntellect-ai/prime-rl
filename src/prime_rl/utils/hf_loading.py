@@ -16,6 +16,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import torch
 from safetensors import safe_open
@@ -163,20 +164,23 @@ class _Recorder(dict):
         self.writes.append(value)
         super().__setitem__(key, value)
 
-    def get(self, key: str, default: Tensor | None = None) -> Tensor | None:
+    def get(self, key: Any, default: Any = None) -> Any:
         if super().__contains__(key):
             value = super().__getitem__(key)
             self.reads.append(value)
             return value
         return default
 
-    def pop(self, key: str, *default: Tensor | None) -> Tensor | None:
+    def pop(self, key: Any, *default: Any) -> Any:
         if super().__contains__(key):
             self.reads.append(super().__getitem__(key))
         return super().pop(key, *default)
 
-    def update(self, other: StateDict) -> None:
-        for key, value in other.items():
+    def update(self, other: Any = (), /, **kwargs: Any) -> None:
+        items = other.items() if hasattr(other, "items") else other
+        for key, value in items:
+            self[key] = value
+        for key, value in kwargs.items():
             self[key] = value
 
 
@@ -262,8 +266,12 @@ def _expert_reads(
     sources: list[str], window: tuple[int, int], experts: int, pattern: re.Pattern[str], template: str
 ) -> dict[str, _Read] | None:
     """Read only the experts in ``window``, renumbered from 0 so their stack is the local shard."""
-    ids = [int(match.group(1)) if (match := pattern.search(key)) else None for key in sources]
-    if None in ids or sorted(set(ids)) != list(range(experts)):
+    ids: list[int] = []
+    for key in sources:
+        if not (match := pattern.search(key)):
+            return None
+        ids.append(int(match.group(1)))
+    if sorted(set(ids)) != list(range(experts)):
         return None
     start, rows = window
     return {

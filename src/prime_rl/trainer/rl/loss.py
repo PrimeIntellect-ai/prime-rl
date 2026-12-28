@@ -246,7 +246,10 @@ class IcePopLoss:
                 return values.new_zeros(mask.shape[0]).index_add(0, rows, values)
 
             head = inputs.trainer_support_logprobs
-            sampler = inputs.sampler_support_logprobs.detach()
+            sampler_logprobs = inputs.sampler_support_logprobs
+            replayed = inputs.support_replayed
+            assert head is not None and sampler_logprobs is not None and replayed is not None
+            sampler = sampler_logprobs.detach()
             if not bool((row_sum(torch.ones_like(sampler)) > 0)[mask].all()):
                 raise ValueError("Score centering is missing sampler heads on RL tokens")
             with torch.no_grad():
@@ -261,7 +264,6 @@ class IcePopLoss:
                 # The proportional tail has one ratio; MIS accepts all or none.
                 alpha = ((tail_log_ratio >= log_ratio_low) & (tail_log_ratio <= log_ratio_high)).to(p.dtype)
                 # A replayed support has no sampler tail: its centering is exact.
-                replayed = inputs.support_replayed
                 alpha = alpha.masked_fill(replayed, 0.0)
                 mass = mass - alpha[rows] * p
                 total_mass = row_sum(mass)
@@ -441,6 +443,7 @@ def compute_loss(
 
     sample_supports = [{}] * n
     if trainer_support_logprobs is not None:
+        assert support is not None and support.logprobs is not None
         rows = support.row_index()
         sample_supports, start = [], 0
         for logprobs in trainer_logprobs:

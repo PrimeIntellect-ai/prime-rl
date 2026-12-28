@@ -112,6 +112,7 @@ def _commit_output(self, pending) -> dict[str, AuxRequestOutput]:
                 head = head_rows[emit_start - head_start : read_start - head_start]
         stored_end = min(token_end // block_size, len(state.aux_output_keys)) * block_size
         if read_start == token_end:
+            assert head is not None
             rows = head
         elif read_start < stored_end:
             first_block = read_start // block_size

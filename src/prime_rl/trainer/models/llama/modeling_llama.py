@@ -37,6 +37,7 @@ class LlamaDecoderLayer(nn.Module):
         super().__init__()
         self.hidden_size = config.hidden_size
 
+        assert config.num_key_value_heads is not None
         attn_config = AttentionConfig(
             hidden_size=config.hidden_size,
             head_dim=config.hidden_size // config.num_attention_heads,
@@ -209,6 +210,7 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             if inputs_embeds is not None:
                 position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
             else:
+                assert input_ids is not None
                 position_ids = torch.arange(input_ids.shape[1], device=input_ids.device).unsqueeze(0)
 
         outputs: TextModelOutput = self.model(

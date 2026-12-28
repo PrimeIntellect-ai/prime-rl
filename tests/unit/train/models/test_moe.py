@@ -150,7 +150,8 @@ def _grouped_mm_reference(x: torch.Tensor, weights: torch.Tensor, offs: torch.Te
     return torch.cat(outputs)
 
 
-def _scaled_square_experts(x: torch.Tensor, counts: torch.Tensor) -> torch.Tensor:
+def _scaled_square_experts(x: torch.Tensor, *routing: torch.Tensor) -> torch.Tensor:
+    (counts,) = routing
     output = torch.zeros_like(x)
     scales = torch.repeat_interleave(torch.arange(1, len(counts) + 1, dtype=x.dtype), counts)
     output[: len(scales)] = x[: len(scales)].square() * scales.unsqueeze(1)

@@ -33,7 +33,9 @@ class GLM4Renderer(TokenRenderer):
             out.special(self._roles["assistant"])
         return out.rendered(messages)
 
-    def bridge_to_next_turn(self, previous_prompt_ids, previous_completion_ids, new_messages, *, tools=None):
+    def bridge_to_next_turn(
+        self, previous_prompt_ids, previous_completion_ids, new_messages, *, tools=None, previous_tool_call_ids=None
+    ):
         return None
 
     def parse_response(self, token_ids, *, tools=None, prompt_ids=None):

@@ -127,5 +127,5 @@ def patch_gpt_oss_weight_loading() -> None:
         )
         return loaded_params
 
-    load_weights._prime_rl_uses_weight_loaders = True
+    setattr(load_weights, "_prime_rl_uses_weight_loaders", True)
     gpt_oss.GptOssModel._load_weights_other = load_weights

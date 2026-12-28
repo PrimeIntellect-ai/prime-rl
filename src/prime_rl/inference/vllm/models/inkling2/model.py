@@ -204,7 +204,9 @@ class Inkling2DecoderLayer(nn.Module):
         self.attn_norm = Inkling2RMSNorm(config.hidden_size, eps, num_inputs=self.num_attn_inputs)
         self.mlp_norm = Inkling2RMSNorm(config.hidden_size, eps)
         self.controllers = (
-            Inkling2LoopControllers(config.hidden_size, config.loop_config["gate_rank"]) if in_loop_core else None
+            Inkling2LoopControllers(config.hidden_size, config.loop_config["gate_rank"])
+            if in_loop_core and config.loop_config is not None
+            else None
         )
         # A looped model routes once per layer visit.
         visit_ids = config.layer_visit_ids(layer_id) if config.loop_config is not None else None

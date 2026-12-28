@@ -78,6 +78,7 @@ def test_resumes_from_remote_when_disk_is_empty(tmp_path: Path, config: TrainerC
     resumed_model, resumed_optimizer = make_trained(seed=1)
 
     step = manager.resolve_latest_step(None)
+    assert step is not None
     manager.prefetch(step)
     manager.load(step, resumed_model, [resumed_optimizer], Progress())
     manager.close()
@@ -102,6 +103,7 @@ def test_flush_commits_remote_before_returning(
 
 def test_save_raises_once_the_sync_process_died(tmp_path: Path, config: TrainerCheckpointConfig) -> None:
     manager = make_manager(tmp_path / "run", config)
+    assert manager.sync is not None
     manager.sync.kill()
     manager.sync.wait()
 
@@ -121,6 +123,7 @@ def test_disk_and_remote_keep_their_own_last_steps(
 ) -> None:
     # Step 10 was saved before the remote was turned on, so it is only on disk
     save(make_manager(tmp_path / "run", TrainerCheckpointConfig()), 10)
+    assert config.remote is not None
     config.keep_last, config.remote.keep_last = 1, 2
 
     save(make_manager(tmp_path / "run", config, ResumeConfig()), 20, 30, 40, clean=True)
@@ -133,6 +136,7 @@ def test_remote_steps_past_the_resume_step_take_no_keep_last_slot(
     tmp_path: Path, config: TrainerCheckpointConfig, remote_dir: Path
 ) -> None:
     save(make_manager(tmp_path / "run", config), 3, 5)
+    assert config.remote is not None
     config.remote.keep_last = 1
 
     save(make_manager(tmp_path / "run", config, ResumeConfig(step=3)), 4, clean=True)
@@ -160,6 +164,7 @@ def test_rl_resume_rejects_trainer_only_remote_ahead_and_resolves_complete_pair(
 
     manager = make_manager(tmp_path / "run", config)
     save(manager, 2, 3)
+    assert config.remote is not None
     remote = from_url(config.remote.dir)
     # Only step 2 has an orchestrator half in the remote; step 3 is trainer-only.
     obstore.put(remote, "step_2/orchestrator/progress.pt", b"ok")
@@ -190,6 +195,7 @@ def test_resumes_from_external_remote_dir_streams_without_local_staging(
     # Upload a synthetic dataloader rank_0.pt to verify in-memory sidecar reads.
     dl_buf = io.BytesIO()
     torch.save({"_snapshot": {"_worker_snapshots": {"0": {"dataset_state": {"dataset": {"step": 3}}}}}}, dl_buf)
+    assert config.remote is not None
     obstore.put(from_url(config.remote.dir), "step_3/trainer/dataloader/rank_0.pt", dl_buf.getvalue())
 
     # Even if the forked run already has a different local step_3 on disk, external resume.dir must win.
@@ -207,7 +213,9 @@ def test_resumes_from_external_remote_dir_streams_without_local_staging(
 
     assert child_manager.load_saved_data_state(3) == {"step": 3}
     reader_fn = child_manager.dataloader_state_reader(3)
-    assert reader_fn(0)["_snapshot"]["_worker_snapshots"]["0"]["dataset_state"]["dataset"] == {"step": 3}
+    rank0_state = reader_fn(0)
+    assert rank0_state is not None
+    assert rank0_state["_snapshot"]["_worker_snapshots"]["0"]["dataset_state"]["dataset"] == {"step": 3}
     assert reader_fn(1) is None
 
     resumed_model, resumed_opt = make_trained(seed=1)

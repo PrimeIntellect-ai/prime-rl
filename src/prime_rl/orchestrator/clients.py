@@ -143,6 +143,9 @@ class InferenceClient:
             except TimeoutError as error:
                 return error
             client = self._session_client
+            if client is None:
+                self._session_release_slots.release()
+                return None
             try:
                 await _admin_request(
                     client,
@@ -154,7 +157,7 @@ class InferenceClient:
             except httpx.PoolTimeout as error:
                 # Releases never outnumber the pool's connections, so a pool timeout means httpcore
                 # leaked connections some other way. Only a new client recovers.
-                if client is self._session_client:
+                if client is self._session_client and self._session_client_config is not None:
                     get_logger().warning(f"Replacing the inference session release client after {error!r}")
                     self._session_client = _setup_session_client(self._session_client_config)
                     await client.aclose()

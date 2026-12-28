@@ -153,7 +153,9 @@ def test_online_eval_resumes_where_the_trainer_does(tmp_path: Path):
                 "output_dir": str(tmp_path),
             }
         )
-        return sft.online_eval_config().model_copy(update=overlay)
+        cfg = sft.online_eval_config()
+        assert cfg is not None
+        return cfg.model_copy(update=overlay)
 
     _touch_ckpt(tmp_path / "ckpts", 4, complete=True)
     _touch_ckpt(tmp_path / "ckpts", 6, complete=False)

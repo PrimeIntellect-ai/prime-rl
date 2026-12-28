@@ -273,7 +273,7 @@ class EvalSourcesConfig(SourceGroupConfig):
 class ScheduledEvalConfig(EvalSourcesConfig):
     """Eval sources evaluated on a step interval next to training."""
 
-    source: list[OnlineEvalSourceConfig] = Field(default_factory=list)
+    source: list[OnlineEvalSourceConfig] = Field(default_factory=list)  # ty: ignore[incompatible-attribute-override]
     """Evaluation sources, each with its own step interval."""
 
     interval: int = Field(100, ge=1)

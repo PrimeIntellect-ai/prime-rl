@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 import torch.distributed as dist
@@ -30,7 +32,7 @@ def sharded_lookup(rank: int, init_file: str, out_dir: str, deduplicate: bool) -
     mesh = init_device_mesh("cpu", (2,))
     torch.manual_seed(0)
     weights = [nn.Parameter(distribute_tensor(torch.randn(rows, 4), mesh, [Shard(0)])) for rows in NUM_ROWS]
-    lookup = (DeduplicatingRowShardedLookup if deduplicate else RowShardedLookup)(mesh)
+    lookup: Any = (DeduplicatingRowShardedLookup if deduplicate else RowShardedLookup)(mesh)
     ids = ids_of(rank)
     plans = lookup.plan(NUM_ROWS, ids)
     sent = [lookup.send(weight, plan) for weight, plan in zip(weights, plans)]

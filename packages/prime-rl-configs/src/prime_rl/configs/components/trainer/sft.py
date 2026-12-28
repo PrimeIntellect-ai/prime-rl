@@ -14,10 +14,10 @@ class SFTTrainerSection(SupervisedTrainerSection):
     renderer: RendererConfig = AutoRendererConfig()
     """Renderer config. The ``auto`` renderer selects one from the tokenizer model name."""
 
-    data: SFTDataConfig = SFTDataConfig()
+    data: SFTDataConfig = SFTDataConfig()  # ty: ignore[incompatible-mutable-override]
     """Training data and its batching."""
 
-    val: SFTValConfig | None = None
+    val: SFTValConfig | None = None  # ty: ignore[incompatible-mutable-override]
     """Validation configuration. If None, no validation runs."""
 
     @model_validator(mode="after")
@@ -61,5 +61,5 @@ class SFTTrainerConfig(SFTTrainerSection, ComponentConfig):
     def ports(self, placement: Placement) -> list[LaunchPort]:
         return trainer_ports(self.control, self.weight_broadcast, placement)
 
-    weight_broadcast: WeightBroadcastConfig | None = None
+    weight_broadcast: WeightBroadcastConfig | None = None  # ty: ignore[incompatible-mutable-override]
     """Weight transport for online evals. None without online evals."""

@@ -1,5 +1,6 @@
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -81,7 +82,7 @@ def controller(inflight: int = 100, trainer: TrainerCapacity | None = None) -> t
         set_limit=pool.limits.append,
         get_inflight=lambda: pool.inflight,
         on_overload=pool.cancelled.append,
-        get_train_finished=lambda: pool.finished,
+        get_train_finished=lambda: int(pool.finished),
         trainer=trainer,
     )
     return ctl, pool
@@ -318,7 +319,8 @@ def test_projection_counts_running_units_to_the_max_context():
         for _ in range(10):
             ctl.record_call(1000 * call, call)
     ctl.observe([engine()])
-    assert ctl.projection.steady_context > 15_000 and ctl.projection.maturity < 0.5
+    assert ctl.projection.steady_context > 15_000
+    assert ctl.projection.maturity is not None and ctl.projection.maturity < 0.5
 
 
 def test_call_context_is_the_history_it_extends():
@@ -341,7 +343,7 @@ def make_dispatcher(*, train_envs=None, **kwargs):
         eval_envs=None,
         train_source=None,
         eval_source=None,
-        policy_clients=None,
+        policy_clients=cast(Any, None),
         policy=Policy(version=0, model_name="policy"),
         progress=None,
         initial_max_inflight=16,
@@ -421,6 +423,7 @@ def test_starvation_after_a_throughput_drop_respects_its_ceiling():
     ctl.cap = ctl.max_inflight = 80
     ctl.ceiling = 90.0  # a KV thrash above 90 trimmed the cap there earlier
     ctl.fed_cut = True
+    assert ctl.trainer is not None
     ctl.trainer.shipped(24, requested_at=430.0, now=500.0)
     ctl.trainer_shipped()
     assert ctl.max_inflight == 90
@@ -434,6 +437,7 @@ def test_starve_bump_past_a_ceiling_takes_the_smallest_step_and_never_lowers_the
     ctl.cap = ctl.max_inflight = 120
     ctl.ceiling = 90.0  # an old throughput drop, which later steps climbed past
     ctl.fed_cut = True
+    assert ctl.trainer is not None
     ctl.trainer.shipped(24, requested_at=430.0, now=500.0)
     ctl.trainer_shipped()
     assert ctl.max_inflight == int(120 * STEP_MIN)
@@ -460,7 +464,7 @@ def bounded_controller(min_inflight: int, max_inflight: int, start: int) -> tupl
         set_limit=pool.limits.append,
         get_inflight=lambda: pool.inflight,
         on_overload=pool.cancelled.append,
-        get_train_finished=lambda: pool.finished,
+        get_train_finished=lambda: int(pool.finished),
         trainer=None,
     )
     return ctl, pool

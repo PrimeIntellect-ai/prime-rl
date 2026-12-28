@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from multiprocessing.connection import Connection
+from typing import Any, cast
 
 import pytest
 from torch.distributed import TCPStore
@@ -91,6 +92,7 @@ def stop_trainer(body: Callable[[Trainer], None]) -> tuple[int | None, list[str]
     try:
         assert receiver.recv() == "ready"
         time.sleep(0.2)
+        assert process.pid is not None
         os.kill(process.pid, signal.SIGTERM)
         process.join(timeout=10)
         exit_code = process.exitcode
@@ -115,7 +117,7 @@ def test_sigterm_stops_a_trainer_with_nothing_to_finish(wait):
 def test_sigterm_finishes_the_checkpoint_in_flight_and_its_uploads(wait, sync_code: int):
     def body(trainer: Trainer) -> None:
         trainer.write(7, 0.5)
-        trainer.manager.sync = Sync(trainer.events, sync_code)
+        trainer.manager.sync = cast(Any, Sync(trainer.events, sync_code))
         wait(trainer)
 
     assert stop_trainer(body) == (STOPPED, ["registered 7", "sync exit", "sync done"])

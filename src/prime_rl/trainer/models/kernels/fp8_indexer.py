@@ -7,6 +7,7 @@ FP8 quantization vendored from vLLM (Apache 2.0).
 
 import functools
 import importlib.util
+from collections.abc import Sequence
 
 import torch
 import torch.distributed as dist
@@ -319,7 +320,9 @@ def _chunk_widths(lengths: torch.Tensor, chunk_rows: int, S_k_aligned: int) -> l
     return [_logits_width(int(chunk.max()), S_k_aligned) for chunk in lengths.split(chunk_rows)]
 
 
-def cp_balance_plan(own_chunk_costs: list[int], partner_chunk_costs: list[int]) -> tuple[int, int]:
+def cp_balance_plan(
+    own_chunk_costs: Sequence[int | float], partner_chunk_costs: Sequence[int | float]
+) -> tuple[int, int]:
     """Returns how many trailing query chunks this rank sends to its partner and receives from it."""
     own, partner = sum(own_chunk_costs), sum(partner_chunk_costs)
     if own < partner:
@@ -327,7 +330,7 @@ def cp_balance_plan(own_chunk_costs: list[int], partner_chunk_costs: list[int]) 
     return _trailing_chunks_to_send(own_chunk_costs, partner), 0
 
 
-def _trailing_chunks_to_send(chunk_costs: list[int], partner_cost: int) -> int:
+def _trailing_chunks_to_send(chunk_costs: Sequence[int | float], partner_cost: int | float) -> int:
     total = sum(chunk_costs)
     best_chunks, best_cost = 0, total
     sent = 0

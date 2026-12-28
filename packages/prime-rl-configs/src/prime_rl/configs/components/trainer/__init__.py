@@ -81,7 +81,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     def ports(self, placement: Placement) -> list[LaunchPort]:
         return trainer_ports(self.control, self.weight_broadcast, placement)
 
-    ckpt: TrainerCheckpointConfig | None = None
+    ckpt: TrainerCheckpointConfig | None = None  # ty: ignore[incompatible-mutable-override]
     """Checkpointing. If None, the run saves no checkpoints."""
 
     resume: ResumeConfig | None = None

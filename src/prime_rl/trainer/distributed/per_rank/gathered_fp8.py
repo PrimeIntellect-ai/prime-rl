@@ -630,10 +630,12 @@ class Fp8Rows:
 
     def scatter(self, x: Tensor, index: Tensor, outs: list[Tensor], owns: list[OwnRows | None]) -> None:
         values, scales = outs
-        if owns[0] is None:
+        own0, own1 = owns[0], owns[1]
+        if own0 is None or own1 is None:
             own = (values, scales, 0, 0, 0)
         else:
-            (own_values, lo, hi, shift), (own_scales, *_) = owns
+            own_values, lo, hi, shift = own0
+            own_scales, *_ = own1
             own = (own_values, own_scales, lo, hi, shift)
         scatter_quant(x, index, values, scales, own, self.amax_floor)
 

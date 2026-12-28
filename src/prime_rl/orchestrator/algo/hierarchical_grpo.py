@@ -3,14 +3,12 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import TYPE_CHECKING
 
-import verifiers.v1 as vf
-
 from prime_rl.configs.blocks.algorithm import HierarchicalGRPOAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage
 
 if TYPE_CHECKING:
-    from prime_rl.env.heads import EpisodeHead
+    from prime_rl.env.heads import EpisodeHead, TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
 
 
@@ -35,7 +33,7 @@ class HierarchicalGRPOAlgorithm(Algorithm):
         self.episode_agents = set(config.episode_agents)
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
-        peers: dict[tuple[str, str | None], list[vf.Trace]] = defaultdict(list)
+        peers: dict[tuple[str, str | None], list[TraceHead]] = defaultdict(list)
         for episode, trace in iter_trainable_traces(episodes):
             episode_scoped = trace.agent.name in self.episode_agents
             key = (trace.agent.name, episode.id if episode_scoped else None)

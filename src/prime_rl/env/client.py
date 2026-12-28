@@ -17,7 +17,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import msgpack
 import msgspec
@@ -96,7 +96,9 @@ class _LiveFrame(StagedBytes):
 
     def unpack(self) -> dict:
         payload = self.read()
-        return unpack(pyzstd.decompress(payload) if self.compressed else payload)
+        data = unpack(pyzstd.decompress(payload) if self.compressed else payload)
+        assert isinstance(data, dict)
+        return data
 
 
 class _Delta(dict):
@@ -107,9 +109,9 @@ class _Delta(dict):
         self.wire = wire
 
 
-def _unpack_all(payloads: list[memoryview], defer_live: bool, *, compact: bool = False) -> list[object]:
+def _unpack_all(payloads: list[memoryview], defer_live: bool, *, compact: bool = False) -> list[dict | Exception]:
     """`unpack` each payload; one that fails yields its exception instead."""
-    decoded: list[object] = []
+    decoded: list[dict | Exception] = []
     compressor = None
     for payload in payloads:
         try:
@@ -127,7 +129,10 @@ def _unpack_all(payloads: list[memoryview], defer_live: bool, *, compact: bool =
                         frame = _LiveFrame(packed, compressed=True)
                 decoded.append(_Delta(msgspec.to_builtins(progress), frame))
             else:
-                decoded.append(unpack(payload))
+                data = unpack(payload)
+                if not isinstance(data, dict):
+                    raise TypeError(f"expected dict delta, got {type(data).__name__}")
+                decoded.append(data)
         except Exception as e:  # noqa: BLE001 - logged by the caller, in arrival order
             decoded.append(e)
     return decoded
@@ -168,14 +173,18 @@ class EnvClient:
                 batch = [await self.socket.recv_multipart(copy=False)]
             except asyncio.CancelledError:
                 break
-            size = sum(len(frame) for frame in batch[0])
+            size = sum(frame.buffer.nbytes for frame in batch[0])
             while len(batch) < MAX_BATCH_FRAMES and size < MAX_BATCH_BYTES:
                 try:
                     # A non-blocking recv returns an already-resolved future.
-                    batch.append(self.socket.recv_multipart(flags=zmq.NOBLOCK, copy=False).result())
+                    fut = cast(
+                        asyncio.Future[list[zmq.Frame]],
+                        self.socket.recv_multipart(flags=zmq.NOBLOCK, copy=False),
+                    )
+                    batch.append(fut.result())
                 except zmq.Again:
                     break
-                size += sum(len(frame) for frame in batch[-1])
+                size += sum(frame.buffer.nbytes for frame in batch[-1])
             await self._handle_batch(batch)
             del batch  # The next receive may wait indefinitely.
             # A recv with frames already queued resolves without yielding: give the

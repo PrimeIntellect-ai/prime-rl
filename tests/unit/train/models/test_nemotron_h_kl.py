@@ -5,6 +5,8 @@ the policy to simulate SFT drift, computes logprobs from both, and
 verifies KL mismatch through the loss pipeline.
 """
 
+from typing import Any
+
 import pytest
 import torch
 
@@ -22,7 +24,7 @@ from prime_rl.utils.utils import default_dtype
 
 pytestmark = [pytest.mark.gpu]
 
-_BASE = dict(
+_BASE: dict[str, Any] = dict(
     vocab_size=256,
     hidden_size=256,
     num_attention_heads=4,

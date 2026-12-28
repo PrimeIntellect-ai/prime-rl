@@ -16,6 +16,7 @@ Usage:
 
 import argparse
 from pathlib import Path
+from typing import Any
 
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -238,6 +239,7 @@ def create(arch: str, output_dir: Path, trust_remote_code: bool) -> None:
 
     print(f"  Copying tokenizer from {preset['tokenizer_source']}...")
     tokenizer = AutoTokenizer.from_pretrained(preset["tokenizer_source"], trust_remote_code=trust_remote_code)
+    assert tokenizer is not None
 
     output_dir.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(output_dir)
@@ -246,7 +248,7 @@ def create(arch: str, output_dir: Path, trust_remote_code: bool) -> None:
 
 
 def verify(arch: str, model_dir: Path, trust_remote_code: bool) -> None:
-    preset = ARCH_PRESETS[arch]
+    preset: dict[str, Any] = ARCH_PRESETS[arch]
     is_vlm = preset.get("is_vlm", False)
     print(f"Verifying HF <-> PrimeRL roundtrip for {model_dir}...")
 

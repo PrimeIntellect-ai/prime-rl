@@ -3,6 +3,7 @@ import time
 from collections import defaultdict
 from concurrent.futures import Future
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import MooncakeStoreWorker
@@ -48,7 +49,7 @@ class _Pool:
 def _state():
     state = kv_spill._State(store=None, replicate_config=None, lead_s=10.0, wait_s=0.0)
     state.pool.shutdown()
-    state.pool = _Pool()
+    state.pool = cast(Any, _Pool())
     return state
 
 
@@ -88,7 +89,9 @@ def test_spill_writes_every_exported_block_under_its_key():
 def test_fetch_pairs_local_blocks_with_the_end_of_decodes_list():
     """Prefill holds the first block already: its two missing blocks are decode's last two."""
     meta = SimpleNamespace(local_block_ids=[[20, 21], [30]], remote=SimpleNamespace(block_ids=[[4, 5, 6], [9]]))
-    keys, addrs, _ = kv_spill.fetch_plan(_worker(), meta, (["a", "b", "c"], ["d"]))
+    plan = kv_spill.fetch_plan(_worker(), meta, (["a", "b", "c"], ["d"]))
+    assert plan is not None
+    keys, addrs, _ = plan
     assert keys == ["b", "c", "d"] and addrs == [[3000], [3100], [50_300]]
 
 
@@ -207,7 +210,8 @@ def test_spill_is_off_on_engines_whose_ranks_would_share_store_keys():
     """Keys name a block by content or request, not by parallel rank."""
     assert kv_spill.unsupported(_engine()) is None
     for parallelism in ("world_size", "dcp_size", "pp_size"):
-        assert "parallelism" in kv_spill.unsupported(_engine(**{parallelism: 2}))
+        reason = kv_spill.unsupported(_engine(**{parallelism: 2}))
+        assert reason is not None and "parallelism" in reason
     assert kv_spill.unsupported(_engine(_has_mamba=True)) == "unsupported KV layout"
 
 
@@ -251,7 +255,7 @@ def test_spill_uses_the_store_of_the_mooncake_connector_and_registers_the_region
 
     worker = _engine(**_worker().__dict__, region_num_blocks=[10, 10])
     state = kv_spill._make_state(worker, 10.0, 6.0)
-    assert state.store is store and state.replicate_config == "replicate"
+    assert state is not None and state.store is store and state.replicate_config == "replicate"
     assert registered == [(50_000, 98)]
 
 

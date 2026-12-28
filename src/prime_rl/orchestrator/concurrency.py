@@ -542,14 +542,13 @@ class ConcurrencyController(Reconfigurable):
     def surplus(self, window: Window) -> float | None:
         """The window's train rollouts per second the trainer gets over its capacity plus ``TRAINER_MARGIN``; at
         least 1 means the trainer is fed. None without a measured trainer."""
-        rate = self.trainer.rate if self.trainer is not None else None
-        if not rate:
+        if self.trainer is None or not self.trainer.rate:
             return None
         # Failed and filtered rollouts never ship: count the share that does (low while batches still fill, so the
         # error leans towards not fed)
         shipped_so_far = self.trainer.rollouts_shipped
         shipped = min(shipped_so_far / self.finished, 1.0) if self.finished and shipped_so_far else 1.0
-        return window.rollouts * shipped / window.seconds / ((1 + TRAINER_MARGIN) * rate)
+        return window.rollouts * shipped / window.seconds / ((1 + TRAINER_MARGIN) * self.trainer.rate)
 
     def fed(self, window: Window) -> bool:
         surplus = self.surplus(window)
@@ -647,7 +646,7 @@ class ConcurrencyController(Reconfigurable):
                 # The knee lies between the two windows: step down from their geometric midpoint
                 midpoint = math.sqrt(window.inflight * reference.inflight)
                 self.end_climb(f"elasticity {self.elasticity:.2f}", int(midpoint))
-        elif window.inflight < STEP_MIN * previous.inflight and not window.held:
+        elif previous is not None and window.inflight < STEP_MIN * previous.inflight and not window.held:
             # The queue holds the pool where it is: the knee by the queue, approached from above
             self.end_climb("held by the queue", self.max_inflight)
 
@@ -712,6 +711,7 @@ class ConcurrencyController(Reconfigurable):
             # Not a step: nothing to keep or reject, only a fresh reference level
             self.base = level
             return True
+        assert level.window is not None and base.window is not None
         units = math.log(level.window.inflight / base.window.inflight)
         up = level.cap > base.cap
         # A step that did not move the pool (the cap does not bind) says nothing: treat it as not worth it
@@ -739,6 +739,7 @@ class ConcurrencyController(Reconfigurable):
             self.base = level
             self.fed_cut = self.fed_cut and not up
             # How far the step cleared the threshold: in proportion going up, held throughput going down
+            assert self.elasticity is not None
             margin = (self.elasticity - ELASTICITY) / (1 - ELASTICITY) if up else 1 - self.elasticity / ELASTICITY
             self.step = max(STEP_MIN, STEP_MAX ** min(1.0, margin))
             return True
@@ -755,6 +756,7 @@ class ConcurrencyController(Reconfigurable):
         not pay last, or while the trainer is fed. At the ceiling, step down only while growth there does not pay.
         Hold where no step is allowed."""
         base = self.base
+        assert base is not None and base.window is not None
         surplus = self.surplus(base.window)
         fed = surplus is not None and surplus >= 1
         grows = base.window.inflight >= BINDING_FRACTION * base.cap and self.headroom > 0.0 and not fed
@@ -764,7 +766,7 @@ class ConcurrencyController(Reconfigurable):
         if self.ceiling is not None and base.cap * up > self.ceiling:
             up = STEP_MIN
         down = min(self.step, STEP_MAX**0.7)
-        if fed:
+        if fed and surplus is not None:
             # Size the cut by the surplus over the trainer, above a cap that starved it; none where even the smallest
             # step would starve it
             down = min(surplus, STEP_MAX**0.7)
@@ -944,7 +946,7 @@ class ConcurrencyController(Reconfigurable):
             gauges["concurrency/queued_share"] = self.queued_share
             for role, share in self.queued_share_by_role.items():
                 gauges[f"concurrency/queued_share/{role}"] = share
-        if self.base is not None:
+        if self.base is not None and self.base.window is not None:
             gauges["concurrency/base_throughput"] = self.base.window.throughput
             gauges["concurrency/base_inflight"] = self.base.window.inflight
         if self.best is not None:

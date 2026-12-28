@@ -1,3 +1,5 @@
+from typing import Any, Literal, cast
+
 import pytest
 
 from prime_rl.trainer.sft.data import FakeSource, SFTDataset
@@ -36,7 +38,7 @@ def test_fake_dataset_sample_lengths(length: str, input_ids: str):
 
 @pytest.mark.parametrize("length", ["fixed", "variable"])
 @pytest.mark.parametrize("data_world_size", [1, 2, 3])
-def test_fake_dataset_random_resume(length: str, data_world_size: int):
+def test_fake_dataset_random_resume(length: Literal["fixed", "variable"], data_world_size: int):
     """A resumed run draws the same samples on every data rank."""
 
     def make(data_rank: int) -> SFTDataset:
@@ -69,7 +71,7 @@ def test_data_fake_replaces_the_sources_and_needs_no_renderer():
     from prime_rl.trainer.sft.data import setup_sft_dataset
 
     config = SFTDataConfig(fake={"input_ids": "increasing"}, seq_len=16)
-    dataset = setup_sft_dataset(SimpleNamespace(vocab_size=32), config, dp_rank=0, dp_size=1)
+    dataset = setup_sft_dataset(cast(Any, SimpleNamespace(vocab_size=32)), config, dp_rank=0, dp_size=1)
     sample = next(iter(dataset))
     assert sample["input_ids"].tolist() == [0] * 16
     assert dict(dataset.num_samples) == {"fake": 1}

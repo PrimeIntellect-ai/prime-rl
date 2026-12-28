@@ -25,6 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -303,6 +304,7 @@ def main(output_dir: Path, cases: list[CompileCase]) -> None:
     for case in in_run_order(cases):
         results[case.name] = {"stage": "started"}
         save_results(results_path, results)
+        result: dict[str, Any]
         if skip_reasons[case.name] is not None:
             result = {"skipped": skip_reasons[case.name]}
         elif "error" in built[case.model]:

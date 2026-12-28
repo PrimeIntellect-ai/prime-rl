@@ -58,6 +58,8 @@ class OnlineEval:
         await self.runner.setup(skip_first_step=config.skip_first_step, is_resumed=config.resume_step is not None)
 
         assert config.broadcasts_dir is not None  # resolved by the config validator
+        assert config.model is not None
+        assert self.runner.admin_plane is not None
         # A hand-written config may omit the transport; broadcasts are then plain
         # filesystem checkpoints.
         weight_broadcast = config.weight_broadcast or FileSystemWeightBroadcastConfig()
@@ -183,6 +185,8 @@ class OnlineEval:
         self.last_step = max(self.last_step, step)
 
         if reload_weights:
+            assert runner.dispatcher is not None
+            assert self.receiver is not None
             # Every offered version must be received: the trainer blocks inside
             # the handshake, so a failed receive fails the run loudly.
             get_logger().info(f"Updating inference weights to broadcast step {step} ({broadcast_dir})")

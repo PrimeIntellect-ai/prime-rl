@@ -1,8 +1,10 @@
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig, OrchestratorConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
@@ -82,7 +84,11 @@ def test_example_config_length_penalty_is_live(example):
     config, changes = validate_update(example, raw)
 
     assert [change.path for change in changes] == ["train.source[0].algo.length_penalty"]
-    assert config.train.source[0].algo.length_penalty.num_output_tokens_weight == 0.2
+    assert isinstance(config, OrchestratorConfig)
+    algo = config.train.source[0].algo
+    assert isinstance(algo, GRPOAlgoConfig)
+    lp = algo.length_penalty
+    assert lp is not None and lp.num_output_tokens_weight == 0.2
 
 
 def test_example_config_rest_of_algo_is_frozen(example):
@@ -115,7 +121,7 @@ def test_checkpoint_keeps_config_state(tmp_path):
     config_state = {"base": {"batch_size": 64}, "applied": {"batch_size": 128}, "revision": 2}
     train_source = SimpleNamespace(state_dict=lambda: {"rng": None, "envs": {}})
 
-    manager.save(Progress(), train_source, config_state, step=3)
+    manager.save(Progress(), cast(Any, train_source), config_state, step=3)
 
     assert manager.read_config_state(3) == config_state
 
@@ -136,6 +142,7 @@ def test_resume_with_changed_eval_sources():
     launch = dump_resolved_config(eval_config({"kept": 10, "added": 7}))
 
     config = OrchestratorConfig.model_validate(merge_resumed_config(base, applied, launch))
+    assert config.eval is not None
     assert config.eval.intervals == {"kept": 5, "added": 7}
 
     envs = [
@@ -144,5 +151,5 @@ def test_resume_with_changed_eval_sources():
         )
         for name in config.eval.intervals
     ]
-    source = EvalSource(envs, intervals=config.eval.intervals, is_resumed=True)
+    source = EvalSource(cast(Any, envs), intervals=config.eval.intervals, is_resumed=True)
     assert [source.trigger(step)[0] for step in (13, 14, 15, 35)] == [[], ["added"], ["kept"], ["kept", "added"]]

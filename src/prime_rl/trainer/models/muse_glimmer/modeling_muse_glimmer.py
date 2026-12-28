@@ -74,10 +74,11 @@ class MuseGlimmerAttention(FlashAttention):
     def forward(
         self,
         hidden_states: Tensor,
-        position_embeddings: tuple[Tensor, Tensor],
-        cu_seqlens: torch.LongTensor,
-        max_seqlen: int,
+        position_embeddings: tuple[Tensor, Tensor] | None = None,
+        cu_seqlens: torch.LongTensor | None = None,
+        max_seqlen: int | None = None,
     ) -> tuple[Tensor, None]:
+        assert position_embeddings is not None and cu_seqlens is not None and max_seqlen is not None
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
@@ -237,7 +238,7 @@ class MuseGlimmerForCausalLM(MuseGlimmerPreTrainedModel):
     def __init__(self, config: MuseGlimmerConfig | MuseGlimmerTextConfig) -> None:
         super().__init__(config)
         text_config = getattr(config, "text_config", config)
-        self.model = MuseGlimmerModel(config) if hasattr(config, "text_config") else MuseGlimmerTextModel(config)
+        self.model = MuseGlimmerModel(config) if isinstance(config, MuseGlimmerConfig) else MuseGlimmerTextModel(config)
         self.vocab_size = text_config.vocab_size
         self.lm_head = VanillaOutputLinear(
             text_config.hidden_size, text_config.vocab_size, softcap=text_config.final_logit_softcapping

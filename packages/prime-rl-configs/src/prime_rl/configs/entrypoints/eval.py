@@ -13,6 +13,7 @@ from prime_rl.configs.blocks.run import RunConfig
 from prime_rl.configs.components.env_worker_pool import (
     ENV_WORKER_POOL_BASE_PORT,
     ElasticPoolConfig,
+    EnvWorkerPoolConfig,
     env_worker_pool_config,
     env_worker_pool_key,
     env_worker_pool_ports,
@@ -44,10 +45,10 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     model: str = Field("deepseek/deepseek-v4.1-flash-1017", validation_alias=AliasChoices("model", "m"))
     """Model id — the ``model`` field of every eval request and the startup model check."""
 
-    client: ClientConfig = Field(default_factory=ClientConfig)
+    client: ClientConfig = Field(default_factory=ClientConfig)  # ty: ignore[incompatible-attribute-override]
     """Client of the inference server. Defaults to Prime Inference."""
 
-    select: vf.SelectCLIConfig = vf.SelectCLIConfig()
+    select: vf.SelectCLIConfig = vf.SelectCLIConfig()  # ty: ignore[incompatible-mutable-override]
     """Task selection that every source inherits (``-n`` sets ``limit``, ``-s`` sets
     ``shuffle``). Each field a source sets on its own ``select`` wins over this one."""
 
@@ -146,7 +147,11 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     @property
     def env_worker_pool_ports(self) -> dict[str, int]:
         """Port of each env worker pool that the eval starts, keyed like ``components()``."""
-        return {key: pool.port for key, pool in self.components().items()}
+        ports: dict[str, int] = {}
+        for key, pool in self.components().items():
+            assert isinstance(pool, EnvWorkerPoolConfig)
+            ports[key] = pool.port
+        return ports
 
     @property
     def env_worker_pool_owner(self) -> str:

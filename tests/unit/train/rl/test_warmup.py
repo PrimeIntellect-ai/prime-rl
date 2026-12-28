@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 import torch
@@ -47,7 +48,7 @@ def test_synthetic_micro_batch(score_centering: bool) -> None:
     loss = SimpleNamespace(type="icepop", score_centering=score_centering, score_centering_topk=4)
     config = SimpleNamespace(enable_router_replay=False, loss=loss)
     doc_lens = [5, 3, 8]
-    micro_batch = synthetic_micro_batch(doc_lens, model, config, torch.Generator().manual_seed(0))
+    micro_batch = synthetic_micro_batch(doc_lens, model, cast(Any, config), torch.Generator().manual_seed(0))
 
     assert micro_batch["input_ids"].shape == (1, 16)
     assert int(micro_batch["input_ids"].max()) < 1000
@@ -58,9 +59,16 @@ def test_synthetic_micro_batch(score_centering: bool) -> None:
         assert micro_batch["support_offsets"] is None
         return
     offsets = micro_batch["support_offsets"]
+    assert offsets is not None
     assert offsets.tolist() == list(range(0, 16 * 4 + 1, 4))
-    rows = micro_batch["support_ids"].view(16, 4)
+    support_ids = micro_batch["support_ids"]
+    assert support_ids is not None
+    rows = support_ids.view(16, 4)
     assert all(len(set(row.tolist())) == 4 for row in rows)
     assert int(rows.max()) < 1000
-    assert (micro_batch["support_logprobs"] <= 0).all()
-    assert not micro_batch["support_replayed"].any()
+    support_logprobs = micro_batch["support_logprobs"]
+    assert support_logprobs is not None
+    assert (support_logprobs <= 0).all()
+    support_replayed = micro_batch["support_replayed"]
+    assert support_replayed is not None
+    assert not support_replayed.any()

@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 import torch
 
@@ -357,7 +359,7 @@ def test_explicit_rl_weights_match_absent_stream():
     loss_mask = [torch.rand(50).cuda() > 0.3]
 
     rl_loss_fn = setup_rl_loss_fn(IPOLossConfig())
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         trainer_logprobs=trainer_logprobs,
         inference_logprobs=inference_logprobs,
         ref_logprobs=None,
@@ -459,7 +461,7 @@ def test_overlapping_components_sum():
     ce_weights = [torch.full((n,), 0.5, dtype=torch.float32).cuda()]
 
     rl_loss_fn = setup_rl_loss_fn(IPOLossConfig(eps=10.0))
-    kwargs = dict(
+    kwargs: dict[str, Any] = dict(
         trainer_logprobs=trainer_logprobs,
         inference_logprobs=inference_logprobs,
         ref_logprobs=None,

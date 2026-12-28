@@ -190,7 +190,7 @@ class EchoAlgoConfig(GRPOAlgoConfig):
     the whole non-sampled span). Selected tokens feed the ``ce`` loss component
     at their role's ``alpha`` and stay outside the rl mask and its denominator."""
 
-    type: Literal["echo"] = "echo"  # type: ignore[assignment]
+    type: Literal["echo"] = "echo"  # ty: ignore[incompatible-attribute-override]
 
     roles: EchoRolesConfig = EchoRolesConfig(tool=EchoRoleConfig())
     """The role table. The default — tool-response bodies at ``alpha = 0.1``

@@ -1,5 +1,6 @@
 import itertools
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from pydantic import ValidationError
@@ -79,11 +80,11 @@ def test_without_a_verdict_the_window_counts_reward_at_least_one():
 
 
 def test_pass_rate_reads_verdicts():
-    assert pass_rate(group(1.0, 0.0, 1.0, 0.0), "test") == 0.5  # inferred from 0/1 rewards
-    assert pass_rate(group(-0.1, -0.2, -0.3, -0.4, passed=(True, False, False, False)), "test") == 0.25
+    assert pass_rate(cast(Any, group(1.0, 0.0, 1.0, 0.0)), "test") == 0.5  # inferred from 0/1 rewards
+    assert pass_rate(cast(Any, group(-0.1, -0.2, -0.3, -0.4, passed=(True, False, False, False))), "test") == 0.25
     # no verdict: reward >= 1 passes, and a verdict the env gave still counts
-    assert pass_rate(group(1.5, 0.99), "test") == 0.5
-    assert pass_rate(group(1.5, 0.99, passed=(None, True)), "test") == 1.0
+    assert pass_rate(cast(Any, group(1.5, 0.99)), "test") == 0.5
+    assert pass_rate(cast(Any, group(1.5, 0.99, passed=(None, True))), "test") == 1.0
 
 
 def orchestrator(train: dict) -> OrchestratorConfig:
@@ -112,7 +113,7 @@ def test_sources_inherit_the_window_they_leave_unset():
     )
     a, b = (source.curriculum for source in config.train.source)
     assert (a.min_pass_rate, a.max_pass_rate, a.sampler) == (0.2, 0.8, None)
-    assert (b.min_pass_rate, b.max_pass_rate, b.sampler.type) == (0.2, 0.9, "standard")
+    assert b.sampler is not None and (b.min_pass_rate, b.max_pass_rate, b.sampler.type) == (0.2, 0.9, "standard")
 
 
 @pytest.mark.parametrize(

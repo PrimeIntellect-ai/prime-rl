@@ -22,6 +22,8 @@ def test_fake_dataloader_score_centering_support_passes_validation(generate_samp
     mb = batches[0]
     assert mb["support_ids"] is not None
     assert mb["support_logprobs"] is not None
+    assert mb["support_offsets"] is not None
+    assert mb["support_replayed"] is not None
     assert mb["support_offsets"].shape == (33,)
     assert mb["support_ids"].shape == (32 * topk,)
     assert mb["support_replayed"].dtype == torch.bool

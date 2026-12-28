@@ -106,6 +106,7 @@ class Controller:
             if action.type == "pause":
                 self.stop_step = step
         get_logger().info(f"Control action {action.id}: {action.type} at step {step}")
+        assert action.type != "update_config"
         return action.type
 
     def get_config(self) -> ConfigSnapshot:
@@ -117,7 +118,7 @@ class Controller:
 
     def submit_config(self, request: UpdateConfigRequest) -> Action:
         """Validate a full new config and queue it for the next step boundary."""
-        if self.check_config is None:
+        if self.check_config is None or self.read_config is None:
             raise InvalidActionError("This component takes no config updates; only the orchestrator does.")
         with self.lock:
             self._validate_accepting_update()
@@ -139,6 +140,7 @@ class Controller:
                 return
             action, config = self.pending_update
             self.pending_update = None
+            assert action.changes is not None
             apply(config, action.changes)
             action.state, action.step = "applied", step
 

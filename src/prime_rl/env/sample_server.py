@@ -20,7 +20,7 @@ import tempfile
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import msgspec
 import numpy as np
@@ -69,7 +69,9 @@ class SampleServer:
 
         key = json.dumps([request.train.algo, request.client.model_dump(mode="json"), request.model], sort_keys=True)
         if key not in self.algorithms:
-            algorithm = build_algorithm(TypeAdapter(AlgoConfig).validate_python(request.train.algo), clients=None)
+            algorithm = build_algorithm(
+                TypeAdapter(AlgoConfig).validate_python(request.train.algo), clients=cast(Any, None)
+            )
             algorithm.bind(request.client, request.model)
             self.algorithms[key] = algorithm
         return self.algorithms[key]
@@ -114,6 +116,7 @@ class SampleServer:
                 await asyncio.sleep(delay)
         if ref_logprobs is None:
             return
+        assert body is not None and token_ids is not None
         if len(ref_logprobs) != len(token_ids):
             raise ValueError(f"Scores of sample {sample.key} must align with its {len(token_ids)} tokens")
         body = msgspec.structs.replace(body, ref_logprobs=np.ascontiguousarray(ref_logprobs, np.float32).tobytes())
@@ -171,6 +174,7 @@ class ScoreClient:
         return self._socket
 
     async def _receive(self) -> None:
+        assert self._socket is not None
         while True:
             request_id, payload = await self._socket.recv_multipart()
             future = self._pending.pop(request_id, None)

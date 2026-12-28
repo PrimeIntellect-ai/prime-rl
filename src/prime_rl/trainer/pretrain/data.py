@@ -10,11 +10,11 @@ import tempfile
 import zlib
 from collections import OrderedDict
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
 import torch
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import PreTrainedTokenizerBase
 
 from prime_rl.configs.components.trainer.data import PretrainDataConfig
 from prime_rl.trainer.data import SKIP_DATALOADER, StatefulIterableDataset, due, mixture_changed
@@ -239,7 +239,10 @@ class TokenSampler:
             self.resize_subsets(*resume)
         else:
             for source in np.flatnonzero(self.subsets & (self.weights > 0)):
-                self.subset(source, self.run_tokens[source] / repetitions[source])
+                assert self.run_tokens is not None
+                rep = repetitions[source]
+                assert rep is not None
+                self.subset(source, self.run_tokens[source] / rep)
 
     def subset_settings(self, source: int) -> list:
         """What the source's subset depends on: its size, and the order its units are taken in (``seed``)."""
@@ -262,9 +265,12 @@ class TokenSampler:
             if saved is not None and (saved["settings"] == self.subset_settings(source) or self.weights[source] == 0):
                 self.set_units[source], self.set_tokens[source] = saved["units"], saved["tokens"]
             elif self.weights[source] > 0:
+                assert self.max_steps is not None
+                rep = self.repetitions[source]
+                assert rep is not None
                 steps_left = max(self.max_steps - steps, 0)
                 remaining = steps_left * self.batch_size * self.seq_len * self.weights[source]
-                self.subset(source, (read.get(name, 0) + remaining) / self.repetitions[source])
+                self.subset(source, (read.get(name, 0) + remaining) / rep)
 
     def long_document_table(self, cache_dir: Path | None) -> tuple[np.ndarray, np.ndarray]:
         """The long documents of all sources (`TokenShards.long_documents`), by their numbers in the documents of all
@@ -387,7 +393,7 @@ class TokenSampler:
         wanted = wanted.astype(np.int64) + 4
         # The units offered but not taken in the plan before, if this one reads on from it.
         units_before, offered = self.offered
-        if units_before != cursor["units"]:
+        if offered is None or units_before != cursor["units"]:
             offered = np.empty((0, 6), dtype=np.int64)
         while True:
             have = np.bincount(offered[:, 0], minlength=len(weights))[sources]
@@ -492,7 +498,7 @@ class TokenSampler:
         here. The sources in ``new_pass``, whose units or order changed, start a new pass, without the rest."""
         names = list(saved)
         counts = {key: dict(zip(names, cursor[key])) for key in SOURCE_COUNTS}
-        resumed = {key: [counts[key].get(name, 0) for name in self.names] for key in SOURCE_COUNTS}
+        resumed: dict[str, Any] = {key: [counts[key].get(name, 0) for name in self.names] for key in SOURCE_COUNTS}
         if changed:
             resumed["mix_start"] = list(resumed["tokens"])
         for source, name in enumerate(self.names):
@@ -627,14 +633,14 @@ def document_edges(shards: TokenShards, n: int) -> dict[Path, tuple[list[int], l
     return {folder: (firsts, lasts) for folder, (firsts, lasts) in edges.items() if lasts}
 
 
-def special_token_ids(tokenizer: PreTrainedTokenizer) -> set[int]:
+def special_token_ids(tokenizer: PreTrainedTokenizerBase) -> set[int]:
     """The tokenizer's special tokens, added ones included: the trainer sets pad to EOS, which drops Qwen's
     ``<|endoftext|>`` from ``all_special_ids``."""
     added = {token for token, added_token in tokenizer.added_tokens_decoder.items() if added_token.special}
     return set(tokenizer.all_special_ids) | added
 
 
-def detect_separator(shards: TokenShards, tokenizer: PreTrainedTokenizer) -> int | None:
+def detect_separator(shards: TokenShards, tokenizer: PreTrainedTokenizerBase) -> int | None:
     """The special token all checked documents end with, the separator to mask. None when they start with BOS
     instead: the position that predicts a document's first token then has BOS as input, so there is nothing to mask.
     Anything else fails."""
@@ -655,7 +661,7 @@ def detect_separator(shards: TokenShards, tokenizer: PreTrainedTokenizer) -> int
     )
 
 
-def warn_if_no_document_separator(shards: TokenShards, tokenizer: PreTrainedTokenizer) -> None:
+def warn_if_no_document_separator(shards: TokenShards, tokenizer: PreTrainedTokenizerBase) -> None:
     """Warn when the first non-empty document of a folder neither ends with a special token nor starts with BOS:
     prime-rl reads documents as they are, so shards tokenized without a separator run their documents together."""
     special = special_token_ids(tokenizer)

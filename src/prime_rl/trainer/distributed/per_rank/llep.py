@@ -556,6 +556,8 @@ class LLEPTokenDispatcher(GatheredTokenDispatcher):
     """`GatheredTokenDispatcher` over LLEP's virtual experts (see the module docstring): it plans the routes, starts
     the owners' weight pushes and dispatches every route to the rank that computes it."""
 
+    compute: LLEPBf16Compute
+
     def __init__(self, num_experts: int, top_k: int, group, transport, compute: LLEPBf16Compute) -> None:
         state = compute.state
         super().__init__(state.ranks * (state.experts_per_rank + state.max_foreign), top_k, group, transport, compute)
@@ -569,8 +571,9 @@ class LLEPTokenDispatcher(GatheredTokenDispatcher):
         )  # fmt: skip
 
     def dispatch_experts(
-        self, x: Tensor, top_scores: Tensor, plan: LLEPPlan, w_up: ExpertWeight, w_down: ExpertWeight
+        self, x: Tensor, top_scores: Tensor, plan: GatheredPlan, w_up: ExpertWeight, w_down: ExpertWeight
     ) -> tuple[StartedDispatch, list[Tensor]]:
+        assert isinstance(plan, LLEPPlan)
         foreign_host = host_copy_wait(plan.foreign_host)
         # Before the dispatch, so that the pushes land while it travels; the expert ops take the push's output, so
         # that they run after it.

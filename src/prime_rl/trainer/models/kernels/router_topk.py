@@ -4,18 +4,26 @@ lowest index among equal values), so the values come out in descending order lik
 it is several times faster than ``torch.topk``'s radix select. No autograd: routers read the values and indices
 without gradients."""
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch import Tensor
 
-try:
+if TYPE_CHECKING:
     import triton
     import triton.language as tl
 
     _TRITON_AVAILABLE = True
-except ImportError:
-    triton = None
-    tl = None
-    _TRITON_AVAILABLE = False
+else:
+    try:
+        import triton
+        import triton.language as tl
+
+        _TRITON_AVAILABLE = True
+    except ImportError:
+        triton = None
+        tl = None
+        _TRITON_AVAILABLE = False
 
 
 if _TRITON_AVAILABLE:

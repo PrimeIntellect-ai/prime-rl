@@ -7,7 +7,8 @@ import contextlib
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
+from typing import Any
 
 import numpy as np
 import pytest
@@ -52,7 +53,7 @@ REPLY = pack(HealthResponse().model_dump(mode="json"))
 
 
 @contextlib.asynccontextmanager
-async def fake_server() -> AsyncIterator[tuple[zmq.asyncio.Socket, EnvClient]]:
+async def fake_server() -> AsyncGenerator[tuple[zmq.asyncio.Socket, EnvClient], None]:
     """A bare ROUTER speaking the serve protocol, and a client connected to it. The
     test scripts the frames: `[identity, request_id, b"delta" | b"reply", data]`."""
     ctx = zmq.asyncio.Context()
@@ -159,7 +160,7 @@ async def test_large_deltas_arrive_intact_and_in_order(defer_live, spill, monkey
     tokens = np.arange(500_000, dtype=np.int32)
     async with fake_server() as (router, client):
         client.defer_live = defer_live
-        seen: list[dict] = []
+        seen: list[Any] = []
         run = asyncio.create_task(client._request(HealthRequest(), HealthResponse, on_delta=seen.append))
         identity, request_id, *_ = await router.recv_multipart()
         for seq in range(5):

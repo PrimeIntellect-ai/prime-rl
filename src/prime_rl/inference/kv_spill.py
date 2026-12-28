@@ -65,9 +65,8 @@ class _State:
 
 def _state(worker) -> _State | None:
     """The spill state of a NIXL worker, created on first use; None when it cannot spill."""
-    state = getattr(worker, "_prime_rl_spill", False)
-    if state is not False:
-        return state
+    if hasattr(worker, "_prime_rl_spill"):
+        return worker._prime_rl_spill
     settings = spill_settings(worker)
     worker._prime_rl_spill = state = _make_state(worker, *settings) if settings is not None else None
     return state
@@ -398,15 +397,12 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
             else None
         )
         original_alloc(self, request, blocks, num_external_tokens)
-        if (
-            handle is not None
-            and all(part is not None for part in handle)
-            and request.request_id in self._reqs_need_recv
-        ):
+        if handle is not None and request.request_id in self._reqs_need_recv:
             remote_request_id, num_tokens, block_ids = handle
-            self.__dict__.setdefault("_prime_rl_spill_fetch_keys", {})[request.request_id] = handle_keys(
-                self, remote_request_id, request.block_hashes, num_tokens, [len(group) for group in block_ids]
-            )
+            if remote_request_id is not None and num_tokens is not None and block_ids is not None:
+                self.__dict__.setdefault("_prime_rl_spill_fetch_keys", {})[request.request_id] = handle_keys(
+                    self, remote_request_id, request.block_hashes, num_tokens, [len(group) for group in block_ids]
+                )
 
     def start_load_kv(self, metadata):
         held = getattr(metadata, "prime_rl_spill_blocks", None)
@@ -495,7 +491,7 @@ def monkey_patch_nixl_spill_expiring_kv_to_store():
             hold_back_while_spilling(state, results.finished_sending)
         return results
 
-    start_load_kv._prime_rl_spills_kv = True
+    setattr(start_load_kv, "_prime_rl_spills_kv", True)
     NixlPullConnectorScheduler.request_finished = request_finished
     NixlBaseConnectorScheduler.build_connector_meta = build_connector_meta
     NixlPullConnectorScheduler.update_state_after_alloc = update_state_after_alloc

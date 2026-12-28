@@ -66,7 +66,7 @@ class _FrontendHasher:
         self.hasher = None
         self.pool = None  # ProcessPoolExecutor of hashing processes for the async frontend, or None (thread)
         self.pool_cfg = None
-        self.counts: Counter = Counter()
+        self.counts: dict[str, float] = {"requests": 0, "blocks": 0, "ms": 0.0}
         self.last_log = time.monotonic()
 
     def set_config(self, key, cfg) -> None:
@@ -161,7 +161,7 @@ class _FrontendHasher:
                 f"Frontend block hashes: {self.counts['requests']} requests, {self.counts['blocks'] / n:.0f} blocks "
                 f"and {self.counts['ms'] / n:.1f} ms per request"
             )
-            self.counts.clear()
+            self.counts = {"requests": 0, "blocks": 0, "ms": 0.0}
         return list(hashes)
 
 

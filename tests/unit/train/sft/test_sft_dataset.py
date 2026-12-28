@@ -1,5 +1,6 @@
 import json
 from collections import Counter
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -23,7 +24,8 @@ def _sample_token_ids(value: str) -> list[int]:
     return [ord(char) + 2 for char in value]
 
 
-def _as_lists(sample: dict) -> dict:
+def _as_lists(sample: Any) -> dict:
+    assert sample is not None
     return {key: value.tolist() if isinstance(value, np.ndarray) else value for key, value in sample.items()}
 
 
@@ -185,9 +187,11 @@ def test_multiturn_loss_mask():
         ]
     )
     tokenizer = AutoTokenizer.from_pretrained("PrimeIntellect/Qwen3-0.6B")  # Properly handles multi-turn think
+    assert tokenizer is not None
     dataset = HFSource(dataset, lambda _: create_renderer(tokenizer), max_examples=1)
     sample = dataset.sample(0)
-    print_sample(sample["input_ids"], sample["loss_mask"], tokenizer)
+    assert sample is not None
+    print_sample(sample["input_ids"].tolist(), sample["loss_mask"].tolist(), tokenizer)
 
 
 def test_multiturn_loss_mask_with_tools():
@@ -248,9 +252,11 @@ def test_multiturn_loss_mask_with_tools():
 
     dataset = Dataset.from_list([tool_example])
     tokenizer = AutoTokenizer.from_pretrained("PrimeIntellect/Qwen3-0.6B")  # Properly handles multi-turn think
+    assert tokenizer is not None
     dataset = HFSource(dataset, lambda _: create_renderer(tokenizer), max_examples=1)
     sample = dataset.sample(0)
-    print_sample(sample["input_ids"], sample["loss_mask"], tokenizer)
+    assert sample is not None
+    print_sample(sample["input_ids"].tolist(), sample["loss_mask"].tolist(), tokenizer)
 
 
 def test_messages_rows_are_equivalent_to_empty_prompt_completion():
@@ -362,8 +368,11 @@ def _image_source(monkeypatch, renderer, seq_len: int) -> HFSource:
 def test_images_expand_and_truncate_as_a_whole(monkeypatch, dummy_renderer, seq_len, input_ids, image_tokens, pixels):
     source = _image_source(monkeypatch, dummy_renderer, seq_len)
     sample = source._process({"messages": [{"role": "assistant", "content": "ignored"}]})
+    assert sample is not None
     assert sample["input_ids"].tolist() == input_ids
+    assert sample["mm_token_type_ids"] is not None
     assert sample["mm_token_type_ids"].tolist() == image_tokens
+    assert sample["mm_kwargs"] is not None
     assert sample["mm_kwargs"]["pixel_values"].flatten().tolist() == pixels
     assert len(sample["target_ids"]) == len(sample["loss_mask"]) == len(input_ids)
 
@@ -392,24 +401,27 @@ def _sft_sample(
 
 def test_cat_dataset_packs_multimodal_samples():
     dataset = CatDataset(
-        [
-            _sft_sample(
-                [1, 2],
-                mm_kwargs={
-                    "pixel_values": torch.ones(2, 3),
-                    "image_grid_thw": torch.tensor([[1, 1, 2]]),
-                },
-                mm_token_type_ids=[0, 1],
-            ),
-            _sft_sample(
-                [3, 4, 5],
-                mm_kwargs={
-                    "pixel_values": 2 * torch.ones(3, 3),
-                    "image_grid_thw": torch.tensor([[1, 1, 3]]),
-                },
-                mm_token_type_ids=[0, 1, 1],
-            ),
-        ],
+        cast(
+            Any,
+            [
+                _sft_sample(
+                    [1, 2],
+                    mm_kwargs={
+                        "pixel_values": torch.ones(2, 3),
+                        "image_grid_thw": torch.tensor([[1, 1, 2]]),
+                    },
+                    mm_token_type_ids=[0, 1],
+                ),
+                _sft_sample(
+                    [3, 4, 5],
+                    mm_kwargs={
+                        "pixel_values": 2 * torch.ones(3, 3),
+                        "image_grid_thw": torch.tensor([[1, 1, 3]]),
+                    },
+                    mm_token_type_ids=[0, 1, 1],
+                ),
+            ],
+        ),
         seq_len=5,
         pad_to_multiple_of=1,
     )
@@ -439,19 +451,22 @@ def test_cat_dataset_state_has_its_own_images(build_dummy_dataset, dummy_rendere
 
 def test_cat_dataset_packs_text_and_multimodal_samples_together():
     dataset = CatDataset(
-        [
-            _sft_sample([1]),
-            _sft_sample(
-                [2, 3],
-                mm_kwargs={
-                    "pixel_values": torch.ones(2, 3),
-                    "image_grid_thw": torch.tensor([[1, 1, 2]]),
-                },
-                mm_token_type_ids=[0, 1],
-            ),
-            _sft_sample([4]),
-            _sft_sample([5, 6, 7, 8, 9, 10, 11]),
-        ],
+        cast(
+            Any,
+            [
+                _sft_sample([1]),
+                _sft_sample(
+                    [2, 3],
+                    mm_kwargs={
+                        "pixel_values": torch.ones(2, 3),
+                        "image_grid_thw": torch.tensor([[1, 1, 2]]),
+                    },
+                    mm_token_type_ids=[0, 1],
+                ),
+                _sft_sample([4]),
+                _sft_sample([5, 6, 7, 8, 9, 10, 11]),
+            ],
+        ),
         seq_len=9,
         pad_to_multiple_of=3,
     )
@@ -526,7 +541,7 @@ def test_source_renderer_kwargs_apply_to_that_source_only(custom_renderer_config
     )
     rows = Dataset.from_list([{"messages": [{"role": "assistant", "content": "a"}]}])
     dataset = sft_data.setup_sft_dataset(
-        None,
+        cast(Any, None),
         config,
         dp_rank=0,
         dp_size=1,
@@ -538,7 +553,7 @@ def test_source_renderer_kwargs_apply_to_that_source_only(custom_renderer_config
 
 
 def test_renderer_resolver_applies_renderer_columns_to_custom_renderer(custom_renderer_config):
-    resolver = sft_data.RendererResolver(tokenizer=None, config=custom_renderer_config)
+    resolver = sft_data.RendererResolver(tokenizer=cast(Any, None), config=custom_renderer_config)
 
     warnings = []
     logger = sft_data.get_logger()
@@ -556,8 +571,8 @@ def test_renderer_resolver_applies_renderer_columns_to_custom_renderer(custom_re
     finally:
         logger.remove(sink)
 
-    assert default.config.reasoning_effort == "low"
-    assert high.config.reasoning_effort == "high"
+    assert cast(Any, default).config.reasoning_effort == "low"
+    assert cast(Any, high).config.reasoning_effort == "high"
     assert resolver({"messages": [], "reasoning_effort": "high"}) is high
     with pytest.raises(ValueError):
         resolver({"messages": [], "reasoning_effort": "medium"})
@@ -565,17 +580,17 @@ def test_renderer_resolver_applies_renderer_columns_to_custom_renderer(custom_re
 
 def test_renderer_resolver_reads_mapped_columns(custom_renderer_config):
     resolver = sft_data.RendererResolver(
-        tokenizer=None, config=custom_renderer_config, columns={"reasoning_effort": "effort"}
+        tokenizer=cast(Any, None), config=custom_renderer_config, columns={"reasoning_effort": "effort"}
     )
 
-    assert resolver({"effort": "high", "reasoning_effort": "low"}).config.reasoning_effort == "high"
-    assert resolver({"reasoning_effort": "high"}).config.reasoning_effort == "low"
+    assert cast(Any, resolver({"effort": "high", "reasoning_effort": "low"})).config.reasoning_effort == "high"
+    assert cast(Any, resolver({"reasoning_effort": "high"})).config.reasoning_effort == "low"
 
 
 def test_renderer_resolver_rejects_renderer_columns_without_the_field():
     from renderers import PrimeQwen3RendererConfig
 
-    resolver = sft_data.RendererResolver(tokenizer=None, config=PrimeQwen3RendererConfig())
+    resolver = sft_data.RendererResolver(tokenizer=cast(Any, None), config=PrimeQwen3RendererConfig())
 
     with pytest.raises(ValueError, match="reasoning_effort"):
         resolver({"messages": [], "reasoning_effort": "high"})
@@ -587,6 +602,7 @@ def test_sft_dataset_reads_mapped_message_columns(dummy_renderer):
     dataset = Dataset.from_list([{"conversation": [{"role": "assistant", "content": "a0"}]}])
 
     sample = HFSource(dataset, lambda _: dummy_renderer, columns=SFTColumnsConfig(messages="conversation")).sample(0)
+    assert sample is not None
     assert sample["input_ids"].tolist() == [_BOS_TOKEN_ID, *_sample_token_ids("a0")]
     assert sample["target_ids"].tolist() == [*_sample_token_ids("a0"), _STOP_TOKEN_ID]
 
@@ -615,8 +631,8 @@ def test_sft_dataset_passes_tools_through_from_the_mapped_column(dummy_renderer)
         def get_stop_token_ids(self):
             return dummy_renderer.get_stop_token_ids()
 
-    HFSource(dataset, lambda _: RecordingRenderer()).sample(0)
-    HFSource(dataset, lambda _: RecordingRenderer(), columns=SFTColumnsConfig(tools="schemas")).sample(0)
+    HFSource(dataset, lambda _: cast(Any, RecordingRenderer())).sample(0)
+    HFSource(dataset, lambda _: cast(Any, RecordingRenderer()), columns=SFTColumnsConfig(tools="schemas")).sample(0)
 
     assert seen == [[], tools]
 
@@ -629,6 +645,7 @@ def test_sft_message_selection(model, layout, column, mask):
     from prime_rl.configs.components.trainer.data import SFTColumnsConfig
 
     tokenizer = AutoTokenizer.from_pretrained(model)
+    assert tokenizer is not None
     renderer = create_renderer(tokenizer)
     messages = [
         {"role": "user", "content": "Question"},
@@ -638,12 +655,14 @@ def test_sft_message_selection(model, layout, column, mask):
     ]
     row = {"messages": messages} if layout == "messages" else {"prompt": messages[:2], "completion": messages[2:]}
     baseline = HFSource(Dataset.from_list([row]), lambda _: renderer)._process(row)
+    assert baseline is not None
     row[column] = mask
     dataset = HFSource(Dataset.from_list([row]), lambda _: renderer, columns=SFTColumnsConfig(message_loss_mask=column))
     sample = dataset._process(row)
     if mask == [0, 0, 0, 0]:
         assert sample is None
         return
+    assert sample is not None
     assert sample["input_ids"].tolist() == baseline["input_ids"].tolist()
     assert sample["target_ids"].tolist() == baseline["target_ids"].tolist()
     if mask is None or all(mask):
@@ -674,7 +693,7 @@ def test_sft_rejects_invalid_message_selection(dummy_renderer, mask):
 
 def test_strided_shuffle_matches_hf_across_passes(monkeypatch):
     dataset = Dataset.from_dict({"ident": list(range(37))})
-    source = HFSource(dataset, None, seed=41)
+    source = HFSource(dataset, cast(Any, None), seed=41)
     seen = []
     monkeypatch.setattr(source, "_process", lambda row: seen.append((row["ident"], row["__index"])))
     for k in range(5, 37 * 4, 9):
@@ -682,4 +701,5 @@ def test_strided_shuffle_matches_hf_across_passes(monkeypatch):
         epoch, offset = divmod(k, 37)
         expected = dataset.shuffle(seed=41 + epoch)[offset]["ident"]
         assert seen[-1] == (expected, expected)
+        assert isinstance(source.order, np.ndarray)
         assert source.order.nbytes <= 5 * 4

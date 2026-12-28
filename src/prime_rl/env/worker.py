@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import msgpack
 import zmq
@@ -21,7 +21,7 @@ from verifiers.v1.episode import Episode, GroupInfo
 from verifiers.v1.restore import arm_hold_watchdogs, episode_restore_point, release_all, restore_entry, save_all
 from verifiers.v1.runtimes import PrimeBackend, Snapshot
 from verifiers.v1.task import Task
-from verifiers.v1.trace import Error, RunInfo
+from verifiers.v1.trace import Error, RunInfo, TrainRunInfo
 from verifiers.v1.utils.loaders import load_environment
 
 from prime_rl.env.encoding import pack, unpack
@@ -126,6 +126,8 @@ def stamp_dispatch(episode: Episode, run: RunInfo | None, env_name: str | None, 
     if run is None:
         return
     episode.record_run(run)
+    if not isinstance(run, TrainRunInfo):
+        return
     for trace in episode.traces:
         trace.info["kind"] = run.work.type
         trace.info["dispatch"] = {"step": run.work.step, "time": trace.timing.start}
@@ -222,6 +224,7 @@ def read_restore(path: str) -> tuple[str, dict] | None:
     file cannot be read or is outside the run directory."""
     try:
         saved = unpack(confined(path).read_bytes())
+        assert isinstance(saved, dict)
         return saved["episode_id"], saved["restore"]
     except Exception as e:  # noqa: BLE001 - the episode starts over instead
         get_logger().warning(f"Could not read restore file {path}, so its episode starts over - {e!r}")
@@ -295,10 +298,11 @@ class EnvWorker:
         from prime_rl.configs.blocks.algorithm import AlgoConfig
         from prime_rl.orchestrator.algo import build_algorithm
 
+        assert req.train is not None
         key = json.dumps(req.train.algo, sort_keys=True)
         if key not in self._algorithms:
             config = TypeAdapter(AlgoConfig).validate_python(req.train.algo)
-            self._algorithms[key] = build_algorithm(config, clients=None)
+            self._algorithms[key] = build_algorithm(config, clients=cast(Any, None))
         return self._algorithms[key]
 
     async def _score(self, req: RunRequest, algorithm: Algorithm, episode: Episode) -> None:
@@ -308,6 +312,7 @@ class EnvWorker:
                 f"{type(algorithm).__name__} scores samples in the replica's sample server: "
                 "serve the env with prime-rl's `env-worker-pool` entrypoint"
             )
+        assert req.train is not None
         samples = [
             SampleToScore(key=reference["id"], context=algorithm.sample_context(episode, trace))
             for _, trace in iter_trainable_traces([episode])
@@ -330,8 +335,11 @@ class EnvWorker:
             (slot,) = self.env.slots(task)
 
         async def send_delta(delta: dict) -> None:
-            if not req.live and (delta := progress_delta(delta)) is None:
-                return
+            if not req.live:
+                compact = progress_delta(delta)
+                if compact is None:
+                    return
+                delta = compact
             await self.frontend.send_multipart([client_id, request_id, b"delta", pack(delta)], copy=False)
 
         # The gate spans requests: it bounds this worker's episodes in flight. The

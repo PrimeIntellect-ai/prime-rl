@@ -28,6 +28,7 @@ def build_compressed_token_map(tokenizer_path: str) -> tuple[list[int], int]:
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(tokenizer_path)
+    assert tokenizer is not None
     # A private-use char, so a token that is exactly one space survives Strip().
     sentinel = "\ue000"
     normalizer = normalizers.Sequence(
@@ -49,7 +50,7 @@ def build_compressed_token_map(tokenizer_path: str) -> tuple[list[int], int]:
         text = backend.decode([token_id], skip_special_tokens=False)
         if "�" in text:
             # A partial UTF-8 byte token: nothing to normalize, so key it by its raw form.
-            key = backend.id_to_token(token_id)
+            key = backend.id_to_token(token_id) or text
         else:
             normalized = normalizer.normalize_str(text)
             key = normalized if normalized else text

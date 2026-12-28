@@ -154,7 +154,10 @@ def _causal_conv1d_backward(
     chunk_indices: Tensor,
 ) -> list[Tensor]:
     dx, dweight, dbias, _ = _conv_bwd(dy, x, weight, bias, activation, cu_seqlens, chunk_indices, None)
-    return [dx, dweight] if bias is None else [dx, dweight, dbias.to(bias)]
+    if bias is None:
+        return [dx, dweight]
+    assert dbias is not None
+    return [dx, dweight, dbias.to(bias)]
 
 
 @_causal_conv1d_backward.register_fake
@@ -263,6 +266,7 @@ def causal_conv1d(
     x, weight = x.contiguous(), weight.contiguous()
     if not cp_context.cp_enabled:
         return _causal_conv1d(x, weight, None, activation, varlen.local_cu_seqlens, varlen.chunk_indices)
+    assert cp_context.cp_group is not None
     return _causal_conv1d_cp(
         x,
         weight,
@@ -512,6 +516,7 @@ def chunk_gated_delta_rule(
     args = (q.contiguous(), k.contiguous(), v.contiguous(), g.contiguous(), beta.contiguous(), k.shape[-1] ** -0.5)
     if not cp_context.cp_enabled:
         return _chunk_gated_delta_rule(*args, varlen.local_cu_seqlens, varlen.chunk_indices)[0]
+    assert cp_context.cp_group is not None
     return _chunk_gated_delta_rule_cp(
         *args, varlen.local_cu_seqlens, varlen.chunk_indices, varlen.cp_boundary, cp_context.cp_group.group_name
     )[0]
@@ -959,6 +964,7 @@ def chunk_kda(
     )
     if not cp_context.cp_enabled:
         return _chunk_kda(*args, varlen.local_cu_seqlens, varlen.chunk_indices)[0]
+    assert cp_context.cp_group is not None
     return _chunk_kda_cp(
         *args, varlen.local_cu_seqlens, varlen.chunk_indices, varlen.cp_boundary, cp_context.cp_group.group_name
     )[0]

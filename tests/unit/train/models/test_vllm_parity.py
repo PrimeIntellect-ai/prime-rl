@@ -17,10 +17,11 @@ prime-rl, so any difference becomes trainer/inference mismatch.
 import dataclasses
 import gc
 import re
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -69,7 +70,7 @@ MIN_ROUTE_AGREEMENT = 0.85
 """Share of (token, MoE layer) pairs whose top-k expert sets agree. Near-tie flips cost up to 6%."""
 
 # Every model reads the same rows, tokenized with TOKENIZER
-TINY_DIMS = dict(
+TINY_DIMS: dict[str, Any] = dict(
     vocab_size=151936,
     hidden_size=256,
     num_hidden_layers=2,
@@ -79,7 +80,7 @@ TINY_DIMS = dict(
     max_position_embeddings=4096,
 )
 # vLLM's gated delta net kernel on Hopper takes head_dim 128 only
-LINEAR_ATTENTION_DIMS = dict(
+LINEAR_ATTENTION_DIMS: dict[str, Any] = dict(
     layer_types=["linear_attention", "full_attention"],
     linear_num_key_heads=2,
     linear_num_value_heads=4,
@@ -756,7 +757,8 @@ def build_trainer_model(model_dir: Path, case: Case) -> torch.nn.Module:
     resolve_auto_attn(config)
     model = get_model(config, dtype=torch.float32)
     apply_model_fusions(model, config.fusions.enabled)
-    inject_prime_lm_head(model, chunk_size=config.fused_lm_head_token_chunk_size)
+    chunk_size = config.fused_lm_head_token_chunk_size
+    inject_prime_lm_head(model, chunk_size=None if chunk_size == "disabled" else chunk_size)
     model.to_empty(device="cuda")
     model.tie_weights()
     model.init_buffers_post_meta()
@@ -797,15 +799,19 @@ def trainer_logprobs(
         routed_experts=routed_experts,
     )
     # The last position of each row predicts the next row's first token
-    return [row_logprobs[:-1] for row_logprobs in out["logprobs"][0].cpu().split(seq_lens)]
+    logprobs = out["logprobs"]
+    assert logprobs is not None
+    return [row_logprobs[:-1] for row_logprobs in logprobs[0].cpu().split(seq_lens)]
 
 
 def moe_routers(model: torch.nn.Module) -> dict[int, TokenChoiceTopKRouter]:
-    return {
-        int(re.search(r"layers\.(\d+)\.", name).group(1)): module
-        for name, module in model.named_modules()
-        if isinstance(module, TokenChoiceTopKRouter)
-    }
+    routers: dict[int, TokenChoiceTopKRouter] = {}
+    for name, module in model.named_modules():
+        if isinstance(module, TokenChoiceTopKRouter):
+            match = re.search(r"layers\.(\d+)\.", name)
+            assert match is not None
+            routers[int(match.group(1))] = module
+    return routers
 
 
 def trainer_routing(model: torch.nn.Module, rows: list[list[int]]) -> dict[int, torch.Tensor]:
@@ -863,7 +869,7 @@ def plugin_configs() -> dict[str, type[PretrainedConfig]]:
 
 
 @contextmanager
-def stock_configs(plugin_configs: dict[str, type[PretrainedConfig]]) -> Iterator[None]:
+def stock_configs(plugin_configs: dict[str, type[PretrainedConfig]]) -> Generator[None]:
     """Parse configs with the classes transformers ships and vLLM's plugins register, as a vLLM server does.
     Importing the trainer's models registers its own config classes over them, and those lack attributes that vLLM
     reads."""
@@ -895,6 +901,7 @@ def vllm_logprobs(
 ) -> tuple[list[torch.Tensor], torch.Tensor | None]:
     """vLLM's prompt logprobs of the rows from the trainer's weights, and for MoE models the experts it routed every
     token to, as [tokens, layers, top_k]."""
+    assert case.config.architectures is not None
     architecture = case.config.architectures[0]
     # Registering the class in this process skips vLLM's inspection of the architecture in a subprocess (about 10 s
     # without a warm vLLM cache)
@@ -928,9 +935,13 @@ def vllm_logprobs(
 @pytest.fixture(scope="module")
 def conversations() -> list[list[int]]:
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    assert tokenizer is not None
     num_conversations = NUM_ROWS * max(case.conversations_per_row for case in CASES)
     dataset = load_dataset("PrimeIntellect/Reverse-Text-SFT", split=f"train[:{num_conversations}]")
-    return [tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False) for row in dataset]
+    return [
+        cast(list[int], tokenizer.apply_chat_template(row["prompt"] + row["completion"], return_dict=False))
+        for row in dataset
+    ]
 
 
 @pytest.fixture
@@ -964,7 +975,9 @@ def test_matches_vllm(
     monkeypatch.setenv("VLLM_NO_USAGE_STATS", "1")
     case.config.save_pretrained(tmp_path)
     # Beside the config, as in a published checkpoint: DeepSeek-V4.1's engram hash reads it from there on both sides
-    AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(tmp_path)
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    assert tokenizer is not None
+    tokenizer.save_pretrained(tmp_path)
     model = build_trainer_model(tmp_path, case)
     state_dict = broadcast_state_dict(model)
     if case.serve_format is not None:
@@ -978,9 +991,10 @@ def test_matches_vllm(
     vllm, vllm_routes = vllm_logprobs(tmp_path, case, state_dict, rows, moe, plugin_configs)
 
     if moe:
+        assert vllm_routes is not None
         agreement = route_agreement(trainer_routing(model, rows), vllm_routes)
         assert agreement >= case.min_route_agreement, f"top-k experts agree on {agreement:.0%} of tokens"
-    trainer = trainer_logprobs(model, rows, vllm_routes.unsqueeze(0).cuda() if moe else None)
+    trainer = trainer_logprobs(model, rows, vllm_routes.unsqueeze(0).cuda() if vllm_routes is not None else None)
 
     log_ratio = torch.cat(trainer) - torch.cat(vllm)
     max_abs = log_ratio.abs().max().item()

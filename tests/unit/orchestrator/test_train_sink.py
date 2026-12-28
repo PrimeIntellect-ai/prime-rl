@@ -3,6 +3,7 @@ import gc
 import weakref
 from collections import defaultdict
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -113,6 +114,15 @@ def episode(traces, *, group="g", version=0, keep=True) -> EpisodeHead:
     return received(whole_episode(traces, group=group, version=version), keep=keep)
 
 
+_NO_CLIENTS: Any = None
+
+
+def _fetch_body(ref):
+    body = payload._fetch(sample_url(ref))
+    assert body is not None
+    return body
+
+
 def train_trace(trace: TraceHead) -> list[TrainingSample]:
     """The samples a trainer rank builds from one trace an env worker kept, referenced with
     the trace's credit by the orchestrator."""
@@ -122,7 +132,7 @@ def train_trace(trace: TraceHead) -> list[TrainingSample]:
         for sample in queued_samples(trace, env_name="test", temperature=1.0, policy_start=None, seq_len=1 << 20)
     ]
     plan = MicroBatchPlan(samples=refs, trained_version=0, min_version=0)
-    return [build_sample(payload._fetch(sample_url(ref)), ref, plan) for ref in refs]
+    return [build_sample(_fetch_body(ref), ref, plan) for ref in refs]
 
 
 def trained(batch: TrainBatch, step: int, max_staleness: int = 1) -> list[TrainingSample]:
@@ -130,7 +140,7 @@ def trained(batch: TrainBatch, step: int, max_staleness: int = 1) -> list[Traini
     plan = MicroBatchPlan(
         samples=batch.samples, trained_version=step - 1, min_version=min_fresh_version(step, max_staleness)
     )
-    return [build_sample(payload._fetch(sample_url(ref)), ref, plan) for ref in batch.samples]
+    return [build_sample(_fetch_body(ref), ref, plan) for ref in batch.samples]
 
 
 def sink(
@@ -156,11 +166,11 @@ def sink(
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
-        algorithm=algorithm or Algorithm(GRPOAlgoConfig(), None),
+        algorithm=algorithm or Algorithm(GRPOAlgoConfig(), _NO_CLIENTS),
     )
     return TrainSink(
         config,
-        train_envs=SimpleNamespace(get=lambda name: env),
+        train_envs=cast(Any, SimpleNamespace(get=lambda name: env)),
         progress=Progress(),
         batch_size=batch_size,
         on_result=on_result if on_result is not None else (lambda group: admitted),
@@ -252,11 +262,12 @@ def test_partially_stale_trace_ships_fresh_tokens():
         ]
         t.nodes[2].loss_weights = {"ref_kl": np.ones(2, dtype=np.float32)}
         batch = await s.add(episode([t], version=1))
+        assert batch is not None
         [sample] = trained(batch, step=4)
         assert sample.mask.tolist() == [False, False, False, True]
-        assert sample.ref_kl_weights.tolist() == [0.0, 0.0, 0.0, 1.0]
+        assert sample.ref_kl_weights is not None and sample.ref_kl_weights.tolist() == [0.0, 0.0, 0.0, 1.0]
         # Batch 4 trains on v3: the unlabelled token took dispatch version v1.
-        assert sample.staleness.tolist() == [-1, -1, 2, 0]
+        assert sample.staleness is not None and sample.staleness.tolist() == [-1, -1, 2, 0]
         assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
 
     asyncio.run(run())
@@ -425,7 +436,7 @@ def test_unshipped_groups_stay_open_at_shutdown():
     ("make_trace", "admitted", "algorithm", "reason"),
     [
         (lambda: trace(advantage=0), True, None, "zero advantage"),
-        (lambda: trace(reward=1.0), True, GRPOAlgorithm(GRPOAlgoConfig(), None), "uniform reward"),
+        (lambda: trace(reward=1.0), True, GRPOAlgorithm(GRPOAlgoConfig(), _NO_CLIENTS), "uniform reward"),
         (lambda: trace(), False, None, "rejected by curriculum"),
         (lambda: trace(trainable=False), True, None, "no trainable survivors"),
     ],
@@ -494,7 +505,7 @@ def test_truncated_sampling_requires_replayed_support(support):
                 with pytest.raises(RuntimeError, match="carry no sampling masks"):
                     await s.add(ep)
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -502,7 +513,7 @@ def test_truncated_sampling_requires_replayed_support(support):
 
 def rae_off_baseline() -> RAEAlgorithm:
     """RAE with a running baseline of 0.5, so each test reward earns a nonzero advantage."""
-    algorithm = RAEAlgorithm(RAEAlgoConfig(), None)
+    algorithm = RAEAlgorithm(RAEAlgoConfig(), _NO_CLIENTS)
     algorithm.baselines = defaultdict(lambda: 0.5)
     return algorithm
 
@@ -549,7 +560,7 @@ def test_echo_trains_its_ce_term_on_a_uniform_reward_group(algorithm_type, queue
                 # Only the ce term trains: the group's rl advantage is zero.
                 assert [trace_advantage(t) for t in ep.traces] == [0.0, 0.0]
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -559,19 +570,19 @@ def test_echo_trains_its_ce_term_on_a_uniform_reward_group(algorithm_type, queue
 @pytest.mark.parametrize(
     ("make_algorithm", "expected_queued"),
     [
-        (lambda: GRPOAlgorithm(GRPOAlgoConfig(), None), False),
-        (lambda: EchoAlgorithm(EchoAlgoConfig(), None), False),
+        (lambda: GRPOAlgorithm(GRPOAlgoConfig(), _NO_CLIENTS), False),
+        (lambda: EchoAlgorithm(EchoAlgoConfig(), _NO_CLIENTS), False),
         (rae_off_baseline, True),
-        (lambda: DebugAlgorithm(DebugAlgoConfig(), None), True),
+        (lambda: DebugAlgorithm(DebugAlgoConfig(), _NO_CLIENTS), True),
         (
             lambda: OPDAlgorithm(
-                OPDAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), None
+                OPDAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), _NO_CLIENTS
             ),
             True,
         ),
         (
             lambda: SFTDistillAlgorithm(
-                SFTAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), None
+                SFTAlgoConfig(teacher=FrozenModelConfig(name="t", base_url="http://localhost:8001/v1")), _NO_CLIENTS
             ),
             True,
         ),
@@ -595,7 +606,7 @@ def test_sink_skips_uniform_reward_for_group_relative_algorithms(make_algorithm,
             assert bool(s.pending_batch) is expected_queued
             assert ("g1" in closed) is (not expected_queued)
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -612,13 +623,13 @@ def test_sink_skips_uniform_reward_for_group_relative_algorithms(make_algorithm,
 )
 def test_sink_trains_groups_with_unequal_rewards(rewards, expected_queued):
     async def run():
-        s = sink(algorithm=GRPOAlgorithm(GRPOAlgoConfig(), None))
+        s = sink(algorithm=GRPOAlgorithm(GRPOAlgoConfig(), _NO_CLIENTS))
         ep = episode([trace(reward=reward) for reward in rewards], group="g1")
         try:
             await s.add(ep)
             assert bool(s.pending_batch) is expected_queued
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -637,7 +648,7 @@ class RecordingAlgorithm(Algorithm):
     skip_uniform_reward = True
 
     def __init__(self):
-        super().__init__(GRPOAlgoConfig(), None)
+        super().__init__(GRPOAlgoConfig(), _NO_CLIENTS)
         self.scored: list[list[EpisodeHead]] = []
 
     async def score_group(self, episodes):
@@ -695,7 +706,7 @@ def test_pass_rate_window_skips_groups_outside_it(passed, failed, errored, windo
             assert _skipped_groups(window_metrics) == expected
             assert _skipped_groups(window_metrics, env="agg") == expected
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -716,6 +727,7 @@ def test_window_filtered_groups_count_like_uniform_groups_toward_the_batch():
         for name, traces in groups.items():
             batch = await s.add(episode(traces, group=name))
             assert (batch is None) is (name != "kept")
+        assert batch is not None
         assert {episode_group_id(ep) for ep in batch.cohort.effective} == {"kept"}
         assert batch.cohort.effective.num_traces == 4
         window = s.take_rollout_window(force=True)
@@ -732,8 +744,8 @@ def test_window_filtered_groups_count_like_uniform_groups_toward_the_batch():
 @pytest.mark.parametrize(
     ("algorithm", "window", "queued"),
     [
-        (DebugAlgorithm(DebugAlgoConfig(), None), (0.0, 1.0), True),
-        (DebugAlgorithm(DebugAlgoConfig(), None), (0.5, 1.0), False),
+        (DebugAlgorithm(DebugAlgoConfig(), _NO_CLIENTS), (0.0, 1.0), True),
+        (DebugAlgorithm(DebugAlgoConfig(), _NO_CLIENTS), (0.5, 1.0), False),
     ],
 )
 def test_pass_rate_window_applies_without_the_uniform_reward_skip(algorithm, window, queued):
@@ -749,7 +761,7 @@ def test_pass_rate_window_applies_without_the_uniform_reward_skip(algorithm, win
             assert skipped["uniform_reward"] == 0.0
             assert skipped["below_min_pass_rate"] == float(not queued)
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -775,7 +787,7 @@ def test_pass_rate_window_counts_verdicts(passed, window, reason):
             skipped = _skipped_groups(s.take_rollout_window(force=True))
             assert {key for key, value in skipped.items() if value} == ({reason} if reason else set())
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())
@@ -796,7 +808,7 @@ def test_a_group_without_a_verdict_falls_back_to_reward_at_least_one():
             assert _skipped_groups(window)["below_min_pass_rate"] == 1.0
             assert window.metrics.to_dict()["train/test/all/groups_without_verdict"] == 1.0
         finally:
-            HOOK.discard(ep)
+            HOOK.discard(cast(Any, ep))
             wait_for_deletes()
 
     asyncio.run(run())

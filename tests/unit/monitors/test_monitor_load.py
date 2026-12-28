@@ -10,6 +10,7 @@ import gzip
 import statistics
 import threading
 import time
+from typing import Any, cast
 
 import msgspec
 import numpy as np
@@ -131,7 +132,9 @@ def _episodes(traces: list[vf.Trace], count: int) -> list[tuple[EpisodeHead, Epi
     for i, index in enumerate(nearest):
         if index not in by_size:
             head = recorded_head(_episode(traces[index], i))
-            by_size[index] = (head, head.take_record())
+            record = head.take_record()
+            assert record is not None
+            by_size[index] = (head, record)
         head, record = by_size[index]
         out.append((head.model_copy(update={"group": vf.GroupInfo(id=f"g{i // 8}")}), record))
     return out
@@ -233,6 +236,7 @@ class FakePlatform:
 
     def post(self, path, json_body=None, idempotent=False):
         assert path == "/rft/metrics"
+        assert json_body is not None
         self.steps.append(json_body["metrics"]["step"])
         return {}
 
@@ -260,8 +264,9 @@ async def _prime(tmp_path, monkeypatch):
     traces_api, platform = FakeTracesAPI(), FakePlatform()
     monitor = PrimeMonitor(PrimeMonitorConfig(name="load"))
     await monitor.init(config=None, output_dir=tmp_path)
-    traces = TracesSink(client=TracesClient(api_client=traces_api))
-    metrics = RftMetricsSink(platform)
+    traces = TracesSink(client=TracesClient(api_client=cast(Any, traces_api)))
+    metrics = RftMetricsSink(cast(Any, platform))
+    assert monitor.run is not None
     for sink in (traces, metrics):
         sink.start(monitor.run.id, {"run_type": "train"})
     monitor.run._worker = UploadWorker([traces])

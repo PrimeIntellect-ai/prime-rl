@@ -1,17 +1,24 @@
 import json
+from typing import Any
 
 import pytest
 from transformers import AutoConfig, AutoProcessor, AutoTokenizer, GenerationConfig, Qwen3Config, Qwen3VLConfig
 
 from prime_rl.trainer.ckpt import ModelFiles, check_model_config
 
-FIELDS = {"hidden_size": 64, "intermediate_size": 128, "num_hidden_layers": 2, "num_attention_heads": 4}
+FIELDS: dict[str, Any] = {
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 4,
+}
 CHAT_TEMPLATE = "{% for message in messages %}{{ message['content'] }}{% endfor %}"
 
 
 @pytest.fixture(scope="module")
 def tokenizer():
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-0.6B")
+    assert tokenizer is not None
     tokenizer.chat_template = CHAT_TEMPLATE
     return tokenizer
 
@@ -25,6 +32,7 @@ def test_a_checkpoint_step_dir_loads_as_the_model(tmp_path, tokenizer):
     assert GenerationConfig.from_pretrained(tmp_path).temperature == 0.6
 
     loaded = AutoTokenizer.from_pretrained(tmp_path)
+    assert loaded is not None
     assert loaded.chat_template == CHAT_TEMPLATE
     assert loaded.encode("Hello world") == tokenizer.encode("Hello world")
 
@@ -32,11 +40,14 @@ def test_a_checkpoint_step_dir_loads_as_the_model(tmp_path, tokenizer):
 def test_a_vlm_checkpoint_step_dir_keeps_the_configured_tokenizer(tmp_path):
     processor = AutoProcessor.from_pretrained("Qwen/Qwen3-VL-4B-Instruct")
     tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-VL-4B-Instruct")
+    assert tokenizer is not None
     tokenizer.chat_template = CHAT_TEMPLATE
     ModelFiles(Qwen3Config(**FIELDS), tokenizer, processor, None).save(tmp_path)
 
     assert type(AutoProcessor.from_pretrained(tmp_path)) is type(processor)
-    assert AutoTokenizer.from_pretrained(tmp_path).chat_template == CHAT_TEMPLATE
+    loaded = AutoTokenizer.from_pretrained(tmp_path)
+    assert loaded is not None
+    assert loaded.chat_template == CHAT_TEMPLATE
 
 
 def test_a_checkpoint_with_another_architecture_does_not_load(tmp_path, tokenizer):
@@ -44,8 +55,9 @@ def test_a_checkpoint_with_another_architecture_does_not_load(tmp_path, tokenize
     check_model_config(config, tmp_path)  # without config.json
     ModelFiles(config, tokenizer, None, None).save(tmp_path)
     check_model_config(config, tmp_path)
+    other_fields: dict[str, Any] = {**FIELDS, "num_hidden_layers": 3}
     with pytest.raises(ValueError, match="num_hidden_layers 2 -> 3"):
-        check_model_config(Qwen3Config(**{**FIELDS, "num_hidden_layers": 3}), tmp_path)
+        check_model_config(Qwen3Config(**other_fields), tmp_path)
 
     # A field the checkpoint's config.json lacks takes the value its other fields give: layer_types has 2 entries,
     # not the 28 of the class default.

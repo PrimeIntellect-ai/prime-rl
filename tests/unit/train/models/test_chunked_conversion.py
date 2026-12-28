@@ -39,8 +39,8 @@ class ChunkedTestModel(PreTrainedModelPrimeRL):
         return [PairChunks("model.layers.0.weight")]
 
     @classmethod
-    def is_prime_state_dict(cls, sd):
-        return "model.layers.0.weight" in sd
+    def is_prime_state_dict(cls, state_dict):
+        return "model.layers.0.weight" in state_dict
 
 
 @pytest.mark.parametrize("rows", [0, 1, 3, 257])
@@ -57,7 +57,7 @@ def test_ngram_stream_matches_checkpoint_conversion(rows, parts):
     packets = list(op.iter_prime_to_hf(weight, resolve_rows))
     assert len(packets) == op.shard_count == parts
     assert all(0 <= start <= stop <= rows for start, stop in intervals)
-    actual = {name: value for packet in packets for name, value in packet.items()}
+    actual = {name: value for packet in packets if packet is not None for name, value in packet.items()}
     shard_size = (rows + parts - 1) // parts
     for index in range(parts):
         torch.testing.assert_close(

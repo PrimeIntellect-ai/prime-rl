@@ -8,6 +8,7 @@ import os
 import sys
 import types
 from pathlib import Path
+from typing import Any, cast
 
 import torch
 import torch.distributed as dist
@@ -132,8 +133,8 @@ def main() -> None:
             )
             x = x0.clone().requires_grad_()
             scores = scores0.clone().requires_grad_()
-            y = compute(experts, x, scores, topk)
-            if args.repush and name == "llep_mega":
+            y = compute(cast(Any, experts), x, scores, topk)
+            if args.repush and isinstance(compute, LLEPMegaMoEExpertCompute):
                 from prime_rl.trainer.models.layers.llep_mega_moe import _STATES
 
                 state = _STATES[compute.state_key]

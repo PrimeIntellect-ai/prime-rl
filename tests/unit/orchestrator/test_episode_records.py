@@ -3,6 +3,7 @@ with deltas for the live view. Every record written to disk or uploaded must car
 lists, and the orchestrator writes the worker's bytes as they are."""
 
 import asyncio
+from typing import Any, cast
 
 import msgspec
 import verifiers.v1 as vf
@@ -34,11 +35,11 @@ async def _noop(_):
     return None
 
 
-def _over_the_wire(source: vf.Episode) -> tuple[EpisodeHead, list[dict]]:
+def _over_the_wire(source: vf.Episode) -> tuple[EpisodeHead, list[dict[str, Any]]]:
     """The episode as the orchestrator receives it: its head holding its record, and the
     deltas that streamed its traces."""
     traces = source.traces
-    deltas = [unpack(pack(delta)) for _, delta, _ in DeltaStreamer(lambda: traces, _noop).diff()]
+    deltas = [cast(dict[str, Any], unpack(pack(delta))) for _, delta, _ in DeltaStreamer(lambda: traces, _noop).diff()]
     return recorded_head(source, float_decimals=4), deltas
 
 
@@ -58,12 +59,14 @@ def test_eval_heads_keep_usage_and_records_without_training_layouts():
         item = head.traces[0]
         assert not item.token_layout and not item.trainable_tokens and not item.versions
         assert item.reward == trained.reward and item.num_total_tokens == trained.num_total_tokens
-        assert head.take_record().json == source.to_json(float_decimals=None)
+        record = head.take_record()
+        assert record is not None and record.json == source.to_json(float_decimals=None)
 
 
 def test_received_episode_writes_plain_records(tmp_path):
     received, deltas = _over_the_wire(whole_episode([trace()]))
     record = received.take_record()
+    assert record is not None
     assign_advantage(received.traces[0], 0.7)
 
     monitor = FileMonitor(FileMonitorConfig())
@@ -87,7 +90,9 @@ def test_received_episode_writes_plain_records(tmp_path):
 
     # The live trace file folds back to the same tokens
     (live,) = get_live_dir(tmp_path).glob("*.jsonl")
-    _, live_trace = read_live(live)
+    live_result = read_live(live)
+    assert live_result is not None
+    _, live_trace = live_result
     for node in live_trace["nodes"]:
         _assert_plain_streams(node)
     assert [node["token_ids"] for node in live_trace["nodes"]] == [[1], [2], [3, 4]]
@@ -114,6 +119,7 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     source.record_run(vf.TrainRunInfo(id="prime-run", work=vf.TrainWorkInfo(step=1)))
     received, _ = _over_the_wire(source)
     record = received.take_record()
+    assert record is not None
     assert "task" not in record.index
     assert "traceback" not in record.index["errors"][0]
     assert "metrics" not in record.index["traces"][0]
@@ -165,6 +171,7 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     del queue
     assert restamped.to_json() == expected_json
     assert names_run(restamped, "other", "train")
+    assert isinstance(received.run, vf.TrainRunInfo)
     assert restamped.run.work == received.run.work
     assert [t.run.work for t in restamped.traces] == [received.run.work, received.run.work]
     assert msgspec.json.decode(restamped.to_json()) == msgspec.json.decode(
@@ -198,7 +205,9 @@ def test_a_folded_advantage_credits_only_trainable_branches():
     source = whole_episode([trace()])
     source.traces[0].nodes = nodes
     received = recorded_head(source)
-    record = msgspec.json.decode(received.take_record().json)
+    rec = received.take_record()
+    assert rec is not None
+    record = msgspec.json.decode(rec.json)
     assign_advantage(received.traces[0], 0.5)
     fold_trace_updates(record["traces"][0], stamp_batch([received], step=1))
     assert [node.get("advantages") for node in record["traces"][0]["nodes"]] == [None, [0.5, 0.5], None]
@@ -223,7 +232,9 @@ def test_folded_token_advantages_land_on_the_tokens_they_credit():
         next(b.index for b in source.traces[0].branches if b.nodes[-1].message.content == leaf) for leaf in ("B1", "B2")
     )
     received = recorded_head(source)
-    record = msgspec.json.decode(received.take_record().json)
+    rec = received.take_record()
+    assert rec is not None
+    record = msgspec.json.decode(rec.json)
     assign_advantages(received.traces[0], b1, [1.0, 2.0, 3.0, 4.0])
     assign_advantages(received.traces[0], b2, [-1.0])
     fold_trace_updates(record["traces"][0], stamp_batch([received], step=1))
@@ -254,7 +265,8 @@ def test_a_timed_out_train_rollout_is_recorded_as_failed():
 
     head = recorded_head(source, float_decimals=4)
     record = head.take_record()
-    assert not head.ok and head.traces[0].last_error.type == "Timeout"
+    assert record is not None
+    assert not head.ok and head.traces[0].last_error is not None and head.traces[0].last_error.type == "Timeout"
     (written,) = msgspec.json.decode(record.json)["traces"]
     assert written["ok"] is False and written["errors"][-1]["type"] == "Timeout"
     assert record.index["ok"] is False

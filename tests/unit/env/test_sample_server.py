@@ -7,6 +7,7 @@ import subprocess
 import sys
 import time
 from types import SimpleNamespace
+from typing import Any, cast
 
 import msgspec
 import numpy as np
@@ -30,13 +31,13 @@ from prime_rl.utils.utils import get_free_port
 @pytest.mark.parametrize("retained", [False, True], ids=["in-memory", "rollout-store"])
 def test_a_sample_freed_while_it_is_scored_stays_freed(tmp_path, retained):
     store = RolloutStore(tmp_path / "store", "127.0.0.1") if retained else PayloadServer("127.0.0.1")
-    writer = StoreWriter(store.directory, store.url) if retained else store
+    writer = StoreWriter(store.directory, store.url) if isinstance(store, RolloutStore) else store
     body = SampleBody(
-        token_ids=np.int32([1, 2]).tobytes(),
-        mask=np.bool_([0, 1]).tobytes(),
-        sampled=np.bool_([0, 1]).tobytes(),
-        logprobs=np.float32([0, -0.5]).tobytes(),
-        versions=np.int32([0, 0]).tobytes(),
+        token_ids=np.array([1, 2], dtype=np.int32).tobytes(),
+        mask=np.array([0, 1], dtype=np.bool_).tobytes(),
+        sampled=np.array([0, 1], dtype=np.bool_).tobytes(),
+        logprobs=np.array([0, -0.5], dtype=np.float32).tobytes(),
+        versions=np.array([0, 0], dtype=np.int32).tobytes(),
     )
     writer.put("kept", msgspec.msgpack.encode(body))
     writer.put("cancelled", msgspec.msgpack.encode(body))
@@ -44,18 +45,20 @@ def test_a_sample_freed_while_it_is_scored_stays_freed(tmp_path, retained):
     async def score_sample(token_ids, sampled, context):
         if context["cancel"]:
             writer.delete("cancelled")  # the env worker's discard, as its run is cancelled
-        return np.float32([-1.0, -2.0])
+        return np.array([-1.0, -2.0], dtype=np.float32)
 
     server = SampleServer(store, "tcp://127.0.0.1:*", ScoringConfig())
     teacher = SimpleNamespace(score_sample=score_sample)
     try:
-        asyncio.run(server.score_sample(teacher, SampleToScore(key="kept", context={"cancel": False})))
-        asyncio.run(server.score_sample(teacher, SampleToScore(key="cancelled", context={"cancel": True})))
+        asyncio.run(server.score_sample(cast(Any, teacher), SampleToScore(key="kept", context={"cancel": False})))
+        asyncio.run(server.score_sample(cast(Any, teacher), SampleToScore(key="cancelled", context={"cancel": True})))
     finally:
         server.socket.close()
         server.ctx.term()
 
-    scored = msgspec.msgpack.decode(store.get("kept"), type=SampleBody)
+    kept = store.get("kept")
+    assert kept is not None
+    scored = msgspec.msgpack.decode(kept, type=SampleBody)
     assert np.frombuffer(scored.ref_logprobs, np.float32).tolist() == [-1.0, -2.0]
     assert store.get("cancelled") is None
 
@@ -73,6 +76,7 @@ def test_a_sample_server_that_dies_starting_says_so():
 def test_a_stuck_sample_server_does_not_outlive_its_pool():
     process, death_pipe, _, _ = start_sample_server(EnvWorkerPoolConfig(env=ENV), None)
     try:
+        assert process.pid is not None
         os.kill(process.pid, signal.SIGSTOP)  # stuck: it cannot stop when its pool goes
         death_pipe.close()
         stop_sample_server(process, timeout=1)

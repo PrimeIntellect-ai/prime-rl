@@ -15,7 +15,7 @@ import numpy as np
 import torch
 import torch.distributed as dist
 from torch import nn
-from transformers.tokenization_utils import PreTrainedTokenizer
+from transformers import PreTrainedTokenizerBase
 
 from prime_rl.configs.components.trainer.data import DocumentsValSetConfig, ValConfig
 from prime_rl.trainer.model import forward
@@ -90,6 +90,7 @@ def document_windows(shards: TokenShards, seq_len: int, num_documents: int | Non
 
 def documents_set(config: DocumentsValSetConfig, num_samples: int | None) -> ValSet:
     """Every document (or the first ``num_samples``) in windows of ``seq_len`` scored tokens, as stored."""
+    assert config.seq_len is not None
     shards = TokenShards([config.path])
     documents = document_windows(shards, config.seq_len, num_samples)
     requests, items = [], []
@@ -105,7 +106,7 @@ def documents_set(config: DocumentsValSetConfig, num_samples: int | None) -> Val
 BYTE_CHARS = {chr(c) for c in [*range(33, 127), *range(161, 173), *range(174, 256), *range(256, 324)]}
 
 
-def token_byte_lengths(tokenizer: PreTrainedTokenizer) -> np.ndarray | None:
+def token_byte_lengths(tokenizer: PreTrainedTokenizerBase) -> np.ndarray | None:
     """The UTF-8 bytes of every token id, special tokens 0. None if the tokenizer is not byte-level BPE."""
     special = special_token_ids(tokenizer)
     lengths = np.zeros(len(tokenizer), dtype=np.int64)
@@ -232,7 +233,10 @@ def score(
         )
         if owners is None:
             continue
-        logprobs, hits = out["logprobs"].double().cpu().numpy(), out["entropy"].cpu().numpy()
+        out_logprobs = out["logprobs"]
+        out_entropy = out["entropy"]
+        assert out_logprobs is not None and out_entropy is not None
+        logprobs, hits = out_logprobs.double().cpu().numpy(), out_entropy.cpu().numpy()
         # The scored tokens of a request are contiguous in the output: one run per request.
         starts = np.flatnonzero(np.diff(owners, prepend=-1))
         for start, end in zip(starts, [*starts[1:], len(owners)]):
@@ -253,7 +257,9 @@ def length_label(seq_len: int) -> str:
 class Validation:
     """The ``[[val.set]]``, read once at startup and scored on the training model at every validation."""
 
-    def __init__(self, config: ValConfig, tokenizer: PreTrainedTokenizer, parallel_dims: ParallelDims, run_dir: Path):
+    def __init__(
+        self, config: ValConfig, tokenizer: PreTrainedTokenizerBase, parallel_dims: ParallelDims, run_dir: Path
+    ):
         start_time = time.perf_counter()
         self.config = config
         self.parallel_dims = parallel_dims
@@ -282,6 +288,7 @@ class Validation:
     @torch.no_grad()
     def run(self, model: nn.Module, step: int) -> dict[str, float]:
         """Score every set at step ``step``. The metrics are on rank 0 only."""
+        assert self.config.micro_batch_tokens is not None
         with scoring_head_active(model):
             scored = score(model, self.requests, self.config.micro_batch_tokens, self.parallel_dims)
         if scored is None:
@@ -303,6 +310,6 @@ class Validation:
             if self.config.save_arrays:
                 out = self.run_dir / "val" / f"step_{step}"
                 out.mkdir(parents=True, exist_ok=True)
-                np.savez(out / f"{label}.npz", **arrays)
+                np.savez(out / f"{label}.npz", allow_pickle=True, **arrays)
                 (out / f"{label}.json").write_text(json.dumps(summary))
         return metrics

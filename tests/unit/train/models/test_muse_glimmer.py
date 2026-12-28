@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from prime_rl.trainer.models import get_custom_vlm_cls, supports_custom_impl
@@ -7,7 +9,7 @@ from prime_rl.trainer.vlm import get_language_model, get_layer_prefix
 
 
 def _text_config(**overrides) -> MuseGlimmerTextConfig:
-    values = dict(
+    values: dict[str, Any] = dict(
         vocab_size=128,
         hidden_size=64,
         intermediate_size=96,

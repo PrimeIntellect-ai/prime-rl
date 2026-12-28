@@ -33,7 +33,9 @@ EOS_TOKEN_ID = 50256
 def _prefill_kv_transfer_config() -> dict:
     """The prefill engine's kv_transfer_config as prime-rl builds it for bidirectional P/D (NIXL only)."""
     config = InferenceConfig(deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={})
-    return config.engine_config(role="prefill").build_kv_transfer_config()
+    kv_transfer = config.engine_config(role="prefill").build_kv_transfer_config()
+    assert kv_transfer is not None
+    return kv_transfer
 
 
 def _scheduler(kv_transfer: dict) -> Scheduler:
@@ -131,6 +133,7 @@ def test_prefill_role_recomputes_failed_loads():
     config = InferenceConfig(deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={})
     prefill = config.engine_config(role="prefill").build_kv_transfer_config()
     decode = config.engine_config(role="decode").build_kv_transfer_config()
+    assert prefill is not None and decode is not None
     assert prefill["kv_load_failure_policy"] == "recompute"
     assert "kv_load_failure_policy" not in decode
     # With a second connector the policy sits on the top-level MultiConnector, where the scheduler reads it.
@@ -139,15 +142,18 @@ def test_prefill_role_recomputes_failed_loads():
         deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={}, kv_cache_offload=mooncake
     )
     prefill = config.engine_config(role="prefill").build_kv_transfer_config()
+    assert prefill is not None
     assert prefill["kv_connector"] == "MultiConnector" and prefill["kv_load_failure_policy"] == "recompute"
     assert KVTransferConfig(**prefill).kv_load_failure_policy == "recompute"
     # An explicit setting wins, and one-way P/D keeps vLLM's default.
     config = InferenceConfig(
         deployment={"type": "disaggregated", "bidirectional_kv_transfer": {}}, slurm={}, kv_load_failure_policy="fail"
     )
-    assert config.engine_config(role="prefill").build_kv_transfer_config()["kv_load_failure_policy"] == "fail"
+    prefill_fail = config.engine_config(role="prefill").build_kv_transfer_config()
+    assert prefill_fail is not None and prefill_fail["kv_load_failure_policy"] == "fail"
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
-    assert "kv_load_failure_policy" not in config.engine_config(role="prefill").build_kv_transfer_config()
+    prefill_one_way = config.engine_config(role="prefill").build_kv_transfer_config()
+    assert prefill_one_way is not None and "kv_load_failure_policy" not in prefill_one_way
 
 
 def test_declined_decode_read_prefills_locally(single_pull_patch):

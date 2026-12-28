@@ -173,7 +173,7 @@ except ImportError:
 
 def _kernel_blocker(num_heads: int, head_dim: int, backend: str) -> str | None:
     """Why `backend`'s fused kernel cannot run at this shape, or ``None`` if it can."""
-    if dsv4_sparse_attn is None:
+    if dsv4_sparse_attn is None or sparse_attn_shape_error is None:
         return "the tilelang sparse-attention kernel failed to import; install the `gpu` extra"
     # CSA gives every query head the same single KV head, so the kernel's `kv_group` is 1. The
     # shape constraints themselves are stated once, next to the kernels they come from.
@@ -675,6 +675,7 @@ class DeepseekV4Compressor(nn.Module):
         """`proj` at every token the pooling reads: this rank's tokens, after the halo under CP."""
         if packed.cp_halo is None:
             return proj
+        assert cp_group is not None
         return packed.cp_halo.prepend(proj, cp_group.group_name)
 
     def _pool(self, proj: torch.Tensor, entry_tok_idx: torch.Tensor, entry_local_idx: torch.Tensor) -> torch.Tensor:
@@ -829,7 +830,7 @@ class DeepseekV4Indexer(SparseIndexer):
             entry_stop,
             self.index_topk,
             amax_floor=VLLM_INDEXER_FP8_AMAX_FLOOR,
-            cp_group_name=cp_group.group_name if cp_world_size > 1 else None,
+            cp_group_name=cp_group.group_name if cp_world_size > 1 and cp_group is not None else None,
             host_row_lengths=packed.index_row_lengths,
         ).unsqueeze(0)
 
@@ -1086,6 +1087,7 @@ class DeepseekV4Attention(nn.Module):
             top_k_indices=top_k_indices,
             window_indices=packed.window_indices,
         )
+        assert dsv4_sparse_attn is not None
         attn_output, _ = dsv4_sparse_attn(
             q,
             inputs.kv_buf,

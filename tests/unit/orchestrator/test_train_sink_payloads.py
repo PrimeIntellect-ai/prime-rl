@@ -4,6 +4,7 @@ sink when it drops the sample or trace."""
 
 import asyncio
 from types import SimpleNamespace
+from typing import Any, cast
 
 import numpy as np
 import verifiers.v1 as vf
@@ -16,7 +17,7 @@ from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.train_sink import TrainSink
 from prime_rl.orchestrator.types import Progress
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
-from prime_rl.transports.payload import sample_payload_urls, wait_for_deletes
+from prime_rl.transports.payload import PayloadServer, sample_payload_urls, wait_for_deletes
 from prime_rl.transports.payload_hook import PayloadHook
 from tests.unit.orchestrator.test_train_sink import episode, trace, whole_episode
 
@@ -37,11 +38,11 @@ def payload_sink(*, constant=True, batch_size=100) -> TrainSink:
         sampling_at=lambda step: SimpleNamespace(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
-        algorithm=Algorithm(GRPOAlgoConfig(), None),
+        algorithm=Algorithm(GRPOAlgoConfig(), cast(Any, None)),
     )
     return TrainSink(
         config,
-        train_envs=SimpleNamespace(get=lambda name: env),
+        train_envs=cast(Any, SimpleNamespace(get=lambda name: env)),
         progress=Progress(),
         batch_size=batch_size,
         on_result=lambda group: True,
@@ -61,6 +62,7 @@ def test_sink_deletes_exactly_the_arrays_it_drops():
         s = payload_sink()
         await s.add(episode([queued, *dropped], keep=False))
         settle(s)
+        assert isinstance(hook.server, PayloadServer)
         assert set(hook.server.blobs) == {queued.info[PAYLOAD_INFO_KEY]["branches"]["0"]["id"]}
 
     asyncio.run(run())
@@ -84,6 +86,7 @@ def test_sink_deletes_stale_pruned_and_discarded_arrays_but_not_shipped_ones():
         assert batch is not None
         ids = {url.rsplit("/", 1)[1] for url in sample_payload_urls(batch.samples)}
         assert ids == {shipped.info[PAYLOAD_INFO_KEY]["branches"]["0"]["id"]}
+        assert isinstance(hook.server, PayloadServer)
         assert set(hook.server.blobs) == ids
 
     asyncio.run(run())
@@ -112,7 +115,7 @@ def test_dispatcher_deletes_the_arrays_of_returned_episodes_it_drops():
         await dispatcher._cancel_claimed([finished, running, queued])
         wait_for_deletes()
         assert running.cancelled() and queued.cancelled()
-        assert not hook.server.blobs
+        assert isinstance(hook.server, PayloadServer) and not hook.server.blobs
 
     asyncio.run(run())
 
@@ -139,7 +142,7 @@ def test_interrupted_drop_releases_the_already_returned_episode():
         await asyncio.gather(drop, return_exceptions=True)
         assert drop.cancelled() and active.cancelled()
         wait_for_deletes()
-        assert not hook.server.blobs
+        assert isinstance(hook.server, PayloadServer) and not hook.server.blobs
 
     asyncio.run(run())
 

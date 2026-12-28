@@ -64,7 +64,7 @@ def _two_hosts(rank: int, port: int, out):
 
     pg = _init(rank, port)
     host = socket.gethostname()
-    engine_dp_sync_shm.socket.gethostname = lambda: host if rank < 2 else host + "-other"
+    setattr(engine_dp_sync_shm.socket, "gethostname", lambda: host if rank < 2 else host + "-other")
     cfg = SimpleNamespace(cpu_distributed_timeout=None, enable_fault_tolerance=False)
     impl = engine_dp_sync_shm._setup(cfg, pg, cpu_all_reduce_)
     out.put((rank, impl is None))

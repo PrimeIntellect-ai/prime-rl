@@ -12,33 +12,33 @@ class GptOssExperts(ConvOp):
     def __init__(self, prefix: str) -> None:
         self.prefix = prefix
 
-    def hf_to_prime(self, state_dict: dict[str, Tensor]) -> None:
+    def hf_to_prime(self, sd: dict[str, Tensor]) -> None:
         gate_up_name = f"{self.prefix}.gate_up_proj"
-        if gate_up_name not in state_dict:
+        if gate_up_name not in sd:
             return
 
-        gate_up = state_dict.pop(gate_up_name)
-        gate_up_bias = state_dict.pop(f"{self.prefix}.gate_up_proj_bias")
-        state_dict[f"{self.prefix}.gate_proj"] = gate_up[..., ::2].transpose(-2, -1)
-        state_dict[f"{self.prefix}.up_proj"] = gate_up[..., 1::2].transpose(-2, -1)
-        state_dict[f"{self.prefix}.gate_proj_bias"] = gate_up_bias[..., ::2]
-        state_dict[f"{self.prefix}.up_proj_bias"] = gate_up_bias[..., 1::2]
-        state_dict[f"{self.prefix}.down_proj"] = state_dict[f"{self.prefix}.down_proj"].transpose(-2, -1)
+        gate_up = sd.pop(gate_up_name)
+        gate_up_bias = sd.pop(f"{self.prefix}.gate_up_proj_bias")
+        sd[f"{self.prefix}.gate_proj"] = gate_up[..., ::2].transpose(-2, -1)
+        sd[f"{self.prefix}.up_proj"] = gate_up[..., 1::2].transpose(-2, -1)
+        sd[f"{self.prefix}.gate_proj_bias"] = gate_up_bias[..., ::2]
+        sd[f"{self.prefix}.up_proj_bias"] = gate_up_bias[..., 1::2]
+        sd[f"{self.prefix}.down_proj"] = sd[f"{self.prefix}.down_proj"].transpose(-2, -1)
 
-    def prime_to_hf(self, state_dict: dict[str, Tensor]) -> None:
+    def prime_to_hf(self, sd: dict[str, Tensor]) -> None:
         gate_name = f"{self.prefix}.gate_proj"
-        if gate_name not in state_dict:
+        if gate_name not in sd:
             return
 
-        gate = state_dict.pop(gate_name).transpose(-2, -1)
-        up = state_dict.pop(f"{self.prefix}.up_proj").transpose(-2, -1)
-        gate_bias = state_dict.pop(f"{self.prefix}.gate_proj_bias")
-        up_bias = state_dict.pop(f"{self.prefix}.up_proj_bias")
+        gate = sd.pop(gate_name).transpose(-2, -1)
+        up = sd.pop(f"{self.prefix}.up_proj").transpose(-2, -1)
+        gate_bias = sd.pop(f"{self.prefix}.gate_proj_bias")
+        up_bias = sd.pop(f"{self.prefix}.up_proj_bias")
         # HF alternates gate and up columns. Stack-then-flatten builds that layout in one op that ModelExpress can
         # trace back to the separately published gate and up sources (a filled `new_empty` cannot be traced).
-        state_dict[f"{self.prefix}.gate_up_proj"] = torch.stack((gate, up), dim=-1).flatten(-2)
-        state_dict[f"{self.prefix}.gate_up_proj_bias"] = torch.stack((gate_bias, up_bias), dim=-1).flatten(-2)
-        state_dict[f"{self.prefix}.down_proj"] = state_dict[f"{self.prefix}.down_proj"].transpose(-2, -1)
+        sd[f"{self.prefix}.gate_up_proj"] = torch.stack((gate, up), dim=-1).flatten(-2)
+        sd[f"{self.prefix}.gate_up_proj_bias"] = torch.stack((gate_bias, up_bias), dim=-1).flatten(-2)
+        sd[f"{self.prefix}.down_proj"] = sd[f"{self.prefix}.down_proj"].transpose(-2, -1)
 
 
 def is_hf_state_dict(state_dict: dict[str, Tensor]) -> bool:

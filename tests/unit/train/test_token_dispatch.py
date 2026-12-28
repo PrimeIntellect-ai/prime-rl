@@ -89,6 +89,7 @@ def test_fused_local_dispatch_matches_reference(device, num_tokens, alignment, s
     routed_input.requires_grad_()
     fused.combine(routed_input, state).sum().backward()
     padding = state.expert.padding_rows
+    assert routed_input.grad is not None and padding is not None
     assert torch.count_nonzero(routed_input.grad[padding[padding >= 0].long()]) == 0
 
     expected = _run(reference, x.cpu(), scores.cpu(), selected.cpu(), score_before_experts, 0, 10)

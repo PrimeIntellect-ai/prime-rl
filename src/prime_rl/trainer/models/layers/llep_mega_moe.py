@@ -30,11 +30,11 @@ from prime_rl.trainer.models.layers.mega_moe import (
 from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master, MegaMoeMXFP8Weight
 
 if TYPE_CHECKING:
-    from deep_gemm.llep import LLEPMegaMoE
+    from deep_gemm.llep import LLEPMegaMoE as DeepGemmLLEPMegaMoE
 
     from prime_rl.trainer.models.layers.moe import GroupedExperts
 
-_STATES: dict[int, "LLEPMegaMoE"] = {}
+_STATES: dict[int, "DeepGemmLLEPMegaMoE"] = {}
 _PRECISIONS: dict[int, str] = {}
 _FOUR_OVER_SIX: dict[int, bool] = {}
 
@@ -77,10 +77,18 @@ def llep_mega_moe_forward_op(
             x, vids, foreign, plan_id, topk_weights, l1, l2, weight_scales, activation_clamp, _FOUR_OVER_SIX[state_key]
         )
     # MXFP8: each rank quantizes its own experts; the kernel hands the quantized copies to the helpers
-    weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
+    mxfp8_weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
     x_fp8, x_sf = mx_cast(x.to(torch.bfloat16).contiguous(), along_rows=False)
     y = state.forward_mxfp8(
-        x_fp8, pack_ue8m0_k_major(x_sf), vids, foreign, plan_id, topk_weights, weights.l1, weights.l2, activation_clamp
+        x_fp8,
+        pack_ue8m0_k_major(x_sf),
+        vids,
+        foreign,
+        plan_id,
+        topk_weights,
+        mxfp8_weights.l1,
+        mxfp8_weights.l2,
+        activation_clamp,
     )
     return y.to(x.dtype)
 
@@ -127,7 +135,7 @@ def llep_mega_moe_backward_op(
         return dx.to(x.dtype), dtopk, dw1, dw2
     if precision == "mxfp8":
         # Every GEMM in MXFP8: the kernel quantizes x, dy and dz itself; the owners push the three weight operands
-        weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
+        mxfp8_weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
         dx, dtopk, dw1, dw2 = state.backward_mxfp8(
             dy,
             x,
@@ -135,9 +143,9 @@ def llep_mega_moe_backward_op(
             foreign,
             plan_id,
             topk_weights,
-            weights.l1,
-            weights.l1_t,
-            weights.l2_t,
+            mxfp8_weights.l1,
+            mxfp8_weights.l1_t,
+            mxfp8_weights.l2_t,
             activation_clamp,
             _dw_dtype(weight_dtype),
         )
@@ -198,6 +206,8 @@ class LLEPMegaMoE(torch.autograd.Function):
 
 class LLEPMegaMoEExpertCompute:
     """Fused-dispatch expert compute (pair it with `FusedTokenDispatcher`) running LLEP on the Mega MoE kernels."""
+
+    token_group_alignment = 1
 
     def __init__(
         self,

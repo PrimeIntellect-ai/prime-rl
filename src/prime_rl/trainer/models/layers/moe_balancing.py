@@ -8,20 +8,27 @@ Implements:
 """
 
 from collections.abc import Callable
+from typing import TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
 import torch.distributed._functional_collectives as funcol
 
-try:
+if TYPE_CHECKING:
     import triton
     import triton.language as tl
 
     _TRITON_AVAILABLE = True
-except ImportError:
-    triton = None
-    tl = None
-    _TRITON_AVAILABLE = False
+else:
+    try:
+        import triton
+        import triton.language as tl
+
+        _TRITON_AVAILABLE = True
+    except ImportError:
+        triton = None
+        tl = None
+        _TRITON_AVAILABLE = False
 
 
 @torch.library.custom_op("prime_rl::record_quantile_histogram", mutates_args=("hist",))

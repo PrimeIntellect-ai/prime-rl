@@ -4,7 +4,7 @@ dashboard does."""
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import msgspec
 import numpy as np
@@ -42,7 +42,7 @@ def test_written_streams_round_trip_bit_exact(tmp_path):
     asyncio.run(
         monitor.log_annotations(
             [
-                make_update("masked", branches={0: {"trainer_logprobs": logprobs, "entropies": entropies}}),
+                make_update("masked", branches=cast(Any, {0: {"trainer_logprobs": logprobs, "entropies": entropies}})),
                 make_update("plain", branches={0: {"trainer_logprobs": plain}}),
             ]
         )
@@ -68,9 +68,9 @@ def test_streams_larger_than_a_chunk_never_span_chunks(tmp_path):
     asyncio.run(
         monitor.log_annotations(
             [
-                make_update("a", branches={0: {"trainer_logprobs": big, "entropies": small}}),
-                make_update("b", branches={0: {"trainer_logprobs": medium, "entropies": small}}),
-                make_update("c", branches={0: {"trainer_logprobs": small}}),
+                make_update("a", branches=cast(Any, {0: {"trainer_logprobs": big, "entropies": small}})),
+                make_update("b", branches=cast(Any, {0: {"trainer_logprobs": medium, "entropies": small}})),
+                make_update("c", branches=cast(Any, {0: {"trainer_logprobs": small}})),
             ]
         )
     )
@@ -91,13 +91,13 @@ def test_streams_larger_than_a_chunk_never_span_chunks(tmp_path):
 
 
 def test_relaunch_after_a_crash_or_a_seal_reads_every_run(tmp_path):
-    first = np.float32([0.5, np.nan, -1.25])
-    second = np.float32([np.nan, 2.0])
+    first = np.array([0.5, np.nan, -1.25], dtype=np.float32)
+    second = np.array([np.nan, 2.0], dtype=np.float32)
     crashed = FileMonitor(FileMonitorConfig())
     asyncio.run(crashed.init(tmp_path))
-    asyncio.run(crashed.log_annotations([make_update("first", branches={0: {"trainer_logprobs": first}})]))
+    asyncio.run(crashed.log_annotations([make_update("first", branches=cast(Any, {0: {"trainer_logprobs": first}}))]))
     for update in (
-        make_update("second", branches={0: {"trainer_logprobs": second}}),
+        make_update("second", branches=cast(Any, {0: {"trainer_logprobs": second}})),
         make_update("info-only", info={"origin": 3}),
     ):
         monitor = FileMonitor(FileMonitorConfig())
@@ -117,7 +117,13 @@ def test_v1_records_read_alongside_v2_records(tmp_path):
     asyncio.run(monitor.init(tmp_path))
     asyncio.run(
         monitor.log_annotations(
-            [make_update("v2", info={"origin": 2}, branches={0: {"advantages": np.float32([0.0, 0.0, 0.7, 0.7])}})]
+            [
+                make_update(
+                    "v2",
+                    info={"origin": 2},
+                    branches=cast(Any, {0: {"advantages": np.array([0.0, 0.0, 0.7, 0.7], dtype=np.float32)}}),
+                )
+            ]
         )
     )
     stream = get_annotations_dir(tmp_path) / "unknown"
@@ -138,7 +144,11 @@ def test_v1_records_read_alongside_v2_records(tmp_path):
 def test_torn_ref_reads_as_an_absent_stream(tmp_path):
     monitor = FileMonitor(FileMonitorConfig(compress=False))
     asyncio.run(monitor.init(tmp_path))
-    asyncio.run(monitor.log_annotations([make_update("good", branches={0: {"trainer_logprobs": np.float32([1.5])}})]))
+    asyncio.run(
+        monitor.log_annotations(
+            [make_update("good", branches=cast(Any, {0: {"trainer_logprobs": np.array([1.5], dtype=np.float32)}}))]
+        )
+    )
     stream = get_annotations_dir(tmp_path) / "unknown"
     torn = {
         "version": 2,

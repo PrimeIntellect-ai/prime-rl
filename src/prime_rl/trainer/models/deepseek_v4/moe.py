@@ -5,9 +5,10 @@ routing and the hash routing of the bootstrap layers, which replaces the learned
 selection with a frozen token-id lookup but keeps the learned gating weights.
 """
 
+from typing import Any
+
 import torch
 
-from prime_rl.trainer.models.deepseek_v4.configuration_deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.layers.activations import ClampedSilu
 from prime_rl.trainer.models.layers.mlp import FeedForward
 from prime_rl.trainer.models.layers.moe import GroupedExperts, MoE, TokenChoiceTopKRouter
@@ -49,28 +50,36 @@ class DeepseekV4MoE(MoE):
     class weight them with the learned scores as usual.
     """
 
-    def __init__(self, config: DeepseekV4Config, layer_idx: int):
+    def __init__(self, config: Any, layer_idx: int):
         assert config.hidden_act == "silu", (
             f"the experts hardcode SiLU; hidden_act={config.hidden_act!r} is not supported"
         )
         assert not config.mlp_bias, "mlp_bias is not supported"
         is_hash = layer_idx < config.num_hash_layers
 
-        router_kwargs = dict(
-            dim=config.hidden_size,
-            num_experts=config.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            score_func=config.scoring_func,
-            # HF normalizes the top-k scores unconditionally and never reads
-            # `config.norm_topk_prob`, so neither do we.
-            route_norm=True,
-            route_scale=config.routed_scaling_factor,
-        )
-        router = (
-            DeepseekV4HashRouter(**router_kwargs, vocab_size=config.vocab_size)
-            if is_hash
-            else TokenChoiceTopKRouter(**router_kwargs, selection_bias=True)
-        )
+        router: TokenChoiceTopKRouter
+        if is_hash:
+            router = DeepseekV4HashRouter(
+                dim=config.hidden_size,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                score_func=config.scoring_func,
+                # HF normalizes the top-k scores unconditionally and never reads
+                # `config.norm_topk_prob`, so neither do we.
+                route_norm=True,
+                route_scale=config.routed_scaling_factor,
+                vocab_size=config.vocab_size,
+            )
+        else:
+            router = TokenChoiceTopKRouter(
+                dim=config.hidden_size,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                score_func=config.scoring_func,
+                route_norm=True,
+                route_scale=config.routed_scaling_factor,
+                selection_bias=True,
+            )
         activation = ClampedSilu(config.swiglu_limit)
         experts = GroupedExperts(
             dim=config.hidden_size,
@@ -100,8 +109,9 @@ class DeepseekV4MoE(MoE):
     def forward(
         self,
         x: torch.Tensor,
-        input_ids: torch.Tensor | None = None,
         routed_experts: torch.Tensor | None = None,
+        *,
+        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """
         Args:

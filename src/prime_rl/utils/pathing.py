@@ -7,12 +7,13 @@ import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
+from typing import Any, Protocol
 
 from pydantic import BaseModel
 
-from prime_rl.configs.base import BaseConfig, dump_resolved_config
+from prime_rl.configs.base import dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.utils.logger import get_logger
 
@@ -273,7 +274,7 @@ def component_config_path(config_dir: Path, key: str) -> Path:
     return config_dir / f"{key}.json"
 
 
-def write_component_configs(config_dir: Path, components: dict[str, BaseModel]) -> None:
+def write_component_configs(config_dir: Path, components: Mapping[str, BaseModel]) -> None:
     """Write each component config to ``<key>.json``."""
     for key, component in components.items():
         write_config(component_config_path(config_dir, key), component)
@@ -543,11 +544,20 @@ def ensure_run_id() -> str:
     return run_id
 
 
-def _clean_requested(config: BaseConfig) -> bool:
+class RunDirConfig(Protocol):
+    @property
+    def run_dir(self) -> Path: ...
+
+    output_dir: Path
+    clean: bool
+    resume: Any
+
+
+def _clean_requested(config: RunDirConfig) -> bool:
     return bool(config.clean) and not os.environ.get("NEVER_CLEAN")
 
 
-def check_run_dir(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+def check_run_dir(config: RunDirConfig, ckpt_output_dir: Path | None = None) -> None:
     """Fail at submit if ``prepare_run`` would refuse the run dir of ``config``, so a queued job does not wait to
     fail. Changes nothing."""
     if _clean_requested(config):
@@ -561,7 +571,7 @@ def check_run_dir(config: BaseConfig, ckpt_output_dir: Path | None = None) -> No
     )
 
 
-def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+def prepare_run(config: RunDirConfig, ckpt_output_dir: Path | None = None) -> None:
     """Prepare the run dir of ``config`` (``run_dir``, ``output_dir``, ``clean``, ``resume``) for a submission of
     the run: validate it (with ``clean``, unless ``$NEVER_CLEAN`` is set, empty it first) and create it and
     ``ckpt_output_dir``.

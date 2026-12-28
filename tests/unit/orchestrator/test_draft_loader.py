@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from typing import Any, cast
 
 from prime_rl.orchestrator.draft import DraftLoader
 
@@ -21,7 +22,7 @@ class FakeAdminPlane:
 def test_failed_draft_loads_restore_the_last_good_draft():
     v1, v2, v3, v4 = (Path(f"/drafts/v{i}") for i in range(1, 5))
     admin = FakeAdminPlane(broken={v2}, split={v3})
-    loader = DraftLoader(admin, served=v1, draft=v1)
+    loader = DraftLoader(cast(Any, admin), served=v1, draft=v1)
     asyncio.run(loader.sync())
     assert admin.loaded == []
 

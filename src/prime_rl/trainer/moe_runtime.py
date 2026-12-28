@@ -56,10 +56,11 @@ def setup_moe_comm_env(config: TrainerModelConfig) -> None:
     """Environment the MoE dispatch needs before torch distributed creates NCCL communicators."""
     dispatch = config.moe.dispatch
     if isinstance(dispatch, MegaMoeMoEDispatchConfig):
+        assert isinstance(dispatch.num_reserved_sms, int)
         default_nccl_max_ctas(dispatch.num_reserved_sms, num_concurrent_nccl_kernels(config.dp_replicate))
 
 
-def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
+def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute | GatheredCompute:
     compute = config.moe.compute
     if isinstance(compute, BF16MoEComputeConfig):
         if compute.backend == "sonicmoe":
@@ -119,6 +120,7 @@ def _resolve_mega_moe_compute(
             "Mega MoE dispatch needs `model.moe.dispatch.max_tokens_per_rank`; the trainer configs derive it from "
             "the micro batch and model.cp, set it explicitly when configuring the model on its own."
         )
+    assert isinstance(dispatch.num_reserved_sms, int)
     kwargs = dict(
         num_experts=moe.experts.num_experts,
         top_k=moe.router.top_k,
@@ -145,6 +147,7 @@ def _llep_compute(moe: MoE, dispatch: TorchMoEDispatchConfig, ep_mesh) -> LLEPBf
             f"model.moe.dispatch.llep needs expert parallelism inside one node (model.ep > 1, at most "
             f"{torch.cuda.device_count()} GPUs per node)."
         )
+    assert dispatch.llep is not None
     num_experts, dim, hidden_dim = moe.experts.down_proj.shape
     return LLEPBf16Compute(LLEPState(ep_mesh.get_group(), num_experts, dim, hidden_dim, dispatch.llep))
 
@@ -172,6 +175,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
     dispatch = config.moe.dispatch
     is_mega_moe = isinstance(dispatch, MegaMoeMoEDispatchConfig)
     ep_mesh = parallel_dims.get_mesh("ep") if parallel_dims.ep_enabled else None
+    selected_compute: ExpertCompute | FusedDispatchExpertCompute | GatheredCompute
+    mega_moe_compute: FusedDispatchExpertCompute | None = None
     if is_mega_moe:
         if ep_mesh is None:
             raise ValueError(
@@ -179,7 +184,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
             )
         # Mega MoE fuses the expert compute into dispatch, so `model.moe.compute` does not apply to it.
         selected_moes = set(moe_layers)
-        selected_compute = _resolve_mega_moe_compute(moe_layers[0], dispatch, ep_mesh.get_group(), config.dp_replicate)
+        mega_moe_compute = _resolve_mega_moe_compute(moe_layers[0], dispatch, ep_mesh.get_group(), config.dp_replicate)
+        selected_compute = mega_moe_compute
     else:
         selected_compute = _resolve_expert_compute(config) if selected_moes else bf16_compute
         if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.llep is not None:
@@ -195,8 +201,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                 "Mega MoE dispatch requires `score_before_experts=False` on the MoE layer "
                 "(router weights are applied at combine time, after both expert GEMMs)."
             )
-        if is_mega_moe:
-            selected_compute.validate_top_k(moe.router.top_k)
+        if mega_moe_compute is not None:
+            mega_moe_compute.validate_top_k(moe.router.top_k)
         compute = selected_compute if moe in selected_moes else bf16_compute
         moe.experts.set_compute(compute)
         if isinstance(compute, GatheredCompute):
@@ -220,14 +226,22 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                 transport = copy_engine_transport(group)
             else:
                 transport = nccl_transport(group)
-            dispatcher_cls = LLEPTokenDispatcher if isinstance(compute, LLEPBf16Compute) else GatheredTokenDispatcher
-            token_dispatcher = dispatcher_cls(
-                num_experts=moe.experts.num_experts,
-                top_k=moe.router.top_k,
-                group=group,
-                transport=transport,
-                compute=compute,
-            )
+            if isinstance(compute, LLEPBf16Compute):
+                token_dispatcher = LLEPTokenDispatcher(
+                    num_experts=moe.experts.num_experts,
+                    top_k=moe.router.top_k,
+                    group=group,
+                    transport=transport,
+                    compute=compute,
+                )
+            else:
+                token_dispatcher = GatheredTokenDispatcher(
+                    num_experts=moe.experts.num_experts,
+                    top_k=moe.router.top_k,
+                    group=group,
+                    transport=transport,
+                    compute=compute,
+                )
         elif ep_mesh is None:
             per_rank = isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.token_copies == "per_rank"
             token_dispatcher = (FusedLocalTokenDispatcher if per_rank else LocalTokenDispatcher)(
@@ -272,7 +286,7 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         # Each quantized expert compute names the master its weights are all-gathered as
         master_cls = getattr(compute, "quantized_master_cls", None)
         flags = dispatch if is_mega_moe else config.moe.compute
-        if master_cls is not None and flags.quantized_all_gather:
+        if master_cls is not None and getattr(flags, "quantized_all_gather", False):
             all_gather_expert_weights(moe.experts, master_cls, parallel_dims.expert_fsdp_shards())
 
     get_logger().info(

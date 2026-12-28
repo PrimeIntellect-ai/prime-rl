@@ -110,9 +110,9 @@ def preprocess(
 
     @T.prim_func
     def preprocess_kernel(
-        O: T.Tensor(shape, dtype),
-        dO: T.Tensor(shape, dtype),
-        Delta: T.Tensor([B, S, H], accum_dtype),
+        O: T.Tensor(shape, dtype),  # ty: ignore[invalid-type-form]
+        dO: T.Tensor(shape, dtype),  # ty: ignore[invalid-type-form]
+        Delta: T.Tensor([B, S, H], accum_dtype),  # ty: ignore[invalid-type-form]
     ):
         with T.Kernel(H, T.ceildiv(S, block_ND), B) as (bx, by, bz):
             o = T.alloc_fragment([block_ND, block_ND], accum_dtype)
@@ -148,8 +148,8 @@ def postprocess(
 
     @T.prim_func
     def postprocess_kernel(
-        dKV: T.Tensor(dkv_shape, accum_dtype),
-        dKV_out: T.Tensor(dkv_shape, dtype),
+        dKV: T.Tensor(dkv_shape, accum_dtype),  # ty: ignore[invalid-type-form]
+        dKV_out: T.Tensor(dkv_shape, dtype),  # ty: ignore[invalid-type-form]
     ):
         with T.Kernel(T.ceildiv(S_kv, block_N), kv_group, B, threads=threads) as (bx, by, bz):
             T.copy(
@@ -227,15 +227,15 @@ def bwd(
 
     @T.prim_func
     def dsv4_sparse_attn_bwd_kernel(
-        Q: T.Tensor(q_shape, dtype),
-        KV: T.Tensor(k_shape, dtype),
-        dO: T.Tensor(o_shape, dtype),
-        Indices: T.Tensor(indices_shape, indices_dtype),
-        Lse: T.Tensor(lse_shape, accum_dtype),
-        Delta: T.Tensor(delta_shape, accum_dtype),
-        TileCounts: T.Tensor(tile_counts_shape, indices_dtype),
-        dQ: T.Tensor(q_shape, dtype),
-        dKV: T.Tensor(k_shape, accum_dtype),
+        Q: T.Tensor(q_shape, dtype),  # ty: ignore[invalid-type-form]
+        KV: T.Tensor(k_shape, dtype),  # ty: ignore[invalid-type-form]
+        dO: T.Tensor(o_shape, dtype),  # ty: ignore[invalid-type-form]
+        Indices: T.Tensor(indices_shape, indices_dtype),  # ty: ignore[invalid-type-form]
+        Lse: T.Tensor(lse_shape, accum_dtype),  # ty: ignore[invalid-type-form]
+        Delta: T.Tensor(delta_shape, accum_dtype),  # ty: ignore[invalid-type-form]
+        TileCounts: T.Tensor(tile_counts_shape, indices_dtype),  # ty: ignore[invalid-type-form]
+        dQ: T.Tensor(q_shape, dtype),  # ty: ignore[invalid-type-form]
+        dKV: T.Tensor(k_shape, accum_dtype),  # ty: ignore[invalid-type-form]
     ):
         with T.Kernel(S, B, kv_group * NH, threads=threads) as (s_i, by, bz):
             Q_shared = T.alloc_shared([block_H, D], dtype)

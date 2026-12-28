@@ -1,5 +1,6 @@
 import asyncio
 import json
+from typing import Any, cast
 
 import httpx
 
@@ -39,7 +40,7 @@ def test_prefill_logprobs_uses_inference_generate():
                 "kv_transfer_params": None,
             }
         )
-        result = await prefill_logprobs(fake_openai, "ref-model", [1, 2, 3])
+        result = await prefill_logprobs(cast(Any, fake_openai), "ref-model", [1, 2, 3])
 
         assert result == [0.0, -0.7, -0.3]
         assert fake_openai.calls == [

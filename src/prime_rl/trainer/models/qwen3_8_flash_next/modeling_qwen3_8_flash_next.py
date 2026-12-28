@@ -88,14 +88,18 @@ class Qwen3_8FlashNextDecoderLayer(nn.Module):
             init_std=config.initializer_range,
             load_balance_coeff=config.load_balance_coeff,
         )
-        connection_args = {
-            "hidden_size": config.hidden_size,
-            "stream_count": config.hc_count,
-            "low_rank": config.hc_lowrank,
-            "norm_eps": config.rms_norm_eps,
-        }
-        self.attn_hyper_connection = HyperConnection(**connection_args)
-        self.mlp_hyper_connection = HyperConnection(**connection_args)
+        self.attn_hyper_connection = HyperConnection(
+            hidden_size=config.hidden_size,
+            stream_count=config.hc_count,
+            low_rank=config.hc_lowrank,
+            norm_eps=config.rms_norm_eps,
+        )
+        self.mlp_hyper_connection = HyperConnection(
+            hidden_size=config.hidden_size,
+            stream_count=config.hc_count,
+            low_rank=config.hc_lowrank,
+            norm_eps=config.rms_norm_eps,
+        )
 
     def forward(
         self,

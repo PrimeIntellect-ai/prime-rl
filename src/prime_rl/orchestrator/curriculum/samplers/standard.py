@@ -33,6 +33,7 @@ class StandardSampler(TaskSampler):
 
     def __init__(self, tasks: Sequence[vf.Task] | Iterator[vf.Task]) -> None:
         self.tasks = tuple(tasks) if isinstance(tasks, Sequence) else None
+        self.task_iterator: Iterator[vf.Task]
         if self.tasks is not None:
             if not self.tasks:
                 raise ValueError("A finite curriculum needs at least one task")
@@ -45,6 +46,7 @@ class StandardSampler(TaskSampler):
             self.counts = dict.fromkeys(self.keys, 0)
             self.start_pass()
         else:
+            assert isinstance(tasks, Iterator)
             self.task_iterator = tasks
             self.cursor = 0
 

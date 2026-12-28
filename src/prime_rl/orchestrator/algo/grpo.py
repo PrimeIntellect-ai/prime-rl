@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
-from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
+from prime_rl.configs.blocks.algorithm import AlgoConfig, GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces, shaping_passed
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
@@ -45,6 +45,8 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
             if id(call) in seen:
                 continue
             seen.add(id(call))
+            if call.usage is None:
+                continue
             if call.node in subagents:
                 subagent_output += call.usage.completion_tokens
                 subagent_input += increment
@@ -68,7 +70,8 @@ class GRPOAlgorithm(Algorithm):
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
 
-    def reconfigure(self, config: GRPOAlgoConfig) -> None:
+    def reconfigure(self, config: AlgoConfig) -> None:
+        assert isinstance(config, GRPOAlgoConfig)
         self.length_penalty = config.length_penalty
 
     def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:

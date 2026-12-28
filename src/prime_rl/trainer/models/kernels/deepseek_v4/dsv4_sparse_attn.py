@@ -312,6 +312,7 @@ def cudnn_flashmla_backward(
         # sink-aware probability, where recovering the sinkless LSE would cancel catastrophically.
         (lse * math.log(2.0)).view(batch * seq_len, heads),
     )
+    assert max_slots is not None
     # The kernels fold `attn_sink` into the LSE themselves, and a -inf sink folds in nothing.
     no_sink = torch.full((heads,), float("-inf"), dtype=torch.float32, device=q.device)
     if torch.cuda.get_device_capability(q.device)[0] == 9:

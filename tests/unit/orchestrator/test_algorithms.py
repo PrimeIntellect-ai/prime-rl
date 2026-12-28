@@ -1,13 +1,15 @@
 import asyncio
+from typing import Any, cast
 from unittest.mock import MagicMock
 
+import numpy as np
 import pydantic
 import pytest
 import verifiers.v1 as vf
 from verifiers.v1.graph import MessageNode
 from verifiers.v1.types import AssistantMessage, ToolMessage, UserMessage
 
-from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
+from prime_rl.configs.blocks.algorithm import AlgoConfig, EchoAlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.algo import (
     EchoAlgorithm,
     assign_advantage,
@@ -62,13 +64,15 @@ def test_type_defaults_are_the_vetted_algorithms(algorithm_type, build_kwargs, s
 def test_echo_role_table():
     # Default: tool-response bodies at alpha 0.1, every other role off.
     default = _build(type="echo")
-    assert default.roles.tool.alpha == 0.1
+    assert isinstance(default, EchoAlgoConfig)
+    assert default.roles.tool is not None and default.roles.tool.alpha == 0.1
     assert default.roles.system is None
     assert default.roles.user is None
     assert default.roles.assistant is None
     # Setting any role replaces the whole table — the tool default is gone.
     replaced = _build(type="echo", roles={"user": {"alpha": 0.5}})
-    assert replaced.roles.user.alpha == 0.5
+    assert isinstance(replaced, EchoAlgoConfig)
+    assert replaced.roles.user is not None and replaced.roles.user.alpha == 0.5
     assert replaced.roles.tool is None
 
 
@@ -105,18 +109,18 @@ def _make_sample(ce_weights: list[float] | None = None) -> TrainingSample:
     # 2 prompt tokens (mask False), then a 4-token completion with one
     # env-provided observation token (position 4, mask False) interleaved.
     return TrainingSample(
-        token_ids=[1, 2, 3, 4, 5, 6],
-        mask=[False, False, True, True, False, True],
-        logprobs=[0.0, 0.0, -0.1, -0.2, 0.0, -0.3],
-        temperatures=[],
+        token_ids=np.array([1, 2, 3, 4, 5, 6], dtype=np.int32),
+        mask=np.array([False, False, True, True, False, True], dtype=np.bool_),
+        logprobs=np.array([0.0, 0.0, -0.1, -0.2, 0.0, -0.3], dtype=np.float32),
+        temperatures=np.array([], dtype=np.float32),
         env_name="test-env",
-        ce_weights=ce_weights,
+        ce_weights=np.array(ce_weights, dtype=np.float32) if ce_weights is not None else None,
     )
 
 
 def test_stamp_loss_routing_uniform_rl():
     sample = _make_sample()
-    stamp_loss_routing(sample, "rl")
+    stamp_loss_routing(cast(Any, sample), "rl")
     # Hot path: absent streams mean rl weight 1.0 on the loss mask
     assert sample.rl_weights is None
     assert sample.ce_weights is None
@@ -125,7 +129,7 @@ def test_stamp_loss_routing_uniform_rl():
 
 def test_stamp_loss_routing_ref_kl_action():
     sample = _make_sample()
-    stamp_loss_routing(sample, "ref_kl")
+    stamp_loss_routing(cast(Any, sample), "ref_kl")
     # Action tokens (mask True) feed the ref_kl component; rl is off
     assert sample.rl_weights == pytest.approx([0.0] * 6)
     assert sample.ref_kl_weights == pytest.approx([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
@@ -134,7 +138,7 @@ def test_stamp_loss_routing_ref_kl_action():
 
 def test_stamp_loss_routing_ce_action():
     sample = _make_sample()
-    stamp_loss_routing(sample, "ce")
+    stamp_loss_routing(cast(Any, sample), "ce")
     assert sample.rl_weights == pytest.approx([0.0] * 6)
     assert sample.ce_weights == pytest.approx([0.0, 0.0, 1.0, 1.0, 0.0, 1.0])
     assert sample.ref_kl_weights is None
@@ -145,7 +149,7 @@ def test_stamp_loss_routing_keeps_algorithm_written_ce_stream():
     # 4, outside the loss mask); rl routing must not clobber it — the rl
     # component still ships no streams (hot path).
     sample = _make_sample(ce_weights=[0.0, 0.0, 0.0, 0.0, 0.1, 0.0])
-    stamp_loss_routing(sample, "rl")
+    stamp_loss_routing(cast(Any, sample), "rl")
     assert sample.rl_weights is None
     assert sample.ce_weights == pytest.approx([0.0, 0.0, 0.0, 0.0, 0.1, 0.0])
     assert sample.ref_kl_weights is None
@@ -155,7 +159,7 @@ def test_stamp_loss_routing_merges_action_weights_into_ce_stream():
     # A ce-action algorithm that also weighted observation tokens: action
     # tokens merge into the existing stream instead of replacing it.
     sample = _make_sample(ce_weights=[0.0, 0.0, 0.0, 0.0, 0.1, 0.0])
-    stamp_loss_routing(sample, "ce")
+    stamp_loss_routing(cast(Any, sample), "ce")
     assert sample.rl_weights == pytest.approx([0.0] * 6)
     assert sample.ce_weights == pytest.approx([0.0, 0.0, 1.0, 1.0, 0.1, 1.0])
     assert sample.ref_kl_weights is None
@@ -312,6 +316,7 @@ def test_compaction_retries_train_only_causally_used_generations():
     credited = {
         int(token_id): float(advantage)
         for sample in train_trace(head)
+        if sample.advantages is not None
         for token_id, trainable, advantage in zip(sample.token_ids, sample.mask, sample.advantages, strict=True)
         if trainable
     }
@@ -357,6 +362,7 @@ def test_assign_advantages_credits_each_trainable_token_once():
     credited = {
         (sample.branch_index, int(token_id)): float(advantage)
         for sample in train_trace(head)
+        if sample.advantages is not None
         for token_id, trainable, advantage in zip(sample.token_ids, sample.mask, sample.advantages, strict=True)
         if trainable
     }
@@ -380,7 +386,9 @@ def _echo_algorithm(roles: dict | None = None, filter_fn=None) -> EchoAlgorithm:
     kwargs: dict = {"type": "echo"}
     if roles is not None:
         kwargs["roles"] = roles
-    algo = EchoAlgorithm(_build(**kwargs), MagicMock())
+    cfg = _build(**kwargs)
+    assert isinstance(cfg, EchoAlgoConfig)
+    algo = EchoAlgorithm(cfg, MagicMock())
     algo.filter_fn = filter_fn
     return algo
 

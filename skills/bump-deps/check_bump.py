@@ -310,7 +310,7 @@ class PatchFinder:
         self.scopes.pop()
 
 
-def parameters(function: ast.AST) -> str:
+def parameters(function: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     """The parameter list without annotations."""
     args = copy.deepcopy(function.args)
     for node in ast.walk(args):
@@ -319,7 +319,7 @@ def parameters(function: ast.AST) -> str:
     return f"({ast.unparse(args)})"
 
 
-def code(function: ast.AST) -> str:
+def code(function: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
     """The whole function except its docstring, so that a docstring edit is no change."""
     body = function.body
     if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant):

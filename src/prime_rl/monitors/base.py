@@ -19,9 +19,6 @@ class Monitor(ABC):
         self.config = config
         self.logger = get_logger()
 
-    async def init(self, **kwargs: Any) -> None:
-        """Initialize run. Overrides name their own kwargs."""
-
     async def log(self, metrics: dict[str, Any], step: int | None) -> None:
         """Log scalar metrics."""
         await self.log_metrics(metrics, step=step)

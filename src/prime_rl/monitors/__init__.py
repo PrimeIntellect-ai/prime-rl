@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable, Coroutine
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -81,17 +83,24 @@ async def setup(
     if prime is None and os.getenv(EVAL_ID_VAR):
         prime = PrimeMonitorConfig()
 
-    monitors: list[tuple[str, Monitor, dict[str, Any]]] = []
+    monitors: list[tuple[str, Monitor, Callable[[], Coroutine[Any, Any, None]]]] = []
     if prime is not None:
+        prime_monitor = PrimeMonitor(prime)
         monitors.append(
-            ("prime", PrimeMonitor(prime), dict(config=run_config, output_dir=output_dir, producer=producer))
+            (
+                "prime",
+                prime_monitor,
+                partial(prime_monitor.init, config=run_config, output_dir=output_dir, producer=producer),
+            )
         )
     if wandb is not None:
+        wandb_monitor = WandbMonitor(wandb)
         monitors.append(
             (
                 "wandb",
-                WandbMonitor(wandb),
-                dict(
+                wandb_monitor,
+                partial(
+                    wandb_monitor.init,
                     output_dir=output_dir,
                     config=run_config,
                     train_env_names=train_env_names,
@@ -101,15 +110,16 @@ async def setup(
             )
         )
     if file is not None:
-        monitors.append(("file", FileMonitor(file), dict(output_dir=output_dir, producer=producer)))
+        file_monitor = FileMonitor(file)
+        monitors.append(("file", file_monitor, partial(file_monitor.init, output_dir=output_dir, producer=producer)))
     if not monitors:
         return
 
     get_logger().info(f"Initializing monitors ({', '.join(name for name, _, _ in monitors)})")
     t0 = time.perf_counter()
-    for name, monitor, init_kwargs in monitors:
+    for name, monitor, init_monitor in monitors:
         get_logger().info(f"Initializing {name} monitor ({monitor.config})")
-        await monitor.init(**init_kwargs)
+        await init_monitor()
         MONITORS.append(monitor)
     get_logger().debug(f"Initialized monitors in {format_time(time.perf_counter() - t0)}")
 

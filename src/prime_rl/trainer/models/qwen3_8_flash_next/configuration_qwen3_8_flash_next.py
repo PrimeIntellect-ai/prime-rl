@@ -180,11 +180,22 @@ class Qwen3_8FlashNextConfig(PretrainedConfig):
         text_config_cls = self.sub_configs["text_config"]
         vision_config_cls = self.sub_configs["vision_config"]
         if isinstance(text_config, dict):
-            text_config = text_config_cls(**text_config)
-        self.text_config = text_config or text_config_cls()
+            resolved_text_config = text_config_cls(**text_config)
+        elif text_config is not None:
+            resolved_text_config = text_config
+        else:
+            resolved_text_config = text_config_cls()
+        assert isinstance(resolved_text_config, Qwen3_8FlashNextTextConfig)
+        self.text_config: Qwen3_8FlashNextTextConfig = resolved_text_config
+
         if isinstance(vision_config, dict):
-            vision_config = vision_config_cls(**vision_config)
-        self.vision_config = vision_config or vision_config_cls()
+            resolved_vision_config = vision_config_cls(**vision_config)
+        elif vision_config is not None:
+            resolved_vision_config = vision_config
+        else:
+            resolved_vision_config = vision_config_cls()
+        assert isinstance(resolved_vision_config, Qwen3_8FlashNextVisionConfig)
+        self.vision_config: Qwen3_8FlashNextVisionConfig = resolved_vision_config
         self.image_token_id = image_token_id
         self.vision_start_token_id = vision_start_token_id
         self.vision_end_token_id = vision_end_token_id

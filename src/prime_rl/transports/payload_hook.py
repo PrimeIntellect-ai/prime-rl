@@ -63,8 +63,12 @@ def _encode_sampler_support(support: vf.SamplerSupport | None, num_tokens: int) 
     )
 
 
+def _array_bytes(values: np.ndarray, dtype: type[np.generic]) -> bytes:
+    return np.ascontiguousarray(values, dtype=dtype).tobytes()
+
+
 def _arrays(values: np.ndarray | None, dtype: type[np.generic]) -> bytes | None:
-    return None if values is None else np.ascontiguousarray(values, dtype=dtype).tobytes()
+    return None if values is None else _array_bytes(values, dtype)
 
 
 def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int]:
@@ -86,11 +90,11 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         # evidence stops at the train sink.
         get_logger().warning(f"Not keeping the sampling mask and top-k head of branch {branch.index}: {error}")
     body = SampleBody(
-        token_ids=_arrays(sample.token_ids, np.int32),
-        mask=_arrays(sample.mask, np.bool_),
-        sampled=_arrays(sample.sampled, np.bool_),
-        logprobs=_arrays(sample.logprobs, np.float32),
-        versions=_arrays(sample.versions, np.int32),
+        token_ids=_array_bytes(sample.token_ids, np.int32),
+        mask=_array_bytes(sample.mask, np.bool_),
+        sampled=_array_bytes(sample.sampled, np.bool_),
+        logprobs=_array_bytes(sample.logprobs, np.float32),
+        versions=_array_bytes(sample.versions, np.int32),
         rl_weights=_arrays(sample.rl_weights, np.float32),
         ce_weights=_arrays(sample.ce_weights, np.float32),
         ref_kl_weights=_arrays(sample.ref_kl_weights, np.float32),

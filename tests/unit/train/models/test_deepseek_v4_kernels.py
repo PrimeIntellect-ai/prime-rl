@@ -1,5 +1,6 @@
 import importlib.util
 import math
+from typing import Any
 
 import pytest
 import torch
@@ -49,7 +50,7 @@ try:
 
     from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_sparse_attn import dsv4_sparse_attn
 except ImportError:
-    dsv4_sparse_attn = None  # type: ignore
+    dsv4_sparse_attn = None
 
 pytestmark = [pytest.mark.gpu]
 
@@ -138,7 +139,7 @@ def _compare_accumulated_grads(module: nn.Module, expected: dict[str, torch.Tens
 # The real DeepSeek V4-Flash attention shapes, written out as a literal so nothing here depends on a local HF
 # cache. This file runs these shapes and no others. The MoE fields are shrunk to nothing, since
 # `DeepseekV4Attention` reads none of them.
-V4FLASH_MODEL = dict(
+V4FLASH_MODEL: dict[str, Any] = dict(
     vocab_size=64,
     hidden_size=4096,
     num_attention_heads=64,
@@ -268,6 +269,7 @@ def test_fully_masked_query_reads_as_zero_keys(backend):
     q, kv, indices, sinks = _inputs(batch, seq_len, seq_len_kv)
     indices[:, 0] = IGNORE_SLOT  # the first query gathers nothing
 
+    assert dsv4_sparse_attn is not None
     with torch.no_grad():
         out, lse = dsv4_sparse_attn(q, kv, indices, sinks, SM_SCALE, backend=backend, max_slots=MAX_SLOTS)
 
@@ -300,9 +302,9 @@ def test_tilelang_zero_fills_an_out_of_range_gather():
 
         @T.prim_func
         def main(
-            Src: T.Tensor([n_positions, dim], "float32"),
-            Idx: T.Tensor([n_slots], "int32"),
-            Out: T.Tensor([n_slots, dim], "float32"),
+            Src: T.Tensor([n_positions, dim], "float32"),  # ty: ignore[invalid-type-form]
+            Idx: T.Tensor([n_slots], "int32"),  # ty: ignore[invalid-type-form]
+            Out: T.Tensor([n_slots, dim], "float32"),  # ty: ignore[invalid-type-form]
         ):
             with T.Kernel(n_slots, threads=dim) as slot:
                 tile = T.alloc_shared([dim], "float32")
@@ -343,8 +345,11 @@ def test_kernel_traces_under_torch_compile(backend):
     eager_leaves = _leaves(q, kv, sinks)
     compiled_leaves = _leaves(q, kv, sinks)
 
+    assert dsv4_sparse_attn is not None
+    sparse_attn = dsv4_sparse_attn
+
     def attend(q: torch.Tensor, kv: torch.Tensor, sinks: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return dsv4_sparse_attn(q, kv, indices, sinks, SM_SCALE, backend=backend, max_slots=MAX_SLOTS)
+        return sparse_attn(q, kv, indices, sinks, SM_SCALE, backend=backend, max_slots=MAX_SLOTS)
 
     out, lse = attend(*eager_leaves)
     # One weight tensor for both losses, so the two backwards are the same function of the same
@@ -410,6 +415,7 @@ def _record_attention(monkeypatch) -> dict[str, torch.Tensor]:
     """
     recorded: dict[str, torch.Tensor] = {}
     real_kernel = dsv4_attention.dsv4_sparse_attn
+    assert real_kernel is not None
 
     def kernel(q, kv_buf, indices, *args, **kwargs):
         recorded["kv_buf"], recorded["indices"] = kv_buf, indices
@@ -441,7 +447,8 @@ def _expected_picks(layer_type: str, doc_lens: tuple[int, ...]) -> int:
 @requires_sparse_attn_kernel
 def test_deepseek_v4_refuses_a_shape_the_kernel_cannot_tile():
     """The constructor refuses a head count the kernels cannot tile, rather than the first forward."""
-    config = DeepseekV4Config(**{**V4FLASH_MODEL, "num_attention_heads": 16})
+    bad_cfg: dict[str, Any] = {**V4FLASH_MODEL, "num_attention_heads": 16}
+    config = DeepseekV4Config(**bad_cfg)
     with pytest.raises(ValueError, match="cannot run the fused sparse-attention kernel"):
         DeepseekV4Attention(config, V4FLASH_CSA_LAYER, DeepseekV4RotaryEmbedding(config))
 
@@ -570,6 +577,7 @@ def test_sparse_attention_kernel_packed_matches_unpacked(backend, monkeypatch):
 
     calls = []
     real_kernel = dsv4_attention.dsv4_sparse_attn
+    assert real_kernel is not None
 
     def counting_kernel(q, *args, **kwargs):
         calls.append(q.shape[1])
@@ -618,6 +626,7 @@ def test_sparse_attention_kernel_trains_every_parameter(monkeypatch):
 
     calls = []
     real_kernel = dsv4_attention.dsv4_sparse_attn
+    assert real_kernel is not None
 
     def counting_kernel(q, *args, **kwargs):
         calls.append(q.shape[1])

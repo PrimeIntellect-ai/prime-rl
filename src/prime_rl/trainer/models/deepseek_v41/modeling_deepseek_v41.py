@@ -138,6 +138,7 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
 class DeepseekV41Model(DeepseekV41PreTrainedModel):
     def __init__(self, config: DeepseekV41TextConfig, tokenizer_path: str | None = None):
         super().__init__(config)
+        self.text_config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         # Shared by every attention layer instead of passing RoPE tensors through forward, which FSDP casts to bf16.
         self.rotary_emb = DeepseekV4RotaryEmbedding(config)
@@ -191,7 +192,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         )
         inputs_embeds = self.embed_tokens(input_ids)
         packed = PackedContext.build(
-            config=self.config,
+            config=self.text_config,
             seq_lens=seq_lens,
             device=inputs_embeds.device,
             cp_rank=cp_rank,
@@ -208,7 +209,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
 
         mhc_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         pre_mix = identity_pre_mix(mhc_states)
-        shared: tuple[Tensor | None, ...] = SharedAttnState().as_tuple()
+        shared: list[Tensor | None] = list(SharedAttnState().as_tuple())
         for layer_idx, decoder_layer in enumerate(self.layers):
             routed_experts_layer = (
                 routed_experts[:, :, layer_idx, :].contiguous() if routed_experts is not None else None
@@ -244,6 +245,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         # the composite config only contributes its `text_config`. The engram hash is built from the
         # checkpoint's tokenizer, which sits next to the config.
         text_config = config.get_text_config()
+        assert isinstance(text_config, DeepseekV41TextConfig)
         self.model = DeepseekV41Model(text_config, tokenizer_path=config.name_or_path)
         self.vocab_size = text_config.vocab_size
         self.lm_head = nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False)

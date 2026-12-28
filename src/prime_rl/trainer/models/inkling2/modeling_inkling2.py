@@ -723,7 +723,8 @@ class Inkling2Model(Inkling2PreTrainedModel):
 
 
 class Inkling2LoopModel(Inkling2Model):
-    def build(self, config: Inkling2LoopTextConfig) -> None:
+    def build(self, config: Inkling2TextConfig) -> None:
+        assert isinstance(config, Inkling2LoopTextConfig)
         # The trainer can truncate the layers after the config is built (`debug.num_layers`).
         config.validate_loop()
         super().build(config)
@@ -859,12 +860,12 @@ class Inkling2ForCausalLM(Inkling2PreTrainedModel):
 
 
 class Inkling2LoopForCausalLM(Inkling2ForCausalLM):
-    config: Inkling2LoopConfig
     text_config_class = Inkling2LoopTextConfig
     text_model_class = Inkling2LoopModel
 
     def num_active_params(self) -> int:
         """A token goes through the loop core once per pass, and through its controllers once per pass after the first."""
+        assert isinstance(self.config, Inkling2LoopConfig)
         extra_passes = self.config.loop_num_passes - 1
         core_params, controller_params = [], []
         for layer_idx in self.config.loop_core_layers:

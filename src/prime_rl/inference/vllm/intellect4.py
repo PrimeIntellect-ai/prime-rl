@@ -105,7 +105,7 @@ class Intellect4Parser(Parser):
         return reasoning or None, content or (None if calls else ""), calls
 
     def parse_delta(self, delta_text, delta_token_ids, request, prompt_token_ids=None, *, finished):
-        delta = {"reasoning": "", "content": ""}
+        delta: dict[str, str] = {"reasoning": "", "content": ""}
         calls: list[FunctionCall] = []
         for token in delta_token_ids:
             self._scan(token, delta, calls)

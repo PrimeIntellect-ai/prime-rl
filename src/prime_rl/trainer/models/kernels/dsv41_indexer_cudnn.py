@@ -116,6 +116,7 @@ def dsv41_index_topk_cudnn(
 ) -> Tensor:
     """`q` `(S_q, H, D)`, `k` `(S_k, D)`, `w` `(S_q, H)` -> `(S_q, topk)` int64 entry indices into the
     packed row, -1 where a query has fewer readable entries."""
+    assert indexer_forward_top_k_wrapper is not None
     out = indexer_forward_top_k_wrapper(
         _fp8_round(q, amax_floor),
         _fp8_round(k, amax_floor).unsqueeze(1).contiguous(),

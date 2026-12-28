@@ -112,7 +112,7 @@ class Indexer(SparseIndexer):
         q_idx = torch.cat([q_pe, q_nope], dim=-1)
         k_idx = torch.cat([k_pe, k_nope], dim=-1)
 
-        cp_group_name = cp_group.group_name if cp_world_size > 1 else None
+        cp_group_name = cp_group.group_name if cp_world_size > 1 and cp_group is not None else None
         indices = fp8_indexer(q_idx, k_idx, w, ks, ke, index_topk, self.weight_scale, cp_group_name=cp_group_name)
         # indices shape: [S_local, topk] in K's coordinate space (sentinel = s_full)
         # KV passed to sparse MLA has length s_full + 1 (sentinel zeros at index s_full).
@@ -286,6 +286,7 @@ class GlmMoeDsaAttention(nn.Module):
             position_embeddings_full=position_embeddings,
         )
 
+        assert sparse_mla is not None
         out, _ = sparse_mla(sparse_q, sparse_kv, indices, self.args.dsa_backend, self.scaling)
         out = torch.einsum("bshk,hdk->bshd", out, w_v)
         batch_size, total_tokens = out.shape[:2]

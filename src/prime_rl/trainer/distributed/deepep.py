@@ -39,6 +39,11 @@ def _get_handle(handle_id: torch.Tensor) -> tuple:
     return _handles[handle_id.item()]
 
 
+def _get_buffer() -> Buffer:
+    assert _buffer is not None
+    return _buffer
+
+
 @torch.library.custom_op("deepep::dispatch", mutates_args=())
 def _dispatch(
     x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, num_experts: int, alignment: int
@@ -49,10 +54,11 @@ def _dispatch(
     (token, local expert) pairs by expert, the pair count per local expert, the rows per local expert
     ``permute_for_grouped_gemm`` lays out at ``alignment`` as a CPU tensor, and the handle ID.
     """
-    num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, _ = (
-        _buffer.get_dispatch_layout(topk_idx, num_experts)
+    buf = _get_buffer()
+    num_tokens_per_rank, num_tokens_per_rdma_rank, num_tokens_per_expert, is_token_in_rank, _ = buf.get_dispatch_layout(
+        topk_idx, num_experts
     )
-    recv_x, recv_topk_idx, recv_topk_weights, recv_num_tokens_per_expert, handle, _ = _buffer.dispatch(
+    recv_x, recv_topk_idx, recv_topk_weights, recv_num_tokens_per_expert, handle, _ = buf.dispatch(
         x,
         topk_idx=topk_idx,
         topk_weights=topk_weights,
@@ -78,21 +84,22 @@ def _dispatch(
 
 @_dispatch.register_fake
 def _(x, topk_idx, topk_weights, num_experts, alignment):
+    buf = _get_buffer()
     ctx = torch.library.get_ctx()
     num_recv_tokens = ctx.new_dynamic_size()
     return (
         x.new_empty((num_recv_tokens, x.shape[1])),
         topk_weights.new_empty((num_recv_tokens, topk_weights.shape[1])),
         topk_idx.new_empty((ctx.new_dynamic_size(),)),
-        topk_idx.new_empty((num_experts // _buffer.group_size,)),
-        torch.empty(num_experts // _buffer.group_size, dtype=torch.int64),
+        topk_idx.new_empty((num_experts // buf.group_size,)),
+        torch.empty(num_experts // buf.group_size, dtype=torch.int64),
         torch.empty(1, dtype=torch.int64),
     )
 
 
 @torch.library.custom_op("deepep::combine", mutates_args=())
 def _combine(x: torch.Tensor, handle_id: torch.Tensor, num_tokens: int) -> torch.Tensor:
-    combined, _, _ = _buffer.combine(x, _get_handle(handle_id))
+    combined, _, _ = _get_buffer().combine(x, _get_handle(handle_id))
     return combined
 
 
@@ -105,7 +112,7 @@ def _(x, handle_id, num_tokens):
 def _dispatch_backward_op(
     grad_x: torch.Tensor, grad_topk_weights: torch.Tensor, handle_id: torch.Tensor, num_tokens: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    grad_x, grad_topk_weights, _ = _buffer.combine(grad_x, _get_handle(handle_id), topk_weights=grad_topk_weights)
+    grad_x, grad_topk_weights, _ = _get_buffer().combine(grad_x, _get_handle(handle_id), topk_weights=grad_topk_weights)
     return grad_x, grad_topk_weights
 
 
@@ -118,7 +125,7 @@ def _(grad_x, grad_topk_weights, handle_id, num_tokens):
 
 @torch.library.custom_op("deepep::combine_backward", mutates_args=())
 def _combine_backward_op(grad: torch.Tensor, handle_id: torch.Tensor, num_recv_tokens: int) -> torch.Tensor:
-    grad_x, _, _, _, _, _ = _buffer.dispatch(grad, handle=_get_handle(handle_id))
+    grad_x, _, _, _, _, _ = _get_buffer().dispatch(grad, handle=_get_handle(handle_id))
     return grad_x
 
 

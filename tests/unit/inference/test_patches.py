@@ -4,6 +4,7 @@ import sys
 from datetime import timedelta
 from enum import Enum
 from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -29,6 +30,8 @@ def _dp_engine_env(monkeypatch):
         PAUSED_ALL = 2
 
     class EngineCore:
+        scheduler: Any
+
         def resume_scheduler(self) -> None:
             self.scheduler.set_pause_state(PauseState.UNPAUSED)
 
@@ -44,15 +47,15 @@ def _dp_engine_env(monkeypatch):
         def resume_scheduler(self) -> None:
             raise AssertionError("unpatched resume_scheduler should not be called")
 
-    vllm_mod = ModuleType("vllm")
-    vllm_dist = ModuleType("vllm.distributed")
-    dist_utils = ModuleType("vllm.distributed.utils")
+    vllm_mod: Any = ModuleType("vllm")
+    vllm_dist: Any = ModuleType("vllm.distributed")
+    dist_utils: Any = ModuleType("vllm.distributed.utils")
     dist_utils.cpu_all_reduce_ = lambda tensor, group, timeout=None: tensor
-    vllm_logger = ModuleType("vllm.logger")
+    vllm_logger: Any = ModuleType("vllm.logger")
     vllm_logger.init_logger = logging.getLogger
-    vllm_v1 = ModuleType("vllm.v1")
-    vllm_v1_engine = ModuleType("vllm.v1.engine")
-    vllm_v1_engine_core = ModuleType("vllm.v1.engine.core")
+    vllm_v1: Any = ModuleType("vllm.v1")
+    vllm_v1_engine: Any = ModuleType("vllm.v1.engine")
+    vllm_v1_engine_core: Any = ModuleType("vllm.v1.engine.core")
     vllm_v1_engine_core.DPEngineCoreProc = DPEngineCoreProc
 
     vllm_mod.distributed = vllm_dist

@@ -7,6 +7,7 @@
 # ///
 import argparse
 import re
+from typing import Any
 
 import gradio as gr
 from openai import OpenAI
@@ -18,7 +19,7 @@ def chat_function(message, history, endpoint, model_name, key, temperature, top_
     """
     client = OpenAI(api_key=key, base_url=f"http://{endpoint}/v1" if not endpoint.startswith("http") else endpoint)
 
-    messages = []
+    messages: list[Any] = []
 
     for msg in history:
         if msg["role"] in ["user", "assistant"]:
@@ -115,9 +116,9 @@ def chat_function(message, history, endpoint, model_name, key, temperature, top_
                             continue
 
                         # Check if buffer might contain partial closing tag
-                        if re.search(r"</t?h?i?n?k?$", current_buffer):
+                        partial_match = re.search(r"</t?h?i?n?k?$", current_buffer)
+                        if partial_match:
                             # Hold the partial tag, add the rest to thinking
-                            partial_match = re.search(r"</t?h?i?n?k?$", current_buffer)
                             thinking_content += current_buffer[: partial_match.start()]
                             current_buffer = current_buffer[partial_match.start() :]
                             break
