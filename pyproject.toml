@@ -99,13 +99,14 @@ dashboard = [
     "uvicorn>=0.30",
 ]
 dynamo = ["ai-dynamo==1.7.0 ; sys_platform == 'linux'"]
-# Both wheels are the same flash-attn 2.8.3 / cu130 / torch 2.14 / cp312 build and carry
-# sm_80 / sm_90 / sm_100 / sm_120 cubins. `attn="auto"` picks FA4 on sm_100 and FA3 on
-# sm_90, so FA2 is the resolved backend on sm_120 (see `_resolve_attn_impl` in
+# Both wheels are the same flash-attn 2.8.3 / cu130 / torch 2.14 / cp312 build from
+# PrimeIntellect-ai/prime-kernels (scripts/build_flash_attn.sh) and carry sm_80 / sm_90 /
+# sm_100 / sm_120 cubins. `attn="auto"` picks FA4 on sm_100 and FA3 on sm_90, so FA2 is the
+# resolved backend on other GPUs such as sm_80 and sm_120 (see `resolve_auto_attn` in
 # trainer/model.py).
 flash-attn = [
-    "flash-attn @ https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl ; platform_machine == 'x86_64'",
-    "flash-attn @ https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.1/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_aarch64.whl ; platform_machine == 'aarch64'",
+    "flash-attn @ https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/RELEASE-TAG-PENDING-PRIME-KERNELS-33/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl ; platform_machine == 'x86_64'",
+    "flash-attn @ https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/RELEASE-TAG-PENDING-PRIME-KERNELS-33/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_aarch64.whl ; platform_machine == 'aarch64'",
 ]
 flash-attn-3 = ["flash_attn_3 ; sys_platform == 'linux'"]
 
