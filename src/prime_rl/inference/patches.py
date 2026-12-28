@@ -15,6 +15,7 @@ def apply_shared_vllm_patches():
     from vllm.renderers.registry import RENDERER_REGISTRY
     from vllm.tokenizers.registry import TokenizerRegistry
 
+    from prime_rl.inference.vllm.cgroup_memory import patch_cgroup_memory
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
@@ -22,6 +23,7 @@ def apply_shared_vllm_patches():
 
     TokenizerRegistry.register("intellect4", "vllm.tokenizers.hf", "CachedHfTokenizer")
     RENDERER_REGISTRY.register("intellect4", "prime_rl.inference.vllm.intellect4", "Intellect4ServingRenderer")
+    patch_cgroup_memory()
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
     patch_qwen4_moe()
