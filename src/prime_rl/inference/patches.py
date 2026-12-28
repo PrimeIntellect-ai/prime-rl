@@ -208,6 +208,11 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
     ``monkey_patch_nixl_bidirectional_turn_start_state``) and the KV up to it, and prefill recomputes the turn's
     output. Without a copy, they hand back nothing. Reporting ``num_tokens`` instead does not help when routed experts
     are returned, because vLLM refuses a load that covers the final token, whose routing rows the caller still needs.
+
+    With Mamba prefix caching and drafts, a turn without a step in flight can lack its final state too. vLLM hands back
+    the state block at a fixed distance from the end of the block table, but the table has a block too many when an
+    earlier step allocated for drafts that were then rejected. And when the accepted drafts end on a block boundary,
+    the state there overwrites the one at the turn's end. Such turns near a boundary also use the copy.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
     from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -218,6 +223,16 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
     if getattr(original, "_prime_rl_spec_decode_coverage", False):
         return
 
+    def state_slot_uncertain(self, block_ids, valid: int) -> bool:
+        """Whether the last step's drafts may have moved or overwritten the state after ``valid`` tokens."""
+        for group, blocks in zip(self.kv_cache_config.kv_cache_groups, block_ids):
+            if not issubclass(group.manager_cls, MambaManager):
+                continue
+            drafts, size = group.manager_config.params.num_speculative_blocks, group.block_size
+            if drafts and (len(blocks) - drafts != -(-valid // size) or (valid + drafts) // size * size >= valid):
+                return True
+        return False
+
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
         valid = request.num_tokens - 1
@@ -226,7 +241,8 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
             and params
             and not params.get("do_remote_decode")
             and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
-            and 0 < valid < request.num_computed_tokens
+            and 0 < valid
+            and (valid < request.num_computed_tokens or state_slot_uncertain(self, block_ids, valid))
         ):
             if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
                 state = turn_start_state(self, request.request_id)
