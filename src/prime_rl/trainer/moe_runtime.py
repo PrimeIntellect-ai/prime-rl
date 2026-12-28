@@ -106,7 +106,10 @@ def _resolve_expert_compute(config: TrainerModelConfig) -> ExpertCompute:
         from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute
 
         return NVFP4ExpertCompute(
-            prime_kernels.load("mxfp8_moe"), four_over_six=compute.four_over_six, flashinfer_env=compute.flashinfer_env
+            prime_kernels.load("mxfp8_moe") if compute.backward == "mxfp8" else None,
+            four_over_six=compute.four_over_six,
+            flashinfer_env=compute.flashinfer_env,
+            backward=compute.backward,
         )
     raise TypeError(f"Unsupported MoE compute config: {type(compute).__name__}")
 

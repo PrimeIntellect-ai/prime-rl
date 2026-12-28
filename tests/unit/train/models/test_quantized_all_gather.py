@@ -35,6 +35,17 @@ SM90 = capability(
     9, exact=False, reason="DeepGEMM's FP8 GEMMs and the Triton fp8e4nv casts need Hopper (SM90) or newer"
 )
 SM100 = capability(10, exact=True, reason="the MXFP8 and NVFP4 GEMMs need Blackwell (SM100)")
+
+
+def hopper_nvfp4_available() -> bool:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        return False
+    import prime_kernels
+
+    return prime_kernels.is_available("hopper_nvfp4")
+
+
+HOPPER_NVFP4 = pytest.mark.skipif(not hopper_nvfp4_available(), reason="needs prime-kernels' hopper_nvfp4 on SM90")
 pytestmark = [pytest.mark.gpu]
 
 BF16_PARAMS = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
@@ -141,8 +152,13 @@ class NVFP4Block(nn.Module):
         from prime_rl.trainer.models.layers.nvfp4_experts import NVFP4ExpertCompute
 
         self.proj = nn.Linear(DIM, DIM, bias=False, device="cuda")
+        # SM90 runs the BF16 backward and the sm90 quantizer's 4/6 scaling
+        sm90 = torch.cuda.get_device_capability()[0] == 9
         compute = NVFP4ExpertCompute(
-            mxfp8_kernel(), four_over_six=False, flashinfer_env=NVFP4MoEComputeConfig().flashinfer_env
+            None if sm90 else mxfp8_kernel(),
+            four_over_six=sm90,
+            flashinfer_env=NVFP4MoEComputeConfig().flashinfer_env,
+            backward="bf16" if sm90 else "mxfp8",
         )
         self.experts = experts(compute)
         if gathered:
@@ -161,7 +177,8 @@ class Model(nn.Module):
         super().__init__()
         torch.manual_seed(0)
         self.block = checkpoint_wrapper(block(gathered, world_size, wgrad_with_hp))
-        if block is FP8Block:
+        # SM90 has no MXFP8 GEMMs: its NVFP4 block gets the FP8 head
+        if block is FP8Block or torch.cuda.get_device_capability()[0] == 9:
             self.head = Float8BlockwiseLinear.from_linear(linear(128 * world_size, DIM))
             if gathered:
                 assert all_gather_linear_weight_in_fp8(self.head, world_size)
@@ -243,6 +260,7 @@ def gpus(*counts: int):
             for hp, wgrad in ((False, "mxfp8_wgrad"), (True, "hp_wgrad"))
         ),
         pytest.param(NVFP4Block, 2, False, marks=[SM100, needs_gpus(2)], id="nvfp4-2gpu"),
+        pytest.param(NVFP4Block, 2, False, marks=[HOPPER_NVFP4, needs_gpus(2)], id="nvfp4-sm90-2gpu"),
     ],
 )
 @pytest.mark.parametrize("compiled", [False, True], ids=["eager", "compiled"])
@@ -290,6 +308,7 @@ def cast_once_per_step_worker(rank, world_size, init_file, block, wgrad_with_hp)
         *(pytest.param(FP8Block, n, False, marks=[SM90, needs_gpus(n)], id=f"fp8-{n}gpu") for n in (1, 2)),
         *(pytest.param(MXFP8Block, n, False, marks=[SM100, needs_gpus(n)], id=f"mxfp8-{n}gpu") for n in (1, 2)),
         pytest.param(NVFP4Block, 2, False, marks=[SM100, needs_gpus(2)], id="nvfp4-2gpu"),
+        pytest.param(NVFP4Block, 2, False, marks=[HOPPER_NVFP4, needs_gpus(2)], id="nvfp4-sm90-2gpu"),
     ],
 )
 def test_casts_cached_per_optimizer_step(tmp_path, block, world_size, wgrad_with_hp):
@@ -346,6 +365,7 @@ def nvfp4_expert_master(weight):
         pytest.param(mxfp8_linear_master, 64, (384,), marks=SM100, id="mxfp8_linear"),
         pytest.param(mxfp8_expert_master, 2, (256, 128), marks=SM100, id="mxfp8_experts"),
         pytest.param(nvfp4_expert_master, 2, (256, 128), marks=SM100, id="nvfp4_experts"),
+        pytest.param(nvfp4_expert_master, 2, (256, 128), marks=HOPPER_NVFP4, id="nvfp4_experts_sm90"),
         pytest.param(mega_moe_gate_up_master, 2, (512, 256), marks=[SM100, MEGA_MOE], id="mega_moe_gate_up"),
         pytest.param(mega_moe_down_master, 2, (256, 256), marks=[SM100, MEGA_MOE], id="mega_moe_down"),
     ],

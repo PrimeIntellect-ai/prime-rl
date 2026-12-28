@@ -8,19 +8,57 @@ Each rank quantizes whole experts, whose scales depend on nothing else, from the
 dtype, so the operands are bitwise those of the bf16 all-gathered weight.
 """
 
+import functools
+
 import torch
 from torch import Tensor, nn
 
 from prime_rl.trainer.models.layers.quantized_weights import QuantizedMaster, QuantizedWeight
 
 
+@functools.cache
+def hopper_kernels():
+    """prime-kernels' sm90 NVFP4 kernels: the engines' quantizers, bit-exact with Blackwell's."""
+    import prime_kernels
+
+    if reason := prime_kernels.unavailable_reason("hopper_nvfp4"):
+        raise RuntimeError(f"NVFP4 experts on SM90 need prime-kernels' hopper_nvfp4 kernels: {reason}")
+    return prime_kernels.load("hopper_nvfp4")
+
+
+@torch.library.custom_op("prime_rl::nvfp4_sm90_quantize_weights", mutates_args=())
+def _sm90_quantize_weights(weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    """The sm90 quantizer with vLLM's per-expert scale ``448 * 6 / amax``. An op, so that a compiled region computes
+    the scales as vLLM does."""
+    from vllm.model_executor.layers.quantization.utils.quant_utils import weight_amax
+
+    amax = weight_amax(weight.flatten(1), dim=-1).to(torch.float32).clamp_min(1e-8)
+    global_scale = (6.0 * 448.0) / amax
+    packed, block_scales = hopper_kernels().quantize_weight(weight, global_scale)
+    return packed, block_scales, 1.0 / global_scale
+
+
+@_sm90_quantize_weights.register_fake
+def _sm90_quantize_weights_fake(weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    num_experts, n, k = weight.shape
+    return (
+        weight.new_empty(num_experts, n, k // 2, dtype=torch.uint8),
+        weight.new_empty(num_experts, n, k // 16, dtype=torch.uint8),
+        weight.new_empty(num_experts, dtype=torch.float32),
+    )
+
+
 def quantize_weights(weight: Tensor) -> tuple[Tensor, Tensor, Tensor]:
     """vLLM's load-time quantizer for ``[E, N, K]`` expert weights: packed E2M1, E4M3 block scales, and one FP32
-    decode scale per expert."""
-    from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_moe_weight_to_nvfp4
-
-    packed, block_scales, expert_scales = _quantize_moe_weight_to_nvfp4(weight.bfloat16())
+    decode scale per expert. On SM90, vLLM's quantizer is SM100-only: the sm90 one, with vLLM's per-expert scale
+    ``448 * 6 / amax``, gives the same bits."""
     num_experts, n, k = weight.shape
+    if torch.cuda.get_device_capability(weight.device)[0] == 9:
+        packed, block_scales, expert_scales = _sm90_quantize_weights(weight.bfloat16().contiguous())
+    else:
+        from vllm.model_executor.layers.quantization.online.nvfp4 import _quantize_moe_weight_to_nvfp4
+
+        packed, block_scales, expert_scales = _quantize_moe_weight_to_nvfp4(weight.bfloat16())
     return (
         packed.view(torch.uint8).view(num_experts, n, k // 2),
         block_scales.view(torch.float8_e4m3fn).view(num_experts, n, k // 16),

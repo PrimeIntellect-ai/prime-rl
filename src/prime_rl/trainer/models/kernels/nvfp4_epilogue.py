@@ -130,3 +130,25 @@ def swiglu_backward(gate_up: torch.Tensor, grad_hidden: torch.Tensor, limit: flo
         BLOCK_COLS=_BLOCK_COLS,
     )
     return out
+
+
+@triton.jit
+def _zero_rows_from_kernel(out_ptr, end_ptr, rows, cols, BLOCK_ROWS: tl.constexpr, BLOCK_COLS: tl.constexpr):
+    first = tl.program_id(0) * BLOCK_ROWS
+    end = tl.load(end_ptr)
+    if first + BLOCK_ROWS <= end:
+        return
+    r = first + tl.arange(0, BLOCK_ROWS)
+    for start in range(0, cols, BLOCK_COLS):
+        c = start + tl.arange(0, BLOCK_COLS)
+        mask = (r[:, None] >= end) & (r[:, None] < rows) & (c[None, :] < cols)
+        zeros = tl.zeros((BLOCK_ROWS, BLOCK_COLS), dtype=out_ptr.dtype.element_ty)
+        tl.store(out_ptr + r[:, None].to(tl.int64) * cols + c[None, :], zeros, mask=mask)
+
+
+def zero_rows_from(out: torch.Tensor, end: torch.Tensor) -> None:
+    """Zero the rows of ``out`` from row ``end`` (a one-element device tensor) on, without reading it on the host."""
+    rows, cols = out.shape
+    _zero_rows_from_kernel[(triton.cdiv(rows, _BLOCK_ROWS),)](
+        out, end, rows, cols, BLOCK_ROWS=_BLOCK_ROWS, BLOCK_COLS=_BLOCK_COLS
+    )
