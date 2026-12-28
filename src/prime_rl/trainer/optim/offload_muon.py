@@ -285,7 +285,7 @@ def _step_adamw_group(optimizer: Muon, group: dict, gradients: dict[int, Tensor]
         [momentum for momentum, _ in moments],
         [variance for _, variance in moments],
         [torch.full((), group["step"] - 1, dtype=torch.float32) for _ in params],
-        lr=group["lr"],
+        lr=group["lr"] * group.get("lr_scale", 1.0),
         beta1=group["beta1"],
         beta2=group["beta2"],
         weight_decay=group["weight_decay"],
