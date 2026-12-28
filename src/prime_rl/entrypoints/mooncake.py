@@ -14,7 +14,7 @@ from prime_rl.utils.config import cli
 class MooncakeMasterEntrypointConfig(InferenceSection):
     """Config parsed by ``python -m prime_rl.entrypoints.mooncake`` when launched from ``inference*.json``."""
 
-    # Tolerate EngineConfig-only keys (weight_broadcast, pd_kv_transfer, pd_sidecar) alongside InferenceSection.
+    # Tolerate EngineConfig-only keys (weight_broadcast, pd_kv_transfer) alongside InferenceSection.
     model_config = ConfigDict(extra="ignore")
 
     role_configs: list[Path] = Field(default_factory=list)

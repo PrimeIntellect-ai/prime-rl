@@ -10,7 +10,13 @@ from prime_rl.configs.blocks.client import ClientConfig
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import RunConfig
-from prime_rl.configs.components.env_worker_pool import ElasticPoolConfig, env_worker_pool_config, env_worker_pool_key
+from prime_rl.configs.components.env_worker_pool import (
+    ENV_WORKER_POOL_BASE_PORT,
+    ElasticPoolConfig,
+    env_worker_pool_config,
+    env_worker_pool_key,
+    env_worker_pool_ports,
+)
 from prime_rl.configs.components.online_eval import ServedEvalConfig
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 
@@ -27,6 +33,9 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     pool, then exit. Every source's env worker pool is spawned by the eval process unless
     the source sets ``serve.address``. Defaults to Prime Inference (``PRIME_API_KEY`` or
     ``prime login``) with the concurrency pinned at 128."""
+
+    entrypoint = "eval"
+    launchable = False
 
     mode: Literal["eval"] | None = None
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run eval`` accepts only
@@ -63,6 +72,10 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
 
     dry_run: bool = False
     """Resolve and write the config, then exit without evaluating."""
+
+    env_worker_pool_port: int = Field(ENV_WORKER_POOL_BASE_PORT, ge=1, le=65535)
+    """Port of the run's first env worker pool; its other pools take the next ports. Set another range to run two
+    runs with env worker pools on one host."""
 
     dashboard: bool = True
     """Start (or reuse) the local dashboard daemon and print its URL."""
@@ -101,11 +114,17 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
     def components(self) -> dict[str, ComponentConfig]:
         """The env worker pool of every source without ``serve.address``, keyed ``envs/eval/<source name>``. The
         eval itself runs in the entrypoint process."""
+        sources = {
+            env_worker_pool_key("eval", source.resolved_name): source
+            for source in self.source
+            if source.serve.address is None
+        }
+        ports = env_worker_pool_ports(list(sources), self.env_worker_pool_port)
         components = {}
-        for source in self.source:
-            if source.serve.address is not None:
-                continue
-            component = env_worker_pool_config(source, self.log, self.run_dir)
+        for key, source in sources.items():
+            component = env_worker_pool_config(
+                source, self.log, self.run_dir, ports[key], run_name=self.run.name, owner=self.env_worker_pool_owner
+            )
             pool = component.serve.pool
             # Only this one epoch feeds the pool. A manual target can exceed
             # the configured ceiling, but never the number of selected rollouts.
@@ -118,8 +137,18 @@ class EvalConfig(ServedEvalConfig, EntrypointConfig):
                 limits.append(self.concurrency.max_inflight)
             if isinstance(pool, ElasticPoolConfig) and limits and not pool.should_grow(1, min(limits)):
                 pool.max_workers = 1
-            components[env_worker_pool_key("eval", source.resolved_name)] = component
+            components[key] = component
         return components
 
     def placement(self) -> dict[str, Placement]:
         return {name: Placement() for name in self.components()}
+
+    @property
+    def env_worker_pool_ports(self) -> dict[str, int]:
+        """Port of each env worker pool that the eval starts, keyed like ``components()``."""
+        return {key: pool.port for key, pool in self.components().items()}
+
+    @property
+    def env_worker_pool_owner(self) -> str:
+        """The owner that the eval's env worker pools name in their health answer: its run directory."""
+        return self.run_dir.as_posix()

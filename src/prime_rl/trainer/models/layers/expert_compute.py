@@ -4,6 +4,7 @@
 # This source code is licensed under the BSD-style license found in the
 # LICENSE file in the root directory of this source tree.
 
+import importlib
 from collections.abc import Callable
 from functools import partial
 from types import ModuleType
@@ -143,12 +144,18 @@ class BF16ExpertCompute(GroupedGemmExpertCompute):
 class DeepGemmFP8ExpertCompute(GroupedGemmExpertCompute):
     def __init__(self) -> None:
         from prime_rl.trainer.models.kernels.fp8_utils import GROUP_ALIGNMENT
-        from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight, prequantized_grouped_fp8_gemm
+        from prime_rl.trainer.models.layers.fp8_expert_weights import (
+            Fp8ExpertMaster,
+            Fp8ExpertWeight,
+            prequantized_grouped_fp8_gemm,
+        )
         from prime_rl.trainer.models.layers.fp8_grouped_gemm import grouped_fp8_gemm
 
         super().__init__(grouped_fp8_gemm, token_group_alignment=GROUP_ALIGNMENT)
         self.fp8_weight_type = Fp8ExpertWeight
         self.prequantized_gemm = prequantized_grouped_fp8_gemm
+        # The master of each weight under model.moe.compute.quantized_all_gather
+        self.quantized_master_cls = Fp8ExpertMaster
 
     def _grouped_mm(
         self,
@@ -158,7 +165,7 @@ class DeepGemmFP8ExpertCompute(GroupedGemmExpertCompute):
         host_aligned_rows_per_expert: torch.Tensor | None,
     ) -> torch.Tensor:
         # The weight gradient's grouped GEMM takes the rows per expert on the host. A weight that FSDP all-gathered
-        # as FP8 blocks (`fp8_all_gather`) goes to the GEMM without a cast.
+        # as FP8 blocks (`quantized_all_gather`) goes to the GEMM without a cast.
         if isinstance(weight, self.fp8_weight_type):
             return self.prequantized_gemm(x, weight, offsets, host_aligned_rows_per_expert)
         return self.gemm(x, weight, offsets, host_aligned_rows_per_expert)
@@ -166,7 +173,12 @@ class DeepGemmFP8ExpertCompute(GroupedGemmExpertCompute):
 
 class MXFP8ExpertCompute(GroupedGemmExpertCompute):
     def __init__(self, kernel: ModuleType, high_precision_wgrad: bool) -> None:
+        from prime_rl.trainer.models.layers.mxfp8_grouped_gemm import mxfp8_grouped_gemm
+        from prime_rl.trainer.models.layers.mxfp8_weights import MXFP8ExpertMaster
+
+        gemm_module = importlib.import_module(f"{kernel.__name__}.grouped_gemm")
         super().__init__(
-            partial(kernel.grouped_gemm, high_precision_wgrad=high_precision_wgrad),
+            partial(mxfp8_grouped_gemm, gemm_module=gemm_module, high_precision_wgrad=high_precision_wgrad),
             token_group_alignment=kernel.TOKEN_GROUP_ALIGNMENT,
         )
+        self.quantized_master_cls = MXFP8ExpertMaster

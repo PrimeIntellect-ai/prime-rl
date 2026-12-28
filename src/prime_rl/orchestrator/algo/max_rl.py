@@ -21,6 +21,9 @@ class MaxRLAlgorithm(Algorithm):
     Assumes non-negative (canonically binary) rewards; a group with mean reward
     <= 0 carries no signal and gets zero advantages."""
 
+    skip_uniform_reward = True
+    pool_by_default = True
+
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 

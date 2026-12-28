@@ -1,6 +1,6 @@
 name: GPU Tiny Tests
 
-# Pushes to main run the tiny suite in gpu.yml, ahead of the full suite
+# The groups of `scripts/gpu_ci.py --suite tiny` that a PR's changes can break, side by side in one Modal container
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
@@ -19,13 +19,38 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  tiny-gpu:
-    name: Tiny (GPU)
+  select:
+    name: Select
     # Fork code never runs on the Modal account. Drafts do not run.
     if: >-
       github.event_name != 'pull_request'
       || (github.event.pull_request.draft == false
           && github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    outputs:
+      groups: ${{ steps.select.outputs.groups }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: false
+          persist-credentials: false
+      - name: Select test groups
+        id: select
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -n "$BASE" ]; then
+            git fetch --depth=1 origin "$BASE"
+          fi
+          groups=$(python3 scripts/gpu_ci.py --suite tiny ${BASE:+--base "$BASE"} | jq -r '[.[].groups] | join(",")')
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+          echo "Base: ${BASE:-none, every group}. Selected: ${groups:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  tiny-gpu:
+    name: Tiny (GPU)
+    needs: select
+    if: needs.select.outputs.groups != ''
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -52,7 +77,8 @@ jobs:
         env:
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
-        run: uvx --from modal==1.6.4 modal run --name "$MODAL_APP_NAME" scripts/modal_ci.py --suite tiny
+          GROUPS: ${{ needs.select.outputs.groups }}
+        run: uvx --from modal==1.6.4 modal run --name "$MODAL_APP_NAME" scripts/modal_ci.py --suite tiny --groups "$GROUPS"
       # A cancelled job kills the Modal client before it stops the app, whose containers would keep running.
       - name: Stop the Modal app
         if: cancelled()

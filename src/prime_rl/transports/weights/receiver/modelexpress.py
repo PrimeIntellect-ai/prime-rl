@@ -6,7 +6,7 @@ import time
 
 from modelexpress_rl import ModelExpressControlClient, WeightVersionState
 
-from prime_rl.transports.weights.base import INSTALLED_MARKER, VERSION_MARKER, resolve_weight_broadcast_host
+from prime_rl.transports.weights.base import INSTALLED_MARKER, VERSION_MARKER, modelexpress_host
 from prime_rl.transports.weights.receiver.base import WeightReceiver
 from prime_rl.utils.pathing import wait_for_path
 from prime_rl.utils.process import wait_for_port
@@ -14,7 +14,7 @@ from prime_rl.utils.process import wait_for_port
 
 class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
-        host = resolve_weight_broadcast_host(self.config.host)
+        host = modelexpress_host(self.config)
         await asyncio.to_thread(wait_for_port, host, self.config.port)
         self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
         atexit.register(self._control.close)

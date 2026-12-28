@@ -150,13 +150,17 @@ def _run_op(x: torch.Tensor, weight: torch.Tensor, offs: torch.Tensor, probe: to
 
 def _fake_fp8(a: torch.Tensor, block_rows: int, block_cols: int) -> torch.Tensor:
     """Round float32 `a` onto the e4m3 grid with one amax scale per `block_rows x block_cols` block, multiplying by
-    the exact reciprocal of the scale as vLLM does."""
+    the exact reciprocal of the scale as vLLM does. SM100 takes UE8M0 scales: the amax scale rounded up to a power of
+    two."""
     rows, cols = a.shape
     padded = a.new_zeros(math.ceil(rows / block_rows) * block_rows, math.ceil(cols / block_cols) * block_cols)
     padded[:rows, :cols] = a
     blocks = padded.view(padded.shape[0] // block_rows, block_rows, padded.shape[1] // block_cols, block_cols)
     amax = blocks.abs().amax(dim=(1, 3), keepdim=True).clamp_min(1e-10)
     scale = amax / torch.full_like(amax, 448.0)
+    if ue8m0_for_device(a.device):
+        mantissa, exponent = torch.frexp(scale)
+        scale = torch.exp2(torch.where(mantissa == 0.5, exponent - 1, exponent).double()).float()
     rounded = (blocks * (1.0 / scale)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * scale
     return rounded.view_as(padded)[:rows, :cols]
 
@@ -351,6 +355,7 @@ def test_fp8_all_gathered_weight_matches_the_op_bitwise(counts):
     weight = (torch.randn(NUM_EXPERTS, out_features, in_features, device="cuda") * WEIGHT_STD).bfloat16()
     tokens = torch.randn(sum(counts), in_features, device="cuda", dtype=torch.bfloat16)
     x, offs, _ = _dispatch(tokens, counts, "align128")
+    used_rows = int(offs[-1])
     grad_output = torch.randn(x.shape[0], out_features, device="cuda", dtype=torch.bfloat16)
 
     reference_weight = weight.clone().requires_grad_()
@@ -364,6 +369,7 @@ def test_fp8_all_gathered_weight_matches_the_op_bitwise(counts):
     out = prequantized_grouped_fp8_gemm(fp8_x, fp8_weight.transpose(1, 2), offs)
     out.backward(grad_output)
 
-    _assert_bitwise(out, reference, "output")
-    _assert_bitwise(fp8_x.grad, reference_x.grad, "input gradient")
+    # The op leaves the rows of `out` and `grad_x` past `offs[-1]` undefined
+    _assert_bitwise(out[:used_rows], reference[:used_rows], "output")
+    _assert_bitwise(fp8_x.grad[:used_rows], reference_x.grad[:used_rows], "input gradient")
     _assert_bitwise(fp8_weight.grad, reference_weight.grad, "weight gradient")

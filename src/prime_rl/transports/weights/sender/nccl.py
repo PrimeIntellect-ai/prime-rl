@@ -14,7 +14,6 @@ from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.trainer.models import PreTrainedModelPrimeRL
 from prime_rl.trainer.utils import get_world
 from prime_rl.trainer.vlm import get_layer_prefix
-from prime_rl.transports.weights.base import resolve_weight_broadcast_host
 from prime_rl.transports.weights.sender.base import WeightSender
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.nccl import (
@@ -28,6 +27,7 @@ from prime_rl.utils.weights import (
     get_chunked_conversion_ops,
     resolve_wire_dtype,
 )
+from prime_rl.utils.wiring import Wiring
 
 
 def _gather_row_chunk_to_master(value: Tensor, start: int, stop: int, dtype: torch.dtype) -> Tensor | None:
@@ -230,7 +230,7 @@ class NCCLWeightSender(WeightSender):
     ):
         super().__init__(output_dir, config.timeout)
         self.nccl_broadcast_sender = NCCLBroadcaster(
-            resolve_weight_broadcast_host(config.host),
+            Wiring.from_env().bind_host,
             config.port,
             0,
             config.inference_world_size + 1,

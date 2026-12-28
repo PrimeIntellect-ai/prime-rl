@@ -12,7 +12,7 @@ class PretrainConfig(PretrainTrainerSection, SupervisedConfig):
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run pretrain`` accepts only
     "pretrain" (or no mode)."""
 
+    entrypoint = "pretrain"
+
     def trainer_config(self) -> PretrainTrainerConfig:
-        # Inference servers on other nodes connect to the trainer's rendezvous.
-        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
-        return build_component_config(PretrainTrainerConfig, self, weight_broadcast=self.weight_broadcast_config(host))
+        return build_component_config(PretrainTrainerConfig, self, weight_broadcast=self.weight_broadcast_config())

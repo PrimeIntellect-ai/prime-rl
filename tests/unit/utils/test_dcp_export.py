@@ -16,7 +16,8 @@ from torch.distributed.checkpoint.metadata import ChunkStorageMetadata, Metadata
 from transformers import PreTrainedTokenizerFast
 
 from prime_rl.configs.blocks.model import TokenizerConfig
-from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.model import LoRAConfig, TrainerModelConfig
+from prime_rl.trainer.lora import apply_lora_to_model, get_lora_state, write_peft_adapter
 from prime_rl.trainer.model import freeze_engram_tables, get_model
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config
@@ -464,6 +465,23 @@ def test_a_run_from_a_checkpoint_exports_without_its_source_step_dir(tmp_path, e
     assert model_config.name == tokenizer_config.name == str(step_dir)
 
 
+def test_a_run_config_saved_by_an_older_version_resolves(tmp_path, exporter, monkeypatch):
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    config_dir = tmp_path / "run" / "configs" / "latest" / "resolved"
+    config_dir.mkdir(parents=True)
+    model = {
+        "name": "Qwen/Qwen3-0.6B",
+        "init_from": None,
+        "conversion_dir": None,
+        "dsv4_kv_precision": "fp8",
+        "debug": {"random_init": False},
+    }
+    (config_dir / "trainer.json").write_text(json.dumps({"model": model, "tokenizer": {"name": "Qwen/Qwen3-0.6B"}}))
+
+    model_config, _ = exporter.resolve_run_configs(tmp_path / "run" / "checkpoints" / "step_1")
+    assert model_config.name == "Qwen/Qwen3-0.6B"
+
+
 def test_open_checkpoint_runs_no_custom_code_that_only_the_run_config_trusts(tmp_path, exporter, monkeypatch):
     monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
     monkeypatch.setattr("transformers.dynamic_module_utils.HF_MODULES_CACHE", str(tmp_path / "hf_modules"))
@@ -545,3 +563,48 @@ def test_convert_exports_a_run_checkpoint_end_to_end(tmp_path, exporter, monkeyp
     assert all(quantized[f"{name}.weight"].dtype == torch.float8_e4m3fn for name in scaled)
     assert all(quantized[f"{name}.weight"].dtype == torch.bfloat16 for name in quantization["modules_to_not_convert"])
     assert quantized.keys() - {f"{name}.weight_scale_inv" for name in scaled} == tensors.keys()
+
+
+@pytest.mark.parametrize("adapter_only", [False, True], ids=["full", "adapter-only"])
+def test_convert_exports_a_lora_checkpoint_as_the_trainers_adapter(tmp_path, exporter, monkeypatch, adapter_only):
+    """A LoRA run's checkpoint, with or without its base, exports as the PEFT adapter the trainer sends to inference."""
+    monkeypatch.delenv("PRL_ATTEMPT_CONFIG_DIR", raising=False)
+    model_dir = tmp_path / "model"
+    Qwen3MoeConfig(
+        hidden_size=16,
+        intermediate_size=16,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=8,
+        num_hidden_layers=2,
+        vocab_size=32,
+        moe_intermediate_size=16,
+        num_experts=2,
+        num_experts_per_tok=1,
+    ).save_pretrained(model_dir)
+    run_dir = tmp_path / "run"
+    step_dir = run_dir / "checkpoints" / "step_1"
+    config_dir = run_dir / "configs" / "latest" / "resolved"
+    config_dir.mkdir(parents=True)
+    lora = {"rank": 8, "alpha": 16.0, "target_modules": ["q_proj", "experts"]}
+    run_config = {"model": {"name": str(model_dir), "lora": lora}, "tokenizer": {}}
+    (config_dir / "trainer.json").write_text(json.dumps(run_config))
+    model = get_model(TrainerModelConfig(name=str(model_dir), attn="flash_attention_2"), dtype=torch.float32)
+    model.to_empty(device="cpu")
+    apply_lora_to_model(model, LoRAConfig(**lora))
+    with torch.no_grad():
+        for param in model.parameters():
+            param.normal_()
+    state = {key: value for key, value in model.state_dict().items() if not adapter_only or "lora_" in key}
+    dcp.save({"app": {"model": state}}, checkpoint_id=step_dir / "trainer", no_dist=True)
+    expected_dir = tmp_path / "expected"
+    write_peft_adapter(model, get_lora_state().adapter_state_dict(), expected_dir, LoRAConfig(**lora))
+
+    output = exporter.convert(step_dir)
+
+    assert output == step_dir / "weights"
+    expected, exported = (load_file(directory / "adapter_model.safetensors") for directory in (expected_dir, output))
+    assert exported.keys() == expected.keys() and any(".experts." in key for key in expected)
+    assert all(torch.equal(exported[key], expected[key]) for key in expected)
+    configs = [json.loads((directory / "adapter_config.json").read_text()) for directory in (expected_dir, output)]
+    assert configs[0] == configs[1]

@@ -17,8 +17,6 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "P7D"
 
 [options.exclude-newer-package]
-ai-dynamo = false
-ai-dynamo-runtime = false
 certifi = false
 deep-ep = false
 deep-select = false
@@ -33,11 +31,11 @@ prime-runs = false
 prime-sandboxes = false
 prime-traces = false
 prime-tunnel = false
+prl-router = false
 renderers = false
 tokenspeed-mla = false
 torchao = false
 verifiers = false
-vllm-router = false
 
 [manifest]
 members = [
@@ -178,11 +176,6 @@ overrides = [
 ]
 
 [[manifest.dependency-metadata]]
-name = "ai-dynamo"
-version = "1.7.0"
-requires-dist = ["ai-dynamo-runtime==1.7.0", "aiohttp>=3.14.3,<4.0", "certifi>=2026.10.23", "kubernetes>=32.0.1,<33.0.0", "msgspec>=0.19.0", "prometheus-client>=0.23.1,<1.0", "pyzmq>=26.0.0", "redis>=6.2.0,<9.0.0", "tqdm>=4.0.0", "transformers>=4.56.0", "typing-extensions>=4.10.0", "zstandard>=0.23.0,<1.0"]
-
-[[manifest.dependency-metadata]]
 name = "nixl"
 version = "1.5.0"
 requires-dist = ["nixl-cu13==1.5.0"]
@@ -202,41 +195,6 @@ wheels = [
 ]
 
 [[package]]
-name = "ai-dynamo"
-version = "1.7.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "ai-dynamo-runtime" },
-    { name = "aiohttp" },
-    { name = "certifi", version = "2026.11.20", source = { registry = "https://pypi.org/simple" } },
-    { name = "kubernetes", version = "32.0.1", source = { registry = "https://pypi.org/simple" } },
-    { name = "msgspec" },
-    { name = "prometheus-client" },
-    { name = "pyzmq" },
-    { name = "redis" },
-    { name = "tqdm" },
-    { name = "transformers" },
-    { name = "typing-extensions" },
-    { name = "zstandard" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/bb/90/41613b0e41c8d12a2e633c55e5c22e9744f45b8b27681ba64bb3c7f62cdf/ai_dynamo-1.7.0-py3-none-any.whl", hash = "sha256:51e8d29c7199c6c23aed2c4f222b9d6a237b0845ae546c33e858202f73af19bc", size = 5084442, upload-time = "2026-11-24T07:03:23.901Z" },
-]
-
-[[package]]
-name = "ai-dynamo-runtime"
-version = "1.7.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "pydantic" },
-    { name = "uvloop" },
-]
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/a3/e2/6edf4470087a3778b985cb2f383ab45b736f9c9e379cabb1f779acc8147a/ai_dynamo_runtime-1.7.0-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:462c937efb7f68b284508ab692209e1375b954d4a55422f3a6e011ee515a531d", size = 83661165, upload-time = "2026-11-24T07:04:17.892Z" },
-    { url = "https://files.pythonhosted.org/packages/71/96/73810cdfdb2561b5a6449ab873d8a92ab95137c1bb7fd58063870c3b7c7c/ai_dynamo_runtime-1.7.0-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:b49cd6865e87f96764faa8089d9b16113cd8d09ade43adc76906c85013ffccfc", size = 85300103, upload-time = "2026-11-24T07:05:14.238Z" },
-]
-
-[[package]]
 name = "aime24"
 version = "0.1.0"
 source = { editable = "deps/prime-envs/environments/math/aime24" }
@@ -248,7 +206,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -263,7 +221,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -278,7 +236,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -449,7 +407,7 @@ dependencies = [
 requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.11" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [package.metadata.requires-dev]
@@ -467,7 +425,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -500,7 +458,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -714,7 +672,7 @@ dependencies = [
 requires-dist = [
     { name = "bfcl-eval", git = "https://github.com/mikasenghaas/gorilla.git?subdirectory=berkeley-function-call-leaderboard&rev=898763a" },
     { name = "soundfile", specifier = ">=0.13.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -797,7 +755,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "browsecomp-plus"
@@ -817,7 +775,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pystemmer" },
     { name = "tokenizers" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -854,7 +812,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -960,7 +918,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1022,7 +980,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1089,7 +1047,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1435,7 +1393,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "deepdive"
@@ -1449,7 +1407,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1499,7 +1457,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.20" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1544,7 +1502,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1629,7 +1587,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -1679,7 +1637,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=4.0.0,<5" },
     { name = "mcp", specifier = ">=2,<3" },
     { name = "prime-sandboxes", specifier = ">=0.5.11" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2135,7 +2093,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2150,7 +2108,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev56" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2165,7 +2123,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=4.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2215,20 +2173,20 @@ requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.28" },
     { name = "liteparse", marker = "extra == 'prepare'", specifier = "==2.5.0" },
     { name = "pypdfium2", marker = "extra == 'prepare'", specifier = ">=4.30" },
-    { name = "verifiers", specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 provides-extras = ["prepare"]
 
 [[package]]
 name = "general-agent"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "deps/prime-envs/environments/tool_use/general_agent" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev56" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "genson"
@@ -2415,7 +2373,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2430,7 +2388,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2455,7 +2413,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "grpcio"
@@ -2580,12 +2538,12 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow", specifier = ">=10.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
 name = "hle-diamond"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "deps/prime-envs/environments/knowledge/hle_diamond" }
 dependencies = [
     { name = "datasets" },
@@ -2599,7 +2557,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=4" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "pillow", specifier = ">=12.3.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2766,7 +2724,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2828,12 +2786,12 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "orjson" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
 name = "i3-logic"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "deps/prime-envs/environments/reasoning/i3_logic" }
 dependencies = [
     { name = "datasets" },
@@ -2847,7 +2805,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "markdown", specifier = ">=3.5.1" },
     { name = "sympy", specifier = ">=1.12.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2862,7 +2820,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2877,7 +2835,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -2916,7 +2874,7 @@ requires-dist = [
     { name = "immutabledict" },
     { name = "langdetect" },
     { name = "nltk" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3159,14 +3117,14 @@ wheels = [
 
 [[package]]
 name = "jobbench"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "deps/prime-envs/environments/office/jobbench" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "joblib"
@@ -3277,7 +3235,7 @@ dependencies = [
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
     { name = "pyarrow", specifier = ">=15" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3350,7 +3308,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "langdetect"
@@ -3392,7 +3350,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "litellm"
@@ -3446,10 +3404,9 @@ wheels = [
 
 [[package]]
 name = "livecodebench"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "deps/prime-envs/environments/code/livecodebench" }
 dependencies = [
-    { name = "datasets" },
     { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
     { name = "huggingface-hub", version = "2.4.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
     { name = "verifiers" },
@@ -3457,9 +3414,8 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3505,7 +3461,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=4.0.0" },
     { name = "pytrec-eval-terrier" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3534,7 +3490,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "longcot", git = "https://github.com/LongHorizonReasoning/longcot.git?rev=6a569ab" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3549,7 +3505,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "longcot", git = "https://github.com/LongHorizonReasoning/longcot.git?rev=6a569ab" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3564,7 +3520,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3642,7 +3598,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3669,7 +3625,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3684,7 +3640,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3737,7 +3693,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=4.0.0,<5" },
     { name = "mcp", specifier = ">=2,<3" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3774,7 +3730,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3863,7 +3819,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3878,7 +3834,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3895,7 +3851,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -3912,7 +3868,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "pillow" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4050,7 +4006,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "filelock" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4184,7 +4140,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "multi-swe-bench", url = "https://files.pythonhosted.org/packages/48/ad/6b7cda600a50392c790b14ee420b9a3bb318a982a298c05f2d1c066a434f/multi_swe_bench-1.1.2.tar.gz" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4299,7 +4255,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "nltk"
@@ -4354,7 +4310,7 @@ dependencies = [
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
     { name = "pyarrow", specifier = ">=15" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4694,7 +4650,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4728,7 +4684,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4743,7 +4699,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4760,7 +4716,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "python-dateutil" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -4814,25 +4770,9 @@ wheels = [
 
 [[package]]
 name = "openseeker"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "deps/prime-envs/environments/search/openseeker" }
 dependencies = [
-    { name = "datasets" },
-    { name = "verifiers" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
-]
-
-[[package]]
-name = "openswe"
-version = "0.1.5"
-source = { editable = "deps/prime-envs/environments/swe/openswe" }
-dependencies = [
-    { name = "datasets" },
     { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
     { name = "huggingface-hub", version = "2.4.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
     { name = "verifiers" },
@@ -4840,9 +4780,24 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
+]
+
+[[package]]
+name = "openswe"
+version = "0.1.6"
+source = { editable = "deps/prime-envs/environments/swe/openswe" }
+dependencies = [
+    { name = "huggingface-hub", version = "1.33.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "huggingface-hub", version = "2.4.0", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
+    { name = "verifiers" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "huggingface-hub" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5011,7 +4966,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "orjson"
@@ -5099,7 +5054,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5141,7 +5096,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "nltk", specifier = ">=3.8" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5158,7 +5113,7 @@ wheels = [
 
 [[package]]
 name = "pi-automationbench"
-version = "1.1.2"
+version = "1.1.3"
 source = { editable = "deps/prime-envs/environments/tool_use/pi_automationbench" }
 dependencies = [
     { name = "automation-bench" },
@@ -5168,7 +5123,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "automation-bench", git = "https://github.com/xeophon/AutomationBench-PI.git?rev=9556666" },
-    { name = "verifiers", specifier = ">=0.4.2.dev58" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5180,18 +5135,18 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "pi-officeqa-pro-v2"
-version = "0.2.0"
+version = "0.2.1"
 source = { editable = "deps/prime-envs/environments/search/pi_officeqa_pro_v2" }
 dependencies = [
     { name = "verifiers" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "pi-programbench"
@@ -5202,7 +5157,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "pi-swe-sweep"
@@ -5213,7 +5168,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "pi-terminalbench2-1"
@@ -5224,7 +5179,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "pillow"
@@ -5254,7 +5209,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.1" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5396,7 +5351,7 @@ dev = [
 
 [[package]]
 name = "prime-rl"
-version = "0.12.0"
+version = "0.13.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },
@@ -5414,6 +5369,8 @@ dependencies = [
     { name = "prime-pydantic-config" },
     { name = "prime-rl-configs" },
     { name = "prime-runs", extra = ["train"] },
+    { name = "prl-router", version = "0.13.1.dev43", source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
+    { name = "prl-router", version = "0.13.1.dev43", source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "prometheus-client" },
     { name = "psutil" },
     { name = "pybase64" },
@@ -5468,8 +5425,6 @@ all = [
     { name = "torchvision", marker = "sys_platform == 'linux'" },
     { name = "vllm", version = "0.35.0", source = { url = "https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0-cp38-abi3-manylinux_2_28_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
     { name = "vllm", version = "0.35.0", source = { url = "https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0-cp38-abi3-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-    { name = "vllm-router", version = "0.2.9", source = { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
-    { name = "vllm-router", version = "0.2.9", source = { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
 ]
 dashboard = [
     { name = "fastapi" },
@@ -5479,11 +5434,6 @@ disagg = [
     { name = "deep-ep", version = "1.2.1+29d31c0", source = { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_ep-1.2.1+29d31c0-cp312-cp312-linux_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
     { name = "deep-ep", version = "1.2.1+29d31c0", source = { url = "https://github.com/PrimeIntellect-ai/prime-kernels/releases/download/v0.1.0-86f0ad0/deep_ep-1.2.1+29d31c0-cp312-cp312-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "nixl", marker = "sys_platform == 'linux'" },
-    { name = "vllm-router", version = "0.2.9", source = { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_aarch64.whl" }, marker = "platform_machine != 'x86_64' and sys_platform == 'linux'" },
-    { name = "vllm-router", version = "0.2.9", source = { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
-]
-dynamo = [
-    { name = "ai-dynamo", marker = "sys_platform == 'linux'" },
 ]
 flash-attn = [
     { name = "flash-attn", version = "2.8.3+cu130torch2.14", source = { url = "https://github.com/mjun0812/flash-attention-prebuild-wheels/releases/download/v0.10.0/flash_attn-2.8.3+cu130torch2.14-cp312-cp312-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
@@ -5575,7 +5525,6 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ai-dynamo", marker = "sys_platform == 'linux' and extra == 'dynamo'", specifier = "==1.7.0" },
     { name = "aiolimiter", specifier = ">=1.2.1" },
     { name = "beartype", specifier = ">=0.21.0" },
     { name = "datasets", specifier = ">=4.0.0" },
@@ -5629,16 +5578,19 @@ requires-dist = [
     { name = "prime-rl", extras = ["train"], marker = "extra == 'gpu'" },
     { name = "prime-rl-configs", editable = "packages/prime-rl-configs" },
     { name = "prime-runs", extras = ["train"], specifier = ">=0.1.6" },
+    { name = "prl-router", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'" },
+    { name = "prl-router", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_aarch64.whl" },
+    { name = "prl-router", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_x86_64.whl" },
     { name = "prometheus-client", specifier = ">=0.20.0" },
     { name = "psutil", specifier = ">=7.0.0" },
     { name = "pybase64", specifier = ">=1.4.2" },
     { name = "pyzmq", specifier = ">=27.1.0" },
     { name = "pyzstd", specifier = ">=0.16.2" },
-    { name = "quack-kernels", marker = "sys_platform == 'linux' and extra == 'quack'", git = "https://github.com/S1ro1/quack?rev=f62009f" },
+    { name = "quack-kernels", marker = "sys_platform == 'linux' and extra == 'quack'", git = "https://github.com/Dao-AILab/quack?rev=77a750c" },
     { name = "renderers", extras = ["multimodal"], editable = "deps/renderers" },
     { name = "rich", specifier = ">=14.0.0" },
     { name = "setproctitle", specifier = ">=1.3.0" },
-    { name = "sonic-moe", marker = "sys_platform == 'linux' and extra == 'sonic-moe'", git = "https://github.com/S1ro1/sonic-moe?rev=0bf06ac" },
+    { name = "sonic-moe", marker = "sys_platform == 'linux' and extra == 'sonic-moe'", git = "https://github.com/Dao-AILab/sonic-moe?rev=371fcce" },
     { name = "sympy", specifier = ">=1.13.3" },
     { name = "tenacity", specifier = ">=8.2.0" },
     { name = "tilelang", marker = "sys_platform == 'linux' and extra == 'train'", specifier = ">=0.1.8" },
@@ -5658,13 +5610,10 @@ requires-dist = [
     { name = "vllm", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0-cp38-abi3-manylinux_2_28_aarch64.whl" },
     { name = "vllm", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'inference'", specifier = ">=0.35.0" },
     { name = "vllm", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'inference'", url = "https://github.com/vllm-project/vllm/releases/download/v0.35.0/vllm-0.35.0-cp38-abi3-manylinux_2_28_x86_64.whl" },
-    { name = "vllm-router", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'disagg'", url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_aarch64.whl" },
-    { name = "vllm-router", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'disagg'" },
-    { name = "vllm-router", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'disagg'", url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_x86_64.whl" },
     { name = "wandb", specifier = ">=0.26.1" },
     { name = "wandb-workspaces", specifier = ">=0.4.3" },
 ]
-provides-extras = ["train", "inference", "gpu", "dashboard", "dynamo", "flash-attn", "flash-attn-3", "flash-attn-cute", "disagg", "quack", "sonic-moe", "kernels", "all"]
+provides-extras = ["train", "inference", "gpu", "dashboard", "flash-attn", "flash-attn-3", "flash-attn-cute", "disagg", "quack", "sonic-moe", "kernels", "all"]
 
 [package.metadata.requires-dev]
 dev = [
@@ -5755,16 +5704,38 @@ wheels = [
 
 [[package]]
 name = "prime-tunnel"
-version = "0.1.17"
+version = "0.1.19"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "pydantic" },
     { name = "tenacity" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c5/53/feb14c6188ef6abcd1a57a75acf5283f933f798031eecd7082efc645c591/prime_tunnel-0.1.17.tar.gz", hash = "sha256:dbdb41d14246b3f9a9a825a13413d8f8738e1cf44fae493b5c6235a1f9438b8e", size = 27152, upload-time = "2026-11-02T20:27:38.759Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/38/04/c69f46636059c9aec785a69e3c6b6c3d277d2f68ec2c582808b4d5abff9a/prime_tunnel-0.1.19.tar.gz", hash = "sha256:d1d91ca5741aff65e2b50975458c8b3827726f4c48137c8c14e1502b472b1b81", size = 28167, upload-time = "2026-12-28T17:24:00.467Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/15/7e0ae988c2a526941b882951856b8ab9cdd065e52771c4e6f4abc7b3f519/prime_tunnel-0.1.17-py3-none-any.whl", hash = "sha256:0d78793706724709b57335ac40cff421357ed5953496bbc532c5db4040e416d0", size = 21381, upload-time = "2026-11-02T20:27:37.578Z" },
+    { url = "https://files.pythonhosted.org/packages/de/f0/cc2f37b25057489972e5ab2689faef1875507947956e257f3e3788a07372/prime_tunnel-0.1.19-py3-none-any.whl", hash = "sha256:26cdc62eebc3b51243fd7f7430f058edb10c3e66f1f25b97e04f1a898d207d5b", size = 21893, upload-time = "2026-12-28T17:23:59.324Z" },
+]
+
+[[package]]
+name = "prl-router"
+version = "0.13.1.dev43"
+source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_aarch64.whl" }
+resolution-markers = [
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+wheels = [
+    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:e5ce2ac167f62d3bcb30efdef3b9a499b47487663f3b3d472c11b3bd001f0170" },
+]
+
+[[package]]
+name = "prl-router"
+version = "0.13.1.dev43"
+source = { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_x86_64.whl" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+wheels = [
+    { url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev43-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:d4eb77b4052b3c4b90a23a42496904b56b9df75416b2693407df4bc3699867a8" },
 ]
 
 [[package]]
@@ -5776,7 +5747,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "prometheus-client"
@@ -5824,7 +5795,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5919,7 +5890,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -5957,7 +5928,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "pydantic", specifier = ">=2" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.30" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 provides-extras = ["server"]
 
@@ -5991,7 +5962,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "lean-common", editable = "deps/prime-envs/packages/lean_common" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6441,13 +6412,12 @@ wheels = [
 [[package]]
 name = "quack-kernels"
 version = "0.6.5"
-source = { git = "https://github.com/S1ro1/quack?rev=f62009f#f62009fae5bf325c50d2a17adc7e3397be672dd6" }
+source = { git = "https://github.com/Dao-AILab/quack?rev=77a750c#77a750c0d9548d4a6e23c0f64062d61b3ea420ff" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "einops" },
     { name = "nvidia-cutlass-dsl" },
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
-    { name = "torch-c-dlpack-ext" },
 ]
 
 [[package]]
@@ -6484,7 +6454,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6543,16 +6513,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "pyarrow", specifier = ">=17" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
-]
-
-[[package]]
-name = "redis"
-version = "8.1.0"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/a8/99/604f0b666d4c616d891cf77ebb9db6bb21601344c051aebf1b72b9ff915f/redis-8.1.0.tar.gz", hash = "sha256:6e1a19beef9225c83efd689c7e6b7da2d5215b1f42cd13b7fc3714d0a09c7b25", size = 5254356, upload-time = "2026-07-30T08:51:00.269Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/66/9d/c5731f6e3608663d4d3656fd8d3aecee8b509c3082818f5a13eae925baea/redis-8.1.0-py3-none-any.whl", hash = "sha256:a4fe1aac3d3b3cc791d4b3d5931c5a956045dc951ee74d1c913ee3ac4d2ee9fb", size = 560618, upload-time = "2026-07-30T08:50:58.497Z" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6567,7 +6528,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6612,7 +6573,6 @@ dependencies = [
 
 [package.optional-dependencies]
 multimodal = [
-    { name = "pillow" },
     { name = "transformers" },
 ]
 
@@ -6622,7 +6582,6 @@ requires-dist = [
     { name = "numpy" },
     { name = "openai", specifier = ">=1.108.1" },
     { name = "openai-harmony", specifier = ">=0.0.4" },
-    { name = "pillow", marker = "extra == 'multimodal'", specifier = ">=13.0.0" },
     { name = "prime-pydantic-config", specifier = ">=0.3.0.dev83" },
     { name = "tiktoken" },
     { name = "transformers", marker = "extra == 'multimodal'", specifier = ">=5.22.2" },
@@ -6632,13 +6591,12 @@ provides-extras = ["multimodal", "transformers"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "pillow", specifier = ">=13.0.0" },
     { name = "pre-commit" },
     { name = "pytest", specifier = ">=7.0.0" },
     { name = "pytest-asyncio", specifier = ">=0.21.0" },
+    { name = "pytest-xdist", specifier = ">=3.6.0" },
     { name = "ruff" },
     { name = "torch", specifier = ">=2.11.0" },
-    { name = "torchvision", specifier = ">=0.26.0" },
     { name = "transformers", specifier = ">=5.22.2" },
     { name = "ty", specifier = ">=0.0.1a29,<0.0.22" },
 ]
@@ -6824,7 +6782,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6864,7 +6822,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6892,7 +6850,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -6948,7 +6906,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "sentence-transformers"
@@ -7048,7 +7006,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7063,7 +7021,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7096,7 +7054,7 @@ wheels = [
 [[package]]
 name = "sonic-moe"
 version = "0.1.2.post1"
-source = { git = "https://github.com/S1ro1/sonic-moe?rev=0bf06ac#0bf06ac7bf5b0800a7202743c1fb5722ed004350" }
+source = { git = "https://github.com/Dao-AILab/sonic-moe?rev=371fcce#371fcce5752b750b53e856a3f9ac9ed6d61eeaea" }
 dependencies = [
     { name = "quack-kernels" },
     { name = "torch", version = "2.14.0+cu130", source = { registry = "https://download.pytorch.org/whl/cu130" } },
@@ -7256,7 +7214,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "swe-atlas-qna"
@@ -7270,7 +7228,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "swe-atlas-grading", editable = "deps/prime-envs/packages/swe_atlas_grading" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7285,7 +7243,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "swe-atlas-grading", editable = "deps/prime-envs/packages/swe_atlas_grading" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7300,7 +7258,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "swe-atlas-grading", editable = "deps/prime-envs/packages/swe_atlas_grading" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7315,7 +7273,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7339,14 +7297,14 @@ wheels = [
 
 [[package]]
 name = "swe-sweep"
-version = "0.2.1"
+version = "0.2.2"
 source = { editable = "deps/prime-envs/environments/swe/swe_sweep" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "swebench"
@@ -7382,7 +7340,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "swebench-pro"
@@ -7393,7 +7351,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "swebench-verified"
@@ -7404,7 +7362,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "swelego"
@@ -7418,7 +7376,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7433,7 +7391,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7457,7 +7415,7 @@ requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "swebench", specifier = ">=4.1.0,<5" },
     { name = "swesmith", git = "https://github.com/SWE-bench/SWE-smith.git?rev=9b74ac0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7543,7 +7501,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "dockerfile-parse", specifier = ">=2.0.1" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7555,7 +7513,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "terminal-bench-2-1"
@@ -7566,7 +7524,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev115" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "terminal-bench-4-1"
@@ -7580,19 +7538,19 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "dockerfile-parse", specifier = ">=2.0.1" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
 name = "terminal-bench-science"
-version = "0.1.2"
+version = "0.2.0"
 source = { editable = "deps/prime-envs/environments/science/terminal_bench_science" }
 dependencies = [
     { name = "verifiers", extra = ["harbor"] },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "terminal-lego"
@@ -7607,7 +7565,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "huggingface-hub" },
-    { name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -7688,7 +7646,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", extras = ["harbor"], specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "tokenizers"
@@ -8007,7 +7965,7 @@ dependencies = [
 requires-dist = [
     { name = "huggingface-hub", specifier = ">=0.34.0" },
     { name = "orjson", specifier = ">=3.10.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -8098,7 +8056,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -8236,7 +8194,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -8257,7 +8215,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "uvicorn"
@@ -8307,7 +8265,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "faker", specifier = ">=20.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -8363,7 +8321,7 @@ requires-dist = [
     { name = "prime-sandboxes", specifier = ">=0.5.20" },
     { name = "prime-tunnel", specifier = ">=0.1.17" },
     { name = "pydantic", specifier = ">=2.12.3" },
-    { name = "renderers", extras = ["multimodal"], specifier = ">=0.3.0" },
+    { name = "renderers", extras = ["multimodal"], specifier = ">=0.4.2.dev38" },
     { name = "tenacity", specifier = ">=8.5.0" },
     { name = "textarena", marker = "extra == 'ta'", specifier = "==0.7.4" },
     { name = "tomli-w", specifier = ">=1.0.0" },
@@ -8417,7 +8375,7 @@ dependencies = [
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
     { name = "huggingface-hub" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -8833,72 +8791,6 @@ requires-dist = [
 provides-extras = ["zen", "bench", "tensorizer", "fastsafetensors", "instanttensor", "runai", "audio", "video", "deepstream", "cvcuda", "flashinfer", "b12x", "helion", "grpc", "otel", "extra-quant"]
 
 [[package]]
-name = "vllm-router"
-version = "0.2.9"
-source = { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_aarch64.whl" }
-resolution-markers = [
-    "platform_machine == 'aarch64' and sys_platform == 'linux'",
-]
-dependencies = [
-    { name = "aiohttp" },
-    { name = "fastapi" },
-    { name = "orjson" },
-    { name = "requests" },
-    { name = "setproctitle" },
-    { name = "uvicorn" },
-]
-wheels = [
-    { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:bdf0b7d4b04c305ddfe99e73396f0725bd3b1b43c061484a6364fe95fa0cb9e2" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp" },
-    { name = "fastapi" },
-    { name = "orjson" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
-    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
-    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0.0" },
-    { name = "requests", specifier = ">=2.25.0" },
-    { name = "setproctitle" },
-    { name = "uvicorn" },
-]
-provides-extras = ["dev"]
-
-[[package]]
-name = "vllm-router"
-version = "0.2.9"
-source = { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_x86_64.whl" }
-resolution-markers = [
-    "platform_machine == 'x86_64' and sys_platform == 'linux'",
-]
-dependencies = [
-    { name = "aiohttp" },
-    { name = "fastapi" },
-    { name = "orjson" },
-    { name = "requests" },
-    { name = "setproctitle" },
-    { name = "uvicorn" },
-]
-wheels = [
-    { url = "https://github.com/PrimeIntellect-ai/router/releases/download/v0.2.9/vllm_router-0.2.9-cp38-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:ced167b6bbe110cd5eb499cc049c9cd5d6f2ded44b7972e27bc1878d46a21a10" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp" },
-    { name = "fastapi" },
-    { name = "orjson" },
-    { name = "pytest", marker = "extra == 'dev'", specifier = ">=7.0.0" },
-    { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.21.0" },
-    { name = "pytest-cov", marker = "extra == 'dev'", specifier = ">=4.0.0" },
-    { name = "requests", specifier = ">=2.25.0" },
-    { name = "setproctitle" },
-    { name = "uvicorn" },
-]
-provides-extras = ["dev"]
-
-[[package]]
 name = "wadler-lindig"
 version = "0.1.7"
 source = { registry = "https://pypi.org/simple" }
@@ -9018,7 +8910,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "datasets", specifier = ">=3.0.0" },
-    { name = "verifiers", specifier = ">=0.4.2.dev47" },
+    { name = "verifiers", specifier = ">=0.5.3.dev1" },
 ]
 
 [[package]]
@@ -9056,7 +8948,7 @@ dependencies = [
 ]
 
 [package.metadata]
-requires-dist = [{ name = "verifiers", specifier = ">=0.4.2.dev47" }]
+requires-dist = [{ name = "verifiers", specifier = ">=0.5.3.dev1" }]
 
 [[package]]
 name = "wordle"
