@@ -693,7 +693,9 @@ class Muon(Optimizer):
     def _hyperparameters(self, group: dict) -> dict:
         algorithm = group["algorithm"]
         if algorithm == "adamw":
-            return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
+            return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")} | {
+                "lr_scale": group.get("lr_scale", 1.0)
+            }
         bf16_momentum = group.get("bf16_momentum", self.bf16_momentum)
         if algorithm == "sinkhorn":
             return {key: group[key] for key in ("lr", "mu", "nesterov", "tau", "iters")} | {
@@ -965,7 +967,7 @@ class Muon(Optimizer):
             amsgrad=False,
             beta1=h["beta1"],
             beta2=h["beta2"],
-            lr=h["lr"],
+            lr=h["lr"] * h["lr_scale"],
             weight_decay=h["weight_decay"],
             eps=h["epsilon"],
             maximize=False,

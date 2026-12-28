@@ -18,6 +18,8 @@ trust_remote_code = true
 [trainer.optim]
 type = "muon"
 lr = 1e-6
+embed_lr_scale = 0.1
+lm_head_lr_scale = 0.25
 
 [inference]
 enable_fp32_lm_head = true

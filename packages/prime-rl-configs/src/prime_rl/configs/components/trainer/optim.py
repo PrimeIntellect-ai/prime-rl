@@ -103,6 +103,12 @@ class BaseOptimizerConfig(BaseConfig):
     """Per-rank budget in MiB for gradients awaiting CPU accumulation with model.offload = "full".
     Zero disables the limit. A single larger gradient can proceed once the queue drains."""
 
+    embed_lr_scale: float = Field(1.0, gt=0)
+    """LR multiplier for token embedding weights (useful for models with small-RMS embeddings such as Qwen4)."""
+
+    lm_head_lr_scale: float = Field(1.0, gt=0)
+    """LR multiplier for LM head weights (useful for models without logit softcapping such as Qwen4)."""
+
 
 class AdamWConfig(BaseOptimizerConfig):
     """AdamW optimizer."""

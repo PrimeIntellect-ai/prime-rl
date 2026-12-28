@@ -119,8 +119,25 @@ def _create_optimizer(
     trainable_params = [p for _, p in named_params if p.requires_grad]
     match config.type:
         case "adamw":
+            scaled = {
+                key: scale
+                for key, scale in (("embed_tokens", config.embed_lr_scale), ("lm_head", config.lm_head_lr_scale))
+                if scale != 1.0
+            }
+            if not scaled:
+                adamw_groups: list = trainable_params
+            else:
+                buckets: dict[str, list[nn.Parameter]] = defaultdict(list)
+                for n, p in named_params:
+                    if not p.requires_grad:
+                        continue
+                    tag = next((k for k in scaled if p.ndim == 2 and k in n), "default")
+                    buckets[tag].append(p)
+                adamw_groups = [dict(params=buckets["default"], lr=lr)] + [
+                    dict(params=buckets[k], lr=lr * scale) for k, scale in scaled.items() if buckets[k]
+                ]
             return AdamW(
-                params=trainable_params,
+                params=adamw_groups,
                 lr=lr,
                 weight_decay=config.weight_decay,
                 betas=(config.betas1, config.betas2),
@@ -160,6 +177,7 @@ def muon_param_groups(
     # Match by name: under full offload, ``named_params`` holds the CPU masters, which carry the model params' names.
     ngram_table_names: set[str] = set()
     norm_param_names: set[str] = set()
+    global_shapes: dict[str, tuple[int, ...]] = {}
     if model is not None:
         ngram_table_params = {
             p for module in model.modules() if isinstance(module, NGramTable) for p in module.parameters()
@@ -167,6 +185,7 @@ def muon_param_groups(
         norm_types = _norm_module_types()
         norm_params = {p for module in model.modules() if isinstance(module, norm_types) for p in module.parameters()}
         for n, p in model.named_parameters():
+            global_shapes[n] = tuple(p.shape)
             if p in ngram_table_params:
                 ngram_table_names.add(n)
             if p in norm_params:
@@ -176,7 +195,8 @@ def muon_param_groups(
         return p.ndim == 2 and ("lm_head" in n or "embed_tokens" in n or n in ngram_table_names)
 
     def muon_enabled(n: str, p: nn.Parameter) -> bool:
-        if p.ndim < 2:
+        shape = global_shapes.get(n, tuple(p.shape))
+        if len(shape) < 2:
             return False
         if "lm_head" in n or "embed_tokens" in n or n in ngram_table_names:
             return False
@@ -184,6 +204,12 @@ def muon_param_groups(
             return False
         # Expert biases should not go to Muon (and would also raise under EP).
         if "mlp.experts" in n and n.endswith("_bias"):
+            return False
+        # Depthwise conv1d ([C, 1, k]) and 1-row/1-col gate vectors ([1, D] / [D, 1]) are not 2-D matrices.
+        # Use global (unsharded) shape so uneven FSDP2 CPU-offload shards agree across all ranks.
+        if len(shape) == 3 and shape[-2] == 1:
+            return False
+        if len(shape) == 2 and min(shape) == 1:
             return False
         return True
 
@@ -194,7 +220,17 @@ def muon_param_groups(
             return config.decay_norms
         return p.ndim >= 2
 
+    scaled_groups = {
+        key: scale
+        for key, scale in (("embed_tokens", config.embed_lr_scale), ("lm_head", config.lm_head_lr_scale))
+        if scale != 1.0
+    }
+
     def route(n: str, p: nn.Parameter) -> str:
+        if p.ndim == 2:
+            for key in scaled_groups:
+                if key in n:
+                    return key
         if config.sinkhorn_embeddings and is_embedding(n, p):
             return "ngram" if n in ngram_table_names else "embeddings"
         if muon_enabled(n, p):
@@ -220,14 +256,17 @@ def muon_param_groups(
         "router": matrix_group,
         "adamw": dict(algorithm="adamw"),
     }
+    sinkhorn = dict(algorithm="sinkhorn", weight_decay=0.0, tau=SINKHORN_TAU, iters=SINKHORN_ITERS)
     if config.sinkhorn_embeddings:
-        sinkhorn = dict(algorithm="sinkhorn", weight_decay=0.0, tau=SINKHORN_TAU, iters=SINKHORN_ITERS)
         groups |= {
             "embeddings": dict(sinkhorn, lr_scale=1.0),
             "ngram": dict(sinkhorn, lr_scale=SINKHORN_NGRAM_LR_SCALE),
         }
-    # Keep no_decay last so adding or removing it never shifts earlier group indices on checkpoint resume.
+    # Keep no_decay and optional scaled embedding groups last so default group indices never shift on resume.
     groups["no_decay"] = dict(algorithm="adamw", weight_decay=0.0)
+    embed_base = sinkhorn if config.sinkhorn_embeddings else dict(algorithm="adamw")
+    for key, scale in scaled_groups.items():
+        groups[key] = dict(embed_base, lr_scale=scale)
     # The main matrix and AdamW groups always exist, even if empty.
     return [dict(params=routed[k], **g) for k, g in groups.items() if routed[k] or k in ("matrix", "adamw")]
 
