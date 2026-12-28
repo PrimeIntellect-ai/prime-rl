@@ -168,6 +168,7 @@ SUITES = {
                     f"{UNIT_MODELS}/test_fp8_utils.py",
                     f"{UNIT_MODELS}/test_fp8_grouped_gemm.py",
                     f"{UNIT_MODELS}/test_fp8_all_gather.py",
+                    f"{UNIT_MODELS}/test_nvfp4_weights.py",
                     f"{UNIT_MODELS}/test_deepseek_v41.py",
                 ),
                 models=("deepseek_v4", "deepseek_v41"),

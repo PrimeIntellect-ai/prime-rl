@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import groupby
 from pathlib import Path
 from typing import NamedTuple
@@ -26,6 +26,7 @@ import verifiers.v1 as vf
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.monitors.file.traces import get_trace_stream
 from prime_rl.monitors.file.traces.chunks import chunk_numbers, open_chunk
+from prime_rl.orchestrator.types import GroupCancellation
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import get_file_monitor_dir
 
@@ -60,6 +61,7 @@ class ArchivedEpisode:
     location: _Location
     """Stream, chunk, uncompressed offset and length after rotating the attempt."""
     group_id: str | None = None
+    elapsed_s: float | None = None
 
     @property
     def group(self) -> vf.GroupInfo | None:
@@ -70,15 +72,58 @@ class ArchivedEpisode:
         self.group_id = value.id
 
 
-SavedEpisode = vf.WireEpisode | ArchivedEpisode
+@dataclass(slots=True)
+class ArchivedCap:
+    """A terminal attempt for the rollout planner, without a fabricated verifier episode."""
+
+    id: str
+    env: vf.EnvInfo
+    task: _ArchivedTask
+    cancellation: GroupCancellation
+    group: vf.GroupInfo | None = None
 
 
-def restored_episodes(episodes: list[vf.Episode | ArchivedEpisode]) -> Iterator[tuple[vf.Episode, int | None]]:
+SavedEpisode = vf.WireEpisode | ArchivedEpisode | ArchivedCap
+WATCHDOG_NAME = "watchdog.jsonl"
+
+
+class WatchdogRecord(msgspec.Struct, omit_defaults=True):
+    env_name: str
+    id: str
+    elapsed_s: float | None = None
+    cap: GroupCancellation | None = None
+
+
+def save_watchdog(run_dir: Path, records: list[WatchdogRecord]) -> None:
+    """Write before the episode stream. A duration alone never counts as a landed episode."""
+    with (get_file_monitor_dir(run_dir) / WATCHDOG_NAME).open("ab") as file:
+        for record in records:
+            file.write(msgspec.json.encode(record) + b"\n")
+
+
+def read_watchdog(directory: Path) -> Iterator[WatchdogRecord]:
+    path = directory / WATCHDOG_NAME
+    if path.is_file():
+        with path.open("rb") as file:
+            for line in file:
+                if not line.endswith(b"\n"):
+                    break  # Interrupted append.
+                yield msgspec.json.decode(line, type=WatchdogRecord)
+
+
+def restored_episodes(
+    episodes: list[SavedEpisode],
+) -> Iterator[tuple[vf.Episode | GroupCancellation, int | None]]:
     """Yield saved episodes and their uncompressed JSON sizes in plan order. Reading a window in offset order
     keeps shuffled completions from decompressing the same frame once per row."""
     episodes.reverse()
     while episodes:
         entry = episodes.pop()
+        if isinstance(entry, ArchivedCap):
+            if entry.group is None:
+                raise ValueError("Restored cap has no planned group")
+            yield replace(entry.cancellation, group_id=entry.group.id), 0
+            continue
         if not isinstance(entry, ArchivedEpisode):
             yield entry, None
             continue
@@ -163,8 +208,8 @@ def archives(run_dir: Path) -> list[Path]:
     return sorted(monitors.glob("file.attempt_*"), key=lambda path: int(path.name.rsplit("_", 1)[1]))
 
 
-def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode]:
-    """Successful episodes from every attempt, keeping each source's first copy.
+def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode | ArchivedCap]:
+    """Successful episodes and capped attempts, keeping each source's first copy.
     The current file monitor directory joins the archives so the resumed attempt writes a
     fresh stream, plan and metrics; nothing is deleted."""
     current = get_file_monitor_dir(run_dir)
@@ -181,7 +226,7 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode]:
             "Skipping resume compatibility checks; saved episodes may use different experiment settings."
         )
     seen: dict[str, set[str]] = defaultdict(set)
-    landed: list[ArchivedEpisode] = []
+    landed: list[ArchivedEpisode | ArchivedCap] = []
     for directory in directories:
         if not skip_checks:
             saved_path = directory / CONFIG_NAME
@@ -193,6 +238,8 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode]:
             # Snapshots are resolved configs: re-validating would fill missing fields with new defaults.
             previous = msgspec.json.decode(saved_path.read_bytes())
             previous.pop("resume", None)
+            # TODO(0.16.0): remove once snapshots predating the optional watchdog age out.
+            previous.setdefault("straggler_cap", {"enabled": False, "hard_cap_s": None})
             changed = sorted(
                 key
                 for key in expected.keys() | previous.keys()
@@ -203,6 +250,19 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode]:
                     f"--resume: config differs from {saved_path} in [{', '.join(changed)}]. "
                     "Use the saved config, start a fresh run, or set --resume.skip-checks if the changes are intentional."
                 )
+        durations: dict[tuple[str, str], float] = {}
+        if config.straggler_cap.enabled:
+            for record in read_watchdog(directory):
+                if (cap := record.cap) is None:
+                    if record.elapsed_s is not None:
+                        durations[record.env_name, record.id] = record.elapsed_s
+                elif record.id not in seen[record.env_name]:
+                    if cap.reason != "capped_early" or cap.task_hash is None or cap.env_name != record.env_name:
+                        raise ValueError(f"Invalid saved cap in {directory}")
+                    seen[record.env_name].add(record.id)
+                    landed.append(
+                        ArchivedCap(record.id, vf.EnvInfo(name=record.env_name), _ArchivedTask(cap.task_hash), cap)
+                    )
         if (directory / stream).is_dir():
             archived = rotated if directory == current else directory
             for episode in read_records(directory / stream, archived / stream):
@@ -210,6 +270,7 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode]:
                 ids = seen[episode.env.name or episode.env.id]
                 if episode.id not in ids:
                     ids.add(episode.id)
+                    episode.elapsed_s = durations.get((episode.env.name or episode.env.id, episode.id))
                     landed.append(episode)
     if current.is_dir():
         current.rename(rotated)

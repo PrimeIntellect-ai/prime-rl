@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from prime_rl.monitors.file.traces import get_trace_dir
+from prime_rl.monitors.file.traces.index import trace_count
 
 if TYPE_CHECKING:
     from verifiers.v1.delta import EpisodeAssembly
@@ -199,8 +200,8 @@ def trace_row(record: dict[str, Any]) -> dict[str, Any]:
         "trace": record.get("id"),
         "agent": (record.get("agent") or {}).get("name", "agent"),
         "stage": stage(record),
-        "turns": record.get("num_turns"),
-        "branches": record.get("num_branches"),
+        "turns": trace_count(record.get("num_turns")),
+        "branches": trace_count(record.get("num_branches")),
         "input_tokens": record.get("num_input_tokens"),
         "output_tokens": record.get("num_output_tokens"),
         "cost": (record.get("usage") or {}).get("cost"),
@@ -284,9 +285,10 @@ def main() -> None:
     for row in rows:
         elapsed = f"{row['elapsed']:.0f}s" if row.get("elapsed") is not None else "-"
         dispatched = time.strftime("%H:%M:%S", time.localtime(row["started"])) if row.get("started") else "--:--:--"
+        turns = row["turns"] if row["turns"] is not None else "-"
         print(
             f"{dispatched}  {(row['trace'] or '-')[:8]:8s}  {row.get('kind', ''):5s} {row.get('env', ''):20s} {str(row.get('task', '')):24s} "
-            f"{row['stage']:9s} turns {row['turns']:3d}  in {row['input_tokens']:>7d} out {row['output_tokens']:>7d}  "
+            f"{row['stage']:9s} turns {turns:>3}  in {row['input_tokens']:>7d} out {row['output_tokens']:>7d}  "
             f"{elapsed:>6s}  {row['last'][:60]}"
         )
 

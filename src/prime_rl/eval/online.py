@@ -212,8 +212,8 @@ async def run_online_eval(config: SFTOnlineEvalConfig) -> None:
 
 def wire_online_eval(config: SFTOnlineEvalConfig, wiring: Wiring) -> SFTOnlineEvalConfig:
     """``config`` with its client pointed at the run's inference on the hosts of ``wiring``."""
-    client, roles = wire_inference_client(config.client, config.inference_metrics_roles, config.inference, wiring)
-    return copy_validated(config, client=dump_resolved_config(client), inference_metrics_roles=roles)
+    client = wire_inference_client(config.client, config.inference, wiring)
+    return copy_validated(config, client=dump_resolved_config(client))
 
 
 def run(config: SFTOnlineEvalConfig) -> None:

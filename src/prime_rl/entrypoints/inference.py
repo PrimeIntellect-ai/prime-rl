@@ -56,6 +56,7 @@ def inference_local(config: InferenceConfig):
 
 
 def inference(config: InferenceConfig):
+    slurm.check_launcher(config)
     if config.slurm is not None:
         inference_slurm(config)
     else:

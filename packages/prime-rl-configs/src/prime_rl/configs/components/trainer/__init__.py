@@ -60,6 +60,12 @@ class TrainerSection(BaseTrainerConfig):
             )
         return self
 
+    @model_validator(mode="after")
+    def validate_moe_balance_unsupported_in_rl(self):
+        if self.model.moe_balance is not None:
+            raise ValueError("model.moe_balance is only supported in supervised training (sft / pretrain).")
+        return self
+
 
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the

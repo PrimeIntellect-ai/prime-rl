@@ -58,6 +58,8 @@ class GroupCancellation:
     cap_threshold_s: float | None = None
     elapsed_s: float | None = None
     policy_version: int | None = None
+    dispatch_id: str | None = None
+    task_hash: str | None = None
 
 
 @dataclass(frozen=True)

@@ -26,7 +26,7 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
     policy). Tears down at module scope.
     """
     # The rl entrypoint's --clean wipes the rl output_dir on start,
-    # so park the reference-server log next to it instead of inside it.
+    # so park the reference-server outputs and log next to it instead of inside it.
     ref_log_dir = output_dir.parent / f"{output_dir.name}_ref"
     ref_log_dir.mkdir(parents=True, exist_ok=True)
     log_path = ref_log_dir / "ref_inference.log"
@@ -34,6 +34,8 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
         "uv",
         "run",
         "inference",
+        "--output-dir",
+        ref_log_dir.as_posix(),
         "--vllm.model",
         "PrimeIntellect/Qwen3-0.6B-Reverse-Text-RL",
         "--server.port",

@@ -1099,6 +1099,8 @@ class Dispatcher:
                 count=1,
                 reason=reason,
                 task_key=meta.task.key,
+                task_hash=meta.task.hash,
+                dispatch_id=meta.dispatch_id,
                 cap_threshold_s=cap_threshold_s,
                 elapsed_s=elapsed_s,
                 policy_version=policy_version,

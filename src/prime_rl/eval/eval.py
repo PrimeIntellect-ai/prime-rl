@@ -25,7 +25,7 @@ class Eval:
 
     async def run(self, *, start_pools: PoolLauncher | None = None) -> None:
         config = self.config
-        landed: list[resume.ArchivedEpisode] = []
+        landed: list[resume.ArchivedEpisode | resume.ArchivedCap] = []
         if config.resume:
             # read and set aside before the monitors start: the resumed attempt writes a fresh stream
             landed = resume.take_landed(config.run_dir, config)
@@ -46,7 +46,7 @@ class Eval:
         del landed
         if config.resume:
             get_logger().info(
-                f"Resuming from the trace stream: {len(restored)} episodes restored, "
+                f"Resuming from the trace stream: {len(restored)} attempts restored, "
                 f"{sum(request.rollouts or 0 for request in self.runner.eval_source.queue)} rollouts owed"
             )
 

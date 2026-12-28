@@ -123,8 +123,10 @@ class EvalRunner:
         self.run_id = os.environ.get("PRL_RUN_ID") or uuid.uuid4().hex
 
         get_logger().info(f"Initializing inference pool (base_url={config.client.base_url}, model={config.model})")
-        self.clients = InferenceClient(config.client, model_name=config.model)
-        self.admin_plane = AdminPlane(config.client, roles=config.inference_metrics_roles)
+        self.clients = InferenceClient(
+            config.client, model_name=config.model, release_sessions=isinstance(config, SFTOnlineEvalConfig)
+        )
+        self.admin_plane = AdminPlane(config.client)
 
         get_logger().info("Loading eval environment(s)")
         self.eval_envs = EvalEnvs(
@@ -199,8 +201,7 @@ class EvalRunner:
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor.
         self.inference_metrics = InferenceMetricsCollector(
-            self.admin_plane.clients,
-            roles=config.inference_metrics_roles,
+            self.admin_plane,
             on_load=self.concurrency.observe,
         )
         # A pinned cap needs no load signal. Its first scrape can run in the background
@@ -209,9 +210,8 @@ class EvalRunner:
             config.concurrency.min_inflight != config.concurrency.max_inflight
             and not await self.inference_metrics.probe()
         ):
-            urls = ", ".join(str(client.base_url) for client in self.admin_plane.clients)
             raise ValueError(
-                f"No engine metrics at {urls} - adaptive concurrency has no load signal. "
+                f"No engine metrics at {self.admin_plane.client.base_url} - adaptive concurrency has no load signal. "
                 "The endpoint does not expose vLLM /metrics (e.g. an external inference API); "
                 "pin the concurrency with `-c N` (concurrency.min_inflight = max_inflight = N)."
             )
@@ -226,13 +226,23 @@ class EvalRunner:
         )
 
     @staticmethod
-    def _restore_batches(restored: list[vf.Episode | resume.ArchivedEpisode]) -> Iterator[list[EpisodeHead]]:
+    def _restore_batches(restored: list[resume.SavedEpisode]) -> Iterator[list[DispatchResult]]:
+        durations = {
+            (entry.env.name or entry.env.id, entry.id): entry.elapsed_s
+            for entry in restored
+            if isinstance(entry, resume.ArchivedEpisode) and entry.elapsed_s is not None
+        }
         # Amortize thread handoffs and monitor writes for small traces.
         # A large or unsized record ends the batch.
         batch = []
         size = 0
         for episode, length in resume.restored_episodes(restored):
-            batch.append(restored_head(episode))
+            if isinstance(episode, GroupCancellation):
+                batch.append(episode)
+            else:
+                head = restored_head(episode)
+                head._elapsed_s = durations.get((episode.env.name or episode.env.id, episode.id))
+                batch.append(head)
             size += length or 0
             if length is None or size >= 1 << 20 or len(batch) == 32:
                 yield batch
@@ -253,7 +263,7 @@ class EvalRunner:
         fired: list[str],
         step: int,
         *,
-        restored: Sequence[vf.Episode | resume.ArchivedEpisode] = (),
+        restored: Sequence[resume.SavedEpisode] = (),
         superseding_step: Callable[[], int | None] | None = None,
     ) -> None:
         """Run the epoch ``EvalSource.trigger`` queued for ``step`` in the fired envs and
@@ -310,6 +320,7 @@ class EvalRunner:
                 if (
                     self.straggler_watchdog is not None
                     and cancellation_task is None
+                    and pages is None
                     and self.dispatcher.out_q.empty()
                     and (poll_now := time.monotonic()) >= next_watchdog_at
                 ):
@@ -323,20 +334,8 @@ class EvalRunner:
                     if page is None:
                         pages = None
                     else:
-                        # Write the page once, then account for each episode in order.
-                        await log_arrival(page, "eval", step)
-                        page.reverse()
-                        while page:
-                            restored_episode = page.pop()
-                            if self.straggler_watchdog is not None:
-                                self.straggler_watchdog.observe_episode(
-                                    restored_episode,
-                                    env_name=episode_env_name(restored_episode),
-                                    step=step,
-                                )
-                            if (eval_batch := self.eval_sink.add(restored_episode)) is not None:
-                                await self.finalize_eval_batch(eval_batch)
-                                pending.discard(eval_batch.env_name)
+                        await self.land_ready(page, step, pending)
+                        del page
                         arrivals = min(32, self.dispatcher.out_q.qsize())
                         if not arrivals or not pending:
                             continue
@@ -347,7 +346,7 @@ class EvalRunner:
                     if watch_poll:
                         timeout = (
                             max(0.0, min(POLL_INTERVAL_S, next_watchdog_at - time.monotonic()))
-                            if self.straggler_watchdog is not None and cancellation_task is None
+                            if self.straggler_watchdog is not None and cancellation_task is None and pages is None
                             else POLL_INTERVAL_S
                         )
                         item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=timeout)
@@ -370,6 +369,7 @@ class EvalRunner:
                     pending
                     and self.straggler_watchdog is not None
                     and cancellation_task is None
+                    and pages is None
                     and self.dispatcher.out_q.empty()
                     and (poll_now := time.monotonic()) >= next_watchdog_at
                 ):
@@ -429,6 +429,17 @@ class EvalRunner:
 
     async def land_ready(self, items: list[DispatchResult], step: int, pending: set[str]) -> None:
         """Log the ready records together, then account for each result in queue order."""
+        if self.straggler_watchdog is not None and isinstance(self.config, EvalConfig):
+            records = []
+            for item in items:
+                if isinstance(item, EpisodeHead) and item._elapsed_s is not None:
+                    records.append(resume.WatchdogRecord(episode_env_name(item), item.id, elapsed_s=item._elapsed_s))
+                elif isinstance(item, GroupCancellation) and item.reason == "capped_early":
+                    if item.dispatch_id is None or item.task_hash is None:
+                        raise ValueError("Capped rollout has no dispatch identity or task hash")
+                    records.append(resume.WatchdogRecord(item.env_name, f"cap:{item.dispatch_id}", cap=item))
+            if records:
+                await asyncio.to_thread(resume.save_watchdog, self.run_dir, records)
         await log_arrival([item for item in items if isinstance(item, EpisodeHead)], "eval", step)
         for item in items:
             if isinstance(item, GroupCancellation):
