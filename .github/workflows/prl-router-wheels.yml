@@ -29,13 +29,13 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
           persist-credentials: false
-      # No cache: a release from main builds the ref it is given, and must not write what other workflows restore.
-      - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
-        with:
-          enable-cache: false
-      # Pinned: a release builds the source of its tag, which cannot follow the lints of a newer clippy.
-      - name: Install Rust
-        run: rustup toolchain install 1.100.1 --profile minimal --component clippy && rustup default 1.100.1
+      # Pin and install Rust before setup-uv / cargo; avoid setup-uv (triggers CodeQL cache-poisoning on workflow_dispatch ref).
+      - name: Install Rust and uv
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustup default 1.100.1
+          curl -LsSf https://astral.sh/uv/0.10.9/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Lint and test
         working-directory: packages/prl-router
         run: cargo clippy --release --all-targets -- -D warnings && cargo test --release
@@ -49,10 +49,14 @@ jobs:
           fi
           sed -i "0,/^version = .*/s//version = \"$version\"/" packages/prl-router/Cargo.toml
       - name: Build the manylinux wheel
+        env:
+          UV_NO_CACHE: "1"
         run: >
           uvx --from 'maturin[zig]>=1.9,<2' maturin build --release --zig
           --compatibility manylinux_2_28 -m packages/prl-router/Cargo.toml -o dist
       - name: Check the wheel installs the router
+        env:
+          UV_NO_CACHE: "1"
         run: |
           uv venv /tmp/check && uv pip install --python /tmp/check dist/*.whl
           /tmp/check/bin/prl-router --version
