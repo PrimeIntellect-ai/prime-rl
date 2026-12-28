@@ -371,13 +371,20 @@ class InferenceMetricsCollector:
                 return None
 
         results = await asyncio.gather(*[fetch(endpoint) for endpoint in self.endpoints])
-        samples = [
-            EngineSample(endpoint=endpoint, engine_label=engine_label, timestamp=now, snapshot=snapshot)
-            for endpoint, text in zip(self.endpoints, results)
-            if text is not None
-            for engine_label, snapshot in sorted(parse_prometheus_text(text).items())
-        ]
+        try:
+            samples = [
+                EngineSample(endpoint=endpoint, engine_label=engine_label, timestamp=now, snapshot=snapshot)
+                for endpoint, text in zip(self.endpoints, results)
+                if text is not None
+                for engine_label, snapshot in sorted(parse_prometheus_text(text).items())
+            ]
+        except Exception:
+            if self.on_load is not None:
+                self.on_load([])
+            raise
         if not samples:
+            if self.on_load is not None:
+                self.on_load([])
             return
 
         await asyncio.gather(*[self.fetch_max_model_len(endpoint) for endpoint in self.endpoints])
