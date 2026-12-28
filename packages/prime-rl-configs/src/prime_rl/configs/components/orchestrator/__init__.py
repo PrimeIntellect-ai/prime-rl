@@ -276,17 +276,7 @@ class OrchestratorSection(BaseConfig):
 
     @model_validator(mode="after")
     def validate_renderer_auto_resolves(self):
-        """Reject the silent DefaultRenderer fallback at config time.
-
-        When ``renderer.name='auto'`` and the model isn't in
-        ``MODEL_RENDERER_MAP``, ``create_renderer`` would fall back to
-        ``DefaultRenderer``. That fallback doesn't fix the
-        position-dependent chat-template bug the renderer client exists
-        to solve, and rejects envs that pass tools (the rollout dies
-        with "RendererPool does not support tools") unless
-        ``DefaultRendererConfig.tool_parser`` is configured. Surface at
-        config time so ``--dry-run`` reports the error.
-        """
+        """Reject a model without a registered renderer at config time, so ``--dry-run`` reports it."""
         if self.renderer.name != "auto":
             return self
         from renderers.base import MODEL_RENDERER_MAP
@@ -295,17 +285,9 @@ class OrchestratorSection(BaseConfig):
         if model_id in MODEL_RENDERER_MAP:
             return self
         raise ValueError(
-            f"orchestrator.renderer.name='auto' but "
-            f"{model_id!r} is not in renderers.base.MODEL_RENDERER_MAP, so it "
-            f"would silently fall back to DefaultRenderer. Pick one: "
-            f"(a) [orchestrator.renderer] name='default' — for fine-tunes / "
-            f"vendored mirrors with custom chat templates (DefaultRenderer "
-            f"calls apply_chat_template); set tool_parser=<name> if the env "
-            f"uses tools. "
-            f"(b) [orchestrator.renderer] name=<model-specific renderer> — "
-            f"if {model_id!r} is template-identical to a mapped family "
-            f"(and ideally also add it upstream to "
-            f"renderers.base.MODEL_RENDERER_MAP)."
+            f"orchestrator.renderer.name='auto', but no renderer is registered for {model_id!r}. "
+            f"If its chat template is identical to that of a supported family, set [orchestrator.renderer] name to "
+            f"that renderer. Otherwise add a renderer for it, in the renderers package or as name='custom'."
         )
 
     @model_validator(mode="after")

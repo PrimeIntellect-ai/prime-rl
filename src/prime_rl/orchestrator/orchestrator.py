@@ -86,6 +86,7 @@ from prime_rl.orchestrator.types import (
     DispatchResult,
     EvalBatch,
     GroupCancellation,
+    GroupState,
     Policy,
     Progress,
     TrainBatch,
@@ -1384,9 +1385,12 @@ class Orchestrator:
         names = set(self.train_envs.names)
         self.train_sink.load_state_dict(work["sink"])
         self.train_source.adopt_open_groups(work["open_groups"], work["reopened"])
-        self.dispatcher.resume_open_work(
-            [group for group in work["groups"] if group.env_name in names], work["episodes"]
-        )
+        groups = [
+            GroupState(**{**group, "task": self.train_envs.get(group["env_name"]).build_task(group["task"])})
+            for group in work["groups"]
+            if group["env_name"] in names
+        ]
+        self.dispatcher.resume_open_work(groups, work["episodes"])
         self.staged.extend(result for result in work["results"] if result_env_name(result) in names)
         batch: TrainBatch | None = work["batch"]
         if batch is not None:

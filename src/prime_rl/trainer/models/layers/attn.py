@@ -484,6 +484,21 @@ class AttentionConfig:
     output_bias: bool = False
 
 
+def qkv_head_partitions(
+    attn: nn.Module, num_kv_heads: int, head_dim: int
+) -> dict[nn.Parameter, tuple[int, ...] | None]:
+    """Per-head Muon partitions for an attention module: split Q (including per-head gates) and K per head,
+    keep V and O whole (DeepSeek-V4.1)."""
+    q = (head_dim,) * (attn.q_proj.out_features // head_dim)
+    k = (head_dim,) * num_kv_heads
+    qkv_proj = getattr(attn, "qkv_proj", None)
+    if qkv_proj is not None:
+        partitions: dict[nn.Parameter, tuple[int, ...] | None] = {qkv_proj.weight: q + k + (num_kv_heads * head_dim,)}
+    else:
+        partitions = {attn.q_proj.weight: q, attn.k_proj.weight: k, attn.v_proj.weight: None}
+    return partitions | {attn.o_proj.weight: None}
+
+
 # TODO: Does torch compile support config._attn_implementation forking?
 # If so, we can combine FlashAttention variants into one class
 # Otherwise, do ABC or something to make the signatures match
@@ -549,6 +564,9 @@ class FlashAttention(nn.Module):
         if self.qkv_proj is None:
             return self.q_proj(hidden_states), self.k_proj(hidden_states), self.v_proj(hidden_states)
         return self.qkv_proj(hidden_states).split(self.qkv_sizes, dim=-1)
+
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        return qkv_head_partitions(self, self.qkv_sizes[1] // self.head_dim, self.head_dim)
 
     def _compute_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens, max_seqlen):
         """Run the flash attention kernel. q/k/v are [total_tokens, heads, dim]."""

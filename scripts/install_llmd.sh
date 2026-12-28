@@ -5,15 +5,11 @@
 #   - pd-sidecar  : decode-side proxy for P/D disaggregation
 #   - envoy       : the data-plane proxy that calls the EPP via ext_proc
 #
-# epp/pd-sidecar are built from a pinned llm-d-router commit. We currently build
-# from a small fork that adds P/D disaggregation for vLLM's token-in
-# /inference/v1/generate endpoint (prime-rl's renderer / TITO rollout path) —
-# upstream's pd-sidecar only disaggregates the OpenAI endpoints, so token-in P/D
-# silently runs decode-only. The fork is pending upstream PR
-# llm-d/llm-d-router#1458; switch LLMD_ROUTER_REPO back to the upstream repo and
-# bump LLMD_ROUTER_REF once it merges. The fork is branched off the upstream
-# commit that added the EPP vllmhttp parser (PR #1248), which the renderer path
-# also needs.
+# epp/pd-sidecar are built from a pinned upstream llm-d-router commit, the first
+# with both pieces prime-rl's renderer / TITO rollout path needs: the EPP
+# vllmhttp parser (PR #1248) and pd-sidecar P/D disaggregation for vLLM's
+# token-in /inference/v1/generate endpoint (PR #1458). Without #1458, token-in
+# P/D silently runs decode-only.
 #
 # System Go is not required: a Go toolchain is vendored under third_party/llmd/go
 # and used to bootstrap; GOTOOLCHAIN=auto fetches the exact version the module
@@ -23,8 +19,8 @@
 # Cluster compute nodes have no docker daemon.
 set -euo pipefail
 
-LLMD_ROUTER_REPO="${LLMD_ROUTER_REPO:-https://github.com/S1ro1/llm-d-router.git}"
-LLMD_ROUTER_REF="${LLMD_ROUTER_REF:-1ca4243ec84c657b4a5f507a1776d6c15a618d5b}"
+LLMD_ROUTER_REPO="${LLMD_ROUTER_REPO:-https://github.com/llm-d/llm-d-router.git}"
+LLMD_ROUTER_REF="${LLMD_ROUTER_REF:-363ce3a3ab310980a526553fc4fcf968d7e04321}"
 GO_BOOTSTRAP_VERSION="${GO_BOOTSTRAP_VERSION:-1.23.4}"
 ENVOY_VERSION="${ENVOY_VERSION:-1.36.0}"
 ENVOY_IMAGE="${ENVOY_IMAGE:-envoyproxy/envoy:v${ENVOY_VERSION}}"
