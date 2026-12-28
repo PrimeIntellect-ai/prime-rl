@@ -313,6 +313,7 @@ class EngineConfig(EngineSection, ComponentConfig):
             port=self.server.port,
             liveness_timeout_seconds=self.server.liveness_timeout_seconds,
             admin_token_var=self.server.admin_token_var,
+            allow_unauthenticated_admin=self.server.allow_unauthenticated_admin,
         )
 
         extra_fields = self.vllm.model_extra or {}

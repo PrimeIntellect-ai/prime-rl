@@ -224,12 +224,14 @@ The `rl` and `sft` launchers handle the token themselves, locally and on SLURM: 
 
 A standalone `eval` generates no token: set `PRIME_RL_ADMIN_TOKEN` yourself to guard its control API. It starts its env worker pools without it.
 
-When you start the pieces yourself — a standalone `inference` server with a separate `orchestrator` — set `PRIME_RL_ADMIN_TOKEN` to the same value on both sides. Without it (or its digest) a standalone server's admin routes, and a control API, accept every request and log a warning at startup. To make the inference server refuse to start instead:
+When you start the pieces yourself — a standalone `inference` server with a separate `orchestrator` — set `PRIME_RL_ADMIN_TOKEN` to the same value on both sides. Without it (or its digest) a standalone server still serves inference, but its admin routes reject every request. A control API without it accepts every request. Both log a warning at startup. To make the inference server refuse to start instead:
 
 ```toml
 [inference.server]              # or [server] for the standalone inference entrypoint
 require_admin_token = true
 ```
+
+On a port that only trusted clients can reach, `allow_unauthenticated_admin = true` opens the admin routes of a server without a token.
 
 The variable name is configurable: `inference.server.admin_token_var`, `orchestrator.model.client.admin_token_var`, and `admin_token_var` in each `[control]` block. Only the name lives in the config; the token itself is never written to it.
 

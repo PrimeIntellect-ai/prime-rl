@@ -27,10 +27,13 @@ logger = init_logger("vllm.entrypoints.launchers.api_server.entry")
 
 
 def require_admin_token(request: Request) -> None:
-    """Reject the request unless it carries the server's admin token. A server started without one accepts every request."""
+    """Reject the request unless it carries the server's admin token. A server started without one rejects every
+    request, unless its config allows unauthenticated ones."""
     expected = request.app.state.admin_token_digest
     if expected is None:
-        return
+        if request.app.state.allow_unauthenticated_admin:
+            return
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "The server has no admin token, so its admin routes are off")
     if not admin_token_matches(request.headers.get(ADMIN_TOKEN_HEADER), expected):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing or invalid admin token")
 
@@ -178,10 +181,12 @@ async def custom_init_app_state(
 
     state.liveness_timeout_seconds = args.liveness_timeout_seconds
     state.admin_token_digest = expected_admin_digest(args.admin_token_var)
+    state.allow_unauthenticated_admin = args.allow_unauthenticated_admin
     if state.admin_token_digest is None:
+        behavior = "accept unauthenticated" if args.allow_unauthenticated_admin else "reject all"
         logger.warning(
             f"${args.admin_token_var} and ${digest_var(args.admin_token_var)} are not set: the admin routes (weight updates, pause/resume, "
-            "broadcaster setup, LoRA loading) accept unauthenticated requests"
+            f"broadcaster setup, LoRA loading) {behavior} requests"
         )
 
     # Swap in our ServingTokens subclass for /inference/v1/generate so the

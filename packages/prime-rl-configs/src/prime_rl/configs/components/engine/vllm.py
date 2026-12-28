@@ -22,10 +22,13 @@ class ServerConfig(BaseConfig):
     """Timeout in seconds for the ``/liveness`` endpoint's internal vLLM worker RPC. Health checks polling this endpoint should use a timeout at least this high."""
 
     admin_token_var: str = "PRIME_RL_ADMIN_TOKEN"
-    """Name of the environment variable holding the admin token. When it, or ``<name>_SHA256`` holding the token's SHA-256 digest, is set, the admin routes (weight updates, pause/resume, broadcaster setup, LoRA loading) reject requests whose ``X-Prime-Admin-Token`` header does not match it."""
+    """Name of the environment variable holding the admin token. The admin routes (weight updates, pause/resume, broadcaster setup, LoRA loading) reject requests whose ``X-Prime-Admin-Token`` header does not match it, or ``<name>_SHA256`` holding the token's SHA-256 digest. When neither is set, they reject every request."""
 
     require_admin_token: bool = False
-    """Refuse to start when neither ``admin_token_var`` nor its ``_SHA256`` digest variable is set, instead of serving the admin routes without authentication."""
+    """Refuse to start when neither ``admin_token_var`` nor its ``_SHA256`` digest variable is set, instead of serving with the admin routes off."""
+
+    allow_unauthenticated_admin: bool = False
+    """Accept every admin request when neither ``admin_token_var`` nor its ``_SHA256`` digest variable is set. Anyone who can reach the port can then replace the served weights."""
 
 
 # Valid vLLM max_lora_rank values (`vllm.config.lora.MaxLoRARanks`), excluding 1 so
