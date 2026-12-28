@@ -87,6 +87,7 @@ function fmtNum(v) {
   return v.toPrecision(4).replace(/(\.\d*?)0+$/, "$1").replace(/\.$/, "");
 }
 const fmtReward = (v) => (v == null || Number.isNaN(v) ? "n/a" : v.toFixed(3));
+const fmtCount = (n) => (Number.isSafeInteger(n) && n >= 0 ? String(n) : "");
 /* compact human counts that never overflow: 1.1K, 2.2M, 3.3B */
 function fmtCompact(n) {
   if (n == null || Number.isNaN(n)) return "n/a";
@@ -612,7 +613,8 @@ function evalProgressHtml(env, idx, live) {
     const mark = outcomeClass(series, i);
     const reward = series.reward?.[i];
     const note = mark === "err" ? " · error" : mark === "timeout" ? " · timeout" : "";
-    return { cls: mark, attrs: `data-line="${series.line?.[i]}" title="#${series.line?.[i]} · reward ${reward != null ? fmtReward(reward) : "n/a"}${note}"` };
+    const line = fmtCount(series.line?.[i]);
+    return { cls: mark, attrs: `data-line="${line}" title="#${line} · reward ${reward != null ? fmtReward(reward) : "n/a"}${note}"` };
   });
   const running = live.map((r) => ({ attrs: `${r.trace ? `data-live="${esc(r.trace)}"` : ""} title="${esc(r.stage)} · ${esc(r.task ?? "")}"` }));
   return progressHtml(blockBarHtml(done, running, total), idx.length, total, { name: esc(env) });
@@ -844,7 +846,7 @@ function swarmTipHtml(entry, point) {
     if (point.err) rows.push(row("errors", point.group ? "in a rollout" : "yes"));
     if (point.timeout) rows.push(row("timeout", point.group ? "in a rollout" : "yes"));
     rows.push(row("", point.group ? "click opens its first rollout" : "click opens the trace"));
-    return `<div class="tip-head">${point.group ? `task ${esc(point.group.slice(0, 8))}` : `episode #${point.line}`}</div>${rows.join("")}`;
+    return `<div class="tip-head">${point.group ? `task ${esc(point.group.slice(0, 8))}` : `episode #${fmtCount(point.line)}`}</div>${rows.join("")}`;
   }
   const rows = entry.rows ?? SWARM_STAT_ROWS.map((k) => [k, entry.fmt(entry.stats[k])]);
   return `<div class="tip-head">${esc(entry.label)} · ${fmtCompact(entry.stats.n)} ${entry.points[0]?.group ? "tasks" : "episodes"}</div>${rows.map(([k, v]) => row(k, v)).join("")}`;
@@ -1082,11 +1084,12 @@ function drawComposition(pane, model, { kind, fmt, time, color }) {
   // catches the gaps and the label too
   const strips = shown
     .map((r, n) => {
+      const line = fmtCount(r.line);
       const y = n * (SH + GAP);
       let sxPos = PAD_L;
       const parts = kids.length ? r.parts : [{ name: segments[0].name, v: r.total }];
       const t = tip(
-        `<div class="tip-head">episode #${r.line} · ${fmt(r.total)}</div>` +
+        `<div class="tip-head">episode #${line} · ${fmt(r.total)}</div>` +
           parts.map((p) => rowTip(p.name, `${fmt(p.v)} · ${Math.round((p.v / (r.total || 1)) * 100)}%`)).join("") +
           `${r.err ? rowTip("errors", "yes") : ""}${r.timeout ? rowTip("timeout", "yes") : ""}${rowTip("", "click opens the trace")}`
       );
@@ -1094,14 +1097,14 @@ function drawComposition(pane, model, { kind, fmt, time, color }) {
         .map((p) => {
           const w = sx(p.v);
           if (w <= 0) return "";
-          const html = `<rect class="tm-strip-seg" data-tip="${t}" data-row="${n}" data-part="${esc(p.name)}" data-line="${r.line}" x="${sxPos.toFixed(1)}" y="${y}" width="${Math.max(1, w - 1).toFixed(1)}" height="${SH}" fill="${color(p.name)}"></rect>`;
+          const html = `<rect class="tm-strip-seg" data-tip="${t}" data-row="${n}" data-part="${esc(p.name)}" data-line="${line}" x="${sxPos.toFixed(1)}" y="${y}" width="${Math.max(1, w - 1).toFixed(1)}" height="${SH}" fill="${color(p.name)}"></rect>`;
           sxPos += w;
           return html;
         })
         .join("");
       return (
-        `<rect class="tm-row-hit" data-tip="${t}" data-row="${n}" data-line="${r.line}" x="0" y="${y - GAP / 2}" width="${W}" height="${SH + GAP}"></rect>` +
-        `<text class="hax tm-line ${markClass(r)}" data-row="${n}" x="${PAD_L - 6}" y="${y + SH - 1}" style="text-anchor:end">#${r.line}</text>${segs}`
+        `<rect class="tm-row-hit" data-tip="${t}" data-row="${n}" data-line="${line}" x="0" y="${y - GAP / 2}" width="${W}" height="${SH + GAP}"></rect>` +
+        `<text class="hax tm-line ${markClass(r)}" data-row="${n}" x="${PAD_L - 6}" y="${y + SH - 1}" style="text-anchor:end">#${line}</text>${segs}`
       );
     })
     .join("");
@@ -2665,7 +2668,7 @@ function renderLogPanes() {
     el.className = "log-pane merged";
     el.dataset.comp = "__merged__";
     el.innerHTML =
-      `<div class="log-pane-head"><span class="lp-title">${panes.map((p) => p.title).join(" \u00b7 ")}</span>` +
+      `<div class="log-pane-head"><span class="lp-title">${panes.map((p) => esc(p.title)).join(" \u00b7 ")}</span>` +
       `<span class="lp-count"></span><div class="spacer"></div></div>` +
       `<div class="log-pane-stream"></div>`;
     container.appendChild(el);
@@ -2678,7 +2681,7 @@ function renderLogPanes() {
     el.className = `log-pane${logs.maximized === pane.comp ? " maximized" : ""}`;
     el.dataset.comp = pane.comp;
     el.innerHTML =
-      `<div class="log-pane-head"><span class="lp-title">${pane.title}</span>` +
+      `<div class="log-pane-head"><span class="lp-title">${esc(pane.title)}</span>` +
       (pane.merged
         ? `<span class="lp-count muted">${files.length} file${files.length === 1 ? "" : "s"} merged</span>`
         : `<select class="lp-file">${files
@@ -3204,8 +3207,9 @@ function episodeRowHtml(ep) {
   const failed = !ep.ok;
   const phase = failed ? "error" : "done";
   const dispatched = ep.dispatch ?? (ep.arrival != null && ep.duration != null ? ep.arrival - ep.duration : null);
-  return `<tr data-line="${ep.line}" class="${episodeRowClass(ep)}" title="${esc(episodeRowTitle(ep))}">
-        <td class="muted">${ep.line}</td>
+  const line = fmtCount(ep.line);
+  return `<tr data-line="${line}" class="${episodeRowClass(ep)}" title="${esc(episodeRowTitle(ep))}">
+        <td class="muted">${line}</td>
         <td><span class="badge stage stage-${phase}">${phase}</span></td>
         <td class="muted nowrap">${fmtSpan(dispatched, ep.arrival, ep.duration)}</td>
         <td class="muted">${esc(ep.kind ?? "")}</td>
@@ -3216,8 +3220,8 @@ function episodeRowHtml(ep) {
             ? `<span class="muted">in</span> ${fmtCompact(ep.input_tokens ?? 0)} <span class="muted">· out</span> ${fmtCompact(ep.output_tokens ?? 0)}`
             : ""
         }</td>
-        <td>${ep.turns ?? ""}</td>
-        <td>${ep.branches ?? ""}</td>
+        <td>${fmtCount(ep.turns)}</td>
+        <td>${fmtCount(ep.branches)}</td>
         <td class="muted">${esc(ep.stop_condition ?? "")}</td>
         <td class="${rewardClass(ep.reward)}">${fmtReward(ep.reward)}</td>
       </tr>`;
@@ -3234,8 +3238,8 @@ function liveRowHtml(r) {
         <td>${esc(r.env ?? "?")}</td>
         <td class="muted" title="${esc(r.group ?? "")}">${r.group ? esc(r.group.slice(0, 8)) : ""}</td>
         <td>${r.turns ? `<span class="muted">in</span> ${fmtCompact(r.input_tokens ?? 0)} <span class="muted">· out</span> ${fmtCompact(r.output_tokens ?? 0)}` : ""}</td>
-        <td>${r.turns ?? ""}</td>
-        <td>${r.branches ?? ""}</td>
+        <td>${fmtCount(r.turns)}</td>
+        <td>${fmtCount(r.branches)}</td>
         <td class="muted">${esc(r.stop_condition ?? "")}</td>
         <td></td>
       </tr>`;
@@ -3501,9 +3505,10 @@ function tmItemHtml(item) {
     );
   }
   const e = item;
+  const line = fmtCount(e.line);
   return (
-    `<div class="tm-item ${rolloutActive(item) ? "active" : ""} ${episodeRowClass(e)}" data-line="${e.line}" title="${esc(episodeRowTitle(e))}">` +
-    `<span class="tm-num">#${e.line}</span><span class="tm-env muted" title="${esc(e.env ?? "")}">${esc(e.env ?? "")}</span>` +
+    `<div class="tm-item ${rolloutActive(item) ? "active" : ""} ${episodeRowClass(e)}" data-line="${line}" title="${esc(episodeRowTitle(e))}">` +
+    `<span class="tm-num">#${line}</span><span class="tm-env muted" title="${esc(e.env ?? "")}">${esc(e.env ?? "")}</span>` +
     `<span class="tm-reward ${rewardClass(e.reward)}">${fmtReward(e.reward)}</span></div>`
   );
 }
