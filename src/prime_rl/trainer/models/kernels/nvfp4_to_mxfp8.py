@@ -4,6 +4,8 @@ import torch
 import triton
 import triton.language as tl
 
+from prime_rl.trainer.models.kernels.fp8_utils import _amax
+
 _BLOCK_COLS = 64
 
 
@@ -40,14 +42,17 @@ def _nvfp4_to_mxfp8_kernel(
     row_scale = tl.load(row_scale_ptr + batch * row_scale_batch_stride + r * row_scale_row_stride)
     x = value * block_scale * row_scale[:, None]
 
-    # torchao's RCEIL scale: 2^ceil(log2(amax / 448)) as a biased E8M0 exponent (0 for zero or subnormal amax / 448)
-    descale = tl.math.div_rn(tl.max(tl.abs(x), axis=0), 448.0)
+    # RCEIL E8M0 scale: byte 0 for zero or subnormal descales; byte 255 and NaN propagation for NaN/Inf.
+    descale = tl.math.div_rn(_amax(x, 0), 448.0)
     bits = descale.to(tl.int32, bitcast=True)
     exponent_field = (bits >> 23) & 0xFF
     ceil_log2 = exponent_field - 127 + ((bits & 0x7FFFFF) != 0).to(tl.int32)
     biased = tl.where(exponent_field == 0, 0, tl.minimum(ceil_log2, 127) + 127)
     reciprocal = tl.where(biased == 0, 1.0, ((254 - biased) << 23).to(tl.float32, bitcast=True))
-    scaled = tl.minimum(tl.maximum(x * reciprocal[None, :], -448.0), 448.0)
+    is_nonfinite = exponent_field == 255
+    biased = tl.where(is_nonfinite, 255, biased)
+    reciprocal = tl.where(is_nonfinite, float("nan"), reciprocal)
+    scaled = tl.clamp(x * reciprocal[None, :], -448.0, 448.0, propagate_nan=tl.PropagateNan.ALL)
     data = scaled.to(tl.float8e4nv, fp_downcast_rounding="rtne")
 
     tl.store(data_ptr + batch * rows * cols + c[None, :] * rows + r[:, None], data)
