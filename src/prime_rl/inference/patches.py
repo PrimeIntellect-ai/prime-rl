@@ -271,8 +271,10 @@ def monkey_patch_nixl_bidirectional_turn_start_state():
     has a state that matches the turn's tokens. The state that prefill sent does: it covers the prompt but its last
     token. Copy it, and any ring buffer that is overwritten the same way, in the step that finishes the prompt, with
     vLLM's own copy-on-write block copies, which run before that step's forward. A copy takes one block per such
-    group for as long as decode keeps the request's other blocks. It is skipped when the KV cache has no free block,
-    and for models with other kinds of cache groups (a sliding window has dropped the blocks an earlier position needs).
+    group for as long as decode keeps the request's other blocks. When the KV cache has no free block, the next step
+    tries again if the first output is still in flight, but not with drafts, whose tokens the state does not hold yet.
+    Models with other kinds of cache groups get no copy (a sliding window has dropped the blocks an earlier position
+    needs).
     """
     from vllm.distributed.kv_transfer.kv_connector.utils import clip_ssm_state_blocks
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
@@ -296,6 +298,8 @@ def monkey_patch_nixl_bidirectional_turn_start_state():
             or not params.get("_remote_blocks_processed")
             or num_new_computed_tokens
             or request.num_output_tokens
+            # Drafts in flight count as computed before they are verified, and the state does not hold them.
+            or request.num_output_placeholders > 1
             or not request.num_computed_tokens
             or request.num_computed_tokens + num_new_tokens < request.num_prompt_tokens
         ):

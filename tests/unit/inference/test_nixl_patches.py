@@ -181,6 +181,11 @@ def test_hybrid_turn_is_handed_back_from_its_start(monkeypatch):
     decode = {"do_remote_decode": False, "do_remote_prefill": False, "_remote_blocks_processed": True}
     request = _FakeFinish(None, 23, 22, decode)
     request.num_prompt_tokens, request.num_output_tokens = 23, 0
+    # A step late, with 3 unverified drafts in flight: the state does not hold the tokens that count as computed.
+    request.num_computed_tokens, request.num_output_placeholders = 26, 4
+    manager.allocate_slots(request, 4)
+    assert not mamba._pending_cow_copies
+    request.num_computed_tokens, request.num_output_placeholders = 22, 0
     assert manager.allocate_slots(request, 1) == "allocated"
     manager.allocate_slots(request, 1)  # a later step does not copy again
     [(source, copy)] = mamba._pending_cow_copies
