@@ -1,8 +1,10 @@
+from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
@@ -214,6 +216,19 @@ FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
     "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
     "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
 )
+
+
+def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
+    """The trainer leaves frozen n-gram tables out of every update, so inference must load them from HF weights."""
+    if not model.freeze_engram_tables:
+        return
+    # Same rule as the inference server's, on the paths this host sees
+    if is_remote_url(inference_model) or (Path(inference_model) / "trainer").is_dir():
+        raise ValueError(
+            f"model.freeze_engram_tables needs inference to start from HF weights, but its model {inference_model} is a "
+            "checkpoint step directory: the server would start with random n-gram tables, and the trainer leaves "
+            f"frozen tables out of every weight update. {fix}"
+        )
 
 
 class TrainerModelConfig(BaseModelConfig):
