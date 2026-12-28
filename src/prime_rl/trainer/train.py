@@ -296,7 +296,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         val_raw_datasets = load_sft_dataset(config.val.data)
     validation = None
     if config.val is not None and isinstance(config, PretrainTrainerConfig):
-        validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir, config.model.cp_balanced)
+        validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir, config.model.cp_layout)
 
     # Optionally, resume training from a checkpoint
     progress = Progress()
@@ -343,7 +343,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
-    cp_balanced = config.model.cp_balanced
+    cp_layout = config.model.cp_layout
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
@@ -368,10 +368,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             # The VLM shards image inputs itself, after building their positions.
             defer_vlm_cp_to_model = mm_kwargs is not None
             if not defer_vlm_cp_to_model:
-                input_ids, position_ids = setup_cp_params(input_ids, position_ids, cp_rank, cp_size, cp_balanced)
+                input_ids, position_ids = setup_cp_params(input_ids, position_ids, cp_rank, cp_size, cp_layout)
             seq_lens_are_pre_shard = True
-            target_ids = shard_for_cp(target_ids, cp_rank=cp_rank, cp_world_size=cp_size, balanced=cp_balanced)
-            loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size, balanced=cp_balanced)
+            target_ids = shard_for_cp(target_ids, cp_rank=cp_rank, cp_world_size=cp_size, layout=cp_layout)
+            loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size, layout=cp_layout)
 
         token_count = loss_mask.sum(dtype=torch.int64)
 
@@ -388,6 +388,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 mm_kwargs=mm_kwargs,
                 mm_token_type_ids=mm_type_ids,
                 seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                cp_layout=cp_layout if cp_enabled else "contiguous",
             )
             loss_sum = out["loss"]
 

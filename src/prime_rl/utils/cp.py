@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import torch
 import torch.distributed as dist
@@ -14,6 +14,9 @@ if TYPE_CHECKING:
     from prime_rl.configs.components.trainer.model import TrainerModelConfig
     from prime_rl.trainer.parallel_dims import ParallelDims
 
+# How a row's tokens are split across the CP ranks (`model.cp_layout`, `cp_chunk_spans`).
+CPLayout = Literal["contiguous", "zigzag"]
+
 
 @dataclass(frozen=True)
 class CPContext:
@@ -22,9 +25,6 @@ class CPContext:
     cp_group: dist.ProcessGroup | None = None
     cp_rank: int = 0
     cp_world_size: int = 1
-    # Each rank holds two of the row's `2 * cp_world_size` chunks rather than one of `cp_world_size`
-    # (`cp_chunk_spans`), so causal attention costs every rank the same.
-    balanced: bool = False
 
     @property
     def cp_enabled(self) -> bool:
@@ -44,9 +44,7 @@ def setup_context_parallel(model: nn.Module, config: TrainerModelConfig, paralle
 
     substitute_ulysses_attn(cp_group, attn_impl=config.attn)
 
-    if config.cp_balanced and not getattr(model, "supports_balanced_cp", False):
-        raise ValueError(f"{type(model).__name__} does not support model.cp_balanced; set it to false")
-    cp_context = CPContext(cp_group, cp_rank, parallel_dims.cp, balanced=config.cp_balanced)
+    cp_context = CPContext(cp_group, cp_rank, parallel_dims.cp)
     for module in model.modules():
         if not hasattr(module, "cp_context"):
             continue
@@ -60,43 +58,54 @@ def setup_context_parallel(model: nn.Module, config: TrainerModelConfig, paralle
     get_logger().info(f"Configured context parallelism (cp={parallel_dims.cp})")
 
 
-def cp_chunk_spans(total: int, cp_rank: int, cp_world_size: int, balanced: bool = False) -> list[tuple[int, int]]:
+def cp_chunks(cp_world_size: int, layout: CPLayout = "contiguous") -> int:
+    """How many equal chunks a row is cut into: one per rank, or two per rank with the zigzag layout."""
+    return cp_world_size * (2 if layout == "zigzag" and cp_world_size > 1 else 1)
+
+
+def cp_chunk_spans(
+    total: int, cp_rank: int, cp_world_size: int, layout: CPLayout = "contiguous"
+) -> list[tuple[int, int]]:
     """The `[start, end)` token ranges of a `total`-token row that `cp_rank` holds, in the order it holds them.
 
-    Contiguous: the rank's one chunk of `cp_world_size`. Balanced: the row is cut into `2 * cp_world_size`
-    chunks and rank `r` holds chunks `r` and `2 * cp_world_size - 1 - r`, an early one and a late one, so
-    under causal attention every rank's queries read the same number of keys in total.
+    Contiguous: the rank's one chunk of `cp_world_size`. Zigzag: the row is cut into `2 * cp_world_size`
+    chunks and rank `r` holds chunks `r` and `2 * cp_world_size - 1 - r`, an early one and a late one. Under
+    causal attention that evens out a row that is one long document; a row packed with several documents can
+    come out less even than the contiguous layout. Every span has the same length.
     """
-    if not balanced or cp_world_size == 1:
-        size = total // cp_world_size
+    n_chunks = cp_chunks(cp_world_size, layout)
+    if total % n_chunks:
+        raise ValueError(f"{total} tokens do not split evenly into {n_chunks} CP chunks")
+    size = total // n_chunks
+    if n_chunks == cp_world_size:
         return [(cp_rank * size, (cp_rank + 1) * size)]
-    size = total // (2 * cp_world_size)
-    late = 2 * cp_world_size - 1 - cp_rank
+    late = n_chunks - 1 - cp_rank
     return [(cp_rank * size, (cp_rank + 1) * size), (late * size, (late + 1) * size)]
 
 
 def cp_token_positions(
-    total: int, cp_rank: int, cp_world_size: int, balanced: bool, device: torch.device
+    total: int, cp_rank: int, cp_world_size: int, layout: CPLayout, device: torch.device
 ) -> torch.Tensor:
     """`(total // cp_world_size,)` int64: the row position of each token this rank holds, in its local order."""
     return torch.cat(
-        [torch.arange(a, b, device=device) for a, b in cp_chunk_spans(total, cp_rank, cp_world_size, balanced)]
+        [torch.arange(a, b, device=device) for a, b in cp_chunk_spans(total, cp_rank, cp_world_size, layout)]
     )
 
 
-def cp_sequence_order(total: int, cp_world_size: int, balanced: bool, device: torch.device) -> torch.Tensor | None:
-    """Index that puts a tensor all-gathered over CP (rank-major, each rank in its local order) back in row order.
+def cp_sequence_order(total: int, cp_world_size: int, layout: CPLayout, device: torch.device) -> torch.Tensor | None:
+    """Permutation that restores row order after a CP all-gather: `gathered[order][p]` is the token at row position `p`.
 
-    `gathered[order]` is in row order. None for the contiguous layout, where the gather already is.
+    At `cp = 2` the zigzag row is chunks `A B C D`, rank 0 holds `A D` and rank 1 holds `B C`, so the gather gives
+    `A D B C` and `gathered[order]` gives `A B C D`. None for the contiguous layout, whose gather is in row order.
     """
-    if not balanced or cp_world_size == 1:
+    if cp_chunks(cp_world_size, layout) == cp_world_size:
         return None
-    gathered = torch.cat([cp_token_positions(total, r, cp_world_size, True, device) for r in range(cp_world_size)])
+    gathered = torch.cat([cp_token_positions(total, r, cp_world_size, layout, device) for r in range(cp_world_size)])
     return torch.argsort(gathered)
 
 
 def shard_for_cp(
-    t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int = 1, balanced: bool = False
+    t: torch.Tensor, cp_rank: int, cp_world_size: int, seq_dim: int = 1, layout: CPLayout = "contiguous"
 ) -> torch.Tensor:
     """
     Shard a tensor for context parallelism.
@@ -104,7 +113,7 @@ def shard_for_cp(
         t: The tensor to shard.
         cp_rank: The rank of the current process.
         cp_world_size: The number of processes in the context parallel group.
-        balanced: Take the rank's two chunks of the balanced layout (`cp_chunk_spans`).
+        layout: Which chunks of the row the rank holds (`cp_chunk_spans`).
     Returns:
         The shard of the tensor for the current rank.
     """
@@ -118,14 +127,15 @@ def shard_for_cp(
             "uneven shards deadlock CP collectives (e.g. ulysses all-to-all)"
         )
 
-    if balanced and cp_world_size > 1:
-        if t.shape[seq_dim] % (2 * cp_world_size) != 0:
+    n_chunks = cp_chunks(cp_world_size, layout)
+    if n_chunks != cp_world_size:
+        if t.shape[seq_dim] % n_chunks != 0:
             raise ValueError(
-                f"Balanced CP requires sequence dimension {seq_dim} to be divisible by 2 * cp size: "
+                f"Zigzag CP requires sequence dimension {seq_dim} to be divisible by 2 * cp size: "
                 f"shape={tuple(t.shape)}, cp_size={cp_world_size}"
             )
-        chunks = torch.chunk(t, 2 * cp_world_size, dim=seq_dim)
-        return torch.cat([chunks[cp_rank], chunks[2 * cp_world_size - 1 - cp_rank]], dim=seq_dim)
+        spans = cp_chunk_spans(t.shape[seq_dim], cp_rank, cp_world_size, layout)
+        return torch.cat([t.narrow(seq_dim, a, b - a) for a, b in spans], dim=seq_dim)
 
     chunked_t = torch.chunk(t, cp_world_size, dim=seq_dim)
 
@@ -136,10 +146,10 @@ def shard_for_cp(
 
 
 def shard_position_ids_for_cp(
-    position_ids: torch.Tensor, cp_rank: int, cp_world_size: int, balanced: bool = False
+    position_ids: torch.Tensor, cp_rank: int, cp_world_size: int, layout: CPLayout = "contiguous"
 ) -> torch.Tensor:
     seq_dim = 2 if position_ids.ndim == 3 else 1
-    return shard_for_cp(position_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, seq_dim=seq_dim, balanced=balanced)
+    return shard_for_cp(position_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, seq_dim=seq_dim, layout=layout)
 
 
 def gather_for_cp(t: torch.Tensor, cp_group: dist.ProcessGroup) -> torch.Tensor:
@@ -170,9 +180,9 @@ def setup_cp_params(
     position_ids: torch.Tensor,
     cp_rank: int,
     cp_world_size: int,
-    balanced: bool = False,
+    layout: CPLayout = "contiguous",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Shard input_ids and position_ids along the sequence."""
-    input_ids = shard_for_cp(input_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, balanced=balanced)
-    position_ids = shard_position_ids_for_cp(position_ids, cp_rank, cp_world_size, balanced=balanced)
+    input_ids = shard_for_cp(input_ids, cp_rank=cp_rank, cp_world_size=cp_world_size, layout=layout)
+    position_ids = shard_position_ids_for_cp(position_ids, cp_rank, cp_world_size, layout=layout)
     return input_ids, position_ids

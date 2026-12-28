@@ -218,7 +218,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
     def validate_cp_seq_len(self):
         if self.model.cp > 1:
             chunks = self.model.cp_chunks
-            what = "CP degree" if chunks == self.model.cp else "2 * CP degree (model.cp_balanced)"
+            what = "CP degree" if chunks == self.model.cp else "2 * CP degree (model.cp_layout = 'zigzag')"
             if self.data.seq_len % chunks != 0:
                 raise ValueError(f"Sequence length must be divisible by {what}")
             if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % chunks != 0:

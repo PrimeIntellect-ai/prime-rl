@@ -9,6 +9,7 @@ from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from prime_rl.trainer.models.deepseek_v41 import attention as dsv41_attention
 from prime_rl.trainer.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from prime_rl.trainer.models.kernels.dsv41_indexer_cudnn import cudnn_indexer_available
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.utils.cp import CPContext, shard_for_cp
 from prime_rl.utils.utils import default_dtype
@@ -99,9 +100,9 @@ def _randomize(module: nn.Module) -> None:
                 buffer.normal_(mean=0.0, std=0.1)
 
 
-def get_model() -> nn.Module:
+def get_model(config: DeepseekV41TextConfig = MODEL_CONFIG) -> nn.Module:
     with torch.device("cuda"), default_dtype(torch.bfloat16):
-        model = DeepseekV41ForCausalLM(MODEL_CONFIG)
+        model = DeepseekV41ForCausalLM(config)
     _randomize(model)
     model.model.ngram.hasher.set_token_map(list(range(MODEL["vocab_size"])), MODEL["vocab_size"])
     inject_prime_lm_head(model)
@@ -207,21 +208,35 @@ def cp_process_group():
     dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("balanced", [False, True], ids=["contiguous", "balanced"])
-def test_deepseek_v41_context_parallel_matches_the_whole_row(cp_process_group, balanced):
+# The Triton indexer's shape, and one cuDNN's fused indexer serves (`cudnn_indexer_available`). With the
+# latter, the layers that neither emit nor honor candidate blocks run cuDNN once per span of a rank's queries.
+INDEXER_SHAPES = {
+    "triton": dict(index_n_heads=16, index_head_dim=64),
+    "cudnn": dict(index_n_heads=32, index_head_dim=128),
+}
+
+
+@pytest.mark.parametrize("indexer", list(INDEXER_SHAPES))
+@pytest.mark.parametrize("cp_layout", ["contiguous", "zigzag"])
+def test_deepseek_v41_context_parallel_matches_the_whole_row(cp_process_group, cp_layout, indexer):
     """Every CP rank holding its shard of the queries (one contiguous chunk, or an early and a late
-    one under balanced CP) reproduces the unsharded loss and gradients, on a packed row whose
+    one under the zigzag layout) reproduces the unsharded loss and gradients, on a packed row whose
     documents cross the shard boundaries: the window, the shared entries and index keys, the picks,
     the candidate blocks and the engram look-back all reach back into other ranks' tokens and stop
     at document boundaries."""
+    shape = INDEXER_SHAPES[indexer]
+    if indexer == "cudnn" and not cudnn_indexer_available(shape["index_n_heads"], shape["index_head_dim"]):
+        pytest.skip("cuDNN's fused indexer needs SM100 / SM103 and the cudnn frontend")
     cp_rank, cp_world_size = dist.get_rank(), dist.get_world_size()
-    model = get_model()
+    model = get_model(DeepseekV41TextConfig(**(MODEL | shape)))
     with torch.no_grad():
         for tensor in [*model.parameters(), *model.buffers()]:
             dist.broadcast(tensor, src=0)
 
     # 192 tokens: at cp = 2 the cut at 96 falls inside the second document, at cp = 4 the cuts at
     # 48 and 144 fall inside the first and second; every document is long enough for candidates.
+    # Zigzag at cp = 4 cuts 24-token chunks, so rank 2 holds two non-adjacent spans of the second
+    # document ([48, 72) and [120, 144)), each its own cuDNN indexer call.
     doc_lens = (70, 90, 32)
     seq_len = sum(doc_lens)
     input_ids = torch.randint(0, MODEL["vocab_size"], (1, seq_len), device="cuda")
@@ -237,19 +252,20 @@ def test_deepseek_v41_context_parallel_matches_the_whole_row(cp_process_group, b
     reference_grads = {name: param.grad.clone() for name, param in model.named_parameters() if param.grad is not None}
     model.zero_grad(set_to_none=True)
 
-    cp_context = CPContext(cp_process_group, cp_rank, cp_world_size, balanced=balanced)
+    cp_context = CPContext(cp_process_group, cp_rank, cp_world_size)
     for module in model.modules():
         if hasattr(module, "cp_context"):
             module.cp_context = cp_context
 
     def shard(t: torch.Tensor) -> torch.Tensor:
-        return shard_for_cp(t, cp_rank, cp_world_size, balanced=balanced)
+        return shard_for_cp(t, cp_rank, cp_world_size, layout=cp_layout)
 
     kwargs = dict(
         input_ids=shard(input_ids),
         position_ids=shard(position_ids),
         seq_lens=seq_lens,
         seq_lens_are_pre_shard=True,
+        cp_layout=cp_layout,
     )
 
     with torch.no_grad():

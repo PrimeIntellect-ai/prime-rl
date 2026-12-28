@@ -136,9 +136,10 @@ class PreTrainedModelPrimeRL(nn.Module):
             self._init_weights(module)
         module._weights_initialized = True
 
-    # Whether the model runs the balanced CP layout (`model.cp_balanced`, `cp_chunk_spans`): every
-    # rank holding two non-adjacent chunks of the row rather than one contiguous shard.
-    supports_balanced_cp = False
+    # Whether the model runs the zigzag CP layout (`model.cp_layout`, `cp_chunk_spans`): every rank
+    # holding two non-adjacent chunks of the row rather than one contiguous shard. Such a model takes the
+    # layout as the `cp_layout` keyword of its forward.
+    supports_zigzag_cp = False
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:

@@ -75,6 +75,7 @@ from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
+from prime_rl.utils.cp import CPLayout
 from prime_rl.utils.hf_loading import load_converted_state_dict
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -438,6 +439,10 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         cp_blocker = model_cls.cp_blocker(model_config, config.cp)
         if cp_blocker is not None:
             raise ValueError(f"{model_config.model_type!r} cannot train with context parallelism: {cp_blocker}")
+        if config.cp_layout == "zigzag" and not model_cls.supports_zigzag_cp:
+            raise ValueError(
+                f"{model_config.model_type!r} does not support model.cp_layout = 'zigzag'; set it to 'contiguous'"
+            )
 
     if config.vlm is not None and custom_vlm_cls is None:
         raise ValueError(
@@ -1202,6 +1207,9 @@ def forward(
     # True when seq_lens holds the full pre-CP-shard document boundaries
     # (kept global because documents can straddle the shard cut).
     seq_lens_are_pre_shard: bool = False,
+    # How the trainer cut the row across the CP ranks. Passed only when not contiguous: setup refuses any other
+    # layout for a model that does not take it.
+    cp_layout: CPLayout = "contiguous",
 ) -> PrimeLmOutput:
     kwargs = {
         "input_ids": input_ids,
@@ -1218,6 +1226,8 @@ def forward(
 
     kwargs["seq_lens"] = seq_lens
     kwargs["seq_lens_are_pre_shard"] = seq_lens_are_pre_shard
+    if cp_layout != "contiguous":
+        kwargs["cp_layout"] = cp_layout
 
     if routed_experts is not None:
         kwargs["routed_experts"] = routed_experts

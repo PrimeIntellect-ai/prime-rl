@@ -24,10 +24,11 @@ replaced such an object's contents.
 
 Packed sequences and context parallelism follow V4 (see `deepseek_v4/attention.py`): entries are
 laid out per document by `CompressionLayout`, so a packed row gives each document what running it
-alone would. Under CP each rank holds a contiguous run of queries; the token KV stream, the
-compressed entries and the index keys are all-gathered and global, as are the indices addressing
-them, while every per-query field (positions, window, picks, candidate blocks) covers this rank's
-run alone.
+alone would. Under CP each rank holds one contiguous run of queries, or two with the zigzag layout
+(`cp_chunk_spans`); the token KV stream, the compressed entries and the index keys are all-gathered,
+put back in row order (`PackedContext.cp_order`) and global, as are the indices addressing them,
+while every per-query field (positions, window, picks, candidate blocks) covers this rank's queries
+alone.
 """
 
 from dataclasses import dataclass
@@ -57,7 +58,14 @@ from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
-from prime_rl.utils.cp import CPContext, cp_chunk_spans, cp_sequence_order, cp_token_positions, gather_for_cp
+from prime_rl.utils.cp import (
+    CPContext,
+    CPLayout,
+    cp_chunk_spans,
+    cp_sequence_order,
+    cp_token_positions,
+    gather_for_cp,
+)
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
 # Guarded because tilelang ships in the linux-gated `gpu` extra, so some installs lack it.
@@ -82,9 +90,11 @@ class PackedContext:
     window_indices: Tensor  # (n_queries, sliding_window) int32, IGNORE_SLOT if unused
     compression_layouts: dict[int, CompressionLayout]  # keyed by compress ratio
     use_candidates: bool  # whether some document is long enough for candidate blocks to bind
-    # Per compress ratio, the documents as cuDNN's fused indexer reads them, one set per contiguous range of
-    # this rank's queries (two under balanced CP), with that range's local rows; None off Blackwell.
-    indexer_segments: dict[int, list[tuple[int, int, IndexerSegments]]] | None = None
+    tok_idx: Tensor  # (n_queries,) int64 - row position of each query token, in this rank's local order
+    # Per compress ratio, the documents as cuDNN's fused indexer reads them, one set per contiguous span of
+    # this rank's queries (two under the zigzag layout), in local order; the spans are equally long. None off
+    # Blackwell.
+    indexer_segments: dict[int, list[IndexerSegments]] | None = None
     # Puts a tensor all-gathered over CP back in row order (`cp_sequence_order`); None when it already is.
     cp_order: Tensor | None = None
 
@@ -97,30 +107,27 @@ class PackedContext:
         device: torch.device,
         cp_rank: int = 0,
         cp_world_size: int = 1,
-        cp_balanced: bool = False,
+        cp_layout: CPLayout = "contiguous",
     ) -> "PackedContext":
         """Derive every field from one `seq_lens`, so they cannot disagree about document boundaries.
 
         The row is as long as `seq_lens` says, padding included: both packers fold their padding
         into the last document. `seq_lens` always describes the whole row; `cp_rank` and
-        `cp_world_size` say which shard of it this rank holds the queries of: one contiguous chunk, or
-        with `cp_balanced` an early and a late one (`cp_chunk_spans`).
+        `cp_world_size` say which shard of it this rank holds the queries of, and `cp_layout` how the
+        trainer cut it: one contiguous chunk, or with the zigzag layout an early and a late one
+        (`cp_chunk_spans`).
         """
         # Read the width before `seq_lens` moves: on a CPU `seq_lens` that costs no device sync.
         total_tokens = int(seq_lens.sum())
-        n_chunks = cp_world_size * (2 if cp_balanced and cp_world_size > 1 else 1)
-        assert total_tokens % n_chunks == 0, f"{total_tokens} tokens do not split evenly into {n_chunks} CP chunks"
         # Document-local positions stay below the row's length; the RoPE kernels index the cache unchecked.
         assert total_tokens <= config.max_position_embeddings, (
             f"{total_tokens} tokens exceed the {config.max_position_embeddings} positions of the RoPE cache"
         )
-        q_spans = cp_chunk_spans(total_tokens, cp_rank, cp_world_size, cp_balanced)
+        # Raises unless the row splits evenly into the layout's chunks.
+        q_spans = cp_chunk_spans(total_tokens, cp_rank, cp_world_size, cp_layout)
         cu_seqlens, _ = get_cu_seqlens_from_seq_lens(seq_lens.to(device=device))
 
-        span_rows = [0]
-        for start, end in q_spans[:-1]:
-            span_rows.append(span_rows[-1] + end - start)
-        tok_idx = cp_token_positions(total_tokens, cp_rank, cp_world_size, cp_balanced, device)
+        tok_idx = cp_token_positions(total_tokens, cp_rank, cp_world_size, cp_layout, device)
         tok_doc_idx = torch.searchsorted(cu_seqlens[1:].to(tok_idx.dtype), tok_idx, right=True)
         tok_doc_start = cu_seqlens[tok_doc_idx].to(torch.int64)
         position_ids = (tok_idx - tok_doc_start)[None]
@@ -133,9 +140,9 @@ class PackedContext:
         # guards its base too.
         torch._dynamo.maybe_mark_dynamic(position_ids, 1)
         torch._dynamo.maybe_mark_dynamic(position_ids._base, 0)
-        for tensor in (tok_doc_idx, cu_seqlens, window_indices):
+        for tensor in (tok_idx, tok_doc_idx, cu_seqlens, window_indices):
             torch._dynamo.maybe_mark_dynamic(tensor, 0)
-        cp_order = cp_sequence_order(total_tokens, cp_world_size, cp_balanced, device)
+        cp_order = cp_sequence_order(total_tokens, cp_world_size, cp_layout, device)
         if cp_order is not None:
             torch._dynamo.maybe_mark_dynamic(cp_order, 0)
 
@@ -152,14 +159,10 @@ class PackedContext:
         if cudnn_indexer_available(config.index_n_heads, config.index_head_dim):
             indexer_segments = {
                 rate: [
-                    (
-                        row,
-                        row + (end - start),
-                        IndexerSegments.build(
-                            cu_seqlens=cu_seqlens, q_start=start, n_queries=end - start, compress_rate=rate
-                        ),
+                    IndexerSegments.build(
+                        cu_seqlens=cu_seqlens, q_start=start, n_queries=end - start, compress_rate=rate
                     )
-                    for row, (start, end) in zip(span_rows, q_spans, strict=True)
+                    for start, end in q_spans
                 ]
                 for rate in config.compress_rates
             }
@@ -170,6 +173,7 @@ class PackedContext:
             window_indices=window_indices,
             compression_layouts=layouts,
             use_candidates=use_candidates,
+            tok_idx=tok_idx,
             indexer_segments=indexer_segments,
             cp_order=cp_order,
         )
@@ -323,24 +327,26 @@ class DeepseekV41Indexer(SparseIndexer):
         candidates_in = state.candidates if self.uses_candidates and packed.use_candidates else None
         if packed.indexer_segments is not None and not emit and candidates_in is None:
             # Blackwell, and no candidate blocks to emit or honor: cuDNN's fused scoring + top-k. Its segments
-            # read consecutive key ranges, which two ranges of queries in one document would not, so each
-            # contiguous range of this rank's queries is its own call.
+            # read consecutive key ranges, which two spans of queries in one document would not, so each
+            # contiguous span of this rank's queries is its own call. The spans are equally long, so they are
+            # split off the dynamic query dimension rather than sliced at Python ints that follow the row length.
+            spans = packed.indexer_segments[self.compress_ratio]
             top_k = torch.cat(
                 [
                     dsv41_index_topk_cudnn(
-                        q[0, r0:r1],
+                        q_span,
                         index_k,
-                        w[0, r0:r1],
-                        segments.cu_seqlens_q,
-                        segments.cu_seqlens_k,
-                        segments.q_causal_offsets,
+                        w_span,
+                        s.cu_seqlens_q,
+                        s.cu_seqlens_k,
+                        s.q_causal_offsets,
                         self.index_topk,
                         self.compress_ratio,
-                        segments.max_seqlen_q,
-                        segments.max_seqlen_k,
+                        s.max_seqlen_q,
+                        s.max_seqlen_k,
                         VLLM_INDEXER_FP8_AMAX_FLOOR,
                     )
-                    for r0, r1, segments in packed.indexer_segments[self.compress_ratio]
+                    for q_span, w_span, s in zip(q[0].chunk(len(spans)), w[0].chunk(len(spans)), spans, strict=True)
                 ]
             )
             return top_k.unsqueeze(0), index_k, state.candidates

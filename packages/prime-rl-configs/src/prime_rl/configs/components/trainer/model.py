@@ -256,16 +256,19 @@ class TrainerModelConfig(BaseModelConfig):
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
 
-    cp_balanced: bool = False
-    """Give each CP rank two of a row's `2 * cp` equal chunks, an early and a late one, instead of one of
-    `cp`, so causal attention costs every rank the same and none waits for the last one. Rows are then
-    padded to a multiple of `2 * cp`. SFT only, and only for models that support it (DeepSeek-V4.1)."""
+    cp_layout: Literal["contiguous", "zigzag"] = "contiguous"
+    """How a row's tokens are split across the CP ranks. `contiguous`: rank `r` holds the `r`-th of `cp`
+    chunks, so under causal attention the last rank does the most work. `zigzag`: the row is cut into
+    `2 * cp` chunks and rank `r` holds chunks `r` and `2 * cp - 1 - r`, an early and a late one. That evens
+    out rows that are one long document; rows packed with several documents can come out less even than
+    contiguous. Rows are then padded to a multiple of `2 * cp`. SFT and pretraining only (not RL), and only
+    for models that support it (DeepSeek-V4.1)."""
 
     @property
     def cp_chunks(self) -> int:
-        """How many equal chunks CP cuts a row into: one per rank, or two with `cp_balanced`. Without CP
-        there is nothing to balance, so a row stays one chunk."""
-        return self.cp * (2 if self.cp_balanced and self.cp > 1 else 1)
+        """How many equal chunks CP cuts a row into: one per rank, or two with the zigzag layout. Without CP
+        there is nothing to split, so a row stays one chunk."""
+        return self.cp * (2 if self.cp_layout == "zigzag" and self.cp > 1 else 1)
 
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""
