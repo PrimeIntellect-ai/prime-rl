@@ -99,6 +99,10 @@ class BaseOptimizerConfig(BaseConfig):
     max_norm: float | None = Field(1.0, ge=0)
     """Maximum gradient norm to clip to. If None, gradient clipping is disabled."""
 
+    offload_grad_budget_mib: int = Field(4096, ge=0)
+    """Per-rank budget in MiB for gradients awaiting CPU accumulation with model.offload = "full".
+    Zero disables the limit. A single larger gradient can proceed once the queue drains."""
+
 
 class AdamWConfig(BaseOptimizerConfig):
     """AdamW optimizer."""
@@ -152,13 +156,16 @@ class NewtonSchulzConfig(BaseConfig):
 
 
 class MuonConfig(BaseOptimizerConfig):
-    """Muon on the weight matrices (Nesterov momentum, update RMS 0.18) and AdamW (or Sinkhorn on embeddings) on
+    """Muon on the weight matrices (Nesterov momentum) and AdamW (or Sinkhorn on embeddings) on
     the remaining params."""
 
     type: Literal["muon"] = "muon"
 
     mu: float = Field(0.95, ge=0)
     """Momentum factor for the Muon algorithm."""
+
+    update_rms: float = Field(0.18, gt=0, allow_inf_nan=False)
+    """Scale for matrix and Sinkhorn updates before applying the learning rate. AdamW updates are unaffected."""
 
     betas1: float = Field(0.9, ge=0)
     """β1 for the AdamW sub-optimizer used on non-Muon params."""
@@ -185,7 +192,7 @@ class MuonConfig(BaseOptimizerConfig):
 class DimuonConfig(MuonConfig):
     """Dimuon (github.com/anpaure/dimuon, Tinker's optimizer): EMA momentum (no Nesterov), diagonal row/column
     conditioning from the previous momentum around Newton-Schulz orthogonalization, and a fixed per-matrix Frobenius
-    update norm (RMS 0.18)."""
+    update norm set by update_rms."""
 
     type: Literal["dimuon"] = "dimuon"  # ty: ignore[incompatible-attribute-override]
 

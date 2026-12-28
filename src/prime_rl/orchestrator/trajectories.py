@@ -114,7 +114,7 @@ def _loss_weights(branch: vf.Branch, name: str, trained_nodes: set[int]) -> np.n
 def token_versions(branch: vf.Branch) -> np.ndarray:
     """The int32 policy version that sampled each of the branch's tokens, from the engine's
     ``weight_versions`` labels: ``UNLABELED`` on a sampled token without a step label (engines
-    whose updates bypass ``/update_weights``, e.g. Dynamo), ``UNVERSIONED`` on context."""
+    whose updates bypass ``/update_weights``), ``UNVERSIONED`` on context."""
     parts = []
     for node in branch.nodes:
         versions = np.full(len(node.token_ids), UNVERSIONED, dtype=np.int32)

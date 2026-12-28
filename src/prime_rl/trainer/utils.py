@@ -248,11 +248,15 @@ def bind_process_to_gpu_numa_node() -> None:
             cpus.update(range(int(start), int(end) + 1))
         else:
             cpus.add(int(part))
+    if not hasattr(os, "sched_setaffinity"):
+        raise NotImplementedError("NUMA binding requires CPU affinity support")
     os.sched_setaffinity(0, cpus)
     logger.info(f"Bound rank with GPU {device_id} ({sysfs_bus_id}) to NUMA node {numa_node} ({len(cpus)} CPUs)")
 
 
 def configure_cpu_optimizer_threads() -> None:
+    if not hasattr(os, "sched_getaffinity"):
+        raise NotImplementedError("CPU optimizer thread selection requires CPU affinity support")
     available = os.sched_getaffinity(0)
     fair_share = (os.cpu_count() or len(available)) // get_world().local_world_size
     threads = max(1, min(len(available), fair_share))

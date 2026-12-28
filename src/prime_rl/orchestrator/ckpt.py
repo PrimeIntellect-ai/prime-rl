@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
-import enum
 import gc
 import json
 import os
@@ -40,11 +39,11 @@ import numpy as np
 import torch
 import verifiers.v1 as vf
 from obstore.store import ObjectStore, from_url
-from pydantic import BaseModel
 
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.env.heads import EpisodeHead, EpisodeRecord
+from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator.ckpt_sync import (
     OrchestratorRemoteSync,
     pull_orchestrator_step,
@@ -67,6 +66,7 @@ from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloa
 from prime_rl.utils.ckpt_store import list_remote_steps
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir, get_step_path
+from prime_rl.utils.safe_pickle import AllowlistUnpickler
 
 ROLLOUTS_DIR = "rollouts"
 OPEN_WORK_FILE = "open_work.pkl"
@@ -433,12 +433,9 @@ def _dump_episode(episode: EpisodeHead) -> dict:
     return dumped
 
 
-@overload
-def _dump_sample(sample: QueuedSample) -> QueuedSample: ...
-
-
-@overload
-def _dump_sample(sample: SampleRef) -> SampleRef: ...
+def _dump_group(group: GroupState) -> dict:
+    """A group's fields, its task as the wire data an env worker gets (``Env.build_task``)."""
+    return {**vars(group), "task": group.task.data.model_dump(mode="json")}
 
 
 def _dump_sample(sample: QueuedSample | SampleRef) -> QueuedSample | SampleRef:
@@ -502,6 +499,7 @@ def write_open_work(work: dict, directory: Path) -> None:
         }
 
     dumped = _map_open_work(work, _dump_episode, _dump_sample, dump_batch)
+    dumped["groups"] = [_dump_group(group) for group in work["groups"]]
     directory.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f"{OPEN_WORK_FILE}.", suffix=".tmp")
     try:
@@ -514,18 +512,17 @@ def write_open_work(work: dict, directory: Path) -> None:
         raise
 
 
-class OpenWorkUnpickler(pickle.Unpickler):
-    """Reads ``open_work.pkl``, building only the types an open work holds: the
-    pipeline's records, tasks, pydantic models and msgspec structs (heads, references),
-    numpy arrays and plain values."""
-
-    GLOBALS = {
+_OPEN_WORK_GLOBALS = frozenset(
+    (found.__module__, found.__qualname__)
+    for found in (
         EpisodeRecord,
         QueuedSample,
+        SampleRef,
         DispatchFailure,
+        vf.Error,
         GroupCancellation,
-        GroupState,
         OpenEpisode,
+        RestoreRef,
         uuid.UUID,
         datetime.datetime,
         datetime.date,
@@ -536,22 +533,25 @@ class OpenWorkUnpickler(pickle.Unpickler):
         np._core.numeric._frombuffer,
         np._core.multiarray._reconstruct,
         np._core.multiarray.scalar,
-    }
-
-    def find_class(self, module: str, name: str) -> Any:
-        found = super().find_class(module, name)
-        if found in self.GLOBALS or (
-            isinstance(found, type) and issubclass(found, (BaseModel, msgspec.Struct, enum.Enum, vf.Task))
-        ):
-            return found
-        raise pickle.UnpicklingError(f"{OPEN_WORK_FILE} holds {module}.{name}, which no open work holds")
+    )
+)
+"""Every global in ``open_work.pkl``. Episode heads and groups are written as plain
+values, so no type that an env defines is among them."""
 
 
 def read_open_work(directory: Path, arrays_url: str) -> dict:
     """The open work ``write_open_work`` wrote to ``directory``, with its training
-    arrays read from ``arrays_url``."""
+    arrays read from ``arrays_url``. Its groups stay as ``_dump_group`` wrote them, since
+    only their env can build their tasks. The file can come from a remote store, so every
+    global that no open work holds is refused before it is imported."""
     with open(directory / OPEN_WORK_FILE, "rb") as f:
-        dumped = OpenWorkUnpickler(f).load()
+        dumped = AllowlistUnpickler(
+            f,
+            _OPEN_WORK_GLOBALS,
+            source=OPEN_WORK_FILE,
+            allowed_kind="a type open work holds. If an older prime-rl wrote this checkpoint, resume with "
+            "orchestrator.ckpt.rollouts off, which re-runs its open groups whole",
+        ).load()
 
     def load_batch(batch: dict) -> TrainBatch:
         episodes = [_load_episode(episode, arrays_url) for episode in batch["episodes"]]

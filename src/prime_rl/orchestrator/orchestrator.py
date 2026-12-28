@@ -31,7 +31,7 @@ import uuid
 from collections import Counter, deque
 from collections.abc import Iterable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import verifiers.v1 as vf
 from pydantic import BaseModel, ValidationError
@@ -66,7 +66,7 @@ from prime_rl.orchestrator.ckpt import (
     wait_for_writer,
 )
 from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
-from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane, wire_inference_client
+from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, wire_inference_client
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
@@ -86,6 +86,7 @@ from prime_rl.orchestrator.types import (
     DispatchResult,
     EvalBatch,
     GroupCancellation,
+    GroupState,
     Policy,
     Progress,
     TrainBatch,
@@ -289,10 +290,9 @@ class Orchestrator:
             eval_client_type="openai_chat_completions",
             renderer_config=config.renderer,
             renderer_model_name=renderer_model_name,
+            release_sessions=True,
         )
-        self.admin_plane = setup_admin_plane(
-            config.model.client, config.model.name, roles=config.inference_metrics_roles
-        )
+        self.admin_plane = AdminPlane(config.model.client)
         if config.speculative_decoding is not None:
             # A draft restored from live updates loads with the startup policy.
             assert self.launch_draft is not None
@@ -480,8 +480,7 @@ class Orchestrator:
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor when collection is on.
         self.inference_metrics = InferenceMetricsCollector(
-            self.admin_plane.clients,
-            roles=config.inference_metrics_roles,
+            self.admin_plane,
             on_load=self.concurrency.observe,
             log_metrics=config.collect_inference_metrics,
         )
@@ -1405,9 +1404,13 @@ class Orchestrator:
         names = set(self.train_envs.names)
         self.train_sink.load_state_dict(work["sink"])
         self.train_source.adopt_open_groups(work["open_groups"], work["reopened"])
-        self.dispatcher.resume_open_work(
-            [group for group in work["groups"] if group.env_name in names], work["episodes"]
-        )
+        groups = []
+        for group in work["groups"]:
+            if group["env_name"] in names:
+                fields: dict[str, Any] = dict(group)
+                fields["task"] = self.train_envs.get(group["env_name"]).build_task(group["task"])
+                groups.append(GroupState(**fields))
+        self.dispatcher.resume_open_work(groups, work["episodes"])
         self.staged.extend(result for result in work["results"] if result_env_name(result) in names)
         batch: TrainBatch | None = work["batch"]
         if batch is not None:
@@ -1774,9 +1777,9 @@ def prepare_resume_path(
 
 def wire_orchestrator(config: OrchestratorConfig, wiring: Wiring) -> OrchestratorConfig:
     """``config`` with the policy client pointed at the run's inference on the hosts of ``wiring``."""
-    client, roles = wire_inference_client(config.model.client, config.inference_metrics_roles, config.inference, wiring)
+    client = wire_inference_client(config.model.client, config.inference, wiring)
     model = dump_resolved_config(config.model) | {"client": dump_resolved_config(client)}
-    return copy_validated(config, model=model, inference_metrics_roles=roles)
+    return copy_validated(config, model=model)
 
 
 @clean_exit

@@ -111,6 +111,7 @@ class Glm4MoeDecoderLayer(nn.Module):
 
 class Glm4MoePreTrainedModel(PreTrainedModelPrimeRL):
     config: Glm4MoeConfig
+    adapter_key_renames = {r"\.shared_expert\.": ".shared_experts."}
 
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:

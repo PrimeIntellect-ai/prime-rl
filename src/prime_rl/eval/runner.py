@@ -19,7 +19,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import verifiers.v1 as vf
 
@@ -120,10 +120,10 @@ class EvalRunner:
         assert config.model is not None
 
         get_logger().info(f"Initializing inference pool (base_url={config.client.base_url}, model={config.model})")
-        self.clients = InferenceClient(config.client, model_name=config.model)
-        self.admin_plane = AdminPlane(
-            config.client, roles=cast(list[str | None] | None, config.inference_metrics_roles)
+        self.clients = InferenceClient(
+            config.client, model_name=config.model, release_sessions=isinstance(config, SFTOnlineEvalConfig)
         )
+        self.admin_plane = AdminPlane(config.client)
 
         get_logger().info("Loading eval environment(s)")
         self.eval_envs = EvalEnvs(
@@ -198,8 +198,7 @@ class EvalRunner:
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor.
         self.inference_metrics = InferenceMetricsCollector(
-            self.admin_plane.clients,
-            roles=cast(list[str | None] | None, config.inference_metrics_roles),
+            self.admin_plane,
             on_load=self.concurrency.observe,
         )
         # A pinned cap needs no load signal. Its first scrape can run in the background
@@ -208,9 +207,8 @@ class EvalRunner:
             config.concurrency.min_inflight != config.concurrency.max_inflight
             and not await self.inference_metrics.probe()
         ):
-            urls = ", ".join(str(client.base_url) for client in self.admin_plane.clients)
             raise ValueError(
-                f"No engine metrics at {urls} - adaptive concurrency has no load signal. "
+                f"No engine metrics at {self.admin_plane.client.base_url} - adaptive concurrency has no load signal. "
                 "The endpoint does not expose vLLM /metrics (e.g. an external inference API); "
                 "pin the concurrency with `-c N` (concurrency.min_inflight = max_inflight = N)."
             )

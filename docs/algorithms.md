@@ -177,7 +177,7 @@ Step indices are 1-indexed; policy versions are 0-indexed, with $\pi_0$ the base
 
 Long rollouts span several weight updates, and finished rollouts can wait in the queue before a batch ships. Staleness measures how far behind the trained policy the sampled tokens are:
 
-- **Token staleness** is the policy version a batch trains on ($n-1$ at step $n$) minus the policy version that sampled the token. Engines label each sampled token with that version. Tokens without a label (Dynamo engines) take their rollout's dispatch version.
+- **Token staleness** is the policy version a batch trains on ($n-1$ at step $n$) minus the policy version that sampled the token. Engines label each sampled token with that version. Tokens without a label (from engines that do not label tokens) take their rollout's dispatch version.
 - **Rollout staleness** is the max token staleness of the rollout. It splits into **in-flight** staleness (weight updates between the rollout's oldest token and its completion) and **in-queue** staleness (weight updates while the rollout waits to ship).
 
 `orchestrator.max_staleness` (default 16) bounds token staleness. The orchestrator masks tokens past the bound out of the loss, and drops a sample only when no token is left to train.

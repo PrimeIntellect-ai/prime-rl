@@ -552,7 +552,7 @@ def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_
     run them, every peer address a process derives names that peer's host."""
     from urllib.parse import urlsplit
 
-    from prime_rl.components.router import wire_router
+    from prime_rl.components.router import router_command
     from prime_rl.orchestrator.clients import wire_inference_client
     from prime_rl.orchestrator.envs import env_worker_pool_addresses
 
@@ -573,21 +573,15 @@ def test_a_run_needs_no_colocation_every_process_reaches_its_peers_at_their_own_
         assert hostname is not None
         return hostname
 
-    router_comp = components["router"]
-    assert isinstance(router_comp, RouterConfig)
-    router = wire_router(router_comp, Wiring(hosts, "router", 0))
-    assert {host_of(url) for url in router.prefill_urls + router.decode_urls} == engine_hosts
+    router = components["router"]
+    assert isinstance(router, RouterConfig)
+    command = router_command(router, Wiring(hosts, "router", 0))
+    assert {host_of(arg) for arg in command if arg.startswith("http://")} == engine_hosts
 
     orchestrator = components["orchestrator"]
     assert isinstance(orchestrator, OrchestratorConfig)
-    client, _ = wire_inference_client(
-        orchestrator.model.client,
-        orchestrator.inference_metrics_roles,
-        orchestrator.inference,
-        Wiring(hosts, "orchestrator", 0),
-    )
+    client = wire_inference_client(orchestrator.model.client, orchestrator.inference, Wiring(hosts, "orchestrator", 0))
     assert host_of(client.base_url) == hosts["router"][0]
-    assert client.admin_base_url is not None and {host_of(url) for url in client.admin_base_url} == engine_hosts
 
     addresses = env_worker_pool_addresses(
         orchestrator.env_addresses, orchestrator.env_worker_pool_ports, Wiring(hosts, "orchestrator", 0)

@@ -3,7 +3,9 @@ and the episodes in flight), and a resumed run continues it."""
 
 import asyncio
 import dataclasses
+import pickle
 import shutil
+import sys
 import uuid
 from collections import deque
 from types import SimpleNamespace
@@ -38,6 +40,7 @@ from prime_rl.orchestrator.ckpt import (
     write_state,
 )
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics
+from prime_rl.orchestrator.envs import Env
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -209,11 +212,55 @@ def test_open_work_round_trips_through_the_checkpoint_file(tmp_path):
     assert first.take_record() == record and first.traces[0].branch_advantages[0].tolist() == [0.5, -0.5]
     assert second == failure and third == cancellation
     (group,) = loaded["groups"]
-    assert group.group_id == group_id and group.episodes_to_schedule == 1 and group.emitted == 1
-    assert (group.task.key, group.task.hash) == (task.key, task.hash)
+    assert group == {**vars(work["groups"][0]), "task": task.data.model_dump(mode="json")}
     assert loaded["episodes"] == work["episodes"]
     assert loaded["open_groups"] == work["open_groups"] and loaded["reopened"] == work["reopened"]
     assert loaded["max_inflight"] == 8 and loaded["batch"] is None
+
+
+class EnvData(vf.TaskData):
+    answer: int
+
+
+class EnvTaskConfig(vf.TaskConfig):
+    strict: bool = False
+
+
+class EnvTask(vf.Task[EnvData, vf.State, EnvTaskConfig]):
+    """A task type that only its env defines."""
+
+
+def test_a_resumed_group_gets_its_envs_own_task_back(tmp_path):
+    task = EnvTask(EnvData(idx=3, prompt="task 3", answer=7), EnvTaskConfig(strict=True))
+    saved = dataclasses.replace(group(to_schedule=1), task=task)
+    removed = dataclasses.replace(saved, env_name="removed", group_id=uuid.uuid4())
+    write_open_work(open_work(groups=[saved, removed]), tmp_path)
+
+    config = SimpleNamespace(env=SimpleNamespace(taskset=SimpleNamespace(task=task.config)))
+    env = Env(cast(Any, config), [])
+    env.task_cls = cast(Any, EnvTask)
+    o = orchestrator()
+    o.train_sink = sink()
+    o.train_envs = cast(Any, SimpleNamespace(names=["test"], get={"test": env}.__getitem__))
+    o.train_source = cast(Any, SimpleNamespace(adopt_open_groups=lambda *args: None))
+    resumed = []
+    o.dispatcher = cast(Any, SimpleNamespace(resume_open_work=lambda groups, episodes: resumed.extend(groups)))
+    o.resume_open_work(read_open_work(tmp_path, "file:///arrays"))
+    (restored,) = resumed
+    assert type(restored.task) is EnvTask
+    assert restored.task.data == task.data and restored.task.config == task.config
+    assert dataclasses.replace(restored, task=task) == saved
+
+
+def test_open_work_refuses_other_types_before_importing_them(tmp_path, monkeypatch):
+    (tmp_path / "open_work_marker.py").write_text("")
+    monkeypatch.syspath_prepend(tmp_path)
+    # Protocol 0 names a global as text. The second is a pydantic model, but none that open work holds.
+    for module, name in [("open_work_marker", "Marker"), (EnvData.__module__, EnvData.__qualname__)]:
+        (tmp_path / "open_work.pkl").write_bytes(f"c{module}\n{name}\n.".encode())
+        with pytest.raises(pickle.UnpicklingError, match=f"{module}.{name}"):
+            read_open_work(tmp_path, "file:///arrays")
+    assert "open_work_marker" not in sys.modules
 
 
 def test_an_unshipped_batch_keeps_its_arrays_in_the_checkpoint(tmp_path):

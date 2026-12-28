@@ -251,7 +251,6 @@ class HFSource:
             content_sft_roles=content_sft_roles or None,
             ensure_final_stop=True,
             message_loss_mask=example.get(self.columns.message_loss_mask),
-            process_multimodal=False,
         )
         input_ids = list(sample.token_ids)
         loss_mask = list(sample.loss_mask)
