@@ -353,7 +353,10 @@ class EvalRunner:
                             if self.straggler_watchdog is not None and cancellation_task is None and pages is None
                             else POLL_INTERVAL_S
                         )
-                        item = await asyncio.wait_for(self.dispatcher.out_q.get(), timeout=timeout)
+                        # An overdue poll must still consume a ready result. wait_for(..., 0)
+                        # cancels the get before it can read even a nonempty queue.
+                        async with asyncio.timeout(timeout):
+                            item = await self.dispatcher.out_q.get()
                     else:
                         item = await self.dispatcher.out_q.get()
                 except asyncio.TimeoutError:
