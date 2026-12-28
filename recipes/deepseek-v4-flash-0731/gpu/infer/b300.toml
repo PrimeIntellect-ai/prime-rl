@@ -1,11 +1,19 @@
 # B300 overlay for infer.toml: P/D-disaggregated inference for multi-turn agentic traffic on 4 nodes
 # (1 prefill, 3 decode, one DP8 + EP instance per node) behind vllm-router, online MXFP8. The
-# settings are the B200 overlay's (the inference side of gpu/rl/b200.toml); not tested on B300.
+# settings are the B200 overlay's (the inference side of gpu/rl/b200.toml), plus the host-path flags
+# below. Tested on B300 with INTELLECT-4 on 2 nodes (1 prefill, 1 decode), not with 3 decode nodes.
 #
 #   uv run inference @ recipes/deepseek-v4-flash-0731/infer.toml @ recipes/deepseek-v4-flash-0731/gpu/infer/b300.toml
 #
 # Bidirectional KV transfer: decode keeps each finished turn's KV for 480 s, and the session's next
 # prefill reads it back over NIXL, so prefill computes only the new tokens.
+
+# Take vLLM's per-block Python work and the DP sync off the engine loop. On 100k-token agentic turns
+# (1 prefill, 1 decode node) decode throughput rose 38% at 640 sessions and 57% at 1,280.
+frontend_block_hashes = true
+engine_dp_sync_shared_memory = true
+fast_prefix_cache_lookup = true
+fast_block_ids = true
 
 [deployment]
 type = "disaggregated"
