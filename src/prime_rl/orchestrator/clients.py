@@ -336,7 +336,12 @@ class AdminPlane:
                         response.raise_for_status()
                         raise
                     results.update((result["index"], result) for result in attempt_results)
-                    if not allow_failures:
+                    if not allow_failures and not response.is_success:
+                        for result in attempt_results:
+                            if not 200 <= result["status"] < 300:
+                                get_logger().error(
+                                    f"Admin {method} {path} failed on {result['url']}: HTTP {result['status']}"
+                                )
                         response.raise_for_status()
         return [results[index] for index in sorted(results)]
 
@@ -402,28 +407,26 @@ class AdminPlane:
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
     ) -> None:
-        """Update every inference engine through its configured weight transport."""
+        """Resume only after every engine has installed the policy and any draft swap has succeeded."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
-        try:
-            pause_times = await self._pause(step)
-            if on_paused is not None:
-                on_paused()
-            transfer_times = _elapsed(
-                await self.fanout(
-                    "POST",
-                    "/update_weights",
-                    json={"weight_dir": weight_dir_posix, "weight_version": step},
-                    timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-                    # An NCCL transfer is one collective with the trainer, which broadcasts once: a replay
-                    # would wait for a broadcast that never comes, or take the next step's.
-                    retry=_is_retryable_admin_error if transport == "filesystem" else None,
-                )
+        pause_times = await self._pause(step)
+        if on_paused is not None:
+            on_paused()
+        transfer_times = _elapsed(
+            await self.fanout(
+                "POST",
+                "/update_weights",
+                json={"weight_dir": weight_dir_posix, "weight_version": step},
+                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+                # An NCCL transfer is one collective with the trainer, which broadcasts once: a replay
+                # would wait for a broadcast that never comes, or take the next step's.
+                retry=_is_retryable_admin_error if transport == "filesystem" else None,
             )
-            if self.after_transfer is not None:
-                await self.after_transfer()
-        finally:
-            resume_times = await self._resume()
+        )
+        if self.after_transfer is not None:
+            await self.after_transfer()
+        resume_times = await self._resume()
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def update_draft_weights(self, weight_dir: Path) -> None:

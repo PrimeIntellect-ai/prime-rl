@@ -144,13 +144,41 @@ def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attem
     admin_plane = AdminPlane(ClientConfig())
     requests = fake_router(admin_plane, statuses=statuses)
 
-    try:
-        asyncio.run(admin_plane.update_weights(Path("/w"), transport=transport, step=1))
-    except httpx.HTTPStatusError:
-        assert transport == "nccl"
+    update = admin_plane.update_weights(Path("/w"), transport=transport, step=1)
+    if transport == "nccl":
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            asyncio.run(update)
+        assert error.value.response.status_code == 503
+    else:
+        asyncio.run(update)
 
-    transfers = [request for request in requests if request.url.path == "/admin/update_weights"]
-    assert len(transfers) == attempts
+    expected = ["/admin/pause"] + ["/admin/update_weights"] * attempts
+    if transport == "filesystem":
+        expected.append("/admin/resume")
+    assert [request.url.path for request in requests] == expected
+
+
+def test_failed_transfer_reports_every_failed_engine_without_resuming():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 200], [400, 504]])
+    with patch("prime_rl.orchestrator.clients.get_logger") as logger, pytest.raises(httpx.HTTPStatusError) as error:
+        asyncio.run(admin_plane.update_weights(Path("/w"), transport="filesystem"))
+
+    assert error.value.response.status_code == 400
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+    errors = [call.args[0] for call in logger.return_value.error.call_args_list]
+    assert len(errors) == 2
+    assert ENGINES[0]["url"] in errors[0] and "400" in errors[0]
+    assert ENGINES[1]["url"] in errors[1] and "504" in errors[1]
+
+
+def test_update_weights_does_not_resume_when_draft_swap_fails():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+    admin_plane.after_transfer = AsyncMock(side_effect=RuntimeError("draft swap failed"))
+    with pytest.raises(RuntimeError, match="draft swap failed"):
+        asyncio.run(admin_plane.update_weights(Path("/w"), transport="filesystem"))
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
 
 
 def test_wait_for_ready_checks_the_model_on_every_engine():
