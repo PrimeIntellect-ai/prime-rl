@@ -10,12 +10,10 @@ on:
       # not arrive here anyway — this exclusion is defensive for manual pushes.
       - 'v*'
       - '!v*dev*'
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Existing tag to release (e.g. v0.6.0)'
-        required: true
-        type: string
+  # Keep the old release.yml dispatch path off the default branch. Manual
+  # requests select a tag in client_payload, while GitHub loads this file from main.
+  repository_dispatch:
+    types: [publish-release]
 
 jobs:
   auto-tag-on-main:
@@ -197,7 +195,9 @@ jobs:
           gh workflow run docs.yml --repo "$GITHUB_REPOSITORY" --ref "$TAG"
 
   resolve-release:
-    if: github.event_name == 'workflow_dispatch' || (startsWith(github.ref, 'refs/tags/v') && !github.event.deleted)
+    if: >-
+      (github.event_name == 'repository_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -211,7 +211,7 @@ jobs:
         id: authorize
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || github.event.client_payload.tag }}
         run: |
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Expected a release tag of the form vX.Y.Z."
