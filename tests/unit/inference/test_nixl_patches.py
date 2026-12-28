@@ -196,6 +196,21 @@ def test_hybrid_turn_is_handed_back_from_its_start(monkeypatch):
     assert params == {"remote_num_tokens": 22, "remote_block_ids": ([5, 6], [copy.block_id])}
     assert request.num_computed_tokens == 39
 
+    # A trailing text token can be replayed. A state inside the
+    # final expanded image must be released without a reverse lease.
+    decode["prime_rl_image_text_tail"] = 1
+    assert scheduler.request_finished(request, block_ids) == (True, params)
+    decode["prime_rl_image_text_tail"] = 0
+    request.num_computed_tokens = 38
+    assert scheduler.request_finished(request, block_ids)[1]["remote_num_tokens"] == 38
+    request.num_computed_tokens = 39
+    scheduler._reqs_need_save["turn-1"] = object()
+    assert scheduler.request_finished(request, block_ids) == (False, None)
+    assert "turn-1" in scheduler._reqs_not_processed
+    assert "turn-1" not in scheduler._reqs_need_save
+    assert request.num_computed_tokens == 39
+    del decode["prime_rl_image_text_tail"]
+
     assert mamba.pop_blocks_for_free("turn-1") == [source, copy]
     assert scheduler.request_finished(request, block_ids) == (False, None)
     assert scheduler._reqs_not_processed == {"turn-1"}

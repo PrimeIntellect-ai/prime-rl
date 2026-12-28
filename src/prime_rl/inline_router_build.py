@@ -13,8 +13,8 @@ import httpx
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
-SHA256 = "5aa0945a48e8c516835f3f13f4ec58561095417fab84f8eb6d321ee7d904ee3d"
-SIZE = 36114936
+SHA256 = "cbdd676e077435f1b60f900326aee89a1bb516755777c2782e536349796bd9e2"
+SIZE = 36114624
 PATH = "/_inline_router_build/" + SHA256
 VOLUME = Path("/volume/router-builds")
 

@@ -227,6 +227,13 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
         ):
             if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
                 state = turn_start_state(self, request.request_id)
+                # The inline router can translate expanded positions back to
+                # logical tokens only after the last complete image. Decline
+                # an unusable copy here, before vLLM pins the request for its TTL.
+                tail = params.get("prime_rl_image_text_tail")
+                if state is not None and tail is not None:
+                    if type(tail) is not int or not 0 <= request.num_prompt_tokens - state[0] <= tail:
+                        state = None
                 if state is None:
                     self._stop_heartbeat(request.request_id)
                     # Clear the tracking of a possible send on the workers, as vLLM does when a turn offers nothing.
