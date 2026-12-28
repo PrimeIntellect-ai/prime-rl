@@ -13,6 +13,7 @@ from prime_rl.orchestrator.clients import (
     InferenceClient,
     _is_retryable_lora_error,
     _pause_engines,
+    _resume_engines,
     check_health,
     load_lora_adapter,
     setup_client,
@@ -178,7 +179,7 @@ def test_modelexpress_update_swaps_the_draft_before_the_engines_resume():
     asyncio.run(admin_plane.aclose())
 
 
-def test_pause_engines_pauses_prefill_before_decode():
+def test_prefill_pauses_first_and_resumes_last():
     events = []
 
     def engine(name):
@@ -193,6 +194,10 @@ def test_pause_engines_pauses_prefill_before_decode():
     asyncio.run(_pause_engines([engine("decode"), engine("prefill")], step=1, roles=["decode", "prefill"]))
 
     assert events == ["prefill start", "prefill done", "decode start", "decode done"]
+
+    events.clear()
+    asyncio.run(_resume_engines([engine("prefill"), engine("decode")], roles=["prefill", "decode"]))
+    assert events == ["decode start", "decode done", "prefill start", "prefill done"]
 
 
 def test_resolve_client_roles_collapses_uniform_per_rank_roles_for_internal_dp():
