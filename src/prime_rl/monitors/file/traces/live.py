@@ -20,13 +20,17 @@ import json
 import sys
 import threading
 import time
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import orjson
-from verifiers.v1.delta import EpisodeAssembly
+import msgspec
 
 from prime_rl.monitors.file.traces import get_trace_dir
+from prime_rl.monitors.file.traces.index import trace_count
+
+if TYPE_CHECKING:
+    from verifiers.v1.delta import EpisodeAssembly
 
 STAGES = ("pending", "boot", "setup", "running", "finalize", "scoring", "done", "error")
 
@@ -54,8 +58,8 @@ def list_pending(output_dir: Path) -> list[dict[str, Any]]:
     rows = []
     for path in pending_dir.glob("*.json"):
         try:
-            rows.append(orjson.loads(path.read_bytes()))
-        except (FileNotFoundError, orjson.JSONDecodeError):
+            rows.append(msgspec.json.decode(path.read_bytes()))
+        except (FileNotFoundError, msgspec.DecodeError):
             continue  # gone or mid-write: it is not pending anymore, or not yet
     return rows
 
@@ -67,7 +71,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
     for line in data[:end].splitlines():
         if not line.strip():
             continue
-        delta = orjson.loads(line)
+        delta = msgspec.json.decode(line, type=getattr(assembly, "delta_type", dict))
         dispatch = delta.pop("dispatch", dispatch)
         # KeyError("open") when a file lost its header line, IndexError when it lost a
         # delta that later links point into (the live buffer drops the oldest under load)
@@ -78,6 +82,7 @@ def fold_lines(data: bytes, dispatch: dict[str, Any], assembly: EpisodeAssembly)
 def read_live(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
     """``(dispatch, trace)`` folded from one live file, None when the file vanished
     (its episode finished), nothing has landed in it yet, or it does not fold."""
+    EpisodeAssembly = import_module("verifiers.v1.delta").EpisodeAssembly
     try:
         data = path.read_bytes()
     except FileNotFoundError:
@@ -85,7 +90,7 @@ def read_live(path: Path) -> tuple[dict[str, Any], dict[str, Any]] | None:
     assembly = EpisodeAssembly()
     try:
         _, dispatch = fold_lines(data, {}, assembly)
-    except (orjson.JSONDecodeError, KeyError, IndexError):
+    except (msgspec.DecodeError, KeyError, IndexError):
         return None
     if not assembly.traces:
         return None
@@ -98,7 +103,8 @@ class LiveFolds:
     since the last one and applies them to the assembly it already holds. Kept per process
     by a long-lived reader (the dashboard); the CLI folds from scratch."""
 
-    def __init__(self) -> None:
+    def __init__(self, factory=None) -> None:
+        self.factory = factory if factory is not None else import_module("verifiers.v1.delta").EpisodeAssembly
         self._folds: dict[Path, tuple[int, dict[str, Any], EpisodeAssembly]] = {}
         # the list and the single-trace endpoints serve from one cache on a thread pool:
         # a delta must fold once, and a caller serializes a copy, never the growing fold
@@ -111,9 +117,9 @@ class LiveFolds:
             except FileNotFoundError:
                 self._folds.pop(path, None)
                 return None
-            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, EpisodeAssembly())
+            consumed, dispatch, assembly = self._folds.get(path) or (0, {}, self.factory())
             if size < consumed:  # the file was replaced
-                consumed, dispatch, assembly = 0, {}, EpisodeAssembly()
+                consumed, dispatch, assembly = 0, {}, self.factory()
             if size > consumed:
                 try:
                     with path.open("rb") as f:
@@ -124,7 +130,7 @@ class LiveFolds:
                     return None
                 try:
                     read, dispatch = fold_lines(data, dispatch, assembly)
-                except (orjson.JSONDecodeError, KeyError, IndexError):
+                except (msgspec.DecodeError, KeyError, IndexError):
                     self._folds.pop(path, None)
                     return None
                 consumed += read
@@ -132,8 +138,8 @@ class LiveFolds:
             if not assembly.traces:
                 return None
             (trace,) = assembly.traces.values()
-            snapshot = orjson.dumps((dispatch, trace), option=orjson.OPT_NON_STR_KEYS)
-        return tuple(orjson.loads(snapshot))
+            snapshot = msgspec.json.encode((dispatch, trace))
+        return tuple(msgspec.json.decode(snapshot))
 
     def forget_missing(self, live_dir: Path) -> None:
         present = set(live_dir.glob("*.jsonl")) if live_dir.is_dir() else set()
@@ -194,8 +200,8 @@ def trace_row(record: dict[str, Any]) -> dict[str, Any]:
         "trace": record.get("id"),
         "agent": (record.get("agent") or {}).get("name", "agent"),
         "stage": stage(record),
-        "turns": record.get("num_turns"),
-        "branches": record.get("num_branches"),
+        "turns": trace_count(record.get("num_turns")),
+        "branches": trace_count(record.get("num_branches")),
         "input_tokens": record.get("num_input_tokens"),
         "output_tokens": record.get("num_output_tokens"),
         "cost": (record.get("usage") or {}).get("cost"),
@@ -279,9 +285,10 @@ def main() -> None:
     for row in rows:
         elapsed = f"{row['elapsed']:.0f}s" if row.get("elapsed") is not None else "-"
         dispatched = time.strftime("%H:%M:%S", time.localtime(row["started"])) if row.get("started") else "--:--:--"
+        turns = row["turns"] if row["turns"] is not None else "-"
         print(
             f"{dispatched}  {(row['trace'] or '-')[:8]:8s}  {row.get('kind', ''):5s} {row.get('env', ''):20s} {str(row.get('task', '')):24s} "
-            f"{row['stage']:9s} turns {row['turns']:3d}  in {row['input_tokens']:>7d} out {row['output_tokens']:>7d}  "
+            f"{row['stage']:9s} turns {turns:>3}  in {row['input_tokens']:>7d} out {row['output_tokens']:>7d}  "
             f"{elapsed:>6s}  {row['last'][:60]}"
         )
 

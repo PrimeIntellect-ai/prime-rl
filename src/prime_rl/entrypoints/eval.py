@@ -13,14 +13,14 @@ import sys
 import threading
 import tomllib
 from pathlib import Path
-from subprocess import Popen
+from subprocess import DEVNULL, Popen
 from typing import Any
 
 from prime_rl.configs.blocks.run import ControlConfig
 from prime_rl.configs.entrypoints.eval import EvalConfig
 from prime_rl.utils.admin_token import AdminTokenUses, TokenUse
 from prime_rl.utils.config import check_mode, cli, config_files
-from prime_rl.utils.process import DEFAULT_COMMON_ENV_VARS, cleanup_processes, set_proc_title
+from prime_rl.utils.process import cleanup_processes, set_proc_title
 
 USAGE = """\
 usage: uv run eval [<taskset-id>] [--env.<field> <value> ...] [-n N] [-s] [-r N] [-c N] [-m MODEL] [options]
@@ -114,10 +114,12 @@ def main():
     config = cli(EvalConfig)
     sys.argv = [sys.argv[0], *argv]
 
+    from prime_rl.configs.components.env_worker_pool import env_worker_pool_key
     from prime_rl.entrypoints.dashboard import ensure_dashboard, log_run_links, run_links
     from prime_rl.utils.logger import setup_logger
     from prime_rl.utils.pathing import (
         component_config_entries,
+        ensure_run_id,
         env_worker_pool_command,
         env_worker_pool_names,
         format_config_message,
@@ -128,8 +130,10 @@ def main():
         write_config,
         write_launch_artifacts,
     )
+    from prime_rl.utils.wiring import Wiring
 
     # The run identity is stamped on every episode and inherited by the env worker pools.
+    ensure_run_id()
     prepare_run(config)
     config_dir, log_dir = prepare_attempt_dirs(config.run_dir)
     os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)
@@ -140,9 +144,7 @@ def main():
 
     write_launch_artifacts(config_dir, "eval")
     write_config(config_dir / "eval.json", config)
-    # One env worker pool per source without an explicit `serve.address`, like the rl launcher's:
-    # `env-worker-pool @ <path>` binds an OS-assigned port and publishes it to the source's
-    # address file, where the eval picks it up.
+    # One env worker pool per source without an explicit `serve.address`, like the rl launcher's.
     component_configs = config.components()
     write_component_configs(config_dir, component_configs)
     components = [("eval", config_dir / "eval.json"), *component_config_entries(config_dir, component_configs)]
@@ -159,21 +161,27 @@ def main():
     # neither the token nor its digest, under any name the eval could read them through.
     control = config.control or ControlConfig()
     token_use = TokenUse(sends=config.client.admin_token_var, checks=control.admin_token_var)
-    pool_env = {**AdminTokenUses({"eval": token_use}).strip(os.environ), **DEFAULT_COMMON_ENV_VARS}
+    pool_env = AdminTokenUses({"eval": token_use}).strip(os.environ)
+    wiring = Wiring.local(config.placement())
     processes: list[Popen] = []
-    for name in env_names:
-        logger.info(f"Starting {name} env worker pool")
-        env_worker_pool_log = log_dir / "envs" / "eval" / f"{name}.log"
-        env_worker_pool_log.parent.mkdir(parents=True, exist_ok=True)
-        with open(env_worker_pool_log, "w") as log_file_handle:
+
+    def start_pools(needed: set[str] | None = None) -> None:
+        for name in env_names:
+            if needed is not None and name not in needed:
+                continue
+            logger.info(f"Starting {name} env worker pool")
+            # Each pool writes its own log (``start_component``).
             processes.append(
                 Popen(
                     env_worker_pool_command(config_dir, "eval", name),
-                    env=pool_env,
-                    stdout=log_file_handle,
-                    stderr=log_file_handle,
+                    env={**pool_env, **wiring.env(env_worker_pool_key("eval", name))},
+                    stdout=DEVNULL,
                 )
             )
+
+    defer = config.resume is not None
+    if not defer:
+        start_pools()
 
     logger.info(f"Configs:\n{format_config_message(config_dir, 'eval', components)}")
     logger.info(format_log_message(log_dir, eval=True, env_names={"eval": env_names}))
@@ -195,7 +203,7 @@ def main():
     banner = threading.Thread(target=log_run_links, args=(dashboard_url, links), daemon=True)
     banner.start()
     try:
-        asyncio.run(run_eval(config))
+        asyncio.run(run_eval(config, start_pools=start_pools if defer else None))
     finally:
         eval_done.set()
         banner.join()

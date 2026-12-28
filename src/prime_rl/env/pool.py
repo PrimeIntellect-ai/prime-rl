@@ -15,8 +15,9 @@ worker and the client gets their merged reply; everything else goes to one worke
 Scaling is elastic but upscale-only: a new worker is spawned when in-flight requests
 reach 90% of current capacity (`workers * multiplex`). Workers are spawned `spawn`-style
 (own env, own loop) and monitor a death pipe so an orphaned worker self-exits if the
-broker dies. TODO: downscale idle workers, per-worker restart-on-death, stats/lag
-monitors (rollout errors are returned as data, not crashes, so worker death is rare).
+broker dies. The broker fails the requests of a worker that exits and starts another in
+its place; the pool stops with an error if a worker exits while starting up and no other
+one is ready. TODO: downscale idle workers, stats/lag monitors.
 """
 
 import asyncio
@@ -35,13 +36,18 @@ import zmq.asyncio
 from verifiers.v1.utils.loaders import resolve_env_config
 
 from prime_rl.configs.components.env_worker_pool import ElasticPoolConfig, PoolConfig, StaticPoolConfig
-from prime_rl.env.types import CancelResponse, HealthResponse
+from prime_rl.env.types import BaseResponse, CancelResponse, HealthRequest, HealthResponse
 from prime_rl.env.worker import LATE_CANCEL_SECONDS, EnvWorker
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import set_proc_title
 
-_HEALTH = msgpack.packb(HealthResponse().model_dump(mode="json"), use_bin_type=True)
 _CANCEL_MISS = msgpack.packb(CancelResponse(cancelled=False).model_dump(mode="json"), use_bin_type=True)
+
+WORKER_CHECK_INTERVAL_S = 1.0
+"""Seconds between two checks for workers that exited."""
+
+DRAIN_TIMEOUT_MS = 100
+"""How long an exited worker's socket must stay silent before the worker counts as drained."""
 
 BROADCAST = (b"save", b"release")
 """Requests every worker answers for its own rollouts (`merge_replies`)."""
@@ -107,7 +113,9 @@ class EnvWorkerPool:
         config_data: dict,
         max_concurrent: int | None,
         worker_setup: Callable[[], None] | None,
+        owner: str | None = None,
     ) -> None:
+        self.health = msgpack.packb(HealthResponse(owner=owner).model_dump(mode="json"), use_bin_type=True)
         self.pool = pool
         self.elastic = isinstance(pool, ElasticPoolConfig)
         self.max_workers = pool.max_workers if self.elastic else pool.num_workers
@@ -116,6 +124,7 @@ class EnvWorkerPool:
         self.worker_setup = worker_setup
         self._ipc_dir = tempfile.mkdtemp(prefix="prl-env-pool-", dir="/tmp")
         self.workers: list[dict] = []
+        self._num_spawned = 0
         self._mpctx = mp.get_context("spawn")
         self._poller: zmq.asyncio.Poller | None = None
 
@@ -132,7 +141,8 @@ class EnvWorkerPool:
         return f"{self._ipc_dir}/{i}"
 
     def _spawn_worker(self) -> None:
-        i = len(self.workers)  # upscale-only, so the next index is the current count
+        i = self._num_spawned  # a replaced worker's index is not used again
+        self._num_spawned += 1
         address = f"ipc://{self._worker_path(i)}"
         parent_conn, child_conn = self._mpctx.Pipe()
         proc = self._mpctx.Process(
@@ -151,6 +161,8 @@ class EnvWorkerPool:
         dealer = self.ctx.socket(zmq.DEALER)
         dealer.setsockopt(zmq.LINGER, 0)
         dealer.connect(address)  # connect before bind is fine — ZMQ queues
+        # Answered once the worker is up; the empty request id leaves the reply untracked.
+        dealer.send_multipart([b"", b"health", msgpack.packb(HealthRequest().model_dump(mode="json"))])
         self.workers.append(
             {
                 "process": proc,
@@ -158,6 +170,7 @@ class EnvWorkerPool:
                 "pipe": parent_conn,
                 "active": 0,
                 "index": i,
+                "ready": False,
             }
         )
         if self._poller is not None:
@@ -169,13 +182,25 @@ class EnvWorkerPool:
         A new worker starts at `active=0`, so least-busy dispatch funnels the backlog to
         it as it comes online (a few seconds to load the env) — fine, since we only scale
         up once already saturated. `max_workers=None` scales without a cap."""
-        if self.max_workers is not None and len(self.workers) >= self.max_workers:
-            return
-        if in_flight >= 0.9 * len(self.workers) * self.pool.multiplex:
+        if self.pool.should_grow(len(self.workers), in_flight):
             self._spawn_worker()
             get_logger().info(
                 f"Grew env worker pool to {len(self.workers)} worker(s) max_workers={self._cap_str} in_flight={in_flight}"
             )
+
+    def _replace_exited(self, worker: dict) -> str:
+        """Start a new worker in place of one that exited. Returns the error for the requests it held."""
+        index = worker["index"]
+        error = f"env worker {index} exited (exit code {worker['process'].exitcode})"
+        self.workers.remove(worker)
+        self._poller.unregister(worker["dealer"])
+        worker["dealer"].close()
+        worker["pipe"].close()
+        with contextlib.suppress(OSError):
+            os.unlink(self._worker_path(index))
+        self._spawn_worker()
+        get_logger().error(f"{error}: failed its {worker['active']} request(s) and started another worker")
+        return error
 
     @property
     def _cap_str(self) -> str:
@@ -205,8 +230,9 @@ class EnvWorkerPool:
         )
         try:
             in_flight = 0
+            next_check = time.monotonic() + WORKER_CHECK_INTERVAL_S
             while True:
-                events = dict(await self._poller.poll(timeout=1000 if broadcasts else None))
+                events = dict(await self._poller.poll(timeout=1000 * WORKER_CHECK_INTERVAL_S))
                 if self.frontend in events:
                     frames = await self.frontend.recv_multipart()
                     # Drop malformed requests without skipping ready worker replies.
@@ -215,7 +241,7 @@ class EnvWorkerPool:
                     else:
                         client_id, request_id, method, payload = frames
                         if method == b"health":
-                            await self.frontend.send_multipart([client_id, request_id, b"reply", _HEALTH])
+                            await self.frontend.send_multipart([client_id, request_id, b"reply", self.health])
                         elif method == b"cancel":
                             # Route the cancel to the worker holding the target run,
                             # or to the one that replied to it within
@@ -264,7 +290,8 @@ class EnvWorkerPool:
                                     part = request_id + b"/" + str(w["index"]).encode()
                                     await w["dealer"].send_multipart([part, method, payload])
                         else:
-                            worker = min(self.workers, key=lambda w: w["active"])
+                            live = [w for w in self.workers if w["process"].is_alive()]
+                            worker = min(live or self.workers, key=lambda w: w["active"])
                             worker["active"] += 1
                             pending[request_id] = {
                                 "client_id": client_id,
@@ -279,6 +306,7 @@ class EnvWorkerPool:
                 for w in self.workers:
                     if w["dealer"] in events:
                         request_id, kind, data = await w["dealer"].recv_multipart(copy=False)
+                        w["ready"] = True
                         parent = request_id.bytes.rpartition(b"/")[0]
                         if kind.bytes == b"reply" and parent in broadcasts:
                             broadcast = broadcasts[parent]
@@ -327,27 +355,49 @@ class EnvWorkerPool:
                                         ),
                                     ]
                                 )
-                if broadcasts:
-                    dead = {w["index"] for w in self.workers if not w["process"].is_alive()}
-                    if dead:
-                        for req_id, broadcast in list(broadcasts.items()):
-                            dropped = broadcast["pending"] & dead
-                            if not dropped:
-                                continue
-                            broadcast["pending"] -= dropped
-                            for index in sorted(dropped):
-                                # The dead worker's rollouts are gone with it; the others'
-                                # replies, and the snapshots their restores own, still count.
-                                part: dict = {"success": True, "error": None}
-                                if broadcast["method"] == b"save":
-                                    part["skipped"] = [f"env worker {index} exited during the save"]
-                                broadcast["replies"].append(msgpack.packb(part, use_bin_type=True))
-                            if not broadcast["pending"]:
-                                del broadcasts[req_id]
-                                with contextlib.suppress(zmq.ZMQError):
-                                    await self.frontend.send_multipart(
-                                        [broadcast["client_id"], req_id, b"reply", merge_replies(broadcast["replies"])]
-                                    )
+                if time.monotonic() < next_check:
+                    continue
+                next_check = time.monotonic() + WORKER_CHECK_INTERVAL_S
+                # A worker with a reply left to relay waits for a later check.
+                exited = [
+                    w
+                    for w in self.workers
+                    if not w["process"].is_alive() and not await w["dealer"].poll(DRAIN_TIMEOUT_MS)
+                ]
+                if exited and not any(w["ready"] for w in self.workers):
+                    raise RuntimeError(
+                        f"env worker {exited[0]['index']} exited (exit code {exited[0]['process'].exitcode}) while "
+                        "starting up, and no other worker is ready"
+                    )
+                for w in exited:
+                    index = w["index"]
+                    error = BaseResponse(success=False, error=self._replace_exited(w)).model_dump(mode="json")
+                    for req_id, entry in list(pending.items()):
+                        if entry["worker"] is not w:
+                            continue
+                        del pending[req_id]
+                        in_flight -= 1
+                        with contextlib.suppress(zmq.ZMQError):
+                            await self.frontend.send_multipart(
+                                [entry["client_id"], req_id, b"reply", msgpack.packb(error, use_bin_type=True)]
+                            )
+                    replied = {req_id: late for req_id, late in replied.items() if late[1] is not w}
+                    for req_id, broadcast in list(broadcasts.items()):
+                        if index not in broadcast["pending"]:
+                            continue
+                        broadcast["pending"].discard(index)
+                        # The dead worker's rollouts are gone with it; the others'
+                        # replies, and the snapshots their restores own, still count.
+                        part: dict = {"success": True, "error": None}
+                        if broadcast["method"] == b"save":
+                            part["skipped"] = [f"env worker {index} exited during the save"]
+                        broadcast["replies"].append(msgpack.packb(part, use_bin_type=True))
+                        if not broadcast["pending"]:
+                            del broadcasts[req_id]
+                            with contextlib.suppress(zmq.ZMQError):
+                                await self.frontend.send_multipart(
+                                    [broadcast["client_id"], req_id, b"reply", merge_replies(broadcast["replies"])]
+                                )
         except (asyncio.CancelledError, KeyboardInterrupt):
             pass
         finally:
@@ -405,11 +455,11 @@ def run_env_worker_pool(
     address: str,
     config_data: dict,
     max_concurrent: int | None,
-    address_queue=None,
+    eval_only: bool = False,
+    owner: str | None = None,
     worker_setup: Callable[[], None] | None = None,
 ) -> None:
-    """Run one source's pool replica: a ZMQ broker over env worker processes. Reports
-    the bound address on `address_queue` (for a spawner that passed an OS-assigned `:0`).
+    """Run one source's pool replica: a ZMQ broker over env worker processes.
 
     `config_data` is the env config as plain data (`model_dump(mode="json")`), since a
     dynamically-narrowed config type can't be pickled into spawned workers.
@@ -418,15 +468,21 @@ def run_env_worker_pool(
     without it a spawned worker inherits no log handlers and its logs are silently dropped."""
     # Graceful SIGTERM (run asyncio teardown). The re-raised KeyboardInterrupt is swallowed
     # below for a clean exit (no spurious traceback).
-    set_proc_title("EnvBroker")
+    # One eval worker already speaks the client-facing protocol. With no
+    # routing or checkpoint broadcasts to coordinate it can bind directly.
+    workers = pool.max_workers if isinstance(pool, ElasticPoolConfig) else pool.num_workers
+    direct = eval_only and workers == 1
+    set_proc_title("EnvWorker" if direct else "EnvBroker")
     _arm_teardown()
     if worker_setup is not None:
         worker_setup()
     try:
-        broker = EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup)
-        if address_queue is not None:
-            address_queue.put(broker.address)
-        asyncio.run(broker.run())
+        server = (
+            EnvWorker(resolve_env_config(config_data), address, max_concurrent, owner=owner)
+            if direct
+            else EnvWorkerPool(pool, address, config_data, max_concurrent, worker_setup, owner=owner)
+        )
+        asyncio.run(server.run())
     except KeyboardInterrupt:
         pass
     except Exception:

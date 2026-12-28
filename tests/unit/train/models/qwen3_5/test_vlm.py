@@ -4,12 +4,8 @@ import torch
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.model import resolve_auto_attn
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
-from prime_rl.trainer.models.qwen3_5 import (
-    Qwen3_5ForCausalLM,
-    Qwen3_5MoeConfig,
-    Qwen3_5MoeTextConfig,
-    Qwen3_5VisionConfig,
-)
+from prime_rl.trainer.models.qwen3_5 import Qwen3_5MoeConfig, Qwen3_5MoeTextConfig, Qwen3_5VisionConfig
+from prime_rl.trainer.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
 from prime_rl.trainer.models.qwen3_5.rotary_embedding import build_qwen3_5_mrope_position_ids
 
 

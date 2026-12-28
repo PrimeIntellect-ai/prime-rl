@@ -140,6 +140,10 @@ def test_dp_resume_scheduler_is_idempotent_when_idle(monkeypatch):
 
     # Simulates a retried POST /resume on a single idle rank: must not re-enter dp_group all_reduce.
     engine.resume_scheduler()
+    # A local pause without DP pause consensus must also skip the collective.
+    local_only = _make_dp_engine(dp_cls, pause_state_cls, paused=True, ignore_start_dp_wave=False)
+    local_only.resume_scheduler()
+    assert local_only.is_scheduler_paused()
     assert len(all_reduce_calls) == 1
 
 

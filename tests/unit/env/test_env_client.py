@@ -150,21 +150,44 @@ async def test_a_cancelled_run_stops_seeing_its_stream():
 
 
 @pytest.mark.asyncio
-async def test_large_deltas_arrive_intact_and_in_order():
+@pytest.mark.parametrize(("defer_live", "spill"), [(False, False), (True, False), (True, True)])
+async def test_large_deltas_arrive_intact_and_in_order(defer_live, spill, monkeypatch):
     """Deltas of a few MB each (a long turn's token arrays) reach the run whole and in
     order."""
+    if spill:
+        monkeypatch.setattr("prime_rl.env.client.LIVE_FRAMES.max_bytes", 1)
     tokens = np.arange(500_000, dtype=np.int32)
     async with fake_server() as (router, client):
+        client.defer_live = defer_live
         seen: list[dict] = []
         run = asyncio.create_task(client._request(HealthRequest(), HealthResponse, on_delta=seen.append))
         identity, request_id, *_ = await router.recv_multipart()
         for seq in range(5):
-            delta = pack({"seq": seq, "token_ids": tokens + seq})
+            delta = pack(
+                {
+                    "trace": "t",
+                    "seq": seq,
+                    "token_ids": tokens + seq,
+                    "pending": [{"role": "user", "content": "question"}] if seq % 2 else [],
+                    "open": {"task": {"prompt": "text"}},
+                    "calls": [{"usage": {"prompt_tokens": seq}, "acp": {"agent_session_id": "child"}}],
+                    "set": {"timing": {"boot": {"start": 1}}, "errors": [], "info": {"payload": seq}},
+                }
+            )
             await router.send_multipart([identity, request_id, b"delta", delta])
         await router.send_multipart([identity, request_id, b"reply", REPLY])
         await run
-        assert [delta["seq"] for delta in seen] == list(range(5))
+        assert len(seen) == 5
         for seq, delta in enumerate(seen):
+            if defer_live:
+                assert delta["open"] == {} and "token_ids" not in delta
+                assert "pending" not in delta
+                assert delta["set"] == {"timing": {"boot": {"start": 1}}, "errors": []}
+                assert delta["calls"] == [{"usage": {"prompt_tokens": seq}, "acp": {"agent_session_id": "child"}}]
+                assert bool(delta.wire.data) != spill
+                delta = delta.wire.unpack()
+            assert delta["seq"] == seq and delta["open"]["task"]["prompt"] == "text"
+            assert delta["pending"] == ([{"role": "user", "content": "question"}] if seq % 2 else [])
             data = np.frombuffer(delta["token_ids"]["data"], dtype=np.int32)
             assert np.array_equal(data, tokens + seq)
 

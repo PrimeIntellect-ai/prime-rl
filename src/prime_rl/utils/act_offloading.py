@@ -5,10 +5,10 @@ from contextlib import nullcontext
 import psutil
 import torch
 from torch.autograd.graph import saved_tensors_hooks
-from torch.distributed.tensor import DTensor
 from torch.multiprocessing.reductions import StorageWeakRef
 
 from prime_rl.configs.components.trainer.model import ActivationOffloadingConfig
+from prime_rl.trainer.models.layers.quantized_weights import QuantizedWeight, master_tensor
 
 from .logger import get_logger
 
@@ -124,8 +124,12 @@ class OffloadActivations(saved_tensors_hooks):
                 for module, name in self.param_slots:
                     param = module._parameters[name]
                     if param is not None:
-                        local = param.to_local() if isinstance(param, DTensor) else param
-                        storages.add(local.untyped_storage()._cdata)
+                        local = master_tensor(param)
+                        if isinstance(local, QuantizedWeight):
+                            for attr in local.INNER:
+                                storages.add(getattr(local, attr).untyped_storage()._cdata)
+                        else:
+                            storages.add(local.untyped_storage()._cdata)
             return storages
 
         def get_num_bytes_tensor(x: torch.Tensor) -> int:
@@ -153,7 +157,8 @@ class OffloadActivations(saved_tensors_hooks):
                 and num_bytes >= self.min_tensor_size_bytes
                 and (
                     not isinstance(activation, torch.nn.Parameter)
-                    and not (hasattr(torch.nn, "Buffer") and isinstance(activation, torch.nn.Buffer))
+                    and not isinstance(activation, QuantizedWeight)
+                    and not isinstance(activation, torch.nn.Buffer)
                 )
                 and activation.untyped_storage()._cdata not in get_param_storages()
             ):

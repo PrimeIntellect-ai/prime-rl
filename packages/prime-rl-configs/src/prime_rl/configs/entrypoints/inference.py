@@ -10,43 +10,31 @@ from prime_rl.configs.base import (
     build_component_config,
     default_output_dir,
     dump_resolved_config,
+    with_run_env,
 )
+from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
 from prime_rl.configs.components.engine.deployment import (
     DisaggregatedInferenceDeploymentConfig,
     InferenceDeploymentConfig,
     PDKVTransferConfig,
-    PDSidecarConfig,
     SingleNodeInferenceDeploymentConfig,
     prefill_uses_deepep_high_throughput,
 )
 from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig
-from prime_rl.configs.components.router import LlmdRouterConfig, RouterBackendConfig, RouterConfig, VllmRouterConfig
-from prime_rl.utils.config import find_package_resource
+from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
+from prime_rl.configs.components.router import RouterConfig
 
 PDRole: TypeAlias = Literal["prefill", "decode"]
 
 
 class ServingSection(EngineSection):
-    """One engine behind a router: the ``[inference]`` block of ``sft``."""
-
-    router: RouterBackendConfig = VllmRouterConfig()
-    """Router fronting the engine(s). Every deployment runs one router as the client-facing endpoint on ``server.port``, with the engines listening on ``backend_port``."""
+    """Engines behind a router: the ``[inference]`` block of ``sft``. The router is the client-facing endpoint on
+    ``server.port``."""
 
     backend_port: int | None = None
     """Port for the vLLM engine(s) behind the router. None uses ``server.port + 100``. Multi-node deployments start one engine per local DP rank at ``backend_port + rank``."""
-
-    @model_validator(mode="after")
-    def validate_llmd_no_routed_experts(self):
-        """Reject routed-expert return with the llm-d router (breaks P/D, unverified for multi-node)."""
-        if self.router.type == "llm-d" and self.vllm.enable_return_routed_experts:
-            raise ValueError(
-                "The llm-d router backend does not support routed-expert return "
-                "(inference.vllm.enable_return_routed_experts, which trainer.enable_router_replay turns on): it "
-                "breaks P/D and is unverified for multi-node. Use router type 'vllm-router' for routed-expert runs."
-            )
-        return self
 
     @model_validator(mode="after")
     def auto_setup_backend_port(self):
@@ -55,52 +43,83 @@ class ServingSection(EngineSection):
         return self
 
     def engine_config(
-        self, weight_broadcast: str = "filesystem", require_admin_token: bool = False, **wired: Any
+        self,
+        weight_broadcast: str = "filesystem",
+        require_admin_token: bool = False,
+        server_per_rank: bool = False,
+        **wired: Any,
     ) -> EngineConfig:
         """The engine process's config. The engine listens on ``backend_port``, behind the router. A launcher that
-        gives the engine an admin token asks it to ``require_admin_token``."""
+        gives the engine an admin token asks it to ``require_admin_token``. An engine sized per node runs a
+        ``server_per_rank``."""
         server = dump_resolved_config(self.server)
         server["port"] = self.backend_port
         if require_admin_token:
             server["require_admin_token"] = True
         server.update(wired.pop("server", {}))
         return build_component_config(
-            EngineConfig, self, weight_broadcast={"type": weight_broadcast}, server=server, **wired
+            EngineConfig,
+            self,
+            weight_broadcast={"type": weight_broadcast},
+            server=server,
+            server_per_rank=server_per_rank,
+            **wired,
         )
 
-    def router_config(self, local: bool = True, **wired: Any) -> RouterConfig:
-        """The router process's config. A ``local`` router fronts the one engine on its host. A router for
-        engines on other nodes binds every interface, and its launcher passes the engine URLs on the command
-        line once it knows the hosts."""
-        host = (self.server.host or "0.0.0.0") if local else "0.0.0.0"
-        worker_host = "localhost" if host == "0.0.0.0" else host
+    def router_config(self, engines: dict[str, EngineConfig], **wired: Any) -> RouterConfig:
+        """The router process's config, fronting ``engines`` (keyed like ``components()``)."""
+        if any(engine.server_per_rank for engine in engines.values()):
+            ranks_per_url = 1
+        else:
+            (engine,) = engines.values()
+            ranks_per_url = engine.vllm.data_parallel_size_local or engine.vllm.data_parallel_size
+        # vllm-router's metrics port, kept so that existing scrape configs find the router.
+        prometheus_port = self.server.port + 21000
         return RouterConfig(
-            router=self.router,
-            host=host,
+            host=self.server.host or "0.0.0.0",
             port=self.server.port,
-            worker_urls=[f"http://{worker_host}:{self.backend_port}"] if local else [],
-            intra_node_data_parallel_size=(self.vllm.data_parallel_size_local or self.vllm.data_parallel_size)
-            if local
-            else 1,
-            prometheus_port=self.server.port + 21000,
+            engines=engine_endpoints(engines),
+            intra_node_data_parallel_size=ranks_per_url,
+            prometheus_port=prometheus_port if prometheus_port <= 65535 else None,
             **wired,
         )
 
 
+def engine_endpoints(engines: dict[str, EngineConfig]) -> list[EngineEndpoints]:
+    """The API servers of ``engines``, keyed like ``components()``."""
+    roles: dict[str, PDRole] = {"engine-prefill": "prefill", "engine-decode": "decode"}
+    return [engine.endpoints(key, roles.get(key)) for key, engine in engines.items()]
+
+
 class InferenceSection(ServingSection):
-    """The ``[inference]`` block of ``rl``: a served model and its deployment."""
+    """The ``[inference]`` block of ``rl``, ``sft`` and ``pretrain``: a served model and its deployment."""
 
     deployment: InferenceDeploymentConfig = SingleNodeInferenceDeploymentConfig()
-    """Deployment of the engines: one node, several nodes, or disaggregated prefill and decode."""
+    """Deployment of one replica of the engines: one node, several nodes, or disaggregated prefill and decode."""
+
+    @property
+    def nodes_per_replica(self) -> int:
+        return 1 if self.deployment.type == "single_node" else self.deployment.num_nodes
+
+    def fit_replica_engines(self, gpus_per_node: int) -> None:
+        """Size the engines of a replica on several nodes. An expert-parallel engine spans the replica's nodes;
+        otherwise each node runs an engine of its own."""
+        self.fit_engines(gpus_per_node, nodes=self.nodes_per_replica if self.vllm.enable_expert_parallel else 1)
+
+    def reject_num_replicas(self) -> None:
+        """``rl``, ``sft`` and ``pretrain`` set the replicas of their inference themselves."""
+        if self.deployment.type == "multi_node" and self.deployment.num_replicas != 1:
+            raise ValueError(
+                "inference.deployment.num_replicas is for the inference entrypoint only. A run on several nodes takes "
+                "its inference replicas from deployment.num_infer_nodes, the total of all replicas."
+            )
 
     @model_validator(mode="after")
     def validate_bidirectional_kv_transfer(self):
-        """Bidirectional transfer needs a router that tracks each session's decode blocks, and decode blocks in the
-        regular paged layout (HiSparse keeps decode's sparse-MLA KV in a host pool that prefill cannot read)."""
+        """Bidirectional transfer needs decode blocks in the regular paged layout (HiSparse keeps decode's sparse-MLA
+        KV in a host pool that prefill cannot read)."""
         if self.deployment.type != "disaggregated" or self.deployment.bidirectional_kv_transfer is None:
             return self
-        if self.router.type != "vllm-router":
-            raise ValueError("deployment.bidirectional_kv_transfer requires the vllm-router router.")
         if self.hisparse is not None:
             raise ValueError("deployment.bidirectional_kv_transfer does not support HiSparse decode instances.")
         if self.deployment.bidirectional_kv_transfer.spill_to_store is not None:
@@ -110,20 +129,6 @@ class InferenceSection(ServingSection):
                     "bidirectional_kv_transfer.spill_to_store needs a Mooncake kv_cache_offload on prefill and "
                     "decode: it provides the store that expiring turns are written to."
                 )
-        return self
-
-    @model_validator(mode="after")
-    def validate_pd_sidecar_ports(self):
-        """Each decode engine rank and its llm-d pd-sidecar listen on their own port."""
-        if self.deployment.type != "disaggregated" or not isinstance(self.router, LlmdRouterConfig):
-            return self
-        ranks = self.deployment.gpus_per_node // self.vllm.tensor_parallel_size
-        if abs(self.router.decode_sidecar_port - self.deployment.decode_port) < ranks:
-            raise ValueError(
-                f"router.decode_sidecar_port ({self.router.decode_sidecar_port}) must be at least {ranks} ports away "
-                f"from deployment.decode_port ({self.deployment.decode_port}): each of the {ranks} decode ranks on "
-                "a node listens on its own engine and sidecar port."
-            )
         return self
 
     @model_validator(mode="after")
@@ -156,13 +161,21 @@ class InferenceSection(ServingSection):
         return drafts
 
     def engine_config(
-        self, weight_broadcast: str = "filesystem", require_admin_token: bool = False, role: PDRole | None = None
+        self,
+        weight_broadcast: str = "filesystem",
+        require_admin_token: bool = False,
+        role: PDRole | None = None,
+        server_per_rank: bool | None = None,
     ) -> EngineConfig:
-        """The engine process's config. A disaggregated deployment runs one engine config per ``role``."""
+        """The engine process's config. A disaggregated deployment runs one engine config per ``role``, each with a
+        server per rank. Another engine runs a ``server_per_rank`` when it is sized per node; None takes it from
+        ``deployment``."""
         if not isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
             if role is not None:
                 raise ValueError(f"Only a disaggregated deployment has a {role} engine.")
-            return super().engine_config(weight_broadcast, require_admin_token)
+            if server_per_rank is None:
+                server_per_rank = self.deployment.type == "multi_node"
+            return super().engine_config(weight_broadcast, require_admin_token, server_per_rank)
         if role is None:
             raise ValueError("A disaggregated deployment runs a prefill and a decode engine: pass the role.")
         deployment = self.deployment
@@ -194,15 +207,16 @@ class InferenceSection(ServingSection):
             }
             role_vllm.update(deployment.decode_vllm_overrides)
             role_env = dict(deployment.decode_env_vars)
-            if isinstance(self.router, LlmdRouterConfig):
-                wired["pd_sidecar"] = PDSidecarConfig(port_offset=self.router.decode_sidecar_port - port)
         vllm.update({key.replace("-", "_"): value for key, value in role_vllm.items()})
         return super().engine_config(
             weight_broadcast,
             require_admin_token,
+            server_per_rank=True,
             kv_cache_offload=self.kv_cache_offload_by_role[role],
             hisparse=self.hisparse if role == "decode" else None,
-            pd_kv_transfer=PDKVTransferConfig(bidirectional=deployment.bidirectional_kv_transfer),
+            pd_kv_transfer=PDKVTransferConfig(
+                bidirectional=deployment.bidirectional_kv_transfer, nic_affinity=deployment.nixl_nic_affinity
+            ),
             server={"port": port},
             vllm=vllm,
             env_vars={**self.env_vars, **role_env},
@@ -210,7 +224,10 @@ class InferenceSection(ServingSection):
         )
 
     def engine_configs(
-        self, weight_broadcast: str = "filesystem", require_admin_token: bool = False
+        self,
+        weight_broadcast: str = "filesystem",
+        require_admin_token: bool = False,
+        server_per_rank: bool | None = None,
     ) -> dict[str, EngineConfig]:
         """The engine component configs: ``engine``, or ``engine-prefill`` and ``engine-decode``."""
         if isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
@@ -218,7 +235,7 @@ class InferenceSection(ServingSection):
                 f"engine-{role}": self.engine_config(weight_broadcast, require_admin_token, role)
                 for role in ("prefill", "decode")
             }
-        return {"engine": self.engine_config(weight_broadcast, require_admin_token)}
+        return {"engine": self.engine_config(weight_broadcast, require_admin_token, server_per_rank=server_per_rank)}
 
     def engine_placement(self, replicas: int, nodes: int, gpus_per_node: int) -> dict[str, Placement]:
         """Where the engines of ``engine_configs`` run: ``replicas`` copies of a deployment on ``nodes`` nodes.
@@ -239,20 +256,26 @@ class InferenceSection(ServingSection):
             }
         return {"engine": Placement(replicas=replicas, nodes=nodes, gpus_per_node=gpus_per_node)}
 
-    def router_config(self, local: bool | None = None) -> RouterConfig:
-        """The router process's config. The router is ``local`` to a single-node deployment."""
+    def replica_placement(self, nodes: int, gpus_per_node: int) -> dict[str, Placement]:
+        """Where the engines run on ``nodes`` inference nodes: a copy of the deployment per replica."""
+        return self.engine_placement(max(nodes // self.nodes_per_replica, 1), self.nodes_per_replica, gpus_per_node)
+
+    def mooncake_master_config(self) -> MooncakeMasterConfig | None:
+        """The Mooncake master process's config, or None unless Mooncake KV offload is enabled."""
+        return mooncake_master_config(self.kv_cache_offload_by_role)
+
+    def router_config(self, engines: dict[str, EngineConfig]) -> RouterConfig:
         deployment = self.deployment
         wired: dict[str, Any] = {}
-        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig):
-            if deployment.bidirectional_kv_transfer:
-                wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.effective_router_ttl_s
-            if isinstance(self.router, LlmdRouterConfig):
-                wired["decode_port"] = deployment.decode_port
-        return super().router_config(deployment.type == "single_node" if local is None else local, **wired)
+        if isinstance(deployment, DisaggregatedInferenceDeploymentConfig) and deployment.bidirectional_kv_transfer:
+            wired["pd_bidirectional_ttl_s"] = deployment.bidirectional_kv_transfer.router_ttl_s
+        return super().router_config(engines, **wired)
 
 
 class InferenceConfig(InferenceSection, EntrypointConfig):
     """Serve a model: a router fronting one engine locally, or a multi-node or P/D deployment on SLURM."""
+
+    entrypoint = "inference"
 
     weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
     """Weight transport the engines accept updates over."""
@@ -268,25 +291,17 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def auto_setup_layout(self):
-        """An engine outside a disaggregated deployment runs the sizes of its config."""
-        if self.deployment.type != "disaggregated":
+        """A single-node engine runs the sizes of its config. A multi-node deployment is one replica."""
+        if self.deployment.type == "single_node":
             self.fit_engines()
+        elif self.deployment.type == "multi_node":
+            self.fit_replica_engines(self.deployment.gpus_per_node)
         return self
 
     @model_validator(mode="after")
-    def validate_multi_node_requires_slurm(self):
-        if self.deployment.type in ("multi_node", "disaggregated") and self.slurm is None:
-            raise ValueError("Must use SLURM for multi-node / disaggregated deployment.")
-        return self
-
-    @model_validator(mode="after")
-    def auto_setup_slurm_template(self):
+    def auto_setup_slurm_job_name(self):
         if self.slurm is not None and self.slurm.job_name is None:
             self.slurm.job_name = "inference"
-        if self.slurm is not None and self.slurm.template_path is None:
-            templates_dir = find_package_resource("templates")
-            if templates_dir is not None:
-                self.slurm.template_path = templates_dir / "inference.sbatch.j2"
         return self
 
     @model_validator(mode="after")
@@ -296,7 +311,13 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     def components(self) -> dict[str, ComponentConfig]:
-        return {**self.engine_configs(self.weight_broadcast.type), "router": self.router_config()}
+        engines = self.engine_configs(self.weight_broadcast.type)
+        services: dict[str, ComponentConfig] = {"router": self.router_config(engines)}
+        mooncake = self.mooncake_master_config()
+        if mooncake is not None:
+            services["mooncake"] = mooncake
+        # The engines already carry env_vars; every other process of the deployment gets them too.
+        return {**engines, **with_run_env(services, self.env_vars)}
 
     def placement(self) -> dict[str, Placement]:
         deployment = self.deployment
@@ -305,5 +326,9 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
             gpus = vllm.tensor_parallel_size * vllm.data_parallel_size * vllm.pipeline_parallel_size
             placement = self.engine_placement(1, 1, gpus)
         else:
-            placement = self.engine_placement(1, getattr(deployment, "num_nodes", 1), deployment.gpus_per_node)
-        return {**placement, "router": Placement()}
+            replicas = deployment.num_replicas if deployment.type == "multi_node" else 1
+            placement = self.replica_placement(replicas * deployment.num_nodes, deployment.gpus_per_node)
+        first = next(iter(placement))
+        if self.mooncake_master_config() is not None:
+            placement["mooncake"] = Placement(colocate=[first])
+        return {**placement, "router": Placement(colocate=[first])}

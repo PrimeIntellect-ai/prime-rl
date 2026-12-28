@@ -8,6 +8,7 @@ only what its own progress line needs: the phase and turn count of each live tra
 from __future__ import annotations
 
 import time
+from collections.abc import Iterable
 from typing import Any
 
 from prime_rl.monitors.file.traces.live import STAGES, stage
@@ -82,7 +83,7 @@ def context(trace: LiveTrace, usage: dict[str, Any] | None) -> int:
     return prev_input
 
 
-def stage_counts(inflight: list[InflightEpisode]) -> str:
+def stage_counts(inflight: Iterable[InflightEpisode]) -> str:
     """``boot 1 · running 3`` — the in-flight traces by phase, in lifecycle order; an
     episode with no trace yet counts as pending."""
     counts = dict.fromkeys(STAGES, 0)

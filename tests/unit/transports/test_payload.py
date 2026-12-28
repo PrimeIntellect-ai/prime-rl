@@ -19,13 +19,12 @@ from prime_rl.env.heads import episode_head
 from prime_rl.orchestrator.train_sink import queued_samples
 from prime_rl.trainer.rl import planner
 from prime_rl.trainer.rl.data import DataLoader
-from prime_rl.transports import payload
+from prime_rl.transports import payload, payload_hook
 from prime_rl.transports.batch import materialize
 from prime_rl.transports.batch import types as wire
 from prime_rl.transports.batch.materialize import assert_token_arrays_aligned, materialize_bin, prepare_sample
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNVERSIONED, SampleRef, TrainingSample
 from prime_rl.transports.payload import (
-    PayloadHook,
     PayloadServer,
     RolloutStore,
     StoreWriter,
@@ -37,6 +36,7 @@ from prime_rl.transports.payload import (
     require_rollout_store,
     wait_for_deletes,
 )
+from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils import pathing
 
 
@@ -115,7 +115,9 @@ def _rows(counts: bytes, *columns: bytes | None) -> list[tuple]:
     return out
 
 
-def test_fetched_micro_batches_hold_each_branchs_arrays():
+def test_fetched_micro_batches_hold_each_branchs_arrays(monkeypatch):
+    # Force more references than the fetch window and request a plan again after the other plans.
+    monkeypatch.setattr(payload, "PAYLOAD_WORKERS", 1)
     rng = np.random.default_rng(0)
     episodes = [
         _episode(rng, 40, 300),
@@ -128,8 +130,8 @@ def test_fetched_micro_batches_hold_each_branchs_arrays():
     expected = {
         episode.traces[0].id: (
             branch.token_ids,
-            payload._encode_routed_experts(branch.routed_experts, len(branch.token_ids)),
-            payload._encode_sampler_support(branch.sampler_support, len(branch.token_ids)),
+            payload_hook._encode_routed_experts(branch.routed_experts, len(branch.token_ids)),
+            payload_hook._encode_sampler_support(branch.sampler_support, len(branch.token_ids)),
         )
         for episode in episodes
         for branch in episode.traces[0].branches
@@ -144,9 +146,11 @@ def test_fetched_micro_batches_hold_each_branchs_arrays():
         kwargs = dict(seq_len=256, num_data_ranks=2, bin_cost=sum, pad_to_multiple_of=pad)
         with ThreadPoolExecutor(4) as pool:
             for plans in _plans(refs, **kwargs):
+                plans = [*plans, plans[0]]
                 materialized = materialize_micro_batches(plans, pool)
                 rank = materialized.micro_batches
-                assert materialized.failed == [] and materialized.urls
+                assert materialized.failed == []
+                assert materialized.urls == sorted({payload.sample_url(ref) for plan in plans for ref in plan.samples})
                 for mb, plan in zip(rank, plans, strict=True):
                     padding = plan.padding
                     want = [(expected[ref.trace_id], ref.num_tokens) for ref in plan.samples]
@@ -201,7 +205,7 @@ def test_heads_and_masks_survive_truncation_mixed_packing_and_padding():
             versions=np.full(4, UNVERSIONED, np.int32).tobytes(),
             sampler_support=support,
         )
-        server.put(key, payload._encoder.encode(body))
+        server.put(key, payload_hook._encoder.encode(body))
         return SampleRef(
             url=server.url,
             id=key,
@@ -300,7 +304,7 @@ def _two_trace_episode(rng: np.random.Generator) -> Episode:
 
 
 def _failing_second_encode(monkeypatch, name: str, error: Exception) -> None:
-    encode = getattr(payload, name)
+    encode = getattr(payload_hook, name)
     calls = []
 
     def flaky(*args):
@@ -309,7 +313,7 @@ def _failing_second_encode(monkeypatch, name: str, error: Exception) -> None:
             raise error
         return encode(*args)
 
-    monkeypatch.setattr(payload, name, flaky)
+    monkeypatch.setattr(payload_hook, name, flaky)
 
 
 def test_keep_frees_what_it_kept_when_it_fails(monkeypatch):
@@ -352,7 +356,7 @@ def test_fetches_bypass_http_proxies(monkeypatch):
     monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
     server = PayloadServer("127.0.0.1")
     body = wire.SampleBody(token_ids=b"", mask=b"", sampled=b"", logprobs=b"", versions=b"")
-    server.put("a", payload._encoder.encode(body))
+    server.put("a", payload_hook._encoder.encode(body))
     assert payload._fetch(f"{server.url}/a") == body
 
 
@@ -452,7 +456,7 @@ def test_an_unfetchable_multimodal_sample_borrows_a_fetched_image():
         mm_token_type_ids=np.array([0, 1, 0, 0], np.int32).tobytes(),
         mm_refs=wire.MMRefs(images=[wire.MMImageRef(url="data:image/png;base64,x", offset=1, length=1)]),
     )
-    server.put("kept", payload._encoder.encode(body))
+    server.put("kept", payload_hook._encoder.encode(body))
 
     def ref(key: str) -> SampleRef:
         return SampleRef(

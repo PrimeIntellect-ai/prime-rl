@@ -5,13 +5,13 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, default_output_dir
+from prime_rl.configs.base import DEFAULT_STOP_GRACE_S, BaseConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.log import SupervisedLogConfig, TrainerLogConfig
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig, RunConfig
-from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastSection
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig, WeightBroadcastSection
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
@@ -20,10 +20,33 @@ from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
+    MuonConfig,
     OptimizerConfig,
     SchedulerConfig,
     validate_scheduler,
 )
+
+RENDEZVOUS_PORT = 29500
+"""Port of the torchrun rendezvous of a trainer on several nodes, on its first node."""
+
+
+def trainer_ports(
+    control: ControlConfig | None, weight_broadcast: WeightBroadcastConfig | None, placement: Placement
+) -> list[LaunchPort]:
+    """The ports a trainer at ``placement`` listens on."""
+    ports = []
+    if placement.nodes > 1:
+        ports.append(LaunchPort(name="rendezvous", port=RENDEZVOUS_PORT, nodes="first"))
+    if control is not None:
+        ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
+    if weight_broadcast is not None and weight_broadcast.type == "nccl":
+        ports.append(LaunchPort(name="weight-broadcast", port=weight_broadcast.port, nodes="first"))
+    if weight_broadcast is not None and weight_broadcast.type == "modelexpress":
+        # Each local rank serves its NIXL metadata on the base port plus its device id.
+        ports.append(
+            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node)
+        )
+    return ports
 
 
 class BaseTrainerConfig(BaseConfig):
@@ -79,17 +102,40 @@ class BaseTrainerConfig(BaseConfig):
             self.model.freeze_moe_router = self.auto_freeze_moe_router
         if self.optim.weight_decay == "auto":
             self.optim.weight_decay = self.auto_weight_decay
+        balance = self.model.moe_balance
+        if (
+            balance is not None
+            and self.model.freeze_moe_router
+            and (balance.seq_aux_coeff > 0 or balance.lei_coeff > 0)
+        ):
+            raise ValueError(
+                "model.moe_balance.seq_aux_coeff and lei_coeff require unfrozen MoE routers "
+                "(set model.freeze_moe_router = false)."
+            )
         return self
 
     @model_validator(mode="after")
-    def full_optimizer_offload_requires_supported_optimizer(self):
-        if self.model.offload == "full" and self.optim.type not in ("adamw", "sign_sgd"):
-            raise ValueError("Full optimizer offload only supports AdamW and SignSGD")
+    def validate_muon_options(self):
+        if not isinstance(self.optim, MuonConfig) or self.model.offload != "full":
+            return self
+        if self.optim.type == "dimuon":
+            raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
+        if self.optim.sinkhorn_embeddings:
+            raise ValueError(
+                "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
+            )
+        if self.optim.bf16_momentum:
+            raise ValueError(
+                "Full optimizer offload does not support bf16_momentum; use offload = 'optimizer' or 'none'"
+            )
+        if self.optim.newton_schulz.dtype != "bf16":
+            raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
         return self
 
     @model_validator(mode="after")
     def full_optimizer_offload_disables_grad_clipping(self):
-        if self.model.offload == "full" and self.optim.max_norm is not None:
+        # Muon's offloaded step takes back and redoes clipped updates, so it keeps gradient clipping.
+        if self.model.offload == "full" and self.optim.type != "muon" and self.optim.max_norm is not None:
             warnings.warn(
                 "Gradient clipping prevents optimizer-in-backward overlap with CPU optimizer offload. "
                 "Automatically setting optim.max_norm to None (disabled).",
@@ -125,6 +171,10 @@ class TrainerRunConfig(BaseTrainerConfig):
 
     max_steps: int | None = None
     """Maximum number of training steps. If None, runs indefinitely."""
+
+    def stop_grace_s(self) -> int:
+        """A trainer that saves checkpoints may finish its checkpoint in flight before it exits."""
+        return self.ckpt.stop_grace_s if self.ckpt is not None else DEFAULT_STOP_GRACE_S
 
     @model_validator(mode="after")
     def dont_do_massive_traces(self):

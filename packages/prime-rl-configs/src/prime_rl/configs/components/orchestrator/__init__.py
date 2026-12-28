@@ -1,15 +1,24 @@
 import warnings
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import Field, model_validator
 from renderers import AutoRendererConfig, RendererConfig
 
-from prime_rl.configs.base import BaseConfig, ComponentConfig, copy_validated, default_output_dir
+from prime_rl.configs.base import (
+    AdminTokenUse,
+    BaseConfig,
+    ComponentConfig,
+    LaunchPort,
+    Placement,
+    copy_validated,
+    default_output_dir,
+)
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.ckpt import ResumeConfig
-from prime_rl.configs.blocks.client import PolicyClientConfig
+from prime_rl.configs.blocks.client import VLLMClientConfig
+from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.log import PeriodicLogConfig
 from prime_rl.configs.blocks.model import BaseModelConfig
 from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
@@ -25,7 +34,7 @@ from prime_rl.utils.diff import Live
 class OrchestratorModelConfig(BaseModelConfig):
     """The model being trained, plus the client of its live inference deployment."""
 
-    client: PolicyClientConfig = Field(default_factory=PolicyClientConfig)
+    client: VLLMClientConfig = Field(default_factory=VLLMClientConfig)
     """Client of the live deployment (``[orchestrator.model.client]``)."""
 
 
@@ -112,9 +121,6 @@ class OrchestratorSection(BaseConfig):
     collect_inference_metrics: bool = True
     """Mirror inference-server metrics to W&B (requires wandb). The ``/metrics`` poll itself always runs — it feeds the concurrency controller."""
 
-    inference_metrics_roles: list[Literal["prefill", "decode"]] | None = None
-    """P/D role of each policy admin client: labels inference metrics, and prefill engines pause before decode engines on weight updates. If None, ``rl`` derives it from a disaggregated deployment."""
-
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""
 
@@ -134,7 +140,7 @@ class OrchestratorSection(BaseConfig):
     """Training sequence length. Shorter samples are padded; longer samples are truncated."""
 
     max_staleness: Annotated[int, Live()] = Field(16, ge=0)
-    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens (Dynamo engines) count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness, unless ``strict_staleness`` is set. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
+    """Maximum token staleness: the version a batch trains on (v{step-1}) minus the policy version that sampled the token, queue time included. Engines label each sampled token with the policy step (vLLM ``weight_versions``); unlabelled tokens count as old as their episode's dispatch version. Older tokens are masked out of every loss component; the rest of the sample still trains with its own advantage and inference logprobs. A sample is dropped only when nothing is left to train. Rollouts are never cancelled for staleness, unless ``strict_staleness`` is set. Higher values yield better throughput at the cost of noisier, more off-policy updates."""
 
     strict_staleness: Annotated[bool, Live()] = True
     """Bound the staleness of every KV a trained token attends to, not only of the trained tokens. A train rollout counts as old as the policy version it was dispatched with, since its prompt and early-turn KVs come from that version. The orchestrator drops whole rollouts past ``max_staleness``: queued rollouts at the queue sweep, and in-flight groups before each weight update, which also saves their inference. Fresher tokens of a dropped rollout never train."""
@@ -156,30 +162,6 @@ class OrchestratorSection(BaseConfig):
 
     monitors: OrchestratorMonitorsSection = OrchestratorMonitorsSection()
     """The monitor settings that only the orchestrator reads."""
-
-    def dynamo_sampling_conflict(self) -> str | None:
-        """Why the policy sampling cannot run on Dynamo engines, or None. Dynamo's sidecar rejects
-        prime-rl's request extensions (``extra_args``), which sampling replay and logprob heads use."""
-        for sampling in self.policy_samplings:
-            if sampling.truncates_distribution():
-                return f"truncated sampling (top_p = {sampling.top_p}, top_k = {sampling.top_k}) needs sampling replay"
-            if sampling.logprobs:
-                return f"a logprob head (sampling.logprobs = {sampling.logprobs}, also set by score centering)"
-        return None
-
-    @model_validator(mode="after")
-    def validate_dynamo_sampling(self):
-        dynamo = self.model.client.dynamo
-        if dynamo is not None and dynamo.enabled and (conflict := self.dynamo_sampling_conflict()):
-            raise ValueError(f"Dynamo engines cannot serve {conflict}: their sidecar rejects prime-rl's extra_args")
-        return self
-
-    @model_validator(mode="after")
-    def validate_draft_swaps(self):
-        dynamo = self.model.client.dynamo
-        if self.speculative_decoding is not None and dynamo is not None and dynamo.enabled:
-            raise ValueError("Draft swaps use prime-rl's engine admin routes, which Dynamo deployments do not serve")
-        return self
 
     @model_validator(mode="after")
     def validate_env_algorithms(self):
@@ -267,17 +249,7 @@ class OrchestratorSection(BaseConfig):
 
     @model_validator(mode="after")
     def validate_renderer_auto_resolves(self):
-        """Reject the silent DefaultRenderer fallback at config time.
-
-        When ``renderer.name='auto'`` and the model isn't in
-        ``MODEL_RENDERER_MAP``, ``create_renderer`` would fall back to
-        ``DefaultRenderer``. That fallback doesn't fix the
-        position-dependent chat-template bug the renderer client exists
-        to solve, and rejects envs that pass tools (the rollout dies
-        with "RendererPool does not support tools") unless
-        ``DefaultRendererConfig.tool_parser`` is configured. Surface at
-        config time so ``--dry-run`` reports the error.
-        """
+        """Reject a model without a registered renderer at config time, so ``--dry-run`` reports it."""
         if self.renderer.name != "auto":
             return self
         from renderers.base import MODEL_RENDERER_MAP
@@ -286,17 +258,9 @@ class OrchestratorSection(BaseConfig):
         if model_id in MODEL_RENDERER_MAP:
             return self
         raise ValueError(
-            f"orchestrator.renderer.name='auto' but "
-            f"{model_id!r} is not in renderers.base.MODEL_RENDERER_MAP, so it "
-            f"would silently fall back to DefaultRenderer. Pick one: "
-            f"(a) [orchestrator.renderer] name='default' — for fine-tunes / "
-            f"vendored mirrors with custom chat templates (DefaultRenderer "
-            f"calls apply_chat_template); set tool_parser=<name> if the env "
-            f"uses tools. "
-            f"(b) [orchestrator.renderer] name=<model-specific renderer> — "
-            f"if {model_id!r} is template-identical to a mapped family "
-            f"(and ideally also add it upstream to "
-            f"renderers.base.MODEL_RENDERER_MAP)."
+            f"orchestrator.renderer.name='auto', but no renderer is registered for {model_id!r}. "
+            f"If its chat template is identical to that of a supported family, set [orchestrator.renderer] name to "
+            f"that renderer. Otherwise add a renderer for it, in the renderers package or as name='custom'."
         )
 
     @model_validator(mode="after")
@@ -321,7 +285,7 @@ class OrchestratorSection(BaseConfig):
         """Opt policy train sources into replay and keep eval sampling independent."""
         for env in self.train.source:
             # Only truncated policy sampling needs replay. Frozen-sourced rollouts may hit external
-            # OAI endpoints, and policy engines without prime-rl's extension (Dynamo), that reject the flag.
+            # OAI endpoints that reject the flag.
             if env.algo.rollout_model == "policy" and env.sampling.truncates_distribution():
                 extra_args = dict(env.sampling.extra_body.get("extra_args") or {})
                 extra_args["prl_replay"] = True
@@ -351,10 +315,8 @@ class OrchestratorSection(BaseConfig):
 
     @property
     def env_addresses(self) -> dict[tuple[str, str], str | None]:
-        """Where each source's env worker pool lives, keyed by ``(split, resolved_name)``: the
-        source's own ``serve.address`` when set (an externally managed pool), else None —
-        the launcher starts the pool, whose broker binds an OS-assigned port and publishes it
-        to the source's address file for the orchestrator to pick up."""
+        """The ``serve.address`` of each source, keyed by ``(split, resolved_name)``: the address of an externally
+        managed pool, else None for a pool that the run starts."""
         return {(split, source.resolved_name): source.serve.address for split, source in self.env_sources}
 
 
@@ -362,8 +324,26 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     """Config of the orchestrator process. The ``rl`` launcher fills the fields it adds to ``OrchestratorSection``:
     the run-level settings of ``rl`` and the wiring to the other components."""
 
+    role = "orchestrator"
+    command = ["orchestrator"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(
+            sends=self.model.client.admin_token_var, checks=self.control.admin_token_var if self.control else None
+        )
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        ports = [LaunchPort(name="rollouts", port=self.rollout_transport.port)]
+        if self.control is not None:
+            ports.append(LaunchPort(name="control", port=self.control.port))
+        return ports
+
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
+
+    run_name: str | None = None
+    """Name of the run the process belongs to. It labels the sandboxes the process starts."""
 
     ckpt: OrchestratorCheckpointConfig | None = None
     """Checkpoint configuration."""
@@ -383,12 +363,17 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory, shared with the trainer: checkpoints, rollouts, and logs are written as subdirectories. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
-    env_worker_pool_replicas: int | None = Field(None, ge=1)
-    """Replicas of each launcher-managed env worker pool, each publishing its address to
-    ``<name>.<replica>.address``; the orchestrator spreads each source's episodes over them,
-    least loaded first. None means one pool publishing to ``<name>.address``. Set by the
-    ``rl`` launcher: multi-node runs start one replica per inference node, so pool
-    memory spreads over all of them."""
+    inference: InferenceEndpoints | None = None
+    """The run's router. When set, ``model.client`` keeps a default ``base_url`` only until the process starts: it
+    then points at the router, on its host in ``PRL_HOSTS``."""
+
+    env_worker_pool_ports: dict[str, int] = {}
+    """Port of each env worker pool the run starts, keyed ``envs/<split>/<source name>``. The orchestrator spreads
+    a source's episodes over the pool's replicas, one per host in ``PRL_HOSTS``, least loaded first."""
+
+    env_worker_pool_owner: str | None = None
+    """The run directory that the run's env worker pools name in their health answer. A pool that names another
+    run fails the start: another run's pool holds the port."""
 
     @model_validator(mode="after")
     def auto_setup_prime_monitor_name(self):

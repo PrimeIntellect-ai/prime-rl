@@ -1,15 +1,29 @@
+import asyncio
 import pickle
+import queue
+import signal
 import subprocess
 import sys
+from datetime import timedelta
+from io import StringIO
 from pathlib import Path
 
 import obstore
 import pytest
+from fastapi.testclient import TestClient
 from obstore.store import LocalStore
 from torch.distributed.checkpoint.filesystem import _StorageInfo
 from torch.distributed.checkpoint.metadata import Metadata, MetadataIndex
 
-from prime_rl.trainer.ckpt_sync import CheckpointSync, get_remote_steps
+from prime_rl.control.app import create_app
+from prime_rl.control.controller import Controller
+from prime_rl.trainer.ckpt_sync import (
+    CheckpointSync,
+    _checkpoint_store,
+    _run_commands,
+)
+from prime_rl.trainer.sync_replies import SyncReplies
+from prime_rl.utils.ckpt_store import get_remote_steps
 from prime_rl.utils.pathing import get_step_path
 
 # Two ranks' DCP shards and dataloader states, and the mapping. DCP writes .metadata last
@@ -26,8 +40,8 @@ METADATA = pickle.dumps(
         storage_data={MetadataIndex(f"w{rank}"): _StorageInfo(f"__{rank}_0.distcp", 0, 1) for rank in range(2)},
     )
 )
-# The ModelFiles next to the trainer checkpoint
-MODEL_FILES = {"config.json": b"{}"}
+# The ModelFiles and a LoRA run's adapter manifest next to the trainer checkpoint
+MODEL_FILES = {"config.json": b"{}", "adapter/manifest.json": b"{}"}
 
 
 @pytest.fixture
@@ -53,6 +67,113 @@ def write_step(ckpt_dir: Path, step: int) -> None:
         file.write_bytes(data)
 
 
+def test_checkpoint_store_allows_slow_parts_with_bounded_retries() -> None:
+    store = _checkpoint_store("s3://bucket/run")
+
+    assert (store.client_options["timeout"], store.retry_config["retry_timeout"]) == ("60s", timedelta(minutes=4))
+
+
+def test_failure_waits_for_sibling_writes(tmp_path, remote, monkeypatch):
+    sync = make_sync(remote, tmp_path)
+    finished = []
+
+    async def put(file):
+        if file.name == "first":
+            raise TimeoutError
+        await asyncio.sleep(0)
+        finished.append(file.name)
+
+    monkeypatch.setattr(sync, "_put_file", put)
+    with pytest.raises(TimeoutError):
+        asyncio.run(sync._put([tmp_path / "first", tmp_path / "second"]))
+    assert finished == ["second"]
+
+
+def test_failed_upload_waits_for_all_nodes_before_handoff(tmp_path, remote):
+    from torch.distributed import HashStore
+
+    local = tmp_path / "run"
+    write_step(local, 120)
+    store = HashStore()
+    master = SyncReplies(0, 3, store)
+    controller = Controller(requires_step=False, released_uploads=master.released)
+    client = TestClient(create_app(controller, local, remote=remote))
+
+    def phase():
+        return client.get("/v1/checkpoints").json()["checkpoints"][0]["phase"]
+
+    master.consume(["failed 120"], controller.progress.report_transfer)
+    SyncReplies(1, 3, store).consume(["finished 120"], controller.progress.report_transfer)
+    assert phase() == "uploading"
+    SyncReplies(2, 3, store).consume(["failed 120"], controller.progress.report_transfer)
+    assert phase() == "failed"
+    obstore.put(remote, "step_120/trainer/.metadata", b"committed")
+    assert phase() == "ready"
+
+
+def test_sync_replies_route_progress_without_consuming_acknowledgements():
+    replies = SyncReplies(0, 1, None)
+    progress = []
+    replies.consume(['transfer {"step":120}', "flushed", "failed 120"], progress.append)
+    assert progress == [{"step": 120}, None]
+    assert replies.answers.get_nowait() == "flushed"
+    assert replies.answers.get_nowait() == ""
+    assert replies.released() == {120}
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_worker_retries_only_the_failed_file_and_processes_later_steps(
+    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch, failures: int
+) -> None:
+    local = tmp_path / "run"
+    for step in (100, 120, 140):
+        write_step(local, step)
+    sync = make_sync(remote, local)
+    sync.upload(100)
+    put = obstore.put_async
+    attempts = []
+    target = "step_120/trainer/__1_0.distcp"
+
+    async def put_file(store, key, file, **kwargs):
+        attempts.append(key)
+        if key == target and attempts.count(key) <= failures:
+            raise obstore.exceptions.GenericError("part timed out")
+        if key.startswith("step_140/") and failures == 2:
+            assert get_remote_steps(remote)[1] == {100}
+            assert (get_step_path(local, 120) / "trainer" / ".metadata").exists()
+        return await put(store, key, file, **kwargs)
+
+    monkeypatch.setattr(obstore, "put_async", put_file)
+    commands = queue.Queue()
+    for line in ("upload 120", "delete-remote 100", "flush", "upload 140", "flush", "exit"):
+        commands.put(line)
+    answers = StringIO()
+
+    _run_commands(sync, commands, answers)
+
+    assert attempts.count(target) == 2
+    assert attempts.count("step_120/config.json") == 1
+    assert get_remote_steps(remote)[1] == ({120, 140} if failures == 1 else {140})
+    assert answers.getvalue().splitlines() == ["flushed" if failures == 1 else "upload failed 120", "flushed"]
+
+
+def test_stalled_peer_does_not_block_later_uploads(
+    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = tmp_path / "run"
+    write_step(local, 3)
+    write_step(local, 4)
+    monkeypatch.setattr("prime_rl.trainer.ckpt_sync.UPLOAD_STALL_SECONDS", 0)
+    make_sync(remote, local, node_rank=1, num_nodes=2).upload(4)
+    commands = queue.Queue()
+    for line in ("upload 3", "upload 4", "exit"):
+        commands.put(line)
+
+    _run_commands(make_sync(remote, local, num_nodes=2), commands, StringIO())
+
+    assert get_remote_steps(remote)[1] == {4}
+
+
 def test_pull_on_every_node_then_commit_restores_the_step(tmp_path: Path, remote: LocalStore) -> None:
     write_step(tmp_path / "run", 3)
     make_sync(remote, tmp_path / "run").upload(3)
@@ -67,6 +188,32 @@ def test_pull_on_every_node_then_commit_restores_the_step(tmp_path: Path, remote
         False,
         read_step(tmp_path / "run", 3),
     )
+
+
+def test_sync_process_survives_missing_shard(tmp_path: Path, remote: LocalStore) -> None:
+    local = tmp_path / "run"
+    write_step(local, 120)
+    write_step(local, 140)
+    (get_step_path(local, 120) / "trainer" / "__1_0.distcp").unlink()
+    args = [sys.executable, "-m", "prime_rl.trainer.ckpt_sync", f"file://{tmp_path}/remote", str(local)]
+
+    result = subprocess.run(
+        [*args, "--node-rank=0", "--num-nodes=1", "--ranks-per-node=2", "--report-progress"],
+        input="upload 120\nflush\nupload 140\nflush\nexit\n",
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+    replies = SyncReplies(0, 1, None)
+    progress = []
+    replies.consume(result.stdout.splitlines(), progress.append)
+    assert replies.released() == {120}
+    assert replies.answers.get_nowait() == "upload failed 120"
+    assert replies.answers.get_nowait() == "flushed"
+    assert any(sample and sample["step"] == 140 for sample in progress)
+    assert get_remote_steps(remote)[1] == {140}
+    assert not list(local.rglob(".sync_progress.json"))
 
 
 def test_step_commits_only_once_every_node_uploaded(tmp_path: Path, remote: LocalStore) -> None:
@@ -246,3 +393,30 @@ def test_process_answers_commands_and_exits(
     assert (result.stdout, result.returncode) == (expected_stdout, expected_exit_code), result.stderr
     if expected_steps is not None:
         assert get_remote_steps(remote)[1] == expected_steps
+
+
+def test_a_stop_of_the_trainer_leaves_the_pending_uploads_to_finish(tmp_path: Path, remote: LocalStore) -> None:
+    # The stop's SIGTERM reaches the trainer's process group; the trainer then drains its uploads before it exits.
+    write_step(tmp_path / "run", 3)
+    args = [sys.executable, "-m", "prime_rl.trainer.ckpt_sync", f"file://{tmp_path}/remote", str(tmp_path / "run")]
+    sync = subprocess.Popen(
+        [*args, "--node-rank=0", "--num-nodes=1", "--ranks-per-node=2"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert sync.stdin is not None and sync.stdout is not None
+        sync.stdin.write("flush\n")
+        sync.stdin.flush()
+        assert sync.stdout.readline() == "flushed\n"
+        sync.send_signal(signal.SIGTERM)
+        sync.stdin.write("upload 3\nflush\n")
+        sync.stdin.flush()
+        assert sync.stdout.readline() == "flushed\n"
+        sync.stdin.write("exit\n")
+        sync.stdin.close()
+        assert sync.wait(timeout=30) == 0
+    finally:
+        sync.kill()
+    assert get_remote_steps(remote)[1] == {3}

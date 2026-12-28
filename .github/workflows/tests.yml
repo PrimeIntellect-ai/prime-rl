@@ -16,8 +16,15 @@ concurrency:
 
 jobs:
   unit-cpu:
-    name: Unit (CPU)
+    name: Unit (CPU) ${{ matrix.shard }}/4
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Each shard gets its own runner and runs its tests one at a time: the slow tests
+    # spawn torch processes or measure event-loop lag, so they share no runner cores.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -48,7 +55,8 @@ jobs:
           GITHUB_REF_NAME: ${{ github.ref_name }}
           GITHUB_HEAD_REF: ${{ github.head_ref }}
           PYTEST_OUTPUT_DIR: /tmp/outputs
-        run: PYTEST_OUTPUT_DIR=/tmp/outputs uv run pytest tests/unit -m "not gpu"
+        # faulthandler_timeout dumps every thread's stack when a test hangs.
+        run: uv run pytest tests/unit -m "not gpu" --shard ${{ matrix.shard }}/4 --durations=15 -o faulthandler_timeout=600
       - name: Cleanup output_dir
         run: rm -rf /tmp/outputs
 

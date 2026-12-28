@@ -137,10 +137,16 @@ class NemotronHDecoderLayer(nn.Module):
 
 class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
     config: NemotronHConfig | NemotronHOmniConfig
+    adapter_key_renames = {
+        r"(\.layers\.\d+)\.(?:self_attn|mlp|mamba)\.": r"\1.mixer.",
+        r"\.shared_expert\.": ".shared_experts.",
+    }
 
     @classmethod
     def keep_in_fp32_for_weight_transfer(cls, name: str) -> bool:
-        return name.endswith(("mamba.A_log", "mamba.D", "mlp.router.selection_bias"))
+        # FSDP casts mamba.A_log and mamba.D to bf16 in the trainer forward pass, so transfer them in bf16
+        # to match trainer numerics (and vLLM's bf16 D) instead of sending unrounded fp32 masters.
+        return name.endswith("mlp.router.selection_bias")
 
     @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, Tensor]) -> bool:
@@ -158,16 +164,6 @@ class NemotronHPreTrainedModel(PreTrainedModelPrimeRL):
         super()._init_weights(module)
         if isinstance(module, NemotronHMamba2):
             module.reset_parameters()
-
-    @classmethod
-    def convert_adapter_to_hf(cls, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        import re
-
-        for name in list(state_dict):
-            hf_name = re.sub(r"(\.layers\.\d+)\.(?:self_attn|mlp|mamba)\.", r"\1.mixer.", name)
-            if hf_name != name:
-                state_dict[hf_name] = state_dict.pop(name)
-        return state_dict
 
 
 class NemotronHModel(NemotronHPreTrainedModel):

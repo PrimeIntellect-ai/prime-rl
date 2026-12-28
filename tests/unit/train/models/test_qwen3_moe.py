@@ -6,7 +6,7 @@ from transformers import Qwen3MoeForCausalLM as HFQwen3MoeForCausalLM
 from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.layers.lm_head import inject_prime_lm_head
 from prime_rl.trainer.models.qwen3_moe import Qwen3MoeConfig
-from prime_rl.trainer.models.qwen3_moe import Qwen3MoeForCausalLM as PrimeRLQwen3MoeForCausalLM
+from prime_rl.trainer.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeForCausalLM as PrimeRLQwen3MoeForCausalLM
 from prime_rl.utils.utils import default_dtype
 
 pytestmark = [pytest.mark.gpu]

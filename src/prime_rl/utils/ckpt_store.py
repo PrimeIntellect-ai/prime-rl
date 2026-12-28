@@ -34,6 +34,8 @@ WEIGHTS_METADATA_FILE = "weights.metadata"
 UPLOADING_METADATA_FILE = ".metadata.uploading"
 ORCHESTRATOR_PROGRESS_FILE = "progress.pt"
 SNAPSHOTS_FILE = "rollout_snapshots.json"
+ADAPTER_DIR = "adapter"
+"""The directory of a LoRA checkpoint step that holds its PEFT adapter and ``manifest.json``."""
 
 MODEL_FILE_PATTERNS = (
     "*.json",
@@ -200,6 +202,13 @@ def list_remote_steps(remote: ObjectStore) -> RemoteSteps:
         orchestrator_committed=frozenset(orch_committed),
         orchestrator_versions=orch_versions,
     )
+
+
+def get_remote_steps(remote: ObjectStore) -> tuple[set[int], set[int]]:
+    """Every trainer step in the remote, and the committed ones: those whose ``trainer/.metadata`` was uploaded.
+    Keys outside ``step_<N>/trainer/`` (including orchestrator-only keys) are ignored."""
+    rs = list_remote_steps(remote)
+    return set(rs.trainer_all), set(rs.trainer_committed)
 
 
 def resolve_latest_step(

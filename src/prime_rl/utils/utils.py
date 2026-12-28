@@ -7,8 +7,6 @@ import sys
 from contextlib import contextmanager
 from typing import Any, Callable
 
-import wandb
-
 from prime_rl.utils.logger import get_logger
 
 
@@ -37,7 +35,7 @@ def _run_exit_callbacks() -> bool:
     return in_collective
 
 
-def _exit_now(code: int) -> None:
+def exit_now(code: int) -> None:
     """Exit without destroying the process group or joining background threads, which would wait for collectives
     other ranks may never join."""
     get_logger().complete()
@@ -53,7 +51,7 @@ def _process_group_initialized() -> bool:
 
 def _finish_exit() -> None:
     if _run_exit_callbacks():
-        _exit_now(1)
+        exit_now(1)
     destroy_process_group()
 
 
@@ -62,13 +60,19 @@ def _handle_keyboard_interrupt() -> None:
     distributed is initialized (those can block on in-flight collectives)."""
     _exit_callbacks.clear()
     if _process_group_initialized():
-        _exit_now(130)
+        exit_now(130)
 
 
 def destroy_process_group() -> None:
     dist = sys.modules.get("torch.distributed")
     if dist is not None and dist.is_initialized():
         dist.destroy_process_group()
+
+
+def _finish_wandb(exit_code: int | None = None) -> None:
+    # Env workers and runs without a W&B monitor never load the SDK.
+    if (wandb := sys.modules.get("wandb")) is not None:
+        wandb.finish(exit_code=exit_code)
 
 
 def clean_exit(func: Callable) -> Callable:
@@ -84,7 +88,7 @@ def clean_exit(func: Callable) -> Callable:
             interrupted = False
             try:
                 ret = await func(*args, **kwargs)
-                wandb.finish()
+                _finish_wandb()
                 return ret
             except KeyboardInterrupt:
                 interrupted = True
@@ -92,7 +96,7 @@ def clean_exit(func: Callable) -> Callable:
                 raise
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
-                wandb.finish(exit_code=1)
+                _finish_wandb(exit_code=1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 # raise alone doesn't terminate the process in an async context —
                 # the event loop swallows it and the process hangs indefinitely.
@@ -109,7 +113,7 @@ def clean_exit(func: Callable) -> Callable:
             interrupted = False
             try:
                 ret = func(*args, **kwargs)
-                wandb.finish()
+                _finish_wandb()
                 return ret
             except KeyboardInterrupt:
                 interrupted = True
@@ -117,7 +121,7 @@ def clean_exit(func: Callable) -> Callable:
                 raise
             except Exception:
                 get_logger().opt(exception=True).error(f"Fatal error in {func.__name__}")
-                wandb.finish(exit_code=1)
+                _finish_wandb(exit_code=1)
                 # Before the exit below skips the finally block. A callback may wait on other ranks' background
                 # threads (an async checkpoint write), which keep running while their main threads are stuck.
                 _run_exit_callbacks()
@@ -125,7 +129,7 @@ def clean_exit(func: Callable) -> Callable:
                     # A failed rank exits now, so the launcher tears the job down: destroying the process group
                     # (and joining background threads at exit) waits for collectives the other ranks may never
                     # join, until the NCCL watchdog fires.
-                    _exit_now(1)
+                    exit_now(1)
                 # sys.exit raises SystemExit so the finally block still runs.
                 sys.exit(1)
             finally:

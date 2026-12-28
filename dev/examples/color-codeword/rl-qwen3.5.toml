@@ -17,8 +17,7 @@ freeze_vision_encoder = true
 type = "multi_node"
 gpus_per_node = 8
 num_train_nodes = 4
-num_infer_nodes = 1
-num_infer_replicas = 4
+num_infer_nodes = 4
 orchestrator_on_inference = true
 
 [slurm]
@@ -107,10 +106,6 @@ tool_call_parser = "qwen3_coder"
 reasoning_parser = "None"
 safetensors_load_strategy = "prefetch"
 enable_return_routed_experts = true
-
-[inference.router]
-type = "vllm-router"
-policy = "sticky_least_loaded"
 
 [inference.env_vars]
 VLLM_ENGINE_READY_TIMEOUT_S = "7200"
