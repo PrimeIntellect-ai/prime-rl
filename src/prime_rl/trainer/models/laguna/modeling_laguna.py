@@ -119,6 +119,13 @@ class LagunaFlashAttention(FlashAttention):
             self.g_proj = nn.Linear(config.hidden_size, gate_size, bias=False)
         self.o_proj = nn.Linear(num_heads * self.head_dim, config.hidden_size, bias=config.attention_bias)
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        partitions = super().muon_head_partitions()
+        if self.gating:
+            # A per-head gate is one row per head, which Newton-Schulz would only normalize
+            partitions[self.g_proj.weight] = None if self.gate_per_head else (self.head_dim,) * self.num_heads
+        return partitions
+
     def forward(
         self,
         hidden_states: torch.Tensor,

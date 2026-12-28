@@ -31,7 +31,12 @@ from torch import Tensor
 from prime_rl.trainer.distributed.collectives import all_to_all_counts
 from prime_rl.trainer.distributed.host_copy import host_copy_start, host_copy_wait
 from prime_rl.trainer.distributed.per_rank import gathered_ops as ops
-from prime_rl.trainer.distributed.per_rank.compute import GatheredCompute, GatheredRoutes, gathered_routes
+from prime_rl.trainer.distributed.per_rank.compute import (
+    ExpertWeight,
+    GatheredCompute,
+    GatheredRoutes,
+    gathered_routes,
+)
 from prime_rl.trainer.distributed.per_rank.dispatcher import _rank_by_key, _send_buffer_rows, route_words
 from prime_rl.trainer.distributed.per_rank.transport import Transport
 
@@ -169,6 +174,15 @@ class GatheredTokenDispatcher:
         host_rows = host_rows if self.compute.needs_host_rows else None
         return StartedDispatch(ticket, plan.home_rows, host, num_home_rows, num_received, routes, host_rows)
 
+    def dispatch_experts(
+        self, x: Tensor, top_scores: Tensor, plan: GatheredPlan, w_up: ExpertWeight, w_down: ExpertWeight
+    ) -> tuple[StartedDispatch, list[Tensor]]:
+        """Start the dispatch and lay out the grouped rows the compute reads (its ``rows``)."""
+        started = self.start_dispatch(x, top_scores, plan)
+        with torch.no_grad():
+            rows = self.compute.layout(started.routes, started.host_rows_per_expert)
+        return started, rows
+
     def run(
         self,
         x: Tensor,
@@ -188,9 +202,7 @@ class GatheredTokenDispatcher:
         w_up, w_down = compute.weights(experts)
         if plan is None:
             plan = self.plan(selected_experts_indices)
-        started = self.start_dispatch(x, top_scores, plan)
-        with torch.no_grad():
-            rows = compute.layout(started.routes, started.host_rows_per_expert)
+        started, rows = self.dispatch_experts(x, top_scores, plan, w_up, w_down)
         host, cols = started.host, x.shape[1]
         _tokens, scores, hidden, hidden_link = ops.up(
             started.ticket, w_up.operands, w_up.link, rows, host, name, compute.name, started.num_received,

@@ -136,6 +136,7 @@ def prepare_attempt(config: RLConfig) -> None:
 
 
 def rl(config: RLConfig):
+    slurm.check_launcher(config)
     ensure_run_id()
     check_run_dir(config, config.ckpt.output_dir if config.ckpt else None)
     get_logger().info("Starting RL run")

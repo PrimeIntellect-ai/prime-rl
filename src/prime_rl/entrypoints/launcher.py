@@ -126,6 +126,7 @@ def prepare_attempt(config: SupervisedConfig) -> None:
 
 
 def launch(config: SupervisedConfig):
+    slurm.check_launcher(config)
     ensure_run_id()
     check_run_dir(config, config.ckpt.output_dir if config.ckpt else None)
 
