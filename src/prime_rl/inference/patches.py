@@ -28,6 +28,7 @@ def apply_shared_vllm_patches():
     _patch_fi1s_cutedsl()
     _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()
+    monkey_patch_lora_on_latent_moe_projections()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
     monkey_patch_aux_output_deferred_head_rows()
@@ -76,6 +77,7 @@ def apply_shared_vllm_patches():
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
+    monkey_patch_keep_prefix_cache_across_lora_updates()
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
@@ -83,6 +85,7 @@ def apply_shared_vllm_patches():
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_trtllm_bf16_swiglu_clamp()
     monkey_patch_dspark_dp_compile_cache()
+    monkey_patch_dspark_draft_quantization_config()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
@@ -651,6 +654,29 @@ def monkey_patch_dspark_dp_compile_cache():
     utils._get_dspark_parallel_config = _get_dspark_parallel_config
 
 
+def monkey_patch_dspark_draft_quantization_config():
+    """Give a DeepSeek-V4 DSpark draft the target's online-quantization arguments, not only its method.
+
+    vLLM sets such a draft's `quantization` to the target's but leaves its `quantization_config` unset, so the
+    target's ignore list (e.g. MXFP8's `*.wo_a`, which V4's grouped o_proj needs in bf16) does not reach the draft:
+    its `wo_a` gets quantized and the o_proj kernel rejects it at the first forward.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    original = DSparkSpeculatorConfig.adapt_draft_model_config.__func__
+    if getattr(original, "_prime_rl_copies_quantization_config", False):
+        return
+
+    def adapt_draft_model_config(cls, spec) -> None:
+        original(cls, spec)
+        draft, target = spec.draft_model_config, spec.target_model_config
+        if draft.speculator_config_class is None and draft.quantization == target.quantization:
+            draft.quantization_config = target.quantization_config
+
+    adapt_draft_model_config._prime_rl_copies_quantization_config = True
+    DSparkSpeculatorConfig.adapt_draft_model_config = classmethod(adapt_draft_model_config)
+
+
 @dataclass
 class PackedSamplingMask:
     """A finished request's sampling masks in CSR form: ``ids[sum(counts[:i]):][:counts[i]]``
@@ -1066,6 +1092,29 @@ def monkey_patch_skip_prompt_routing_for_chat():
     init_logger("vllm.prime_rl.routed_experts").info("Chat requests return routed experts only for their completions.")
 
 
+def monkey_patch_keep_prefix_cache_across_lora_updates():
+    """A running rollout keeps its prefix cache when the policy's LoRA adapter is updated, as with full weights.
+
+    vLLM hashes the adapter's path into every block, so that re-pointing a name at another adapter does not reuse the
+    old one's KV. Each policy version is a new path, so an update would drop the cache of every running rollout. The
+    orchestrator's ``cache_salt`` already separates the versions: a rollout keeps the salt of the version it started
+    with. Requests with a salt therefore hash without the path; those without one keep vLLM's behaviour.
+    """
+    from vllm.v1.core import kv_cache_utils
+
+    original = kv_cache_utils._gen_lora_extra_hash_keys
+    if getattr(original, "_prime_rl_salted", False):
+        return
+
+    def _gen_lora_extra_hash_keys(request):
+        if request.lora_request and request.cache_salt:
+            return [("lora", request.lora_request.lora_name, "")]
+        return original(request)
+
+    _gen_lora_extra_hash_keys._prime_rl_salted = True
+    kv_cache_utils._gen_lora_extra_hash_keys = _gen_lora_extra_hash_keys
+
+
 def _patch_qwen35_moe_lora_format():
     """Force Qwen3.5-MoE onto vLLM's 2D per-expert LoRA format.
 
@@ -1116,6 +1165,33 @@ def _patch_lora_key_prefix():
 
     _validate_lora_modules._prime_rl_bare_expert_names = True
     LoRAModel._validate_lora_modules = classmethod(_validate_lora_modules)
+
+
+def monkey_patch_lora_on_latent_moe_projections():
+    """Apply LoRA on the projections into and out of a latent MoE (Nemotron-H's ``fc1_latent_proj``/``fc2_latent_proj``).
+
+    The MoE runner calls these projections through its own ``routed_input_transform``/``routed_output_transform``. vLLM
+    0.35 wraps the runner for LoRA first and then points those names at the wrapped projections on the runner's wrapper,
+    not on the runner, whose forward keeps calling the plain projections: an adapter loads, but has no effect on them.
+    """
+    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+    from vllm.lora.model_manager import LoRAModelManager
+
+    original = LoRAModelManager._create_lora_modules
+    if getattr(original, "_prime_rl_latent_projections", False):
+        return
+
+    def _create_lora_modules(self):
+        original(self)
+        for module in self.model.modules():
+            if not isinstance(module, FusedMoEWithLoRA):
+                continue
+            for name in ("routed_input_transform", "routed_output_transform"):
+                if (projection := module._modules.get(name)) is not None:
+                    setattr(module.base_layer, name, projection)
+
+    _create_lora_modules._prime_rl_latent_projections = True
+    LoRAModelManager._create_lora_modules = _create_lora_modules
 
 
 def monkey_patch_minimax_m2_for_lora():

@@ -23,6 +23,7 @@ from prime_rl.trainer.distributed.per_rank.dispatcher import FusedLocalTokenDisp
 from prime_rl.trainer.distributed.per_rank.gathered import GatheredBf16Compute
 from prime_rl.trainer.distributed.per_rank.gathered_dispatcher import GatheredTokenDispatcher
 from prime_rl.trainer.distributed.per_rank.gathered_fp8 import GatheredFp8Compute
+from prime_rl.trainer.distributed.per_rank.llep import LLEPBf16Compute, LLEPState, LLEPTokenDispatcher
 from prime_rl.trainer.distributed.per_rank.transport import local_transport, nccl_transport
 from prime_rl.trainer.distributed.token_dispatcher import (
     FusedTokenDispatcher,
@@ -136,6 +137,18 @@ def _resolve_mega_moe_compute(
     return MegaMoEExpertCompute(**kwargs, precision=dispatch.precision, four_over_six=dispatch.four_over_six)
 
 
+def _llep_compute(moe: MoE, dispatch: TorchMoEDispatchConfig, ep_mesh) -> LLEPBf16Compute:
+    """The BF16 gathered compute over LLEP's virtual experts, with one planner state and one set of foreign expert
+    slots for every MoE layer of the expert-parallel group."""
+    if ep_mesh is None or ep_mesh.size() > torch.cuda.device_count():
+        raise ValueError(
+            f"model.moe.dispatch.llep needs expert parallelism inside one node (model.ep > 1, at most "
+            f"{torch.cuda.device_count()} GPUs per node)."
+        )
+    num_experts, dim, hidden_dim = moe.experts.down_proj.shape
+    return LLEPBf16Compute(LLEPState(ep_mesh.get_group(), num_experts, dim, hidden_dim, dispatch.llep))
+
+
 def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel_dims: ParallelDims) -> None:
     moe_layers = [module for module in model.modules() if isinstance(module, MoE)]
     if not moe_layers:
@@ -169,6 +182,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
         selected_compute = _resolve_mega_moe_compute(moe_layers[0], dispatch, ep_mesh.get_group(), config.dp_replicate)
     else:
         selected_compute = _resolve_expert_compute(config) if selected_moes else bf16_compute
+        if isinstance(dispatch, TorchMoEDispatchConfig) and dispatch.llep is not None:
+            selected_compute = _llep_compute(moe_layers[0], dispatch, ep_mesh)
 
     for moe in moe_layers:
         if ep_mesh is not None and moe.experts.num_experts % parallel_dims.ep:
@@ -205,7 +220,8 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
                 transport = copy_engine_transport(group)
             else:
                 transport = nccl_transport(group)
-            token_dispatcher = GatheredTokenDispatcher(
+            dispatcher_cls = LLEPTokenDispatcher if isinstance(compute, LLEPBf16Compute) else GatheredTokenDispatcher
+            token_dispatcher = dispatcher_cls(
                 num_experts=moe.experts.num_experts,
                 top_k=moe.router.top_k,
                 group=group,

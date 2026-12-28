@@ -320,7 +320,8 @@ class TokenChoiceTopKRouter(nn.Module):
                 )
                 aux_loss = lei if aux_loss is None else aux_loss + lei
             if aux_loss is not None and top_scores.requires_grad:
-                top_scores = AuxLossInjection.apply(top_scores, aux_loss)
+                # The step's gradients are divided by its loss tokens, while the terms above count every token
+                top_scores = AuxLossInjection.apply(top_scores, aux_loss * self.loss_token_share)
 
         return top_scores, selected_experts_indices, num_tokens_per_expert, routing_confidence_sum
 

@@ -133,10 +133,17 @@ def _quack_gemm_symmetric():
 
 
 @torch.compile(dynamic=True)
+def _divide(X: Tensor, divisor: Tensor) -> Tensor:
+    """X / divisor in X's dtype. Flat rows keep the compiled graphs few: one per device and batch size class."""
+    return (X / divisor).to(X.dtype)
+
+
 def _normalize(X: Tensor, safety: float, epsilon: float) -> Tensor:
-    """X / (safety·‖X‖ + epsilon) per row of X [B, m·n], as one fused reduction. Flat rows keep the compiled
-    graphs few: one per device and batch size class."""
-    return X / (X.norm(dim=-1, keepdim=True) * safety + epsilon)
+    """X / (safety·‖X‖ + epsilon) per row of X [B, m·n]."""
+    # The norm stays out of torch.compile, which may pick a different reduction kernel on every GPU. These round
+    # differently, and HSDP replicas must get the same bits
+    norms = X.norm(dim=-1, keepdim=True, dtype=torch.float32)
+    return _divide(X, norms * safety + epsilon)
 
 
 # Numerical floor for Newton-Schulz Frobenius normalization and Sinkhorn row/column L2 normalization, kept
