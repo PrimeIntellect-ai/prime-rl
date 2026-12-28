@@ -177,6 +177,10 @@ def _child_init(hash_algo, hash_block_size, none_hash, num_lookahead_tokens) -> 
     from vllm.v1.request import Request
     from vllm.v1.serial_utils import MsgpackDecoder
 
+    from prime_rl.inference.patches import monkey_patch_keep_prefix_cache_across_lora_updates
+
+    # A spawned process does not load vLLM's plugins, and this patch changes the hashes
+    monkey_patch_keep_prefix_cache_across_lora_updates()
     kv_cache_utils.NONE_HASH = none_hash
     _CHILD["hasher"] = get_request_block_hasher(hash_block_size, get_hash_fn_by_name(hash_algo), num_lookahead_tokens)
     _CHILD["decoder"] = MsgpackDecoder(EngineCoreRequest)
