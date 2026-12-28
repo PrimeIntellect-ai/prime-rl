@@ -126,7 +126,8 @@ class _PackedOutputs:
                 mask = output.sampling_mask
                 if mask is not None and (mask.counts <= 0).any():
                     raise ValueError(
-                        "Missing sampling support: the step's supports exceeded inference.sampling_support_capacity"
+                        "Missing sampling support: a sampled token had no finite logit, or the step's supports exceeded "
+                        "inference.sampling_support_capacity (the engine then logs a capture overflow)"
                     )
                 if self._paired or self._sampler_rows:
                     if mask is None or mask.ids.dtype != np.int64:
