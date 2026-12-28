@@ -67,8 +67,11 @@ def test_sliding_window_models_leave_last_prompt_token_to_decode(monkeypatch):
     assert _backoff_scheduler(full)._prefill_backoff() == 0
 
 
-def _group(manager_cls, block_size):
-    return SimpleNamespace(manager_cls=manager_cls, block_size=block_size)
+def _group(manager_cls, block_size, drafts=0):
+    params = SimpleNamespace(num_speculative_blocks=drafts)
+    return SimpleNamespace(
+        manager_cls=manager_cls, block_size=block_size, manager_config=SimpleNamespace(params=params)
+    )
 
 
 def test_trim_block_ids_to_tokens():
@@ -195,6 +198,18 @@ def test_hybrid_turn_is_handed_back_from_its_start(monkeypatch):
     _, params = scheduler.request_finished(request, block_ids)
     assert params == {"remote_num_tokens": 22, "remote_block_ids": ([5, 6], [copy.block_id])}
     assert request.num_computed_tokens == 39
+
+    # Mamba prefix caching with 3 drafts: 3 state blocks for 38 tokens, then 3 scratch blocks.
+    groups = scheduler.kv_cache_config.kv_cache_groups
+    scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=[groups[0], _group(MambaManager, 16, drafts=3)])
+    for num_tokens, mamba_blocks, covered in (
+        (39, 6, 38),
+        (39, 7, 22),  # a block too many, allocated for drafts that were rejected
+        (46, 6, 22),  # accepted drafts can reach the block boundary at 48
+    ):
+        request.num_tokens, request.num_computed_tokens = num_tokens, num_tokens - 1
+        _, params = scheduler.request_finished(request, ([5, 6, 7], list(range(mamba_blocks))))
+        assert params["remote_num_tokens"] == covered
 
     assert mamba.pop_blocks_for_free("turn-1") == [source, copy]
     assert scheduler.request_finished(request, block_ids) == (False, None)
