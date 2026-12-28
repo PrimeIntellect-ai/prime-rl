@@ -112,6 +112,9 @@ def test_newton_schulz_singular_values(name, tolerance):
 
 
 def test_config_validation():
+    assert MuonConfig().update_rms == 0.18
+    with pytest.raises(ValidationError, match="update_rms"):
+        MuonConfig(update_rms=0)
     # NewtonSchulzConfig rejects non-5 steps with method="default"
     with pytest.raises(ValidationError):
         NewtonSchulzConfig(method="default", steps=6)
@@ -119,6 +122,7 @@ def test_config_validation():
     dimuon = DimuonConfig()
     assert dimuon.type == "dimuon"
     assert dimuon.mu == 0.9
+    assert dimuon.update_rms == 0.18
     assert dimuon.newton_schulz == NewtonSchulzConfig(method="polar_express", steps=5, dtype="fp16")
     assert dimuon.bf16_momentum is False
     assert PretrainDimuonConfig().type == "dimuon"
@@ -139,11 +143,13 @@ def test_config_validation():
     valid = TrainerConfig(
         model=TrainerModelConfig(offload="full"),
         optim=MuonConfig(
+            update_rms=0.20,
             decay_norms=False,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
         ),
     )
     assert valid.optim.type == "muon"
+    assert valid.optim.update_rms == 0.20
 
 
 def test_lr_ratios_scale_each_packed_matrix_of_a_row_shard():

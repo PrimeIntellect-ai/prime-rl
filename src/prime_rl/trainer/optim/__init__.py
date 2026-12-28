@@ -263,6 +263,7 @@ def _create_muon_optimizer(
         weight_decay=config.weight_decay,
         epsilon=config.eps,
         nesterov=config.type != "dimuon",
+        update_rms=config.update_rms,
         newton_schulz=schedule,
         bf16_momentum=config.bf16_momentum,
         matrix_partitions=partitions,
