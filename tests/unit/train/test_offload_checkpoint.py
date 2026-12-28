@@ -107,6 +107,7 @@ class Setup:
     fused_adamw: bool = True
     """False runs AdamW unfused, as optimizer offload does, for a bitwise reference."""
     max_norm: float | None = 1.0
+    offload_grad_budget_mib: int = 4096
     step_during_backward: bool = True
     """Full offload: False steps the CPU optimizer after the backward, as on SFT validation steps."""
     lr_schedule: Literal["cosine", "constant"] = "cosine"
@@ -196,6 +197,12 @@ CASES = [
     Resume("resume-qwen3-dp2-optimizer-ac_offloading-async", replace(OPTIMIZER, ac_offloading=True, async_save=True)),
     # Muon keeps gradient clipping under full offload, so its reference clips too
     Offload("qwen3-dp2-muon-full", replace(FULL, optimizer="muon"), replace(DENSE, optimizer="muon")),
+    # The embedding gradient alone exceeds 1 MiB. The bounded run must still match the uncapped run bitwise.
+    Offload(
+        "qwen3-dp2-muon-full-grad-budget",
+        replace(FULL, optimizer="muon", offload_grad_budget_mib=1),
+        replace(FULL, optimizer="muon", offload_grad_budget_mib=0),
+    ),
     *(
         Partitions(f"partitions-qwen3-dp2-muon-{offload}", replace(DENSE, offload=offload, optimizer="muon"))
         for offload in ("none", "optimizer", "full")
@@ -418,7 +425,10 @@ class Run:
         if self.parallel_dims.cp_enabled:
             setup_context_parallel(self.model, self.config, self.parallel_dims)
         self.optim_config = OPTIMIZERS[setup.optimizer](
-            lr=setup.lr, weight_decay=setup.weight_decay, max_norm=setup.max_norm
+            lr=setup.lr,
+            weight_decay=setup.weight_decay,
+            max_norm=setup.max_norm,
+            offload_grad_budget_mib=setup.offload_grad_budget_mib,
         )
         self.optimizer, self.gradient_manager = setup_optimizer(
             self.optim_config,
