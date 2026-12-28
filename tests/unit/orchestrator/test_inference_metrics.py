@@ -6,6 +6,7 @@ from prime_rl.orchestrator.inference_metrics import (
     EngineSnapshot,
     InferenceMetricsCollector,
     TimedSnapshot,
+    build_scope_metrics,
     engine_values,
     ratio_deltas,
 )
@@ -50,3 +51,25 @@ def test_speculative_zero_acceptance_includes_bonus_token():
     sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
     previous = TimedSnapshot(5.0, EngineSnapshot(counters=dict.fromkeys(snapshot.counters, 0)))
     assert engine_values(sample, previous)["spec_decode_acceptance_length"] == 1.0
+
+
+def test_scope_quantiles_only_pool_bounds_shared_by_reporting_engines():
+    # Both engines saw 10 requests, all <= 2s. Only one reports a 1s bucket.
+    histograms = [
+        {"latency": {1.0: 5, 2.0: 10, float("inf"): 10}},
+        {"latency": {2.0: 10, float("inf"): 10}},
+        {},
+    ]
+    for engines in (histograms, histograms[::-1]):
+        metrics = build_scope_metrics("agg", [], engines, {})
+        assert metrics["inference/agg/latency/p90"] == pytest.approx(1.8)
+
+
+def test_scope_omits_quantiles_without_a_shared_finite_bound():
+    histograms = [
+        {"latency": {1.0: 1, float("inf"): 1}, "other": {2.0: 1, float("inf"): 1}},
+        {"latency": {2.0: 1, float("inf"): 1}},
+    ]
+    metrics = build_scope_metrics("agg", [], histograms, {})
+    assert not any("/latency/" in key for key in metrics)
+    assert metrics["inference/agg/other/p50"] == pytest.approx(1.0)

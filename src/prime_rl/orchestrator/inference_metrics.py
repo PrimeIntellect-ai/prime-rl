@@ -283,10 +283,14 @@ def build_scope_metrics(
 
     histogram_names = {name for deltas in bucket_deltas_per_engine for name in deltas}
     for name in sorted(histogram_names):
-        pooled: dict[float, float] = {}
-        for deltas in bucket_deltas_per_engine:
-            for le, count in deltas.get(name, {}).items():
-                pooled[le] = pooled.get(le, 0.0) + count
+        # A cumulative count is poolable only if every reporter measured that bound.
+        histograms = [deltas[name] for deltas in bucket_deltas_per_engine if name in deltas]
+        bounds = set(histograms[0])
+        for histogram in histograms[1:]:
+            bounds.intersection_update(histogram)
+        if not any(math.isfinite(le) for le in bounds):
+            continue
+        pooled = {le: sum(histogram[le] for histogram in histograms) for le in bounds}
         for label, quantile in QUANTILES.items():
             value = histogram_quantile(pooled, quantile)
             if value is not None:
