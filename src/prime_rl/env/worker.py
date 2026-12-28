@@ -24,6 +24,8 @@ from verifiers.v1.task import Task
 from verifiers.v1.trace import Error, RunInfo
 from verifiers.v1.utils.loaders import load_environment
 
+from prime_rl.configs.components.orchestrator.sources import DetectorConfig
+from prime_rl.env.detectors import Detector, build_detectors, detect
 from prime_rl.env.encoding import pack, unpack
 from prime_rl.env.heads import episode_head
 from prime_rl.env.sample_server import ScoreClient
@@ -265,6 +267,8 @@ class EnvWorker:
         self._kept: dict[bytes, Callable[[], None]] = {}
         # Train sources' algorithms by config, for their rollout-local work on episodes.
         self._algorithms: dict[str, Algorithm] = {}
+        # Sources' trace detectors by config.
+        self._detectors: dict[str, dict[str, Detector]] = {}
         self._scorer = ScoreClient(_sample_server) if _sample_server is not None else None
         self._delivered: dict[str, tuple[float, Callable[[], None]]] = {}
         """Recently delivered kept episodes' discard callbacks, oldest first, for a cancel that arrives late."""
@@ -300,6 +304,13 @@ class EnvWorker:
             config = TypeAdapter(AlgoConfig).validate_python(req.train.algo)
             self._algorithms[key] = build_algorithm(config, clients=None)
         return self._algorithms[key]
+
+    def _detectors_of(self, req: RunRequest) -> dict[str, Detector]:
+        """The source's trace detectors, imported once per config."""
+        key = json.dumps(req.detectors, sort_keys=True)
+        if key not in self._detectors:
+            self._detectors[key] = build_detectors([DetectorConfig.model_validate(d) for d in req.detectors])
+        return self._detectors[key]
 
     async def _score(self, req: RunRequest, algorithm: Algorithm, episode: Episode) -> None:
         """Have the replica's sample server score the samples kept for the episode."""
@@ -341,6 +352,12 @@ class EnvWorker:
         try:
             async with DeltaStreamer(lambda: slot.traces, send_delta) as streamer:
                 episode = await self.env.run_slot(slot, ctx, self._gate, on_trace=streamer.watch)
+                if req.detectors:
+                    # Off the loop: detectors may scan long traces. Their metrics are written on the loop,
+                    # where the streamer reads the traces, so the final flush carries them.
+                    found = await asyncio.to_thread(detect, self._detectors_of(req), episode.traces)
+                    for trace, metrics in zip(episode.traces, found, strict=True):
+                        trace.record_metrics(metrics)
                 if hook is not None and req.train is not None:
                     algorithm = self._algorithm(req)
                     # Rollout-local work on the trace graph (observation weights) annotates the

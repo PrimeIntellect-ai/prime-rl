@@ -84,6 +84,8 @@ class RunRequest(BaseRequest):
     sampling: SamplingConfig
     train: TrainRequest | None = None
     """Set on train rollouts: the worker keeps their training samples. None for eval."""
+    detectors: list[dict] = Field(default_factory=list)
+    """The source's dumped `DetectorConfig`s, which the worker runs on each finished trace."""
     run: RunInfo | None = None
     """The run identity the worker stamps on the episode before recording it."""
     env_name: str | None = None

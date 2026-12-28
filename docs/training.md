@@ -29,6 +29,7 @@ This page covers everything you need to launch, observe, checkpoint, and recover
   - [Config Files](#config-files)
   - [Log Files](#log-files)
   - [Dashboard](#dashboard)
+  - [Trace Detectors](#trace-detectors)
 - [Monitors](#monitors)
   - [File](#file)
   - [Weights & Biases](#weights--biases)
@@ -831,6 +832,42 @@ tail -F <run_dir>/logs/latest/trainer/node_*.log   # multi-node only
 `uv run dashboard [output_dir ...]` (default `outputs/`) serves a local web dashboard at `http://localhost:7788` with six views per run: an overview (the W&B overview sections, read from the file monitor's `metrics.jsonl`), metrics (every key in that file, one pane each, with a regex filter), the resolved configs, a rollout trace viewer with per-token overlays (advantage, entropy, trainer/sampling mismatch, IPO stable mask, loss and content masks), merged component logs, and markdown reports from `<run>/reports/`. The trace viewer separates the transcript, the wall-clock timeline of physical prefix branches, a wall-clock terminal replay of model and tool activity, and a top-to-bottom semantic graph of labeled model-call relationships. Replay uses recorded model-call and message timestamps; because providers do not persist per-token timestamps, it reveals response text evenly across the measured call span and labels that cadence as inferred. Agent and context labels in the semantic graph show the latest and peak prompt lengths first, with cumulative token processing available below on hover and click. It only reads the run dirs, so it is safe to point at a live run; pass several output directories to track parallel experiments. A taken port automatically bumps to the next free one, so several dashboards coexist on one node.
 
 A coding agent on the same machine can drive the open dashboard: `POST /api/view` with an on-disk address (`{"run", "tab", "step", "kind", "subset", "episode", "highlight": [...]}`) navigates every connected tab there and paints quote-anchored highlights in the trace viewer. Reports cite traces with `[^id]` markers whose JSON definitions carry the same address plus a verbatim quote; the dashboard re-checks each quote against the trace files and marks the citation verified or broken, so answers stay grounded in what is actually on disk. The `dashboard` skill documents the full contract.
+
+### Trace Detectors
+
+A trace detector is your own function that flags a behaviour in finished rollouts, such as a leaked template token or a runaway reply. List detectors under a source group to have its env workers run them on every finished trace of every source, train and eval alike. A source can also set its own `detectors` instead of the group's:
+
+```toml
+[[orchestrator.train.detectors]]
+import_path = "my_detectors.leaked_template_token"
+
+[[orchestrator.train.detectors]]
+import_path = "my_detectors.mentions"
+name = "mentions_hidden_tests"
+kwargs = { pattern = "hidden tests?" }
+
+[[orchestrator.eval.detectors]]  # `[[detectors]]` in `uv run eval`
+import_path = "my_detectors.leaked_template_token"
+```
+
+Each detector is called as `fn(trace, **kwargs)` with the finished `verifiers.v1.Trace`: its message graph (`trace.messages`, `trace.assistant_messages`, `trace.tool_messages`), model calls (`trace.calls`, with finish reasons and usage), final reply (`trace.last_reply`), stop condition, rewards and info. It returns a number, typically a bool (whether the trace shows the behaviour) or a count of hits:
+
+```python
+# my_detectors.py, importable by the env workers (e.g. on PYTHONPATH)
+import re
+
+import verifiers.v1 as vf
+
+
+def leaked_template_token(trace: vf.Trace) -> bool:
+    return any("<|im_start|>" in (message.content or "") for message in trace.assistant_messages)
+
+
+def mentions(trace: vf.Trace, *, pattern: str) -> int:
+    return len(re.findall(pattern, trace.last_reply, flags=re.IGNORECASE))
+```
+
+The result is the trace's metric `detector/<name>`, where `name` defaults to the function's name. Like the env's own metrics, it is in the trace's record and reported per env and agent: `train/{agg,<env>}/{all,effective}/<agent>/metrics/detector/<name>/{mean,max,min,p10,p90}` for training and `eval/<env>/{all,effective}/<agent>/metrics/detector/<name>/...` for evals. For a bool detector, `mean` is the share of traces flagged; for a count, the mean count per trace. Detectors run off the worker's event loop, after the rollout finishes and before the worker keeps its training samples. A detector that raises fails its rollout like an env error: it counts as a dispatch failure, with the traceback in the source's env log.
 
 ## Monitors
 
