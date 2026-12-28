@@ -186,7 +186,10 @@ uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.t
 ```
 
 - [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one DEP8 node with online FP8 on
-  H200, and P/D inference on 4 DEP8 nodes with online MXFP8 on B200 and B300.
+  H200 and online MXFP8 on Blackwell. [B200](deepseek-v4-flash-0731/gpu/infer/b200.toml) uses
+  one prefill and one decode node with 512 GiB of Mooncake host memory per node. Pass the path
+  to a shared BF16 DSpark checkpoint as shown in the overlay to enable speculation.
+  B300 uses one prefill and three decode nodes.
 - [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes.
 
 ## ScaleSWE RL
