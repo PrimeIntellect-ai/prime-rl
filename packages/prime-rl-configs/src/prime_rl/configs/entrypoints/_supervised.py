@@ -40,7 +40,7 @@ from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
+from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, validate_frozen_engram_tables
 from prime_rl.configs.entrypoints.inference import InferenceSection
 
 
@@ -128,12 +128,6 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         return data
 
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
-
-    @model_validator(mode="after")
-    def validate_deployment(self):
-        if self.deployment.type == "multi_node" and self.slurm is None:
-            raise ValueError("Must use SLURM for multi-node deployment.")
-        return self
 
     @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
@@ -350,6 +344,11 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.inference is not None:
+            validate_frozen_engram_tables(
+                self.model,
+                self.inference.vllm.model,
+                "Export the step with tools/convert_dcp_to_bf16.py and set model.name to the export.",
+            )
             reject_derived_endpoints(self.eval.client, "eval.client")
             self.inference.reject_num_replicas()
             if self.inference.deployment.type == "disaggregated":

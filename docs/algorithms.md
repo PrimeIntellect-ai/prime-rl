@@ -636,7 +636,7 @@ Best-effort interleaving works because the renderer guarantees the exact-prefix 
 - `parse_response(completion_ids)` — recover structured `(content, reasoning_content, tool_calls)` from sampled ids.
 - `bridge_to_next_turn(prev_prompt_ids, prev_completion_ids, new_messages)` — extend the previous turn's tokens verbatim with the new environment turn, instead of re-rendering history.
 
-When `bridge_to_next_turn` succeeds, the trainer sees the exact token stream the sampler produced; when it can't be proven safe (e.g. the renderer is `DefaultRenderer` and the template's stop sequence is unknown), it returns `None` and the orchestrator falls back to a full re-render — which triggers the new-sample fallback above.
+When `bridge_to_next_turn` succeeds, the trainer sees the exact token stream the sampler produced; when it can't be proven safe (e.g. the template changes earlier turns when a new one arrives), it returns `None` and the orchestrator falls back to a full re-render — which triggers the new-sample fallback above.
 
 A common source of breakage in the absence of a hand-coded renderer is models like Qwen3 whose chat templates strip past `<think>` blocks across user turns:
 
@@ -657,7 +657,7 @@ tok.apply_chat_template(messages, tokenize=False)
 # (the <think>R1</think> from turn 2 is gone)
 ```
 
-Hand-coded renderers ship for `qwen3`, `qwen3-vl`, `qwen3.5`, `qwen3.8`, `qwen4`, `glm-5`, `glm-4.5`, `minimax-m2`, `deepseek-v3`, `kimi-k2`, `kimi-k2.5`, `nemotron-3`, `gpt-oss`; anything else falls back to `DefaultRenderer` (a generic `apply_chat_template` wrapper). Pick one via:
+The [`renderers` README](https://github.com/PrimeIntellect-ai/renderers#supported-models) lists the supported models. A model without a renderer is rejected at startup, unless you set one whose template is identical or [write your own](training.md#dataset-format). Pick one via:
 
 ```toml
 [orchestrator.renderer]

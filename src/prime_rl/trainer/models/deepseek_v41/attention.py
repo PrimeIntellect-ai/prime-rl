@@ -413,6 +413,17 @@ class DeepseekV41Attention(nn.Module):
 
         self.cp_context = CPContext()
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Same core layout as V4: q_a_proj / o_b_proj are latent, kv_proj is one shared KV head, and the
+        # compressor / indexer are not split by attention head. o_a_proj is grouped along its rows.
+        whole = [self.q_a_proj, self.kv_proj, self.o_b_proj, self.compressor, self.indexer]
+        partitions = {p: None for module in whole if module is not None for p in module.parameters()}
+        o_groups = (self.o_a_proj.out_features // self.o_a_proj.n_groups,) * self.o_a_proj.n_groups
+        return partitions | {
+            self.q_b_proj.weight: (self.head_dim,) * self.num_heads,
+            self.o_a_proj.weight: o_groups,
+        }
+
     def attention_flops(self, seq_len: int) -> int:
         # Each query attends its window plus, on a compressed layer, at most `index_topk` entries. The
         # indexer scores forward only, under no_grad, and only on its source layers: every entry, or
