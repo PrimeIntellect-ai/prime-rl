@@ -126,8 +126,6 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/prl-router-wheels.yml
-    with:
-      ref: refs/tags/${{ needs.auto-tag-on-main.outputs.tag }}
 
   release-from-auto-tag:
     needs: [auto-tag-on-main, router-from-auto-tag]
@@ -243,12 +241,10 @@ jobs:
 
   router:
     needs: resolve-release
-    if: github.event_name != 'workflow_dispatch'
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: read
     uses: ./.github/workflows/prl-router-wheels.yml
-    with:
-      ref: refs/tags/${{ needs.resolve-release.outputs.tag }}
 
   publish-release:
     needs: [resolve-release, router]
