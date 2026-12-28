@@ -147,7 +147,11 @@ class EvalRunner:
 
         intervals = config.intervals if isinstance(config, SFTOnlineEvalConfig) else None
         self.eval_source = EvalSource(
-            self.eval_envs, intervals=intervals, skip_first_step=skip_first_step, is_resumed=is_resumed
+            self.eval_envs,
+            intervals=intervals,
+            skip_first_step=skip_first_step,
+            is_resumed=is_resumed,
+            track_occurrences=isinstance(config, EvalConfig) and config.straggler_cap.enabled,
         )
         self.eval_sink = EvalSink(
             eval_envs=self.eval_envs,
@@ -432,12 +436,24 @@ class EvalRunner:
         if self.straggler_watchdog is not None and isinstance(self.config, EvalConfig):
             records = []
             for item in items:
-                if isinstance(item, EpisodeHead) and item._elapsed_s is not None:
-                    records.append(resume.WatchdogRecord(episode_env_name(item), item.id, elapsed_s=item._elapsed_s))
+                if isinstance(item, EpisodeHead):
+                    occurrence = self.eval_source.occurrences.get(item.group.id) if item.group is not None else None
+                    records.append(
+                        resume.WatchdogRecord(
+                            episode_env_name(item), item.id, occurrence=occurrence, elapsed_s=item._elapsed_s
+                        )
+                    )
                 elif isinstance(item, GroupCancellation) and item.reason == "capped_early":
                     if item.dispatch_id is None or item.task_hash is None:
                         raise ValueError("Capped rollout has no dispatch identity or task hash")
-                    records.append(resume.WatchdogRecord(item.env_name, f"cap:{item.dispatch_id}", cap=item))
+                    records.append(
+                        resume.WatchdogRecord(
+                            item.env_name,
+                            f"cap:{item.dispatch_id}",
+                            occurrence=self.eval_source.occurrences.get(item.group_id),
+                            cap=item,
+                        )
+                    )
             if records:
                 await asyncio.to_thread(resume.save_watchdog, self.run_dir, records)
         await log_arrival([item for item in items if isinstance(item, EpisodeHead)], "eval", step)

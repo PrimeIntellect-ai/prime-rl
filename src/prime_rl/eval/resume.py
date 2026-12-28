@@ -61,6 +61,7 @@ class ArchivedEpisode:
     location: _Location
     """Stream, chunk, uncompressed offset and length after rotating the attempt."""
     group_id: str | None = None
+    occurrence: int | None = None
     elapsed_s: float | None = None
 
     @property
@@ -80,6 +81,7 @@ class ArchivedCap:
     env: vf.EnvInfo
     task: _ArchivedTask
     cancellation: GroupCancellation
+    occurrence: int | None = None
     group: vf.GroupInfo | None = None
 
 
@@ -90,6 +92,7 @@ WATCHDOG_NAME = "watchdog.jsonl"
 class WatchdogRecord(msgspec.Struct, omit_defaults=True):
     env_name: str
     id: str
+    occurrence: int | None = None
     elapsed_s: float | None = None
     cap: GroupCancellation | None = None
 
@@ -250,28 +253,42 @@ def take_landed(run_dir: Path, config: EvalConfig) -> list[ArchivedEpisode | Arc
                     f"--resume: config differs from {saved_path} in [{', '.join(changed)}]. "
                     "Use the saved config, start a fresh run, or set --resume.skip-checks if the changes are intentional."
                 )
-        durations: dict[tuple[str, str], float] = {}
-        if config.straggler_cap.enabled:
-            for record in read_watchdog(directory):
-                if (cap := record.cap) is None:
-                    if record.elapsed_s is not None:
-                        durations[record.env_name, record.id] = record.elapsed_s
-                elif record.id not in seen[record.env_name]:
-                    if cap.reason != "capped_early" or cap.task_hash is None or cap.env_name != record.env_name:
-                        raise ValueError(f"Invalid saved cap in {directory}")
-                    seen[record.env_name].add(record.id)
-                    landed.append(
-                        ArchivedCap(record.id, vf.EnvInfo(name=record.env_name), _ArchivedTask(cap.task_hash), cap)
-                    )
+        # Match the metadata to the stream without loading full episodes. A saved duration
+        # with no successful trace is still owed. A cap is terminal on its own.
+        by_id: dict[tuple[str, str], ArchivedEpisode] = {}
         if (directory / stream).is_dir():
             archived = rotated if directory == current else directory
             for episode in read_records(directory / stream, archived / stream):
-                # A resumed attempt writes its restored records again.
-                ids = seen[episode.env.name or episode.env.id]
-                if episode.id not in ids:
-                    ids.add(episode.id)
-                    episode.elapsed_s = durations.get((episode.env.name or episode.env.id, episode.id))
-                    landed.append(episode)
+                name = episode.env.name or episode.env.id
+                if episode.id not in seen[name]:
+                    by_id.setdefault((name, episode.id), episode)
+        if config.straggler_cap.enabled:
+            for record in read_watchdog(directory):
+                if record.id in seen[record.env_name]:
+                    continue
+                if (cap := record.cap) is None:
+                    entry = by_id.pop((record.env_name, record.id), None)
+                    if entry is None:
+                        continue
+                    entry.elapsed_s = record.elapsed_s
+                    entry.occurrence = record.occurrence
+                    landed.append(entry)
+                else:
+                    if cap.reason != "capped_early" or cap.task_hash is None or cap.env_name != record.env_name:
+                        raise ValueError(f"Invalid saved cap in {directory}")
+                    landed.append(
+                        ArchivedCap(
+                            record.id,
+                            vf.EnvInfo(name=record.env_name),
+                            _ArchivedTask(cap.task_hash),
+                            cap,
+                            record.occurrence,
+                        )
+                    )
+                seen[record.env_name].add(record.id)
+        for (name, episode_id), episode in by_id.items():
+            seen[name].add(episode_id)
+            landed.append(episode)
     if current.is_dir():
         current.rename(rotated)
     return landed

@@ -12,6 +12,7 @@ from prime_rl.eval import resume
 from prime_rl.monitors.file.traces import get_trace_stream
 from prime_rl.monitors.file.traces.chunks import ChunkedJsonl
 from prime_rl.orchestrator.eval_source import EvalSource
+from prime_rl.orchestrator.types import GroupCancellation
 from prime_rl.utils.pathing import get_file_monitor_dir
 
 
@@ -68,6 +69,50 @@ def test_plan_keeps_landed_rollouts_up_to_the_target_and_owes_the_rest(
     assert [[episode.id for episode in kept] for _, kept, _ in plan] == expected_kept
     assert [missing for _, _, missing in plan] == expected_missing
     assert all(len(kept) + missing == rollouts for _, kept, missing in plan)
+
+
+def test_watchdog_resume_keeps_siblings_of_repeated_tasks(tmp_path):
+    config = EvalConfig(
+        source=[{"env": {"id": "single_agent"}}], run={"name": "repeated"}, resume={}, straggler_cap={"enabled": True}
+    )
+    env = _env("math", ["a", "a"], group_size=2)
+    source = EvalSource([env], track_occurrences=True)
+    source.trigger(0)
+    first, second = source.queue
+    cap = GroupCancellation(
+        kind="eval",
+        env_name="math",
+        group_id=second.group_id,
+        step=0,
+        count=1,
+        reason="capped_early",
+        task_hash="a",
+        dispatch_id="slow",
+        cap_threshold_s=12.0,
+    )
+    # The second group finishes first. Only the first group still owes a rollout.
+    records = [
+        resume.WatchdogRecord("math", "two", occurrence=source.occurrences[second.group_id], elapsed_s=6.0),
+        resume.WatchdogRecord("math", "one", occurrence=source.occurrences[first.group_id], elapsed_s=3.0),
+        resume.WatchdogRecord("math", "cap:slow", occurrence=source.occurrences[second.group_id], cap=cap),
+    ]
+    for _ in range(2):
+        resume.stamp_config(tmp_path, config.model_dump(mode="json"))
+        resume.save_watchdog(tmp_path, records)
+        stream = ChunkedJsonl(get_trace_stream(tmp_path), max_bytes=100, compress=False)
+        for key in ("two", "one"):
+            stream.append(msgspec.json.encode({**_record("math", "a"), "id": key}) + b"\n")
+        stream.close()
+
+        source = EvalSource([env], track_occurrences=True)
+        _, kept = source.trigger(0, completed=resume.take_landed(tmp_path, config))
+        assert [item.id for item in kept] == ["one", "two", "cap:slow"]
+        assert [item.elapsed_s for item in kept if isinstance(item, resume.ArchivedEpisode)] == [3.0, 6.0]
+        (owed,) = source.queue
+        assert owed.rollouts == 1 and owed.group_id == kept[0].group.id
+        assert kept[1].group == kept[2].group != kept[0].group
+        restored = [result for result, _ in resume.restored_episodes(kept)]
+        assert restored[2].group_id == restored[1].group.id != second.group_id
 
 
 def test_queued_sources_skip_complete_groups_and_keep_partial_groups():
