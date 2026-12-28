@@ -5,7 +5,11 @@ from torch.nn import Module
 from vllm.distributed.device_communicators.pynccl import PyNcclCommunicator
 from vllm.logger import init_logger
 
-from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin, load_weights_checkpoint_layerwise
+from prime_rl.inference.vllm.worker.weight_transfer import (
+    WeightRPCMixin,
+    load_weights_checkpoint_layerwise,
+    require_ngram_tables,
+)
 from prime_rl.utils.nccl import (
     create_nccl_communicator,
     decode_tensor_metadata,
@@ -157,6 +161,7 @@ class NCCLWeightUpdateWorker(WeightRPCMixin, Worker):
         assert isinstance(model, Module)
 
         state_iter = self.nccl_broadcast_receiver.receive_state_dict()
+        state_iter = require_ngram_tables(model, state_iter, self.load_config)
         load_weights_checkpoint_layerwise(
             model,
             state_iter,

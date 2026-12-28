@@ -1,4 +1,5 @@
 import hashlib
+import re
 from dataclasses import replace
 from typing import Iterable, Iterator, Literal
 
@@ -42,6 +43,21 @@ def checkpoint_weights(model: Module, path: str, load_config) -> Iterator[tuple[
         allow_patterns_overrides=getattr(model, "allow_patterns_overrides", None),
     )
     return model_loader._get_weights_iterator(source)
+
+
+def require_ngram_tables(model: Module, weights: Iterable[tuple[str, torch.Tensor]], load_config):
+    """Fail an update without the model's n-gram tables if this server started from dummy weights: the trainer leaves
+    frozen tables out of every update, so they would stay random."""
+    received = False
+    for name, tensor in weights:
+        received = received or re.search(r"\bengram\.embed\.|\bngram_embedding\.", name) is not None
+        yield name, tensor
+    has_tables = any(re.search(r"\b(engram|ngram_embedding)$", name) for name, _ in model.named_modules())
+    if load_config.load_format == "dummy" and has_tables and not received:
+        raise ValueError(
+            "The inference server started from placeholder weights, and the trainer's update has no n-gram tables because "
+            "they are frozen: start inference from the HF model that holds them"
+        )
 
 
 def target_owned_storage(model_runner) -> set[int]:

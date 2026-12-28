@@ -1,5 +1,5 @@
 # B300 overlay for infer.toml: P/D-disaggregated inference for multi-turn agentic traffic on 4 nodes
-# (1 prefill, 3 decode, one DP8 + EP instance per node) behind vllm-router, online MXFP8. The
+# (1 prefill, 3 decode, one DP8 + EP instance per node) behind prl-router, online MXFP8. The
 # settings are the B200 overlay's (the inference side of gpu/rl/b200.toml), plus the host-path flags
 # below. Tested on B300 with INTELLECT-4 on 2 nodes (1 prefill, 1 decode), not with 3 decode nodes.
 #

@@ -87,6 +87,7 @@ def setup_optimizer(
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
+            grad_budget_bytes=config.offload_grad_budget_mib * 2**20,
             dp_replicate=parallel_dims.dp_replicate,
             matrix_partitions=matrix_partitions,
         )
@@ -263,6 +264,7 @@ def _create_muon_optimizer(
         weight_decay=config.weight_decay,
         epsilon=config.eps,
         nesterov=config.type != "dimuon",
+        update_rms=config.update_rms,
         newton_schulz=schedule,
         bf16_momentum=config.bf16_momentum,
         matrix_partitions=partitions,

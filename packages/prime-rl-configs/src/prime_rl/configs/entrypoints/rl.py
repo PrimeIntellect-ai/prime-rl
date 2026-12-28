@@ -54,9 +54,13 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
+from prime_rl.configs.components.trainer.model import (
+    FROZEN_ENGRAM_MODELEXPRESS_ERROR,
+    InitConfig,
+    validate_frozen_engram_tables,
+)
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
-from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
+from prime_rl.configs.entrypoints.inference import InferenceSection
 
 
 def propagate_shared_fields(data: Any) -> Any:
@@ -359,8 +363,7 @@ class RLConfig(EntrypointConfig):
     @property
     def launch_draft(self) -> str | None:
         """The draft model that the engines launch with, when the orchestrator swaps drafts on them."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
+        if self.inference is None:
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
@@ -449,13 +452,8 @@ class RLConfig(EntrypointConfig):
                     sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
                 )
             )
-        engines = self.engine_configs()
         inference = (
-            InferenceEndpoints(
-                router_port=self.inference.server.port,
-                router_host=self.inference.server.host,
-                engines=engine_endpoints(engines),
-            )
+            InferenceEndpoints(router_port=self.inference.server.port, router_host=self.inference.server.host)
             if self.inference is not None
             else None
         )
@@ -820,6 +818,13 @@ class RLConfig(EntrypointConfig):
             )
         if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
             raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
+        if self.inference is not None:
+            validate_frozen_engram_tables(
+                self.trainer.model,
+                self.inference.vllm.model,
+                "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
+                "the HF model that its run started from.",
+            )
         if self.weight_broadcast.type != "filesystem" and retain:
             raise ValueError(
                 f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
@@ -842,12 +847,7 @@ class RLConfig(EntrypointConfig):
     def validate_client_endpoints(self):
         if self.inference is not None:
             orchestrator = self.orchestrator
-            reject_derived_endpoints(
-                orchestrator.model.client,
-                orchestrator.inference_metrics_roles,
-                "orchestrator.model.client",
-                "orchestrator.inference_metrics_roles",
-            )
+            reject_derived_endpoints(orchestrator.model.client, "orchestrator.model.client")
         return self
 
     @model_validator(mode="after")

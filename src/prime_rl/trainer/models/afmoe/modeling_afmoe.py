@@ -266,6 +266,8 @@ class AfmoeDecoderLayer(nn.Module):
 
 
 class AfmoePreTrainedModel(PreTrainedModelPrimeRL):
+    adapter_key_renames = {r"\.shared_expert\.": ".shared_experts."}
+
     @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, torch.Tensor]) -> bool:
         return any("mlp.experts.1.up_proj" in module_name for module_name in state_dict.keys())
