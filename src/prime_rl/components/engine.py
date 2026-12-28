@@ -51,6 +51,8 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
     engine, also a disaggregated role, runs independent single-rank servers: vLLM rejects external data parallel
     ranks for a dense model.
     """
+    from prime_rl.utils.device import VISIBLE_DEVICES_ENV
+
     vllm = config.vllm
     servers = vllm.data_parallel_size_local
     gpus_per_server = vllm.tensor_parallel_size * vllm.pipeline_parallel_size
@@ -78,7 +80,7 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
                 "data_parallel_rank": rank_in_group * servers + k,
                 "data_parallel_address": head,
             }
-        env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, server_gpus))}
+        env = {VISIBLE_DEVICES_ENV: ",".join(map(str, server_gpus))}
         if config.pd_kv_transfer is not None:
             base = int(os.environ.get("VLLM_NIXL_SIDE_CHANNEL_PORT", NIXL_SIDE_CHANNEL_BASE_PORT))
             env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(base + k)

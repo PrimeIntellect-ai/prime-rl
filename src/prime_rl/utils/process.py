@@ -17,15 +17,36 @@ from prime_rl.utils.logger import get_logger
 PRIME_RL_PROC_PREFIX = "PRL"
 
 
-def get_physical_gpu_ids() -> list[int]:
-    """Return physical GPU IDs visible to the launcher."""
-    raw_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+def get_physical_gpu_ids() -> list[int | str]:
+    """Return the GPUs visible to the launcher, as the tokens its subprocess masks are built from.
+
+    CUDA reads ``CUDA_VISIBLE_DEVICES`` as GPU indices. Intel XPU reads ``ZE_AFFINITY_MASK``, whose
+    tokens may be devices (``1``) or tiles (``0.0``); they are kept verbatim so each process gets the
+    same selector. An unset, empty or ``default`` mask leaves every device visible. vLLM's XPU platform
+    accepts device indices only, so inference GPUs need plain indices.
+    """
+    from prime_rl.utils.device import DEVICE_TYPE, VISIBLE_DEVICES_ENV
+
+    raw_visible = os.environ.get(VISIBLE_DEVICES_ENV)
+    if DEVICE_TYPE == "xpu":
+        if raw_visible is None or raw_visible.strip().lower() in ("", "default"):
+            import torch
+
+            return list(range(torch.xpu.device_count()))
+        return [token.strip() for token in raw_visible.split(",") if token.strip()]
     if raw_visible is None:
         import pynvml
 
         pynvml.nvmlInit()
         return list(range(pynvml.nvmlDeviceGetCount()))
     return [int(token.strip()) for token in raw_visible.split(",") if token.strip()]
+
+
+NODE_GPUS_ENV = "PRL_NODE_GPUS"
+"""Every GPU that the launcher gave the processes of this node, in the order it gave them."""
+
+DEVICE_OFFSET_ENV = "PRL_DEVICE_OFFSET"
+"""Index of a process's first GPU among the devices it sees. Set when it sees more GPUs than its own."""
 
 
 def set_proc_title(name: str) -> None:

@@ -37,7 +37,7 @@ from prime_rl.configs.base import LAUNCH_FILE, Launch, LaunchComponent
 from prime_rl.utils.admin_token import admin_token_digest, digest_var
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import component_log_path, config_attempt, marker_exists
-from prime_rl.utils.process import get_physical_gpu_ids, group_alive, set_proc_title
+from prime_rl.utils.process import NODE_GPUS_ENV, get_physical_gpu_ids, group_alive, set_proc_title
 from prime_rl.utils.startup import ADMIN_TOKEN_DIGEST_VAR, ADMIN_TOKEN_VAR
 from prime_rl.utils.wiring import HOSTS_VAR, LOCALHOST, Wiring
 
@@ -152,7 +152,7 @@ class NodeAgent:
             assigned[(key, rank)], free = free[:count], free[count:]
         return assigned
 
-    def env(self, key: str, rank: int, gpus: list[int] | None) -> dict[str, str]:
+    def env(self, key: str, rank: int, gpus: list[int] | None, node_gpus: list[int] | None = None) -> dict[str, str]:
         env = {**self.base_env, **self.wiring.env(key, rank)}
         use = self.launch.components[key].admin_token
         if self.token is not None and use.sends is not None:
@@ -160,13 +160,17 @@ class NodeAgent:
         elif self.digest is not None and use.checks is not None:
             env[ADMIN_TOKEN_DIGEST_VAR] = self.digest
         if gpus is not None:
-            env["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, gpus))
+            from prime_rl.utils.device import VISIBLE_DEVICES_ENV
+
+            env[VISIBLE_DEVICES_ENV] = ",".join(map(str, gpus))
+            env[NODE_GPUS_ENV] = ",".join(map(str, node_gpus or gpus))
         return env
 
     def start(self) -> None:
         logger = get_logger()
         slots = self.slots()
         gpus = self.gpus(slots)
+        node_gpus = [gpu for slot_gpus in gpus.values() for gpu in slot_gpus]
         for key, rank in slots:
             command = [*self.launch.components[key].command, "@", str(self.config_dir / f"{key}.json")]
             log_path = component_log_path(self.log_dir, key, rank, len(self.node_map[key]))
@@ -178,7 +182,7 @@ class NodeAgent:
             # it spawned (engine cores, torchrun ranks).
             process = subprocess.Popen(
                 command,
-                env=self.env(key, rank, gpus.get((key, rank))),
+                env=self.env(key, rank, gpus.get((key, rank)), node_gpus),
                 stdout=subprocess.DEVNULL,
                 start_new_session=True,
             )
