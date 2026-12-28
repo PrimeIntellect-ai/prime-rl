@@ -87,6 +87,7 @@ def setup_optimizer(
         optimizer = FullCPUOffloadOptimizer(
             optimizer,
             master_weights=master_weights,
+            grad_budget_bytes=config.offload_grad_budget_mib * 2**20,
             dp_replicate=parallel_dims.dp_replicate,
             matrix_partitions=matrix_partitions,
         )
