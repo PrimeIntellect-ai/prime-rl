@@ -66,6 +66,8 @@ class Env:
         ``start()``. A bounded selection is materialized (``num_tasks`` is its count)
         and iterated from there; an unbounded one streams off the taskset. Consumed once — by ``TrainSource`` (train) or
         ``EvalEnv.start`` (eval)."""
+        self.task_cls: type[vf.Task] = vf.Task
+        """The taskset's declared task type, set at ``start()``."""
         self._env_clients: list[EnvClient] = []
         self._in_flight: list[int] = []
         """Runs in flight per replica, to route each run to the least loaded one."""
@@ -102,6 +104,7 @@ class Env:
 
     async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
+        self.task_cls = type(taskset).task_type()
         if taskset.bounded:
             # Materialize off the event loop — iterating may pull a dataset.
             materialized = await asyncio.to_thread(lambda: list(taskset))
@@ -110,6 +113,11 @@ class Env:
         else:
             self.tasks = iter(taskset)
             self.num_tasks = None
+
+    def build_task(self, task_data: dict) -> vf.Task:
+        """Rebuild a task from its wire data, as the env workers do."""
+        data = self.task_cls.data_type().model_validate(task_data)
+        return self.task_cls(data, self.config.env.taskset.task)
 
     async def _setup(self) -> None:
         await self._connect()
