@@ -123,6 +123,9 @@ class RouterConfig(ComponentConfig):
     intra_node_data_parallel_size: int = Field(1, ge=1)
     """Data-parallel ranks behind each URL. Only vllm-router addresses the ranks; llm-d sends to the URL."""
 
+    pd_bidirectional_image_token_id: int | None = Field(None, ge=0, le=2**32 - 1)
+    """Image pad token for bidirectional P/D. None keeps image turns on ordinary prefill."""
+
     pd_bidirectional_ttl_s: int | None = Field(None, ge=1)
     """How long the router keeps a session's decode KV blocks for its next prefill. None disables
     bidirectional KV transfer."""
