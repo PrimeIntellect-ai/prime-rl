@@ -211,7 +211,9 @@ With expert parallelism, FSDP shards each rank's experts over the remaining data
 
 ### Muon and Dimuon
 
-`optim.type = "muon"` updates weight matrices with orthogonalized (Newton-Schulz) Nesterov momentum (update RMS `0.18`) and remaining parameters with AdamW. `optim.type = "dimuon"` implements [Dimuon](https://github.com/anpaure/dimuon) (Tinker's optimizer): EMA momentum (`mu = 0.9`, no Nesterov), diagonal row/column conditioners from the previous momentum around Newton-Schulz (`damping = 1e-4`), and fixed per-matrix Frobenius update norm (RMS `0.18`).
+`optim.type = "muon"` updates weight matrices with orthogonalized (Newton-Schulz) Nesterov momentum and remaining parameters with AdamW. `optim.type = "dimuon"` implements [Dimuon](https://github.com/anpaure/dimuon) with EMA momentum (`mu = 0.9`, no Nesterov), diagonal row/column conditioners from the previous momentum around Newton-Schulz (`damping = 1e-4`), and a fixed per-matrix Frobenius update norm.
+
+Both optimizers use `optim.update_rms` (default `0.18`) to scale matrix and Sinkhorn updates before applying the learning rate. Changing it leaves AdamW updates unchanged.
 
 - Expert stacks sharded only along the expert dim orthogonalize in place; FSDP-sharded matrices gather/scatter in FLOP-balanced buckets on dedicated NCCL communicators, with batched Newton-Schulz (QuACK symmetric GEMM on SM80+ where available).
 - Packed parameters (runtime fusions, `GroupedLinear`) orthogonalize per logical matrix, prime-rl attention modules always orthogonalize Q, K, and output gates per head while keeping V and O whole (DeepSeek-V4.1; HuggingFace models and LoRA adapters stay whole), vision encoders (`visual`, `vision_tower`, `vision_model`) stay on AdamW, and biases / 1-D non-norm scales always get zero weight decay.
