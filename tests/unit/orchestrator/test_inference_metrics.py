@@ -4,11 +4,54 @@ import pytest
 from prime_rl.orchestrator.inference_metrics import (
     EngineSample,
     EngineSnapshot,
+    HistogramSnapshot,
     InferenceMetricsCollector,
     TimedSnapshot,
+    bucket_deltas,
+    counter_delta,
     engine_values,
+    histogram_sum_delta,
     ratio_deltas,
 )
+
+
+def test_new_metric_series_require_their_own_interval_baseline():
+    collector = InferenceMetricsCollector([httpx.AsyncClient(base_url="http://localhost:8000")])
+    snapshot = EngineSnapshot(
+        counters={"generation_tokens_total": 1000},
+        histograms={"request_latency": HistogramSnapshot(sum=500, count=100, buckets={1.0: 20, float("inf"): 100})},
+    )
+    sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
+    previous = TimedSnapshot(5.0, EngineSnapshot())
+
+    values = engine_values(sample, previous)
+    assert values == {"generation_tokens_total": 1000, "request_latency_sum": 500, "request_latency_count": 100}
+    assert bucket_deltas(sample, previous) == {}
+    assert counter_delta(sample, previous, ("generation_tokens_total",)) == 0
+    assert histogram_sum_delta(sample, previous, "request_latency") == 0
+    partial = TimedSnapshot(
+        5.0,
+        EngineSnapshot(histograms={"request_latency": HistogramSnapshot(sum=490, count=99, buckets={1.0: 19})}),
+    )
+    assert bucket_deltas(sample, partial) == {}
+
+    after = EngineSample(
+        collector.endpoints[0],
+        "0",
+        15.0,
+        EngineSnapshot(
+            counters={"generation_tokens_total": 1010},
+            histograms={"request_latency": HistogramSnapshot(sum=504, count=102, buckets={1.0: 21, float("inf"): 102})},
+        ),
+    )
+    baseline = TimedSnapshot(sample.timestamp, snapshot)
+    values = engine_values(after, baseline)
+    assert values["generation_tokens_total:rate"] == 2
+    assert values["request_latency:rate"] == pytest.approx(0.4)
+    assert values["request_latency:mean"] == 2
+    assert bucket_deltas(after, baseline) == {"request_latency": {1.0: 1, float("inf"): 2}}
+    assert counter_delta(after, baseline, ("generation_tokens_total",)) == 10
+    assert histogram_sum_delta(after, baseline, "request_latency") == 4
 
 
 def test_speculative_ratios_pool_counts_and_skip_resets():
