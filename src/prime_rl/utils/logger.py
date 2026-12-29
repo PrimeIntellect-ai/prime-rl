@@ -1,3 +1,4 @@
+import atexit
 import inspect
 import json as json_module
 import logging
@@ -180,7 +181,7 @@ def setup_logger(
         )
 
     # Disable critical logging
-    logger.critical = lambda _: None
+    setattr(logger, "critical", lambda _: None)
 
     # Set the global logger instance
     _LOGGER = logger
@@ -195,8 +196,9 @@ def get_logger():
     return _LOGGER
 
 
+@atexit.register
 def reset_logger():
-    """Reset the logger. Useful mainly in tests."""
+    """Remove the private logger's sinks, draining queued JSON records before exit."""
     global _LOGGER, _JSON_LOGGING
     if _LOGGER is not None:
         _LOGGER.remove()
