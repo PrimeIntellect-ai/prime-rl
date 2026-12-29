@@ -148,6 +148,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Initialize parallel dimensions
     parallel_dims = get_parallel_dims(config.model)
+    cp_chunks = config.model.cp_chunks
 
     total_micro_batches = config.data.batch_size * config.model.cp
     micro_batches_per_step = world.world_size * config.data.micro_batch_size
@@ -158,7 +159,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     grad_accum_steps = total_micro_batches // micro_batches_per_step
 
     if parallel_dims.cp_enabled:
-        assert config.data.seq_len % parallel_dims.cp == 0, "Sequence length must be divisible by CP degree"
+        assert config.data.seq_len % cp_chunks == 0, f"Sequence length must be divisible by {cp_chunks} CP chunks"
 
     logger.info(f"Initializing tokenizer ({config.tokenizer})")
     check_ckpt_dir(config.model)
@@ -294,7 +295,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             renderer_config=config.renderer,
             process_images=process_images,
         )
-    dataloader = setup_dataloader(dataset, config.data, config.model.cp)
+    dataloader = setup_dataloader(dataset, config.data, cp_chunks)
 
     val_raw_datasets = None
     if config.val is not None and isinstance(config, SFTTrainerConfig):
@@ -302,12 +303,13 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         val_raw_datasets = load_sft_dataset(config.val.data)
     validation = None
     if config.val is not None and isinstance(config, PretrainTrainerConfig):
-        validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir)
+        validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir, config.model.cp_layout)
 
     cp_enabled = parallel_dims.cp_enabled
     cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
     dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
     cp_size = parallel_dims.cp
+    cp_layout = config.model.cp_layout
 
     balancer: MoEBalancer | None = None
     if config.model.moe_balance is not None:
@@ -390,10 +392,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             # The VLM shards image inputs itself, after building their positions.
             defer_vlm_cp_to_model = mm_kwargs is not None
             if not defer_vlm_cp_to_model:
-                input_ids, position_ids = setup_cp_params(input_ids, position_ids, cp_rank, cp_size)
+                input_ids, position_ids = setup_cp_params(input_ids, position_ids, cp_rank, cp_size, cp_layout)
             seq_lens_are_pre_shard = True
-            target_ids = shard_for_cp(target_ids, cp_rank=cp_rank, cp_world_size=cp_size)
-            loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size)
+            target_ids = shard_for_cp(target_ids, cp_rank=cp_rank, cp_world_size=cp_size, layout=cp_layout)
+            loss_mask = shard_for_cp(loss_mask, cp_rank=cp_rank, cp_world_size=cp_size, layout=cp_layout)
 
         token_count = loss_mask.sum(dtype=torch.int64)
 
@@ -410,6 +412,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
                 mm_kwargs=mm_kwargs,
                 mm_token_type_ids=mm_type_ids,
                 seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+                cp_layout=cp_layout if cp_enabled else "contiguous",
             )
             loss_sum = out["loss"]
 
@@ -460,7 +463,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             renderer_config=config.renderer,
             process_images=process_images,
         )
-        val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
+        val_dataloader = setup_dataloader(val_dataset, config.val.data, cp_chunks)
         mean_loss, nan_count = run_eval_loop(val_dataloader)
         if nan_count > 0:
             logger.warning(f"Validation at step {step}: {nan_count} batches had NaN loss")
