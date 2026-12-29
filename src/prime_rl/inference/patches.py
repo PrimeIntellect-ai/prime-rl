@@ -1029,6 +1029,7 @@ def monkey_patch_flashinfer_autotune_cache_hash_stable():
     """
     from functools import wraps
 
+    from vllm.config import replace as vllm_replace
     from vllm.config.utils import hash_factors
     from vllm.model_executor.warmup import flashinfer_autotune_cache
 
@@ -1085,7 +1086,8 @@ def monkey_patch_flashinfer_autotune_cache_hash_stable():
         vllm_config = runner.vllm_config
         cache_config = flashinfer_autotune_cache._normalize_cache_config_for_hash(vllm_config.cache_config)
         if cache_config is not vllm_config.cache_config:
-            vllm_config = replace(vllm_config, cache_config=cache_config)
+            # VllmConfig has Pydantic init=False fields that dataclasses.replace passes back to __init__.
+            vllm_config = vllm_replace(vllm_config, cache_config=cache_config)
         factors = dict(vllm_config.compile_factors(include_version=False))
         model_factors = factors.get("model")
         if isinstance(model_factors, dict):
