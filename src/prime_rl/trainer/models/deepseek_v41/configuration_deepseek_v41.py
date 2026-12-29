@@ -215,7 +215,8 @@ class DeepseekV41TextConfig(PretrainedConfig):
         self.rope_parameters = self._nest_rope_parameters(raw_rope_parameters)
 
     def validate_schedule(self) -> None:
-        """Every compressed layer must have a KV and an index source of its own ratio at or before it."""
+        """Every compressed layer must have a KV and an index source of its own ratio at or before it, and
+        `candidate_block_size` must be a power of two."""
         n = self.num_hidden_layers
         if len(self.compress_ratios) < n:
             raise ValueError(f"compress_ratios has {len(self.compress_ratios)} entries for {n} layers")
@@ -230,6 +231,10 @@ class DeepseekV41TextConfig(PretrainedConfig):
         for layer_idx in self.kv_source_layer_ids + self.index_source_layer_ids:
             if layer_idx < n and not self.compress_ratios[layer_idx]:
                 raise ValueError(f"source layer {layer_idx} does not compress")
+        block = self.candidate_block_size
+        if block < 1 or block & (block - 1):
+            # The indexer kernels reduce scores to per-block maxima with `tl.arange(0, block)`.
+            raise ValueError(f"candidate_block_size must be a power of two, got {block}")
         if len(self.engram_layer_ids) != len(self.engram_num_embeddings):
             raise ValueError("engram_layer_ids and engram_num_embeddings must have the same length")
 
