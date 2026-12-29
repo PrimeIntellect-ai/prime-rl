@@ -57,16 +57,24 @@ class SparseModelExpressWeightSender(ModelExpressWeightSender):
             self._control.delete_weight_version(self._offered.version_id)
         dist.barrier()
         deadline = time.monotonic() + self.timeout
+        released = False
         while time.monotonic() < deadline:
             try:
-                return self._release(self._offered)
+                self._release(self._offered)
+                released = True
+                break
             except grpc.RpcError as error:
                 # ModelExpress itself waits 30 seconds, and its last request can run out of time
                 is_leased = error.details() == "weight version has an active lease"
                 if not is_leased and error.code() is not grpc.StatusCode.DEADLINE_EXCEEDED:
                     raise
-        # An engine that still reads finds the wrong checksums, and reads again
-        self.logger.warning(f"Not waiting any longer for engines that read v{self._step}")
+                if is_leased:
+                    time.sleep(0.5)
+        if not released:
+            # An engine that still reads finds the wrong checksums, and reads again
+            self.logger.warning(f"Not waiting any longer for engines that read v{self._step}")
+        # Wait until every rank has finished retiring before any rank overwrites its index buffer
+        dist.barrier()
 
     def _encode(self, encoder: SparseEncoder, step: int) -> None:
         start = time.perf_counter()
