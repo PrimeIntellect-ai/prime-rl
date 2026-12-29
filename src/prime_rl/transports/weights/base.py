@@ -9,10 +9,9 @@ from prime_rl.utils.wiring import Wiring
 
 # Broadcast-dir sentinels. Every transport goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
-# joins the transfer and replies ``.receiver_ready`` (for NCCL with the
-# engines paused inside the receive RPC), the trainer raises ``.started`` and
-# moves the weights, then raises ``.finished`` — for filesystem, the weights
-# are fully on disk.
+# joins the transfer and replies ``.receiver_ready``, the trainer raises
+# ``.started`` and moves the weights, then raises ``.finished`` — for
+# filesystem, the weights are fully on disk.
 SENDER_READY_MARKER = ".sender_ready"
 RECEIVER_READY_MARKER = ".receiver_ready"
 STARTED_MARKER = ".started"
@@ -22,11 +21,6 @@ FINISHED_MARKER = ".finished"
 # consumer confirms its installation in ``.installed``.
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
-
-
-def trainer_host() -> str:
-    """The host of the trainer's rank 0, where the NCCL weight broadcast meets."""
-    return Wiring.from_env().host("trainer")
 
 
 def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:

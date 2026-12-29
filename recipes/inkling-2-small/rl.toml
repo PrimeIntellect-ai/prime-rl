@@ -18,7 +18,6 @@ seq_len = 262144
 name = "PrimeIntellect/Inkling-2-Small-bf16"
 
 [weight_broadcast]
-type = "nccl"
 timeout = 12000
 
 [trainer.model]

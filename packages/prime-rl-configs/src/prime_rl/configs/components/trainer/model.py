@@ -211,13 +211,6 @@ class PretrainedInit(BaseConfig):
 InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
 
 
-FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
-    "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
-    "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
-    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
-)
-
-
 def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
     """The trainer leaves frozen n-gram tables out of every update, so inference must load them from HF weights."""
     if not model.freeze_engram_tables:

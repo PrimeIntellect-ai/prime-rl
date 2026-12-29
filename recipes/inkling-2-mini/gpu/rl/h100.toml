@@ -4,8 +4,8 @@
 # (~70.5 GiB budget to simulate H100 80 GB): trainer peaked at 71.2 GiB allocated (77.8 GiB reserved,
 # including 5.7 GiB non-torch memory, EP imbalance 1.87), 17.1k tok/s (2.1k per GPU), mismatch KL
 # 0.0012 without router replay; inference TP2 x DP4 allocated 43.9 GiB KV cache per GPU (4.1M tokens
-# per node), decoded ~5.1-5.5k tok/s at 128 inflight episodes with <50% KV usage and clean NCCL weight
-# broadcast. On H200 fake 256k samples the same trainer peaked at 59.8 GiB allocated (66.8 GiB on
+# per node), decoded ~5.1-5.5k tok/s at 128 inflight episodes with <50% KV usage.
+# On H200 fake 256k samples the same trainer peaked at 59.8 GiB allocated (66.8 GiB on
 # ScaleSWE).
 #
 #   uv run rl @ recipes/inkling-2-mini/rl.toml @ recipes/inkling-2-mini/gpu/rl/h100.toml @ recipes/data/rl/math.toml

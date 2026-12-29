@@ -10,6 +10,7 @@ from tests.utils import (
     check_avg_mismatch_kl_in_range,
     check_avg_reward_in_range,
     check_no_error,
+    modelexpress_args,
     shared_gpu_args,
     strip_escape_codes,
 )
@@ -49,6 +50,7 @@ def rl_process(
         "--run.name",
         RUN_NAME,
         *shared_gpu_args(),
+        *modelexpress_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 

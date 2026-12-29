@@ -136,7 +136,7 @@ def test_load_lora_adapter_retries_only_the_engines_without_the_adapter():
 @pytest.mark.parametrize(
     ("transport", "statuses", "attempts"),
     [
-        ("nccl", [[200, 200], [200, 503], [200, 200]], 1),
+        ("modelexpress", [[200, 200], [200, 503], [200, 200]], 1),
         ("filesystem", [[200, 200], [200, 503], [None, 200], [200, 200]], 2),
     ],
 )
@@ -144,25 +144,25 @@ def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attem
     admin_plane = AdminPlane(ClientConfig())
     requests = fake_router(admin_plane, statuses=statuses)
 
-    update = admin_plane.update_weights(Path("/w"), transport=transport, step=1)
-    if transport == "nccl":
+    if transport == "modelexpress":
         with pytest.raises(httpx.HTTPStatusError) as error:
-            asyncio.run(update)
+            asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
         assert error.value.response.status_code == 503
+        assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
     else:
-        asyncio.run(update)
-
-    expected = ["/admin/pause"] + ["/admin/update_weights"] * attempts
-    if transport == "filesystem":
-        expected.append("/admin/resume")
-    assert [request.url.path for request in requests] == expected
+        asyncio.run(admin_plane.update_weights(Path("/w"), step=1))
+        assert [request.url.path for request in requests] == [
+            "/admin/pause",
+            *["/admin/update_weights"] * attempts,
+            "/admin/resume",
+        ]
 
 
 def test_failed_transfer_reports_every_failed_engine_without_resuming():
     admin_plane = AdminPlane(ClientConfig())
     requests = fake_router(admin_plane, statuses=[[200, 200], [400, 504]])
     with patch("prime_rl.orchestrator.clients.get_logger") as logger, pytest.raises(httpx.HTTPStatusError) as error:
-        asyncio.run(admin_plane.update_weights(Path("/w"), transport="filesystem"))
+        asyncio.run(admin_plane.update_weights(Path("/w")))
 
     assert error.value.response.status_code == 400
     assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
@@ -177,7 +177,7 @@ def test_update_weights_does_not_resume_when_draft_swap_fails():
     requests = fake_router(admin_plane)
     admin_plane.after_transfer = AsyncMock(side_effect=RuntimeError("draft swap failed"))
     with pytest.raises(RuntimeError, match="draft swap failed"):
-        asyncio.run(admin_plane.update_weights(Path("/w"), transport="filesystem"))
+        asyncio.run(admin_plane.update_weights(Path("/w")))
     assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
 
 
@@ -219,24 +219,6 @@ def test_admin_plane_does_not_take_a_refusal_for_an_endpoint_without_a_router(st
     assert asyncio.run(admin_plane.engines()) == ENGINES
 
 
-def test_admin_plane_initializes_nccl_with_a_rank_offset_per_engine():
-    from prime_rl.inference.vllm.worker.nccl import NCCLWeightUpdateWorker
-
-    admin_plane = AdminPlane(ClientConfig())
-    requests = fake_router(admin_plane)
-
-    asyncio.run(admin_plane.initialize_nccl(host="trainer", port=29501, timeout=1200, inference_world_size=8))
-
-    request = requests[-1]
-    assert request.url.path == "/admin/init_broadcaster"
-    assert request.headers["X-Prl-Fanout"] == "per-engine"
-    bodies = json.loads(request.content)
-    assert [body["rank_offset"] for body in bodies] == [0, 4]
-    assert bodies[0] == {"host": "trainer", "port": 29501, "rank_offset": 0, "inference_world_size": 8, "timeout": 1200}
-    # /init_broadcaster passes the body to the worker extension as keyword arguments.
-    inspect.signature(NCCLWeightUpdateWorker.init_broadcaster).bind(None, **bodies[0])
-
-
 def test_admin_plane_initializes_modelexpress_without_the_inference_layout():
     from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
 
@@ -249,7 +231,6 @@ def test_admin_plane_initializes_modelexpress_without_the_inference_layout():
 
     # One body for every engine: each worker derives its own MX id.
     [request] = requests
-    assert "X-Prl-Fanout" not in request.headers
     payload = json.loads(request.content)
     assert payload == {
         "host": "trainer",

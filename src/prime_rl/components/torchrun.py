@@ -16,6 +16,7 @@ from prime_rl.configs.components.trainer.sft import SFTTrainerConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.pathing import pinned_attempt_dirs
 from prime_rl.utils.process import get_physical_gpu_ids
+from prime_rl.utils.rdma import rdma_net_devices
 from prime_rl.utils.startup import start_component, trainer_env
 from prime_rl.utils.utils import get_free_port
 from prime_rl.utils.wiring import Wiring
@@ -62,11 +63,19 @@ def torchrun_command(
     ]
 
 
+def trainer_defaults(config: TrainerConfig | SFTTrainerConfig | PretrainTrainerConfig) -> dict[str, str]:
+    """Env defaults of a trainer node, with the network devices ModelExpress may use."""
+    env = trainer_env()
+    if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
+        env["UCX_NET_DEVICES"] = rdma_net_devices()
+    return env
+
+
 def main() -> None:
     module, config_args = sys.argv[1], sys.argv[2:]
     config_class = next(cls for cls in TRAINERS if cls.command[-1] == module)
     config = cli(config_class, args=config_args)
-    start_component("TrainerLauncher", config, trainer_env())
+    start_component("TrainerLauncher", config, trainer_defaults(config))
     command = torchrun_command(
         module,
         config_args,

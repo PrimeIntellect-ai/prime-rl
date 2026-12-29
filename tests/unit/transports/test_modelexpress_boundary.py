@@ -1,6 +1,7 @@
 """Keep the framework adapter on ModelExpress's public client surface."""
 
 import ast
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -266,6 +267,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     monkeypatch.setattr(sender_module.dist, "barrier", lambda: None)
     monkeypatch.setattr(sender_module.atexit, "register", lambda *args: None)
     monkeypatch.delenv("MX_METADATA_PORT", raising=False)
+    monkeypatch.delenv("MX_WORKER_GRPC_PORT", raising=False)
 
     sender = sender_module.ModelExpressWeightSender(
         tmp_path, ModelExpressWeightBroadcastConfig(timeout=5), model_name="model-a"
@@ -301,6 +303,13 @@ def test_modelexpress_worker_forwards_generator_buffer_config():
     for name in ("staging_buffer_bytes", "staging_buffers_count"):
         assert isinstance(keywords[name], ast.Name)
         assert keywords[name].id == name
+
+
+@pytest.mark.parametrize(("free_gib", "buffers"), [(14, 2), (9, 2), (8.5, 1), (2, 1)])
+def test_an_inference_gpu_stages_through_the_buffers_that_fit(free_gib, buffers):
+    from prime_rl.inference.vllm.worker.modelexpress import fitting_staging_buffers
+
+    assert fitting_staging_buffers(2, 4 * 1024**3, int(free_gib * 1024**3)) == buffers
 
 
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
@@ -371,42 +380,215 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
         assert errors[1] == "Inference weight installation failed on trainer rank zero"
 
 
-def test_integer_parameters_keep_their_values_through_a_layerwise_reload():
-    """DeepSeek-V4's hash gate: an integer routing table beside a float weight, which the routed experts alias.
-
-    ModelExpress refits through vLLM's layerwise reload and writes only floating-point tensors. After the conversion,
-    the table is outside the parameters a refit must cover, the reload installs the new float weight, and the table
-    (and the experts' alias of it) keeps the values loaded at startup.
-    """
+def test_padded_attention_sink_is_replayed_like_a_cold_load(monkeypatch):
+    """DeepSeek-V4 with TP 4: 16 local sinks in a tensor of 64. The padding is -inf after a cold load and an update."""
     import torch
-    from torch import nn
+    import vllm.distributed
+    from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
+    from modelexpress_rl.refit.reshard.types import run_epilogue
+    from vllm.model_executor.model_loader import weight_utils
+
+    from prime_rl.inference.patches import monkey_patch_attention_sink_padding
+
+    monkeypatch.setattr(weight_utils, "load_attention_sink", weight_utils.load_attention_sink)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(vllm.distributed, "get_tensor_model_parallel_rank", lambda: 1)
+    monkey_patch_attention_sink_padding()
+
+    checkpoint = torch.arange(64, dtype=torch.float32)
+    cold = weight_utils.make_attention_sink(64, torch.float32)
+    cold.weight_loader(cold, checkpoint)
+    assert torch.equal(cold[:16], checkpoint[16:32]) and torch.isneginf(cold[16:]).all()
+
+    model = torch.nn.Module()
+    model.sink = torch.nn.Parameter(torch.empty(64, device="meta"), requires_grad=False)
+    model.sink.weight_loader = cold.weight_loader
+    model.load_weights = lambda weights: [model.sink.weight_loader(model.sink, weight) for _, weight in weights]
+    (copy,) = capture_weights(model, build_lazy_weights([("sink", torch.float32, (64,))]), source_replay=True).copies
+    live = torch.zeros(64)
+    live[:16] = checkpoint[16:32]
+    assert torch.equal(run_epilogue(live, copy.epilogue), cold)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_shared_ngram_table_is_captured_on_every_replica(monkeypatch, rank):
+    """Data-parallel replicas map one Qwen3.8 n-gram table, and vLLM loads it on the first replica only."""
+    import torch
+    from modelexpress_rl.refit.reshard.geometry import build_lazy_weights, capture_weights
+    from vllm.models.qwen4_exp.common import ngram_embedding
+
+    from prime_rl.inference.vllm.qwen38_weight_loading import patch_shared_ple_capture
+
+    shared_cls = ngram_embedding.Qwen4ExpPLESharedHostEmbedding
+    monkeypatch.setattr(shared_cls, "weight_loader", shared_cls.weight_loader)
+    monkeypatch.setattr(
+        shared_cls,
+        "_copy_embedding_shard_",
+        lambda self, param, weight, *, checkpoint_start: param[checkpoint_start:][: len(weight)].copy_(weight),
+    )
+    barriers = []
+    monkeypatch.setattr(torch.distributed, "barrier", lambda group=None: barriers.append(group))
+    patch_shared_ple_capture()
+
+    table = shared_cls.__new__(shared_cls)
+    torch.nn.Module.__init__(table)
+    table._shared_group = SimpleNamespace(rank_in_group=rank, cpu_group="replicas")
+    table.weight = torch.nn.Parameter(torch.empty(8, 2, device="meta"), requires_grad=False)
+    table.weight.shared_host_file = object()
+    table.load_weights = lambda weights: [
+        table.weight_loader(table.weight, weight, checkpoint_start=4 * index)
+        for index, (_, weight) in enumerate(weights)
+    ]
+    shards = [(f"shard_{index}", torch.float32, (4, 2)) for index in range(2)]
+    capture = capture_weights(table, build_lazy_weights(shards), source_replay=True)
+    assert [copy.param_name for copy in capture.copies] == ["weight", "weight"]
+    assert not barriers
+
+    # A load from disk keeps vLLM's behavior
+    table.weight = torch.nn.Parameter(torch.zeros(8, 2), requires_grad=False)
+    table.weight.shared_host_file = object()
+    table.load_weights([(name, torch.ones(shape)) for name, _, shape in shards])
+    assert table.weight.sum() == (16 if rank == 0 else 0) and barriers == ["replicas", "replicas"]
+
+
+@pytest.mark.parametrize(
+    "table",
+    [
+        "vllm.models.deepseek_v41.common.engram.ParallelEngramEmbedding",
+        "vllm.models.qwen4_exp.common.ngram_embedding.Qwen4ExpPLESharedHostEmbedding",
+    ],
+)
+@pytest.mark.parametrize(
+    ("written", "kept"),
+    [
+        (["proj.weight"], ["proj.weight"]),
+        (["proj.weight", "embed.weight"], ["proj.weight", "embed.weight", "embed.weight_scale_inv"]),
+    ],
+    ids=["frozen", "partly-written"],
+)
+def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, written, kept):
+    import torch
+    from modelexpress_rl.inference.engines.vllm.install_plan import _InstallExecution
+    from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+    from vllm.utils.import_utils import resolve_obj_by_qualname
+
+    from prime_rl.inference.vllm.untrained_weights import patch_untrained_weight_capture
+
+    model = torch.nn.Module()
+    model.proj = torch.nn.Linear(2, 2, bias=False)
+    table_cls = resolve_obj_by_qualname(table)
+    model.embed = table_cls.__new__(table_cls)
+    torch.nn.Module.__init__(model.embed)
+    model.embed.weight = torch.nn.Parameter(torch.zeros(2))
+    model.embed.weight_scale_inv = torch.nn.Parameter(torch.zeros(2))
+    copies = SimpleNamespace(copies=[SimpleNamespace(param_name=name) for name in written])
+    captures = []
+
+    def capture(self, manifest):
+        slots = self._runtime_alias_slots([], {})
+        captures.append(slots)
+        return copies, {name: object() for name, _ in model.named_parameters() if name not in slots}
+
+    monkeypatch.setattr(_VllmInstaller, "capture", capture)
+    monkeypatch.setattr(_VllmInstaller, "_runtime_alias_slots", staticmethod(lambda aliases, info: frozenset()))
+    monkeypatch.setattr(_InstallExecution, "_begin_source_owner", _InstallExecution._begin_source_owner)
+    patch_untrained_weight_capture()
+
+    installer = _VllmInstaller.__new__(_VllmInstaller)
+    installer._model = model
+    for _ in range(2):
+        result, parameter_layout = installer.capture(None)
+        assert result is copies and list(parameter_layout) == kept
+    # Only the first update plans twice, and only if it leaves weights out
+    assert len(captures) == (3 if len(kept) == 1 else 2)
+
+
+def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):
+    import torch
+    from modelexpress_rl.inference.engines.vllm.install_plan import _InstallExecution
+    from modelexpress_rl.inference.engines.vllm.installer import _VllmInstaller
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    from prime_rl.inference.vllm import untrained_weights
+
+    model = torch.nn.Module()
+    model.gate = torch.nn.Linear(2, 2)
+    model.gate.bias_vl = torch.nn.Parameter(torch.ones(2))
+    live = dict(model.gate._parameters)
+
+    def materialize(self, owner):
+        for name, parameter in live.items():
+            setattr(owner.layer, name, torch.nn.Parameter(torch.full_like(parameter, torch.nan)))
+
+    monkeypatch.setattr(untrained_weights, "untrained_groups", lambda model: [{"gate.bias_vl"}])
+    monkeypatch.setattr(_VllmInstaller, "capture", lambda self, manifest: None)
+    monkeypatch.setattr(_VllmInstaller, "_runtime_alias_slots", _VllmInstaller._runtime_alias_slots)
+    monkeypatch.setattr(_InstallExecution, "_begin_source_owner", materialize)
+    monkeypatch.setitem(layerwise.LAYERWISE_INFO, model.gate, SimpleNamespace(kernel_tensors=(live, {})))
+    untrained_weights.patch_untrained_weight_capture()
+
+    runtime = SimpleNamespace(runtime_alias_slots=frozenset({"gate.bias_vl"}))
+    execution = SimpleNamespace(_model=model, _captured=SimpleNamespace(engine=SimpleNamespace(runtime=runtime)))
+    _InstallExecution._begin_source_owner(execution, SimpleNamespace(path="gate", layer=model.gate))
+    assert model.gate.bias_vl is not live["bias_vl"] and model.gate.bias_vl.eq(1).all()
+    assert model.gate.weight.isnan().all() and model.gate.bias.isnan().all()
+
+
+@pytest.mark.parametrize("has_network", [False, True])
+def test_ucx_starts_without_peer_failure_detection_only_without_a_network(monkeypatch, tmp_path, has_network):
+    from nixl_cu13._api import nixl_agent
+
+    from prime_rl.utils import nixl
+
+    # ``uv sync --extra gpu`` installs no ``nixl`` package.
+    monkeypatch.setitem(sys.modules, "nixl", None)
+    monkeypatch.delitem(sys.modules, "nixl._api", raising=False)
+
+    calls = []
+    monkeypatch.setattr(nixl_agent, "create_backend", lambda self, backend, initParams=None: calls.append(initParams))
+    monkeypatch.setattr(nixl, "SYSFS_NET", tmp_path if has_network else tmp_path / "missing")
+    nixl.allow_transfers_without_network()
+    nixl_agent.create_backend(None, "UCX", {"num_threads": "2"})
+    nixl_agent.create_backend(None, "POSIX")
+    mode = {} if has_network else {"ucx_error_handling_mode": "none"}
+    assert calls == [{"num_threads": "2", **mode}, None if has_network else {}]
+
+
+def test_deepseek_v41_vision_weights_may_stay_out_of_an_update():
+    import torch
+    from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
+
+    from prime_rl.inference.vllm.untrained_weights import untrained_groups
+
+    model = DeepseekV41ForCausalLM.__new__(DeepseekV41ForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.image_start = torch.nn.Parameter(torch.zeros(2))
+    model.vision = torch.nn.Linear(2, 2, bias=False)
+    model.language_model = torch.nn.Module()
+    model.language_model.gate = torch.nn.Linear(2, 2)
+    model.language_model.gate.bias_vl = torch.nn.Parameter(torch.zeros(2))
+    # vLLM's router holds the bias too
+    model.language_model.router = torch.nn.Module()
+    model.language_model.router.bias_vl = model.language_model.gate.bias_vl
+    bias = {"language_model.gate.bias_vl", "language_model.router.bias_vl"}
+    assert untrained_groups(model) == [{"image_start", "vision.weight", *bias}]
+
+
+def test_parameters_without_storage_are_dropped():
+    import torch
     from vllm.model_executor.model_loader.reload.layerwise import (
-        finalize_layerwise_reload,
         initialize_layerwise_reload,
         record_metadata_for_reloading,
     )
 
-    from prime_rl.inference.vllm.worker.modelexpress import keep_integer_parameters_as_buffers
+    from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters
 
-    gate = nn.Module()
-    gate.weight = nn.Parameter(torch.zeros(4, 8), requires_grad=False)
-    gate.tid2eid = nn.Parameter(torch.arange(12).reshape(6, 2), requires_grad=False)
-    experts = nn.Module()
-    object.__setattr__(experts, "hash_indices_table", gate.tid2eid)
-    model = nn.Module()
-    model.gate, model.experts = gate, experts
-    table = gate.tid2eid.detach().clone()
+    model = torch.nn.Module()
+    model.language_model = torch.nn.Linear(2, 2)
+    model.image_start = torch.nn.Parameter(torch.empty(2, device="meta"))
     record_metadata_for_reloading(model)
-
-    assert keep_integer_parameters_as_buffers(model) == ["gate.tid2eid"]
-    assert [name for name, _ in model.named_parameters()] == ["gate.weight"]
-    assert "tid2eid" in gate._non_persistent_buffers_set
-    assert experts.hash_indices_table is gate.tid2eid and not isinstance(experts.hash_indices_table, nn.Parameter)
-
+    drop_unbuilt_parameters(model)
+    names = {"language_model.weight", "language_model.bias"}
+    assert {name for name, _ in model.named_parameters()} == names
     initialize_layerwise_reload(model)
-    gate.weight.weight_loader(gate.weight, torch.ones(4, 8))
-    finalize_layerwise_reload(model, model_config=None)
-
-    assert torch.equal(gate.weight, torch.ones(4, 8))
-    assert torch.equal(gate.tid2eid, table)
-    assert experts.hash_indices_table is gate.tid2eid
+    assert {name for name, _ in model.named_parameters()} == names
