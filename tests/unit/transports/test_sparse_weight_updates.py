@@ -198,21 +198,28 @@ def test_an_engine_that_loaded_the_checkpoint_reads_no_weights(connect, holds):
     assert not sparse.reader.memory.full_reads
 
 
-def test_a_snapshot_on_the_gpu_gives_the_same_update(connect):
-    """Also if a forward pass changed a buffer after the last version, before the snapshot."""
+def test_changes_are_the_same_wherever_the_last_version_comes_from(connect, monkeypatch):
+    """From a snapshot on the GPU, also if a forward pass changed a buffer before it, or in chunks from host memory."""
+    import prime_rl.transports.weights.sender.sparse_encoder as sender_side
+
     trainer = Trainer().cuda()
-    encoders = [connect(trainer, Engine().cuda())[0] for _ in range(2)]
-    for version in range(1, 4):
+    snapshots = connect(trainer, Engine().cuda())[0]
+    whole = connect(trainer, Engine().cuda())[0]
+    monkeypatch.setattr(sender_side, "CHUNK_BYTES", 1 << 16)
+    chunks = connect(trainer, Engine().cuda())[0]
+    for version in range(1, 5):
         trainer.bias[version] += 1
-        encoders[0].snapshot()
+        snapshots.snapshot()
+        # The first optimizer step shows how much memory there is
+        assert all((part.old is not None) == (version > 1) for part in snapshots.parts)
         train(trainer)
-        for encoder in encoders:
+        for encoder in (snapshots, whole, chunks):
             send(encoder, version, version - 1)
-        for part, wanted in zip(*(encoder.parts for encoder in encoders)):
-            assert torch.equal(part.memory, wanted.memory)
-            assert torch.equal(part.previous, wanted.previous)
-            assert part.old is None
-        assert encoders[0].parts[0].num_changes
+        for wanted, *parts in zip(whole.parts, snapshots.parts, chunks.parts):
+            for part in parts:
+                assert torch.equal(part.memory, wanted.memory)
+                assert torch.equal(part.previous, wanted.previous)
+        assert whole.parts[0].num_changes
 
 
 def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):

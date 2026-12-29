@@ -4,6 +4,7 @@ the buffers that engines pull (``prime_rl.utils.sparse_weights``)."""
 import ctypes
 import math
 from collections import defaultdict
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import numpy as np
@@ -28,8 +29,14 @@ _TL_TYPES = {
     "I64": tl.int64,
 }
 _TL_BITS = {2: tl.int16, 4: tl.int32, 8: tl.int64}
+_BITS = {2: torch.int16, 4: torch.int32, 8: torch.int64}
 # Elements per program
 BLOCK = 4096
+CHUNK_BYTES = 1 << 30
+"""How much of the last version is on the GPU at once if it has to come from host memory. There are two such buffers."""
+
+SNAPSHOT_MEMORY_SHARE = 0.9
+"""Of the GPU's memory. Without room for a copy of the weights below it, the last version comes from host memory."""
 
 
 @triton.jit
@@ -75,7 +82,7 @@ def _snapshot_kernel(
 @triton.jit
 def _count_kernel(
     live,
-    held,
+    last,
     lengths,
     block_pieces,
     block_starts,
@@ -88,7 +95,7 @@ def _count_kernel(
 ):
     """Changes per block, and each piece's part of its tensor's checksum."""
     pid, piece, offsets, mask, new = _load_bits(live, lengths, block_pieces, block_starts, SOURCE, WIRE, BITS)
-    old = tl.load(tl.load(held + piece).to(tl.pointer_type(BITS)) + offsets, mask=mask, other=0)
+    old = tl.load(tl.load(last + piece).to(tl.pointer_type(BITS)) + offsets, mask=mask, other=0)
     tl.store(counts + pid, tl.sum(((old != new) & mask).to(tl.int32)))
     weights = tl.load(starts + piece) + offsets + 1
     tl.atomic_add(states + piece, tl.sum(tl.where(mask, weights * new.to(tl.int64), 0)))
@@ -97,7 +104,7 @@ def _count_kernel(
 @triton.jit
 def _write_kernel(
     live,
-    old,
+    last,
     held,
     lengths,
     block_pieces,
@@ -105,22 +112,22 @@ def _write_kernel(
     block_pages,
     ends,
     checksums,
-    outputs,
+    changed_offsets,
+    changed_values,
     SOURCE: tl.constexpr,
     WIRE: tl.constexpr,
     BITS: tl.constexpr,
 ):
-    """Write each block's changes up to its end in the part, and take them over into the previous version."""
+    """Write each block's changes up to its end, and take them over into the copy in host memory."""
     pid, piece, offsets, mask, new = _load_bits(live, lengths, block_pieces, block_starts, SOURCE, WIRE, BITS)
-    previous = tl.load(held + piece).to(tl.pointer_type(BITS)) + offsets
-    before = tl.load(tl.load(old + piece).to(tl.pointer_type(BITS)) + offsets, mask=mask, other=0)
-    changed = (before != new) & mask
+    old = tl.load(tl.load(last + piece).to(tl.pointer_type(BITS)) + offsets, mask=mask, other=0)
+    changed = (old != new) & mask
     count = changed.to(tl.int32)
     position = tl.load(ends + pid) - tl.sum(count) + tl.cumsum(count, 0) - count
     in_page = offsets % 65536
-    tl.store(tl.load(outputs).to(tl.pointer_type(tl.int16)) + position, in_page.to(tl.int16), mask=changed)
-    tl.store(tl.load(outputs + 1).to(tl.pointer_type(BITS)) + position, new, mask=changed)
-    tl.store(previous, new, mask=changed)
+    tl.store(changed_offsets + position, in_page.to(tl.int16), mask=changed)
+    tl.store(changed_values + position, new, mask=changed)
+    tl.store(tl.load(held + piece).to(tl.pointer_type(BITS)) + offsets, new, mask=changed)
     marked = (in_page + 1) * (new.to(tl.int64) + 4294967296)
     tl.atomic_add(checksums + tl.load(block_pages + pid), tl.sum(tl.where(changed, marked, 0)))
 
@@ -186,13 +193,16 @@ class SparseEncoder:
 
     The conversion to the checkpoint's tensors is replayed once on meta tensors: each of them must be a contiguous view
     of one trainer tensor. The last version's bits stay in pinned host memory for the engines that read all weights.
-    The kernels compare the live weights with them, or with a copy on the GPU from right before the optimizer step
-    (``snapshot``), and take over what changed."""
+    The kernels compare the live weights with them, chunk by chunk, or with a copy on the GPU from right before the
+    optimizer step (``snapshot``)."""
 
     def __init__(self, model: nn.Module, is_master: bool, buffer_fraction: float):
         self.model, self.is_master = model, is_master
         device = torch.device("cuda", torch.cuda.current_device())
         self.parts = [_Part(*dtypes, rows, buffer_fraction, device) for dtypes, rows in self._pieces().items()]
+        self._is_first = True
+        self._peak_memory: int | None = None
+        """The most that was allocated without a snapshot, None before the first optimizer step."""
 
     def _pieces(self) -> dict[tuple[str, torch.dtype], list[tuple[Piece, Source]]]:
         """This rank's pieces by their dtype on the wire and in the trainer."""
@@ -248,26 +258,38 @@ class SparseEncoder:
 
     @torch.no_grad()
     def snapshot(self) -> None:
-        """Copy the last version to the GPU for the next ``count`` and ``write``, which then need not read it from host
-        memory. Call right before the optimizer step: activations are gone, and the live weights are still that version."""
+        """Copy the last version to the GPU for the next ``count``, which then need not read it from host memory, if
+        there is room. Call right before the optimizer step: activations are gone, and the live weights are still that
+        version."""
+        num_bytes = sum(part.previous.numel() for part in self.parts)
+        room = SNAPSHOT_MEMORY_SHARE * torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        if self._peak_memory is None or self._peak_memory + num_bytes > room:
+            return
         addresses = self._addresses()
         for part in self.parts:
             part.snapshot(addresses)
 
     @torch.no_grad()
     def count(self) -> None:
-        """Count the changes since the last published version (``_Part.num_changes``)."""
+        """Find the changes since the last version (``_Part.num_changes``), and take the live weights as that. ``write``
+        must follow."""
+        if not self._is_first:
+            snapshots = sum(part.old.numel() for part in self.parts if part.old is not None)
+            self._peak_memory = max(self._peak_memory or 0, torch.cuda.max_memory_allocated() - snapshots)
+        self._is_first = False
         addresses = self._addresses()
         for part in self.parts:
             part.count(addresses)
 
     @torch.no_grad()
     def write(self, version: int, base_version: int) -> None:
-        """Write the counted changes into the buffers, or none of them if the version is its own base version, and take
-        the live weights as the last published version."""
+        """Write the changes into the logs, or none of them if the version is its own base version."""
         addresses = self._addresses()
         for part in self.parts:
             part.write(addresses, version, base_version)
+        torch.cuda.current_stream().synchronize()
+        for part in self.parts:
+            part.seal()
 
 
 class _Part:
@@ -298,8 +320,10 @@ class _Part:
         self.buffer.attach(self.memory.numpy())
         self.previous = empty_pinned((self.layout.numel * self.itemsize,), torch.uint8)
         self.old: torch.Tensor | None = None
-        """The last version on the GPU, only between ``snapshot`` and ``write``."""
+        """The last version on the GPU, only between ``snapshot`` and ``count``."""
         self.num_changes = 0
+        self.changes: list[tuple[torch.Tensor, torch.Tensor]] = []
+        """The offsets and values of the counted changes, only between ``count`` and ``write``."""
         self.states = np.zeros(len(pieces), np.uint64)
         """The pieces' checksums."""
 
@@ -318,29 +342,54 @@ class _Part:
         self.places = np.cumsum(counts) - counts
         self.places_in_bytes = table(self.places * self.itemsize)
         self.held = device_address(self.previous) + self.places_in_bytes
-        self.blocks = table(counts), table(block_pieces, torch.int32), table(block_starts)
+        self.lengths = table(counts)
+        self.block_pieces, self.block_starts = table(block_pieces, torch.int32), table(block_starts)
+        self.first_bytes = np.append(self.places[block_pieces] + block_starts, numel) * self.itemsize
+        """Where each block begins in the copy of all weights, and its end."""
         self.starts, self.block_pages = table([piece.start for piece in pieces]), table(block_pages, torch.int32)
         self.last_blocks = table(np.searchsorted(block_pages, np.arange(header.num_pages), side="right") - 1)
-        self.address = device_address(self.memory)
+        self.num_chunk_blocks = CHUNK_BYTES // (BLOCK * self.itemsize)
 
     def _live(self, addresses: dict[str, int]) -> torch.Tensor:
         live = np.array([addresses[key] for key, _ in self.sources], np.int64) + self.source_offsets
         return torch.from_numpy(live).to(self.held.device)
 
-    def _last(self) -> torch.Tensor:
-        """Where the last version's pieces are, on the GPU if they are there."""
-        return self.held if self.old is None else self.old.data_ptr() + self.places_in_bytes
+    def _last_version(self) -> Iterator[tuple[slice, torch.Tensor]]:
+        """The last version on the GPU in chunks of blocks, with a table of where its pieces would begin."""
+        num_blocks = len(self.block_pages)
+        if self.old is not None:
+            yield slice(0, num_blocks), self.old.data_ptr() + self.places_in_bytes
+            return
+        first, stream = self.first_bytes, torch.cuda.Stream()
+        size = min(self.num_chunk_blocks * BLOCK * self.itemsize, self.previous.numel())
+        buffers = [torch.empty(size, dtype=torch.uint8, device=self.held.device) for _ in range(2)]
+
+        def load(begin: int) -> None:
+            source = self.previous[int(first[begin]) : int(first[min(begin + self.num_chunk_blocks, num_blocks)])]
+            # The kernels are done with what the buffer had before
+            with torch.cuda.stream(stream):
+                buffers[begin // self.num_chunk_blocks % 2][: source.numel()].copy_(source, non_blocking=True)
+
+        load(0)
+        for begin in range(0, num_blocks, self.num_chunk_blocks):
+            end = min(begin + self.num_chunk_blocks, num_blocks)
+            stream.synchronize()
+            if end < num_blocks:
+                load(end)
+            start = buffers[begin // self.num_chunk_blocks % 2].data_ptr() - int(first[begin])
+            yield slice(begin, end), start + self.places_in_bytes
 
     def _copy_live(self, addresses: dict[str, int], target: torch.Tensor) -> np.ndarray:
         """Copy the live pieces to where the table ``target`` says. Returns their checksums."""
         states = torch.zeros(self.buffer.header.num_pieces, dtype=torch.int64, device=self.held.device)
         grid = (len(self.block_pages),)
-        _snapshot_kernel[grid](self._live(addresses), target, *self.blocks, self.starts, states, **self.constants)
+        tables = self._live(addresses), target, self.lengths, self.block_pieces, self.block_starts
+        _snapshot_kernel[grid](*tables, self.starts, states, **self.constants)
         return states.cpu().numpy().view(np.uint64)
 
     def snapshot(self, addresses: dict[str, int]) -> None:
         self.old = torch.empty(self.previous.numel(), dtype=torch.uint8, device=self.held.device)
-        states = self._copy_live(addresses, self._last())
+        states = self._copy_live(addresses, self.old.data_ptr() + self.places_in_bytes)
         # Forward passes change some buffers, such as a router's bias, so these differ from the last version already
         for number in np.flatnonzero(states != self.states):
             at = int(self.places[number]) * self.itemsize
@@ -355,33 +404,50 @@ class _Part:
         return self.num_changes / capacity if capacity < self.layout.numel else 0.0
 
     def count(self, addresses: dict[str, int]) -> None:
-        device = self.held.device
+        device, live = self.held.device, self._live(addresses)
         counts = torch.empty(len(self.block_pages), dtype=torch.int32, device=device)
         states = torch.zeros(self.buffer.header.num_pieces, dtype=torch.int64, device=device)
-        grid = (len(counts),)
-        tables = self._live(addresses), self._last(), *self.blocks
-        _count_kernel[grid](*tables, self.starts, counts, states, **self.constants)
-        self.ends = counts.cumsum(0)
-        self.num_changes = int(self.ends[-1])
+        checksums = torch.zeros(self.buffer.header.num_pages, dtype=torch.int64, device=device)
+        self.num_changes, self.changes = 0, []
+        for blocks, last in self._last_version():
+            tables = self.lengths, self.block_pieces[blocks], self.block_starts[blocks]
+            grid = (blocks.stop - blocks.start,)
+            _count_kernel[grid](live, last, *tables, self.starts, counts[blocks], states, **self.constants)
+            ends = counts[blocks].cumsum(0)
+            num_changes = int(ends[-1])
+            self.num_changes += num_changes
+            if num_changes and self.num_changes <= self.buffer.capacity:
+                offsets = torch.empty(num_changes, dtype=torch.int16, device=device)
+                values = torch.empty(num_changes, dtype=_BITS[self.itemsize], device=device)
+                self.changes.append((offsets, values))
+                pages, outputs = self.block_pages[blocks], (offsets, values)
+                _write_kernel[grid](live, last, self.held, *tables, pages, ends, checksums, *outputs, **self.constants)
+                # The next chunk takes the place of this one
+                torch.cuda.current_stream().synchronize()
+        self.old = None
         self.states = states.cpu().numpy().view(np.uint64)
+        self.page_checksums = checksums.cpu().numpy().view(np.uint64)
+        self.page_ends = counts.cumsum(0)[self.last_blocks].cpu().numpy()
 
     def write(self, addresses: dict[str, int], version: int, base_version: int) -> None:
+        """Start to fill the log. ``seal`` must follow once the GPU is done."""
         if base_version == version:
             self.num_changes = 0
-        grid, (update, index) = (len(self.block_pages),), self.buffer.begin(version, base_version, self.num_changes)
+        self.update, self.index = update, index = self.buffer.begin(version, base_version, self.num_changes)
         index.states[:] = self.states
         if base_version == version:
             self._copy_live(addresses, self.held)
             index.first[:] = index.counts[:] = index.checksums[:] = 0
         else:
-            checksums = torch.zeros(self.buffer.header.num_pages, dtype=torch.int64, device=self.held.device)
-            tables = self._live(addresses), self._last(), self.held, *self.blocks
-            outputs = torch.tensor(self.buffer.header.changes_at(update), device=self.held.device) + self.address
-            _write_kernel[grid](*tables, self.block_pages, self.ends, checksums, outputs, **self.constants)
-            page_ends = self.ends[self.last_blocks].cpu().numpy()
-            index.first[:] = np.concatenate([[0], page_ends[:-1]])
-            index.counts[:] = page_ends - index.first
-            # Copying them waits for the kernel, whose changes are then in host memory
-            index.checksums[:] = checksums.cpu().numpy().view(np.uint64)
-        self.old = None
-        self.buffer.seal(update, index)
+            index.first[:] = np.concatenate([[0], self.page_ends[:-1]])
+            index.counts[:] = self.page_ends - index.first
+            index.checksums[:] = self.page_checksums
+            for at, changes in zip(self.buffer.header.changes_at(update), zip(*self.changes)):
+                for part in changes:
+                    data = part.view(torch.uint8)
+                    self.memory[at : at + data.numel()].copy_(data, non_blocking=True)
+                    at += data.numel()
+        self.changes = []
+
+    def seal(self) -> None:
+        self.buffer.seal(self.update, self.index)
