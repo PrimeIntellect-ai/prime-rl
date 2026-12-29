@@ -6599,8 +6599,6 @@ name = "renderers"
 source = { editable = "deps/renderers" }
 dependencies = [
     { name = "jinja2" },
-    { name = "numpy" },
-    { name = "openai" },
     { name = "openai-harmony" },
     { name = "prime-pydantic-config" },
     { name = "tiktoken" },
@@ -6614,8 +6612,6 @@ multimodal = [
 [package.metadata]
 requires-dist = [
     { name = "jinja2" },
-    { name = "numpy" },
-    { name = "openai", specifier = ">=1.108.1" },
     { name = "openai-harmony", specifier = ">=0.0.4" },
     { name = "prime-pydantic-config", specifier = ">=0.3.0.dev83" },
     { name = "tiktoken" },
@@ -6628,7 +6624,6 @@ provides-extras = ["multimodal", "transformers"]
 dev = [
     { name = "pre-commit" },
     { name = "pytest", specifier = ">=7.0.0" },
-    { name = "pytest-asyncio", specifier = ">=0.21.0" },
     { name = "pytest-xdist", specifier = ">=3.6.0" },
     { name = "ruff" },
     { name = "torch", specifier = ">=2.11.0" },
