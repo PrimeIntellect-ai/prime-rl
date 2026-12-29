@@ -66,7 +66,7 @@ WIRE_FP32.update(
     {
         "inkling2_loop": WIRE_FP32["inkling2"],
         "glm_moe_dsa-bf16_kv": WIRE_FP32["glm_moe_dsa"],
-        "glm5_next-bf16_kv-cutlass_moe": WIRE_FP32["glm5_next"],
+        "glm5_next-bf16_kv": WIRE_FP32["glm5_next"],
     }
 )
 
