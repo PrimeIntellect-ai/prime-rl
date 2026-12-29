@@ -193,6 +193,15 @@ class PrimeRlServingTokens(ServingTokens):
                 sampling_params.logprobs = None
         if not request.stream and request.output_mode == "tokens" and not sampling_params.stop:
             sampling_params.detokenize = False
+        # Match prl-router's bidirectional_turn and response capture. Only these turns have a next-turn reader.
+        transfer = request.kv_transfer_params
+        if transfer and transfer.get("do_remote_prefill"):
+            transfer["_prl_return_decode_kv"] = (
+                not request.stream
+                and not request.features
+                and not request.content_parts
+                and self._get_session_id_from_headers(raw_request) is not None
+            )
         return await super().serve_tokens(request, raw_request)
 
     async def serve_tokens_full_generator(  # type: ignore[override]

@@ -190,7 +190,8 @@ def trim_block_ids_to_tokens(block_ids, kv_cache_groups, num_tokens: int):
 def monkey_patch_nixl_bidirectional_spec_decode_coverage():
     """Bidirectional NIXL: decode's handle covers only tokens with valid KV, and recurrent state that matches them.
 
-    When a request finishes, decode exports its retained blocks for the next turn's prefill with
+    Only reusable token-in turns request a return handle (see PrimeRlServingTokens). For these turns,
+    decode exports its retained blocks for the next turn's prefill with
     ``remote_num_tokens = request.num_computed_tokens``. With speculative decoding, the last step also computed the
     drafted positions after the final token; the request ends before a rejection rolls them back, so the count
     includes positions holding rejected drafts' KV (e.g. 42 for 23 prompt + 16 output tokens with 3 drafts). Only
@@ -252,8 +253,7 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
         ):
             return original(self, request, block_ids)
 
-        sampling = request.sampling_params
-        if sampling is not None and (sampling.extra_args or {}).get("prl_decode_kv") == "discard":
+        if not params.get("_prl_return_decode_kv"):
             return skip_export(self, request.request_id)
 
         valid = request.num_tokens - 1
@@ -320,7 +320,8 @@ def monkey_patch_nixl_bidirectional_turn_start_state():
         """The (manager, block) pairs that hold a decode request's running state, if this step finishes its prompt."""
         params = request.kv_transfer_params or {}
         if (
-            params.get("do_remote_decode")
+            not params.get("_prl_return_decode_kv")
+            or params.get("do_remote_decode")
             or not params.get("_remote_blocks_processed")
             or num_new_computed_tokens
             or request.num_output_tokens

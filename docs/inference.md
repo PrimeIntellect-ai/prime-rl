@@ -391,7 +391,7 @@ Each single-GPU engine (DP + EP, `tensor_parallel_size = 1`) sends its NIXL traf
 
 In multi-turn rollouts each turn's prompt is the previous turn's prompt and completion plus new messages. With one-way transfer, prefill recomputes all of it (minus its prefix-cache hits), although decode still holds the KV. Bidirectional transfer (vLLM's `bidirectional_kv_xfer`) reads it back instead:
 
-1. Decode keeps a finished turn's KV blocks for `decode_blocks_ttl_s` and returns their handle with the response.
+1. For a reusable token-in turn, decode keeps the finished turn's KV blocks for `decode_blocks_ttl_s` and returns their handle with the response.
 2. The router stores the handle per session (`x-session-id`) until 30 s before the blocks expire, and sends it with the session's next turn to prefill, which reads those blocks from decode over NIXL and computes only the new tokens.
 3. Prefill sends the full prompt KV to decode as usual. Decode serves the old part from its own prefix cache, since sessions stay on their decode instance.
 
@@ -400,18 +400,9 @@ In multi-turn rollouts each turn's prompt is the previous turn's prompt and comp
 decode_blocks_ttl_s = 480   # how long decode keeps a finished turn's blocks
 ```
 
-A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. Handles need token-in requests (`/inference/v1/generate`) of a session (`x-session-id`): the router checks that the next prompt starts with exactly the tokens a handle covers, under the same model and cache salt. Multimodal turns never use a handle. HiSparse decode instances are not supported.
+Decode returns a handle only for non-streaming, text-only token-in requests (`/inference/v1/generate`) with an `x-session-id`. Chat and text completions still receive the prompt KV from prefill, but decode skips the return lease automatically. This lets vLLM reuse their blocks as soon as other references and in-flight work allow, even while grading continues.
 
-##### Skipping unused decode handles
-
-If chat evaluations share a bidirectional pool with token-in training, the router cannot reuse the chat turns' decode handles. Set this on the evaluation requests to avoid holding those blocks until the lease expires:
-
-```toml
-[orchestrator.eval.sampling.vllm_xargs]
-prl_decode_kv = "discard"
-```
-
-For standalone evaluation, use `[sampling.vllm_xargs]`. Decode skips the return handle on each opted-in turn. Prefill still sends the prompt to decode, and vLLM manages normal block reuse. Leave the option unset for requests that can reuse the handle on their next turn.
+The router checks that the next prompt starts with exactly the tokens a handle covers, under the same model and cache salt. A handle is used at most once. Decode frees the blocks after the first read, so reading them a second time (a retried turn, a client retry after an error) would load whatever KV has since been written there, and the model would continue from corrupted context. The router therefore drops the handle when a turn starts, and a retried turn runs a plain prefill. HiSparse decode instances are not supported.
 
 ##### Spilling idle turns to a store
 

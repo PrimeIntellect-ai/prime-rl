@@ -92,7 +92,6 @@ class _FakeFinish:
         self.num_tokens = num_tokens
         self.num_computed_tokens = num_computed_tokens
         self.kv_transfer_params = params
-        self.sampling_params = None
 
 
 def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monkeypatch):
@@ -115,7 +114,7 @@ def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monke
     scheduler = object.__new__(NixlPullConnectorScheduler)
     scheduler.is_bidirectional_kv_xfer_enabled = True
     scheduler.kv_cache_config = SimpleNamespace(kv_cache_groups=[_group(FullAttentionManager, 16)])
-    decode = {"do_remote_decode": False, "do_remote_prefill": False}
+    decode = {"do_remote_decode": False, "do_remote_prefill": False, "_prl_return_decode_kv": True}
 
     # 23 prompt + 16 output tokens; the last step also computed 3 drafted positions (42), crossing into a 3rd block.
     request = _FakeFinish(RequestStatus.FINISHED_LENGTH_CAPPED, 39, 42, dict(decode))
@@ -126,31 +125,22 @@ def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monke
     assert params["remote_num_tokens"] == 31 and seen[-1] == (31, ([5, 6],))
     assert request.num_computed_tokens == 35  # the scheduler's own count is left as it was
 
-    # Unchanged: no speculative decoding, the prefill side, and requests that did not finish normally.
+    # Leave ordinary reuse, prefill, pending prompt pulls and aborts to vLLM.
     for request in (
         _FakeFinish(RequestStatus.FINISHED_STOPPED, 39, 38, dict(decode)),
         _FakeFinish(RequestStatus.FINISHED_LENGTH_CAPPED, 39, 42, {"do_remote_decode": True}),
+        _FakeFinish(RequestStatus.FINISHED_STOPPED, 39, 42, {"do_remote_prefill": True}),
+        _FakeFinish(RequestStatus.FINISHED_ABORTED, 39, 42, {"do_remote_decode": False}),
         _FakeFinish(RequestStatus.FINISHED_ABORTED, 39, 42, dict(decode)),
     ):
         _, params = scheduler.request_finished(request, ([5, 6, 7],))
         assert params["remote_num_tokens"] == request.num_computed_tokens and seen[-1][1] == ([5, 6, 7],)
 
-    # Only a finished decode with an explicit opt-out may skip the return transfer.
-    discard = SimpleNamespace(extra_args={"prl_decode_kv": "discard"})
-    for status, transfer in (
-        (RequestStatus.FINISHED_STOPPED, {"do_remote_decode": True}),
-        (RequestStatus.FINISHED_STOPPED, {"do_remote_prefill": True}),
-        (RequestStatus.FINISHED_ABORTED, dict(decode)),
-    ):
-        request = _FakeFinish(status, 39, 38, transfer)
-        request.sampling_params = discard
-        assert scheduler.request_finished(request, ([5, 6, 7],))[0]
-
+    # Ordinary chat decodes have no next-turn reader, even without speculative decoding.
     stopped = []
     scheduler._stop_heartbeat = stopped.append
-    for status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
-        request = _FakeFinish(status, 39, 42, dict(decode))
-        request.sampling_params = discard
+    for status, computed in ((RequestStatus.FINISHED_STOPPED, 38), (RequestStatus.FINISHED_LENGTH_CAPPED, 42)):
+        request = _FakeFinish(status, 39, computed, {"do_remote_decode": False, "do_remote_prefill": False})
         scheduler._reqs_not_processed = set()
         scheduler._reqs_need_save = {request.request_id: True}
         assert scheduler.request_finished(request, ([5, 6, 7],)) == (False, None)
@@ -208,6 +198,10 @@ def test_hybrid_turn_is_handed_back_from_its_start(monkeypatch):
     decode = {"do_remote_decode": False, "do_remote_prefill": False, "_remote_blocks_processed": True}
     request = _FakeFinish(None, 23, 22, decode)
     request.num_prompt_tokens, request.num_output_tokens = 23, 0
+    request.num_output_placeholders = 0
+    assert manager.allocate_slots(request, 1) == "allocated"
+    assert not mamba._pending_cow_copies  # No turn-start copy without a next-turn reader.
+    decode["_prl_return_decode_kv"] = True
     # A step late, with 3 unverified drafts in flight: the state does not hold the tokens that count as computed.
     request.num_computed_tokens, request.num_output_placeholders = 26, 4
     manager.allocate_slots(request, 4)

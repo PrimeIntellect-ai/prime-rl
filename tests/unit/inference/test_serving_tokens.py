@@ -22,6 +22,7 @@ import numpy as np
 import pybase64
 import pytest
 import torch
+from fastapi import Request
 from fastapi.responses import JSONResponse
 from verifiers.v1.clients.generate import (
     _parse_compact_logprobs,
@@ -87,6 +88,26 @@ async def _empty_request_outputs():
 def test_subclass_overrides_serve_tokens_full_generator():
     upstream = PrimeRlServingTokens.__mro__[1]
     assert PrimeRlServingTokens.serve_tokens_full_generator is not upstream.serve_tokens_full_generator
+
+
+async def test_only_reusable_token_turns_request_decode_kv(monkeypatch):
+    async def upstream(self, request, raw_request):
+        return request.kv_transfer_params
+
+    monkeypatch.setattr(PrimeRlServingTokens.__mro__[1], "serve_tokens", upstream)
+    serving = _serving(routed=False)
+    session = Request({"type": "http", "headers": [(b"x-session-id", b"session")]})
+    for raw, options, reuse in (
+        (session, {}, True),
+        (Request({"type": "http", "headers": []}), {}, False),
+        (session, {"stream": True}, False),
+        (session, {"content_parts": [{"type": "image"}]}, False),
+    ):
+        request = GenerateRequest(
+            token_ids=[1], sampling_params=SamplingParams(), kv_transfer_params={"do_remote_prefill": True}, **options
+        )
+        transfer = await serving.serve_tokens(request, raw)
+        assert transfer == {"do_remote_prefill": True, "_prl_return_decode_kv": reuse}
 
 
 def test_serialize_routed_experts_keeps_the_capture_dtype():
