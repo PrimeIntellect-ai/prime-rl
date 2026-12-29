@@ -120,13 +120,15 @@ def muon_accumulate_multi_(
     *,
     gradient_scale: float,
     update_momentum: bool,
+    momentum_from_sum: bool = False,
     squared_norms: torch.Tensor | None = None,
     write_updates: list[bool] | None = None,
     nesterov: list[bool] | None = None,
 ) -> None:
     """``gradient_sum = grad`` for a step's first gradient and ``gradient_sum += grad`` after. With
-    ``update_momentum``, also ``momentum = mu * momentum + gradient_scale * grad`` for the first gradient and
-    ``momentum += gradient_scale * grad`` after. With ``squared_norms`` (FP64, one per tensor), the squared norm of
+    ``update_momentum``, apply the scaled change in the rounded sum and decay momentum on the first gradient.
+    With ``momentum_from_sum``, apply decay and the entire rounded sum in one update on the last contribution.
+    Earlier contributions must pass ``update_momentum=False``. With ``squared_norms`` (FP64, one per tensor), the squared norm of
     each new sum is added to it. With ``write_updates``, each flagged BF16 gradient is overwritten with the
     Newton-Schulz input of the new momentum and sum, as ``muon_update_input_`` computes it: with ``nesterov``,
     ``mu * momentum + gradient_scale * sum``."""
@@ -138,6 +140,7 @@ def muon_accumulate_multi_(
         mus,
         gradient_scale,
         update_momentum,
+        momentum_from_sum,
         squared_norms,
         write_updates or [],
         nesterov or [],

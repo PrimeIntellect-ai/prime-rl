@@ -90,6 +90,7 @@ def setup_optimizer(
             grad_budget_bytes=config.offload_grad_budget_mib * 2**20,
             dp_replicate=parallel_dims.dp_replicate,
             matrix_partitions=matrix_partitions,
+            defer_momentum=config.type == "muon" and config.offload_defer_momentum,
         )
         return optimizer, optimizer._gradient_manager
 
