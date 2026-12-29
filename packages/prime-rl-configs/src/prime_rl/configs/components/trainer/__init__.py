@@ -13,6 +13,7 @@ from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
 from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
+from prime_rl.configs.components.trainer.optim import RLAdamWConfig, RLOptimizerConfig
 
 
 class TrainerSection(BaseTrainerConfig):
@@ -20,8 +21,9 @@ class TrainerSection(BaseTrainerConfig):
 
     # RL keeps the pretrained router.
     auto_freeze_moe_router = True
-    # RL optimizes the reward objective, not a fixed dataset; L2 decay toward zero fights it.
-    auto_weight_decay = 0.0
+
+    optim: RLOptimizerConfig = RLAdamWConfig()
+    """Optimizer: the RL trainer's own optimizer variants, whose defaults override the base ones where RL differs."""
 
     data: DataLoaderConfig = DataLoaderConfig()
     """How the trainer loads the micro batches of each step."""

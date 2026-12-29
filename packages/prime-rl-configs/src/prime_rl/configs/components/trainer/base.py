@@ -23,6 +23,8 @@ from prime_rl.configs.components.trainer.optim import (
     MuonConfig,
     OptimizerConfig,
     SchedulerConfig,
+    SFTAdamWConfig,
+    SFTOptimizerConfig,
     validate_scheduler,
 )
 
@@ -54,7 +56,6 @@ class BaseTrainerConfig(BaseConfig):
     (``SupervisedTrainerConfig``)."""
 
     auto_freeze_moe_router: ClassVar[bool]
-    auto_weight_decay: ClassVar[float]
 
     model: TrainerModelConfig = TrainerModelConfig()
     """The model to train, its parallelism, precision and kernels."""
@@ -100,8 +101,6 @@ class BaseTrainerConfig(BaseConfig):
     def resolve_auto_defaults(self):
         if self.model.freeze_moe_router == "auto":
             self.model.freeze_moe_router = self.auto_freeze_moe_router
-        if self.optim.weight_decay == "auto":
-            self.optim.weight_decay = self.auto_weight_decay
         balance = self.model.moe_balance
         if (
             balance is not None
@@ -198,8 +197,10 @@ class SupervisedTrainerSection(TrainerRunConfig):
     level of their entrypoints."""
 
     auto_freeze_moe_router = False
-    # Standard L2 regularization for supervised training.
-    auto_weight_decay = 0.01
+
+    optim: SFTOptimizerConfig = SFTAdamWConfig()
+    """Optimizer: the SFT trainer's own optimizer variants, the base defaults."""
+
     data: BaseDataConfig
     """Training data and its batching."""
 

@@ -93,8 +93,9 @@ class BaseOptimizerConfig(BaseConfig):
     lr: float = Field(1e-6, ge=0)
     """Peak learning rate."""
 
-    weight_decay: Annotated[float, Field(ge=0)] | Literal["auto"] = "auto"
-    """L2 weight-decay coefficient. ``"auto"`` resolves to ``0.0`` for RL and ``0.01`` for SFT and pretraining."""
+    weight_decay: Annotated[float, Field(ge=0)] = 0.01
+    """L2 weight-decay coefficient. The supervised trainers (SFT, pretraining) keep this 0.01; the RL trainer fills an
+    unset value with its default instance's 0.0."""
 
     max_norm: float | None = Field(1.0, ge=0)
     """Maximum gradient norm to clip to. If None, gradient clipping is disabled."""
@@ -212,3 +213,65 @@ class SignSGDConfig(BaseOptimizerConfig):
 OptimizerConfig: TypeAlias = Annotated[
     AdamWConfig | MuonConfig | DimuonConfig | SignSGDConfig, Field(discriminator="type")
 ]
+# One config class per optimizer with the supervised default values; each trainer kind wires its own subconfigs,
+# which override only the fields that kind runs default differently.
+
+
+class SFTAdamWConfig(AdamWConfig):
+    """AdamW optimizer of the SFT trainer: the base defaults."""
+
+
+class SFTMuonConfig(MuonConfig):
+    """Muon of the SFT trainer: the base defaults."""
+
+
+class SFTDimuonConfig(DimuonConfig):
+    """Dimuon of the SFT trainer: the base defaults."""
+
+
+class SFTSignSGDConfig(SignSGDConfig):
+    """SignSGD of the SFT trainer: the base defaults."""
+
+
+SFTOptimizerConfig: TypeAlias = Annotated[
+    SFTAdamWConfig | SFTMuonConfig | SFTDimuonConfig | SFTSignSGDConfig, Field(discriminator="type")
+]
+# The SFT trainer's optimizer variants.
+
+
+class RLAdamWConfig(AdamWConfig):
+    """AdamW optimizer of the RL trainer: zero weight decay by default."""
+
+    weight_decay: Annotated[float, Field(ge=0)] = 0.0
+    """L2 weight-decay coefficient. RL optimizes the reward objective, not a fixed dataset, so 0.0 instead of the
+    base 0.01."""
+
+
+class RLMuonConfig(MuonConfig):
+    """Muon of the RL trainer: zero weight decay by default."""
+
+    weight_decay: Annotated[float, Field(ge=0)] = 0.0
+    """L2 weight-decay coefficient. RL optimizes the reward objective, not a fixed dataset, so 0.0 instead of the
+    base 0.01."""
+
+
+class RLDimuonConfig(DimuonConfig):
+    """Dimuon of the RL trainer: zero weight decay by default."""
+
+    weight_decay: Annotated[float, Field(ge=0)] = 0.0
+    """L2 weight-decay coefficient. RL optimizes the reward objective, not a fixed dataset, so 0.0 instead of the
+    base 0.01."""
+
+
+class RLSignSGDConfig(SignSGDConfig):
+    """SignSGD of the RL trainer: zero weight decay by default."""
+
+    weight_decay: Annotated[float, Field(ge=0)] = 0.0
+    """L2 weight-decay coefficient. RL optimizes the reward objective, not a fixed dataset, so 0.0 instead of the
+    base 0.01."""
+
+
+RLOptimizerConfig: TypeAlias = Annotated[
+    RLAdamWConfig | RLMuonConfig | RLDimuonConfig | RLSignSGDConfig, Field(discriminator="type")
+]
+# The RL trainer's optimizer variants.

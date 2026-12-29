@@ -18,6 +18,8 @@ from prime_rl.configs.components.trainer.optim import (
     DimuonConfig,
     MuonConfig,
     NewtonSchulzConfig,
+    RLDimuonConfig,
+    RLMuonConfig,
 )
 from prime_rl.configs.components.trainer.pretrain import PretrainDimuonConfig
 from prime_rl.trainer.models.fusions import apply_model_fusions
@@ -129,20 +131,20 @@ def test_config_validation():
 
     # Full offload rejects Dimuon, Sinkhorn embeddings, bf16_momentum, and fp16 Newton-Schulz
     with pytest.raises(ValidationError, match="Dimuon"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=DimuonConfig())
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=RLDimuonConfig())
     with pytest.raises(ValidationError, match="Sinkhorn"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(sinkhorn_embeddings=True))
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=RLMuonConfig(sinkhorn_embeddings=True))
     with pytest.raises(ValidationError, match="bf16_momentum"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(bf16_momentum=True))
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=RLMuonConfig(bf16_momentum=True))
     with pytest.raises(ValidationError, match="bf16"):
         TrainerConfig(
             model=TrainerModelConfig(offload="full"),
-            optim=MuonConfig(newton_schulz=NewtonSchulzConfig(method="polar_express", steps=6, dtype="fp16")),
+            optim=RLMuonConfig(newton_schulz=NewtonSchulzConfig(method="polar_express", steps=6, dtype="fp16")),
         )
     # Full offload accepts bf16 Muon with DeepSeek-V4.1 quintic schedule
     valid = TrainerConfig(
         model=TrainerModelConfig(offload="full"),
-        optim=MuonConfig(
+        optim=RLMuonConfig(
             update_rms=0.20,
             decay_norms=False,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
