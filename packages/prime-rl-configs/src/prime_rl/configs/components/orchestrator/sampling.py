@@ -39,16 +39,15 @@ class TrainSamplingConfig(BaseConfig):
     @model_validator(mode="after")
     def validate_no_extra_body_truncation(self):
         """Truncating values must come from the typed fields — the replay policy reads
-        them. Disabled values (``top_k = -1`` / ``min_p = 0.0``) pass, so configs
-        saved with these sentinels re-validate cleanly."""
+        them. Only disabled values pass (``top_p = 1.0`` / ``top_k = -1`` /
+        ``min_p = 0.0``, or null to clear an inherited parameter), so configs saved
+        with these sentinels re-validate cleanly. Comparing instead would let NaN
+        through (every comparison is false) and crash on null."""
+        disabled = {"top_p": (None, 1.0), "top_k": (None, -1, 0), "min_p": (None, 0.0)}
         smuggled = [
             key
-            for key, truncates in (
-                ("top_p", self.extra_body.get("top_p", 1.0) < 1.0),
-                ("top_k", self.extra_body.get("top_k") not in (None, -1, 0)),
-                ("min_p", self.extra_body.get("min_p", 0.0) > 0.0),
-            )
-            if truncates
+            for key, values in disabled.items()
+            if key in self.extra_body and (isinstance(self.extra_body[key], bool) or self.extra_body[key] not in values)
         ]
         if smuggled:
             raise ValueError(

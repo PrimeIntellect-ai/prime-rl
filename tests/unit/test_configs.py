@@ -29,6 +29,7 @@ from prime_rl.configs.components.env_worker_pool import EnvWorkerPoolConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorModelConfig, OrchestratorSection
+from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.orchestrator.sources import (
     EvalSourcesConfig,
     RLOnlineEvalConfig,
@@ -1192,6 +1193,35 @@ def test_policy_sampling_is_validated_before_rollouts(sampling, agent_sampling, 
     else:
         config = TrainSourceConfig.model_validate(source)
         assert TrainSourceConfig.model_validate_json(config.model_dump_json()) == config
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {"top_p": 0.5},
+        {"top_p": float("nan")},
+        {"top_p": 1.5},
+        {"min_p": 0.1},
+        {"min_p": float("nan")},
+        {"min_p": -0.1},
+        {"top_k": 20},
+    ],
+)
+def test_extra_body_truncation_knobs_are_rejected(extra_body):
+    with pytest.raises(ValidationError, match="extra_body carries truncating"):
+        TrainSamplingConfig(extra_body=extra_body)
+
+
+@pytest.mark.parametrize(
+    "extra_body",
+    [
+        {},
+        {"top_p": 1.0, "top_k": -1, "min_p": 0.0},
+        {"top_p": None, "top_k": None, "min_p": None},
+    ],
+)
+def test_extra_body_disabled_truncation_knobs_pass(extra_body):
+    assert TrainSamplingConfig(extra_body=extra_body).extra_body == extra_body
 
 
 def test_single_node_auto_inference_ports_follow_server_port():
