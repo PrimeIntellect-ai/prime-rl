@@ -51,14 +51,14 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
 
     sparse: bool = False
     """Send only the weights that a step changed. The engines read them from the trainer's host memory while they serve,
-    and pause to apply them. An engine that does not hold the version before, such as one that just started, reads all
-    weights from there while it is paused."""
+    and pause to write them. The trainer does not wait for that. An engine that missed versions catches up from the
+    last ones. One whose weights are older or unknown reads all weights while it is paused."""
 
     sparse_buffer_fraction: float = Field(0.05, gt=0, le=1)
-    """Size of the buffers for changes to bf16 weights, as a share of the bf16 weights that a trainer rank sends. Each
-    change takes 4 bytes of page-locked host memory. If a step changes more weights than a buffer holds, the engines
-    read all weights from the trainer's copy instead. The trainer log says how much of the buffers each update needs.
-    Buffers for fp32 weights always have room for all of them."""
+    """Size of the log with the last changes to bf16 weights, as a share of the bf16 weights that a trainer rank sends.
+    Each change takes 4 bytes of page-locked host memory. If an engine missed more changes than the
+    log holds, or a step changes more, the engine reads all weights from the trainer's copy. The trainer log says how much of it
+    each update needs. The log for fp32 weights has room to change all of them 8 times."""
 
 
 def default_to_modelexpress(section: Any, validate: ValidatorFunctionWrapHandler) -> Any:
