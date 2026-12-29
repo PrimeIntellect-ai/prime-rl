@@ -61,9 +61,11 @@ def stamp_effective_traces(trace_ids: list[str], step: int) -> list[dict[str, An
 
 def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
     """The updates a batched cohort adds over its arrival records: membership, the step
-    it ties to, and the trace's advantage, shaping provenance (``shaped_reward``,
-    ``baseline``, ``rl_weight``), and credited branches; for a trace credited per token,
-    each branch's advantages over its trainable tokens."""
+    it ties to, and the trace's assigned credit provenance (``advantage``,
+    ``shaped_reward``, ``baseline``, ``rl_weight``) with the branches it credits; for a
+    trace credited per token, each branch's advantages over its trainable tokens. These
+    fields record orchestrator-assigned trace-level credit for retained effective traces,
+    not final per-token loss weights after zero-advantage or staleness masking."""
     now = time.time()
     updates = []
     for episode in episodes:
