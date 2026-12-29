@@ -6,7 +6,29 @@ import msgpack
 import pytest
 from verifiers.v1.utils.loaders import resolve_env_config
 
-from prime_rl.env.pool import merge_replies
+from prime_rl.configs.components.env_worker_pool import ElasticPoolConfig, StaticPoolConfig
+from prime_rl.env.pool import _idle_worker, merge_replies
+from prime_rl.env.worker import LATE_CANCEL_SECONDS
+
+
+def test_elastic_pool_retires_only_surplus_idle_workers() -> None:
+    pool = ElasticPoolConfig(multiplex=10)
+    busy = {"active": 1, "ready": True, "last_reply": 0}
+    idle = {"active": 0, "ready": True, "last_reply": 20}
+    recent = {"active": 0, "ready": True, "last_reply": 30}
+    assert _idle_worker(pool, [busy, idle], 1, now=199) is None
+    assert _idle_worker(pool, [busy, idle], 1, now=200) is idle
+    assert _idle_worker(pool, [recent, idle], 0, now=220) is idle
+    assert _idle_worker(pool, [idle], 0, now=220) is None
+    assert _idle_worker(pool, [idle, dict(recent, ready=False)], 0, now=220) is None
+    # At the growth threshold for one worker, the second must stay warm.
+    assert _idle_worker(pool, [dict(busy, active=9), idle], 9, now=220) is None
+    assert _idle_worker(StaticPoolConfig(num_workers=2), [busy, idle], 1, now=220) is None
+    assert _idle_worker(ElasticPoolConfig(idle_timeout_s=0), [busy, idle], 1, now=220) is None
+
+    short = ElasticPoolConfig(idle_timeout_s=1)
+    assert _idle_worker(short, [busy, idle], 1, now=20 + LATE_CANCEL_SECONDS - 0.1) is None
+    assert _idle_worker(short, [busy, idle], 1, now=20 + LATE_CANCEL_SECONDS) is idle
 
 
 @pytest.mark.parametrize(
@@ -56,7 +78,6 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
 
     import zmq
 
-    from prime_rl.configs.components.env_worker_pool import StaticPoolConfig
     from prime_rl.env.pool import EnvWorkerPool
 
     pool = EnvWorkerPool(StaticPoolConfig(num_workers=2), "tcp://127.0.0.1:0", {}, None, None)
@@ -123,7 +144,6 @@ async def test_a_client_refuses_the_pool_of_another_run_on_its_port() -> None:
     clients must not run their episodes on the first run's pool."""
     import asyncio
 
-    from prime_rl.configs.components.env_worker_pool import StaticPoolConfig
     from prime_rl.env.client import EnvClient
     from prime_rl.env.pool import EnvWorkerPool
 
