@@ -14,11 +14,13 @@ from torch import nn
 from torch.distributed.tensor import DTensor
 from torch.optim import AdamW, Optimizer
 
+from prime_rl.trainer.optim import fp8_momentum
 from prime_rl.trainer.optim.base import OffloadOptimizer
 from prime_rl.trainer.optim.cpu_adam import adamw_step as native_cpu_adamw_step
 from prime_rl.trainer.optim.cpu_adam import copy_or_add_bfloat16_multi_ as native_copy_or_add_bfloat16_multi_
 from prime_rl.trainer.optim.cpu_adam import load_cpu_adamw_kernel
 from prime_rl.trainer.optim.cpu_adam import muon_accumulate_multi_ as native_muon_accumulate_multi_
+from prime_rl.trainer.optim.cpu_adam import muon_update_input_fp8_ as native_muon_update_input_fp8_
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
 from prime_rl.trainer.optim.cpu_adam import sign_sgd_step as native_cpu_sign_sgd_step
 from prime_rl.trainer.optim.cpu_adam import squared_norm as native_squared_norm
@@ -35,7 +37,8 @@ class _CPUGradientBuffer:
     template: DTensor
     # FP32 sum of the step's gradients, or the BF16 sum where gradients accumulate into a Muon momentum
     accumulator: torch.Tensor
-    momentum: torch.Tensor | None = None
+    # The FP32 Muon momentum, or an FP8 one (fp8_momentum) that only the Muon step updates
+    momentum: torch.Tensor | fp8_momentum.CPUMomentum | None = None
     mu: float = 0.0
     # The squared norm of the complete sum, from its final-backward accumulation; None until then this step.
     final_squared_norm: float | None = None
@@ -91,9 +94,10 @@ class GradientOffloadManager:
 
     Parameters in ``momentum_targets`` (model parameter id -> CPU momentum and its factor mu, for Muon) have no FP32
     accumulator: each gradient goes straight into the momentum (``mu * momentum`` with the step's first one), scaled
-    by the step's gradient scale, and a BF16 sum of the gradients is kept for the Nesterov term and clipping. A step
-    begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the momenta alone and keeps
-    only the BF16 sums.
+    by the step's gradient scale, and a BF16 sum of the gradients is kept for the Nesterov term and clipping. An FP8
+    momentum is left to the Muon step, which updates it once the step's gradient scale is known (a requantized
+    momentum cannot take back a clipped step's excess exactly). A step begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the
+    momenta alone and keeps only the BF16 sums.
     """
 
     def __init__(
@@ -109,7 +113,7 @@ class GradientOffloadManager:
         gradient_dtypes: dict[int, torch.dtype],
         compute_dtypes: dict[int, torch.dtype],
         supports_overlap: bool = True,
-        momentum_targets: dict[int, tuple[torch.Tensor, float]] | None = None,
+        momentum_targets: dict[int, tuple[torch.Tensor | fp8_momentum.CPUMomentum, float]] | None = None,
         param_ready_callback: Callable[[int], None] | None = None,
         progress_callback: Callable[[int | None], None] | None = None,
         input_stager: OffloadedMuon | None = None,
@@ -455,20 +459,23 @@ class GradientOffloadManager:
             momentum_indices = [index for index, buffer in enumerate(buffers) if buffer.momentum is not None]
             staged_slots: dict[int, torch.cuda.Event] = {}
             if momentum_indices:
+                fp8 = [isinstance(buffers[index].momentum, fp8_momentum.CPUMomentum) for index in momentum_indices]
                 # A final-backward gradient completes its sum: the clipping norm takes the sum's squares from here.
                 final = any(batch[index].request.final_backward for index in momentum_indices)
                 squared_norms = torch.zeros(len(momentum_indices), dtype=torch.float64) if final else None
-                write_updates = nesterov = None
+                writes = nesterov = None
                 if final and self._input_stager is not None and self._input_stager.active():
-                    write_updates = [
+                    writes = [
                         batch[index].request.final_backward and sources[index].dtype == torch.bfloat16
                         for index in momentum_indices
                     ]
                     nesterov = [
                         self._input_stager.nesterov(batch[index].request.param_id) for index in momentum_indices
                     ]
+                # The FP8 momenta write theirs below, after their update
+                write_updates = None if writes is None else [w and not f for w, f in zip(writes, fp8)]
                 native_muon_accumulate_multi_(
-                    [buffers[index].momentum for index in momentum_indices],
+                    [None if f else buffers[index].momentum for f, index in zip(fp8, momentum_indices)],
                     [buffers[index].accumulator for index in momentum_indices],
                     [sources[index] for index in momentum_indices],
                     [not buffers[index].initialized for index in momentum_indices],
@@ -480,7 +487,22 @@ class GradientOffloadManager:
                     nesterov=nesterov,
                 )
                 for position, index in enumerate(momentum_indices):
-                    if write_updates is not None and write_updates[position]:
+                    if fp8[position] and writes is not None and writes[position]:
+                        # An FP8 momentum cannot take back a clipped step's excess exactly: it changes only once
+                        # the step's gradient scale is known (OffloadedMuon), so its input here leaves it as it is.
+                        buffer = buffers[index]
+                        native_muon_update_input_fp8_(
+                            buffer.momentum.values,
+                            buffer.momentum.scales,
+                            buffer.accumulator,
+                            sources[index],
+                            cols=buffer.momentum.cols,
+                            mu=buffer.mu,
+                            gradient_scale=self._accumulation_scale,
+                            nesterov=nesterov[position],
+                            store=False,
+                        )
+                    if writes is not None and writes[position]:
                         # The slot holds the input now: it returns to the free slots once copied to the GPU.
                         staged_slots[index] = self._input_stager.stage(batch[index].request.param_id, sources[index])
                 if final:
@@ -886,6 +908,13 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             if self._muon and group["algorithm"] == "muon"
             for param in group["params"]
         }
+        if self._muon:
+            # The CPU kernels block an FP8 momentum along its rows: a matrix sharded along them keeps FP32
+            optimizer.fp32_momentum = frozenset(
+                param_id
+                for param_id in self._muon_param_ids
+                if fp8_momentum.block_dim(model := master_weights[param_id].model_param) != model.ndim - 1
+            )
         get_logger().info(
             f"Loading native read-only-gradient multi-tensor CPU {'SignSGD' if isinstance(optimizer, SignSGD) else 'AdamW'} kernel"
         )
@@ -932,14 +961,21 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
     def _muon_progress(self, param_id: int | None) -> None:
         self._offloaded_muon.progress(param_id, self._gradient_manager)
 
-    def _muon_momentum_targets(self) -> dict[int, tuple[torch.Tensor, float]]:
+    def _muon_momentum_targets(self) -> dict[int, tuple[torch.Tensor | fp8_momentum.CPUMomentum, float]]:
         """Muon matrices accumulate their gradients straight into their momentum (see GradientOffloadManager)."""
-        return {
-            id(self._master_weights[id(param)].model_param): (self.optimizer.state[param]["momentum"], group["mu"])
-            for group in self.optimizer.param_groups
-            if group["algorithm"] == "muon"
-            for param in group["params"]
-        }
+        targets = {}
+        for group in self.optimizer.param_groups:
+            if group["algorithm"] != "muon":
+                continue
+            for param in group["params"]:
+                state = self.optimizer.state[param]
+                momentum = (
+                    fp8_momentum.CPUMomentum(state["momentum_fp8"], state["momentum_scale"], param.shape[-1])
+                    if "momentum_fp8" in state
+                    else state["momentum"]
+                )
+                targets[id(self._master_weights[id(param)].model_param)] = (momentum, group["mu"])
+        return targets
 
     def _build_chunks(self) -> list[list[nn.Parameter]]:
         """Group optimizer parameters into bounded, model-independent chunks."""
@@ -1199,9 +1235,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             return
         if self._muon:
             for group in self.optimizer.param_groups:
-                keys = ("momentum",) if group["algorithm"] == "muon" else ("momentum", "variance")
                 for param in group["params"]:
-                    self.optimizer._state(param, *keys)
+                    if group["algorithm"] == "muon":
+                        self.optimizer._momentum(param, self.optimizer._hyperparameters(group))
+                    else:
+                        self.optimizer._state(param, "momentum", "variance")
             return
         alignment = 256 // torch.empty((), dtype=torch.float32).element_size()
         offsets = {}
@@ -1248,6 +1286,11 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
                 checkpoint_params.append(model_param)
                 checkpoint_state = {}
                 for key, value in self.optimizer.state[cpu_param].items():
+                    if key == "momentum_scale":
+                        # An FP8 momentum's block scales, sharded like its values
+                        shape = fp8_momentum.scale_shape(model_param.shape, model_param.ndim - 1)
+                        checkpoint_state[key] = fp8_momentum.like(model_param, value, shape)
+                        continue
                     checkpoint_state[key] = (
                         self._checkpoint_dtensor(value, model_param)
                         if isinstance(value, torch.Tensor) and value.shape == cpu_param.shape

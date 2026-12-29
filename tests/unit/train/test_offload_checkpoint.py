@@ -116,6 +116,7 @@ class Setup:
     freeze_moe_router: bool = False
     async_save: bool = False
     fusions: bool = True
+    fp8_momentum: bool = False
 
     def model_config(self, models_dir: Path) -> TrainerModelConfig:
         config = TrainerModelConfig(
@@ -301,6 +302,29 @@ FULL_SUITE_CASES = [
         replace(MOE, offload="full", lr_schedule="constant"),
         replace(MOE_EP2, offload="full", lr_schedule="constant"),
     ),
+    # FP8 momentum (fp8_momentum): offloaded as on the GPU, resumed bitwise, and saved and loaded under each offloading
+    Offload(
+        "qwen3_moe-ep2-muon-fp8-optimizer",
+        replace(MOE_EP2, offload="optimizer", optimizer="muon", fp8_momentum=True),
+        replace(MOE_EP2, optimizer="muon", fp8_momentum=True),
+    ),
+    Offload(
+        "qwen3_moe-ep2-muon-fp8-full",
+        replace(MOE_EP2, offload="full", optimizer="muon", fp8_momentum=True),
+        replace(MOE_EP2, optimizer="muon", fp8_momentum=True),
+    ),
+    Resume("resume-qwen3_moe-ep2-muon-fp8", replace(MOE_EP2, optimizer="muon", fp8_momentum=True)),
+    Resume(
+        "resume-qwen3-dp2-muon-fp8-full-unclipped", replace(FULL, optimizer="muon", max_norm=None, fp8_momentum=True)
+    ),
+    *(
+        Load(
+            f"load-qwen3-dp2-muon-fp8-{saved}-to-{loaded}",
+            replace(DENSE, offload=saved, optimizer="muon", fp8_momentum=True),
+            replace(DENSE, offload=loaded, optimizer="muon", fp8_momentum=True),
+        )
+        for saved, loaded in (("none", "full"), ("full", "optimizer"), ("optimizer", "none"))
+    ),
     Load(
         "load-qwen3_moe-dp2-to-ep2-muon-full-constant_lr",
         replace(MOE, offload="full", optimizer="muon", lr_schedule="constant"),
@@ -429,6 +453,7 @@ class Run:
             weight_decay=setup.weight_decay,
             max_norm=setup.max_norm,
             offload_grad_budget_mib=setup.offload_grad_budget_mib,
+            **({"fp8_momentum": True} if setup.fp8_momentum else {}),
         )
         self.optimizer, self.gradient_manager = setup_optimizer(
             self.optim_config,
@@ -584,7 +609,9 @@ def training_state(state: dict) -> dict:
 
 
 def relative_error(value: torch.Tensor, reference: torch.Tensor) -> float:
-    error, norm = (torch.linalg.vector_norm(tensor.double()).item() for tensor in (value - reference, reference))
+    # In FP64: FP8 tensors (fp8_momentum) do not subtract
+    value, reference = value.double(), reference.double()
+    error, norm = (torch.linalg.vector_norm(tensor).item() for tensor in (value - reference, reference))
     return error / norm if norm > 0 else (0.0 if error == 0 else math.inf)
 
 
@@ -615,6 +642,9 @@ def run_offload(case: Offload, env: Env) -> dict:
     if (case.setup.offload == "full") != (case.reference.offload == "full"):
         state, reference = (training_state(env.train(setup)) for setup in (case.setup, case.reference))
         tolerances = MUON_TOLERANCES if case.setup.optimizer == "muon" else TOLERANCES
+        if case.setup.fp8_momentum:
+            # FP8 momenta of slightly different sums (BF16 here) round apart by E4M3 steps (1/16)
+            tolerances = {**tolerances, "state": 5e-2}
         return tolerance_errors(state, reference, env.initial_weights[case.setup.model], tolerances)
     return {"differing": differing(env.straight(case.setup), env.straight(case.reference))}
 

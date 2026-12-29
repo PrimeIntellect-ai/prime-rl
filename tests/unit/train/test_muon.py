@@ -26,7 +26,7 @@ from prime_rl.trainer.models.layers.grouped_linear import GroupedLinear
 from prime_rl.trainer.models.layers.lora.linear import LoRALinear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
-from prime_rl.trainer.optim import muon_matrix_partitions, muon_param_groups
+from prime_rl.trainer.optim import fp8_momentum, muon_matrix_partitions, muon_param_groups
 from prime_rl.trainer.optim.muon import (
     Muon,
     _Matrix,
@@ -636,6 +636,94 @@ def test_dimuon_bf16_momentum_survives_load_state_dict():
     assert torch.equal(param.detach(), resumed_param.detach())
 
 
+def _fp8_vs_fp32_optimizers(algorithm: str, fp8: bool) -> tuple[list[nn.Parameter], Muon]:
+    torch.manual_seed(0)
+    shapes = [(48, 300), (300, 48), (3, 64, 200)] if algorithm != "sinkhorn" else [(96, 300)]
+    params = [nn.Parameter(torch.randn(shape) * 0.02) for shape in shapes]
+    group = dict(params=params, algorithm=algorithm)
+    if algorithm == "sinkhorn":
+        group |= dict(weight_decay=0.0, lr_scale=1.0, tau=1e-3, iters=11)
+    optimizer = Muon(
+        [group],
+        lr=0.02,
+        mu=0.9 if algorithm == "dimuon" else 0.95,
+        nesterov=algorithm != "dimuon",
+        newton_schulz=RECIPES["dimuon"] if algorithm == "dimuon" else DEFAULT,
+        fp8_momentum=fp8,
+    )
+    return params, optimizer
+
+
+@pytest.mark.parametrize("algorithm", ["muon", "dimuon", "sinkhorn"])
+def test_fp8_momentum_tracks_fp32_momentum(algorithm):
+    """FP8 momentum stays within E4M3's error of fp32 momentum, and its steps track fp32 momentum's."""
+    (params, fp32), (fp8_params, fp8) = (_fp8_vs_fp32_optimizers(algorithm, flag) for flag in (False, True))
+    initial = [p.detach().clone() for p in params]
+    for step in range(6):
+        torch.manual_seed(100 + step)
+        for p, q in zip(params, fp8_params):
+            p.grad = torch.randn_like(p)
+            q.grad = p.grad.clone()
+        fp32.step()
+        fp8.step()
+    for p, q, start in zip(params, fp8_params, initial):
+        state = fp8.state[q]
+        assert set(state) == {"momentum_fp8", "momentum_scale"}
+        assert state["momentum_fp8"].dtype == torch.float8_e4m3fn and state["momentum_scale"].dtype == torch.float32
+        M = fp8_momentum.dequantize(state["momentum_fp8"], state["momentum_scale"], q.ndim - 1)
+        reference = fp32.state[p]["momentum"]
+        assert (M - reference).norm() < 0.1 * reference.norm()
+        assert (q - p).detach().norm() < 0.1 * (p.detach() - start).norm()
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("nesterov", [True, False])
+@pytest.mark.parametrize("shape", [(64, 4096), (3, 100, 300), (1, 130)])
+def test_fp8_momentum_kernel_matches_the_cpu_update_bitwise(shape, nesterov):
+    """The fused GPU update and the CPU path quantize alike (the arithmetic of per_token_cast_to_fp8_triton)."""
+    torch.manual_seed(0)
+    dim = len(shape) - 1
+    M = torch.randn(shape) * torch.logspace(-6, 1, shape[-1])
+    values = torch.empty(shape, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(fp8_momentum.scale_shape(torch.Size(shape), dim))
+    fp8_momentum.quantize_(values, scales, M, dim)
+    gpu_values, gpu_scales = values.cuda(), scales.cuda()
+    fp8_momentum.quantize_(gpu_values, gpu_scales, M.cuda(), dim)
+    assert torch.equal(gpu_values.cpu().view(torch.uint8), values.view(torch.uint8))
+    assert torch.equal(gpu_scales.cpu(), scales)
+    G = torch.randn(shape, dtype=torch.bfloat16)
+    U, gpu_U = torch.empty(shape, dtype=torch.bfloat16), torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    fp8_momentum.momentum_(values, scales, dim, G, U, 0.95, nesterov)
+    fp8_momentum.momentum_(gpu_values, gpu_scales, dim, G.cuda(), gpu_U, 0.95, nesterov)
+    assert torch.equal(gpu_U.cpu(), U)
+    assert torch.equal(gpu_values.cpu().view(torch.uint8), values.view(torch.uint8))
+    assert torch.equal(gpu_scales.cpu(), scales)
+
+
+def test_fp8_momentum_resumes_exactly():
+    torch.manual_seed(0)
+
+    def optimizer(param: torch.Tensor) -> tuple[nn.Parameter, Muon]:
+        param = nn.Parameter(param)
+        return param, Muon([dict(params=[param], algorithm="muon")], lr=0.02, fp8_momentum=True)
+
+    def step(param, opt, seed):
+        torch.manual_seed(seed)
+        param.grad = torch.randn_like(param)
+        opt.step()
+
+    param, fp8 = optimizer(torch.randn(40, 300))
+    step(param, fp8, 1)
+    # Optimizer.load_state_dict casts state tensors to the parameter's dtype: Muon restores the FP8 ones
+    saved = copy.deepcopy(fp8.state_dict())
+    resumed_param, resumed = optimizer(param.detach().clone())
+    resumed.load_state_dict(saved)
+    assert resumed.state[resumed_param]["momentum_fp8"].dtype == torch.float8_e4m3fn
+    step(param, fp8, 2)
+    step(resumed_param, resumed, 2)
+    assert torch.equal(param.detach(), resumed_param.detach())
+
+
 @pytest.mark.parametrize("matrix_algorithm", ["muon", "dimuon"])
 def test_subset_steps_match_the_full_step(matrix_algorithm):
     """An offloaded step updates one chunk of units at a time, after the trainer has moved on (zero_grad)."""
@@ -770,7 +858,7 @@ def _sharded(full: dict[str, torch.Tensor], mesh) -> dict[str, torch.Tensor]:
     return {name: distribute_tensor(t, mesh, [SHARDED_PARAMS[name][1]]) for name, t in full.items()}
 
 
-def _make_sharded_optimizer(mesh, matrix_algorithm: str) -> tuple[_Params, Muon]:
+def _make_sharded_optimizer(mesh, matrix_algorithm: str, fp8: bool = False) -> tuple[_Params, Muon]:
     torch.manual_seed(0)
     model = _Params(_sharded({name: torch.randn(shape) for name, (shape, _) in SHARDED_PARAMS.items()}, mesh))
     params = dict(model.named_parameters())
@@ -796,6 +884,7 @@ def _make_sharded_optimizer(mesh, matrix_algorithm: str) -> tuple[_Params, Muon]
         newton_schulz=RECIPES["dimuon"] if matrix_algorithm == "dimuon" else DEFAULT,
         matrix_partitions={params["qkv"]: (4, 2, 2)},
         bucket_bytes=64,
+        fp8_momentum=fp8,
     )
     return model, optimizer
 
@@ -808,17 +897,19 @@ def _sharded_step(model: _Params, optimizer: Muon, step: int, mesh) -> None:
     optimizer.step()
 
 
-def _sharded_worker(rank: int, world_size: int, tmp_dir: str, matrix_algorithm: str) -> None:
+def _sharded_worker(rank: int, world_size: int, tmp_dir: str, matrix_algorithm: str, fp8: bool) -> None:
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"file://{tmp_dir}/process_group", rank=rank, world_size=world_size)
     try:
         mesh = init_device_mesh("cpu", (world_size,))
-        reference, reference_optimizer = _make_sharded_optimizer(None, matrix_algorithm)
-        model, optimizer = _make_sharded_optimizer(mesh, matrix_algorithm)
+        reference, reference_optimizer = _make_sharded_optimizer(None, matrix_algorithm, fp8)
+        model, optimizer = _make_sharded_optimizer(mesh, matrix_algorithm, fp8)
         for step in range(3):
             _sharded_step(reference, reference_optimizer, step, None)
             _sharded_step(model, optimizer, step, mesh)
         for name, param in model.named_parameters():
+            if fp8 and SHARDED_PARAMS[name][1] == Shard(1):
+                continue  # FP8 blocks run along dim 0 when the last dim is sharded: other blocks than unsharded
             # Same arithmetic up to how Newton-Schulz batches the matrices; a misrouted shard is off by ~1e-2
             torch.testing.assert_close(
                 param.full_tensor(), reference.get_parameter(name).detach(), atol=5e-4, rtol=0, msg=name
@@ -827,7 +918,7 @@ def _sharded_worker(rank: int, world_size: int, tmp_dir: str, matrix_algorithm: 
         # The trainer's checkpoint without offload: DCP of the optimizer state dict, loaded into a template that
         # every rank (also one holding empty shards) must build with an entry for every parameter
         dcp.save(get_optimizer_state_dict(model, optimizer), checkpoint_id=f"{tmp_dir}/checkpoint")
-        resumed, resumed_optimizer = _make_sharded_optimizer(mesh, matrix_algorithm)
+        resumed, resumed_optimizer = _make_sharded_optimizer(mesh, matrix_algorithm, fp8)
         with torch.no_grad():
             for param, value in zip(resumed.parameters(), model.parameters()):
                 param.copy_(value)
@@ -842,10 +933,11 @@ def _sharded_worker(rank: int, world_size: int, tmp_dir: str, matrix_algorithm: 
         dist.destroy_process_group()
 
 
+@pytest.mark.parametrize("fp8", [False, True], ids=["fp32_momentum", "fp8_momentum"])
 @pytest.mark.parametrize("matrix_algorithm", ["muon", "dimuon"])
-def test_sharded_muon_and_dimuon_with_uneven_and_empty_shards_matches_and_resumes(tmp_path, matrix_algorithm):
+def test_sharded_muon_and_dimuon_with_uneven_and_empty_shards_matches_and_resumes(tmp_path, matrix_algorithm, fp8):
     """Uneven and empty Shard(0) / Shard(1) shards: matches unsharded Muon/Dimuon/Sinkhorn, and DCP resumes."""
-    mp.spawn(_sharded_worker, args=(4, str(tmp_path), matrix_algorithm), nprocs=4, join=True)
+    mp.spawn(_sharded_worker, args=(4, str(tmp_path), matrix_algorithm, fp8), nprocs=4, join=True)
 
 
 def _resume_no_decay_worker(rank: int, tmp_dir: str) -> None:

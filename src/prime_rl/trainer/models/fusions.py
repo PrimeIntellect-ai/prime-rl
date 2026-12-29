@@ -201,6 +201,12 @@ def write_back_loaded_packed_parameters(model: nn.Module, state_dict: dict[str, 
             )
 
 
+def _packs_along(value: Any, like: torch.Tensor, dim: int) -> bool:
+    """Whether an optimizer state tensor splits along the packing dim like ``like`` (the packed parameter or a
+    logical view of it): its shape, or one that differs only off the packing dim (an FP8 momentum's block scales)."""
+    return isinstance(value, torch.Tensor) and value.ndim == like.ndim and value.shape[dim] == like.shape[dim]
+
+
 def split_packed_optimizer_state_for_checkpoint(model: nn.Module, state_dict: dict[str, Any]) -> dict[str, Any]:
     """Expose packed optimizer tensors under their logical names for DCP."""
     # DCP returns {} when no optimizers are supplied, including model-only loads.
@@ -221,7 +227,7 @@ def split_packed_optimizer_state_for_checkpoint(model: nn.Module, state_dict: di
             packed_param_state = checkpoint_state_dict["state"].pop(packed_info.fqn)
             logical_param_states: dict[str, dict[str, Any]] = {fqn: {} for fqn in packed_info.logical_fqns}
             for state_key, value in packed_param_state.items():
-                if isinstance(value, torch.Tensor) and value.shape == packed_info.parameter.shape:
+                if _packs_along(value, packed_info.parameter, packed_info.spec.dim):
                     for fqn, logical_view in zip(
                         packed_info.logical_fqns, packed_info.spec.split_into_logical_views(value)
                     ):
@@ -257,7 +263,7 @@ def write_back_loaded_packed_optimizer_state(
                     if state_key not in logical_param_states[0]:
                         continue
                     loaded_value = logical_param_states[0][state_key]
-                    if isinstance(value, torch.Tensor) and value.shape == packed_info.parameter.shape:
+                    if _packs_along(value, packed_info.parameter, packed_info.spec.dim):
                         loaded_value = packed_info.spec.pack_logical_tensors(
                             [logical_param_state[state_key] for logical_param_state in logical_param_states]
                         )
@@ -291,7 +297,7 @@ def join_loaded_optimizer_state_for_runtime(
             logical_param_states = [checkpoint_state_dict["state"][fqn] for fqn in packed_info.logical_fqns]
             first_logical_view = packed_info.spec.split_into_logical_views(packed_info.parameter)[0]
             for state_key, value in logical_param_states[0].items():
-                if isinstance(value, torch.Tensor) and value.shape == first_logical_view.shape:
+                if _packs_along(value, first_logical_view, packed_info.spec.dim):
                     with torch.no_grad():
                         packed_param_state[state_key].copy_(
                             packed_info.spec.pack_logical_tensors(

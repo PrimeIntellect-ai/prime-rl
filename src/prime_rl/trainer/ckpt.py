@@ -409,10 +409,11 @@ class PinnedStager:
 
 
 def _copy_cpu_state_split_on_sharded_dim_to_gpu(
-    model: nn.Module, optimizer_state_dict: dict[str, Any]
+    model: nn.Module, optimizer_state_dict: dict[str, Any], fp8_only: bool = False
 ) -> dict[str, Any]:
     """Splitting a packed parameter's state along its sharded dim all-gathers it, so CPU-resident state is moved
-    to GPU for that gather to run over NCCL (from #4331)."""
+    to GPU for that gather to run over NCCL (from #4331). ``fp8_only`` moves only FP8 state (fp8_momentum), which
+    gloo cannot gather at all."""
     state = dict(optimizer_state_dict["state"])
     for packed_info in get_model_packed_parameters(model):
         if packed_info.fqn not in state:
@@ -420,7 +421,10 @@ def _copy_cpu_state_split_on_sharded_dim_to_gpu(
         sharded_on_packing_dim = Shard(packed_info.spec.dim)
         state[packed_info.fqn] = {
             key: DTensor(value._local_tensor.cuda(), value._spec, requires_grad=False)
-            if isinstance(value, DTensor) and value._local_tensor.is_cpu and sharded_on_packing_dim in value.placements
+            if isinstance(value, DTensor)
+            and value._local_tensor.is_cpu
+            and sharded_on_packing_dim in value.placements
+            and (not fp8_only or value.dtype == torch.float8_e4m3fn)
             else value
             for key, value in state[packed_info.fqn].items()
         }
@@ -651,8 +655,9 @@ class AppState(Stateful):
         if not self.frozen_params:
             for key in _frozen_state_dict_keys(self.model):
                 del model_state_dict[key]
-        if cpu_optimizer_state:
-            optimizer_state_dict = _copy_cpu_state_split_on_sharded_dim_to_gpu(self.model, optimizer_state_dict)
+        optimizer_state_dict = _copy_cpu_state_split_on_sharded_dim_to_gpu(
+            self.model, optimizer_state_dict, fp8_only=not cpu_optimizer_state
+        )
         # Runtime fusions own one physical state tensor per fused parameter; the checkpoint
         # sees it under the canonical names. This dict is also the template dcp_load writes
         # into, and load_state_dict packs the loaded entries back into the runtime state.

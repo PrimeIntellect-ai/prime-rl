@@ -112,7 +112,7 @@ def squared_norm(tensors: list[torch.Tensor]) -> float:
 
 @torch.no_grad()
 def muon_accumulate_multi_(
-    momentums: list[torch.Tensor],
+    momentums: list[torch.Tensor | None],
     gradient_sums: list[torch.Tensor],
     grads: list[torch.Tensor],
     first: list[bool],
@@ -129,7 +129,7 @@ def muon_accumulate_multi_(
     ``momentum += gradient_scale * grad`` after. With ``squared_norms`` (FP64, one per tensor), the squared norm of
     each new sum is added to it. With ``write_updates``, each flagged BF16 gradient is overwritten with the
     Newton-Schulz input of the new momentum and sum, as ``muon_update_input_`` computes it: with ``nesterov``,
-    ``mu * momentum + gradient_scale * sum``."""
+    ``mu * momentum + gradient_scale * sum``. A None momentum (an FP8 one) keeps only the sum and its norm."""
     _extension().muon_accumulate_multi_(
         momentums,
         gradient_sums,
@@ -161,6 +161,26 @@ def muon_update_input_(
     _extension().muon_update_input_(
         momentum, gradient_sum, update, mu, momentum_decay, momentum_correction, gradient_scale, nesterov
     )
+
+
+@torch.no_grad()
+def muon_update_input_fp8_(
+    values: torch.Tensor,
+    scales: torch.Tensor,
+    gradient_sum: torch.Tensor,
+    update: torch.Tensor | None,
+    *,
+    cols: int,
+    mu: float,
+    gradient_scale: float,
+    nesterov: bool,
+    store: bool,
+) -> None:
+    """The Muon step on an FP8 momentum (``fp8_momentum``: E4M3 ``values`` of rows of ``cols``, one FP32 scale per 128
+    values of a row): ``momentum = mu * momentum + gradient_scale * gradient_sum``, then the optional BF16 ``update``
+    is ``mu * momentum + gradient_scale * gradient_sum`` with Nesterov and ``momentum`` without. ``store`` requantizes
+    the new momentum in place; without it, the momentum is left as it was."""
+    _extension().muon_update_input_fp8_(values, scales, gradient_sum, update, cols, mu, gradient_scale, nesterov, store)
 
 
 @torch.no_grad()

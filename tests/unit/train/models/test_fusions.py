@@ -3,7 +3,12 @@ import copy
 import torch
 from torch import nn
 
-from prime_rl.trainer.models.fusions import apply_model_fusions, get_model_packed_parameters
+from prime_rl.trainer.models.fusions import (
+    apply_model_fusions,
+    get_model_packed_parameters,
+    join_loaded_optimizer_state_for_runtime,
+    split_packed_optimizer_state_for_checkpoint,
+)
 from prime_rl.trainer.models.layers.attn import AttentionConfig, FlashAttention
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 
@@ -62,6 +67,28 @@ def test_gate_up_packs_the_output_dimension():
     assert packed_info.parameter.shape == (NUM_EXPERTS, 2 * HIDDEN, DIM)
     assert packed_info.spec.muon_matrix_partitions(packed_info.parameter) == (HIDDEN, HIDDEN)
     assert fused.gate_proj is None and fused.up_proj is None
+
+
+def test_fp8_momentum_scales_split_and_pack_with_their_parameter():
+    """An FP8 momentum's block scales (the parameter's shape but the last dim) split along the packing dim too."""
+    fused = copy.deepcopy(build_experts())
+    apply_model_fusions(fused, ["gate_up"])
+    values = torch.randn(NUM_EXPERTS, 2 * HIDDEN, DIM).to(torch.float8_e4m3fn)
+    scales = torch.rand(NUM_EXPERTS, 2 * HIDDEN, 1)
+    runtime = {
+        "state": {"gate_up_proj": {"momentum_fp8": values, "momentum_scale": scales.clone()}},
+        "param_groups": [{"params": ["gate_up_proj"]}],
+    }
+    checkpoint = split_packed_optimizer_state_for_checkpoint(fused, runtime)
+    for fqn, rows in (("gate_proj", slice(0, HIDDEN)), ("up_proj", slice(HIDDEN, None))):
+        assert torch.equal(checkpoint["state"][fqn]["momentum_scale"], scales[:, rows])
+        assert torch.equal(
+            checkpoint["state"][fqn]["momentum_fp8"].view(torch.uint8), values[:, rows].view(torch.uint8)
+        )
+    # The logical entries alias the packed state: the load writes into a fresh one
+    runtime["state"]["gate_up_proj"]["momentum_scale"] = torch.zeros_like(scales)
+    join_loaded_optimizer_state_for_runtime(fused, checkpoint, runtime)
+    assert torch.equal(runtime["state"]["gate_up_proj"]["momentum_scale"], scales)
 
 
 def test_qkv_packs_weights_and_biases():

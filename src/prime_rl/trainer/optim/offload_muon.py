@@ -9,8 +9,9 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
+from prime_rl.trainer.optim import fp8_momentum
 from prime_rl.trainer.optim.cpu_adam import adamw_step as native_cpu_adamw_step
-from prime_rl.trainer.optim.cpu_adam import muon_apply_, muon_update_input_
+from prime_rl.trainer.optim.cpu_adam import muon_apply_, muon_update_input_, muon_update_input_fp8_
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
 from prime_rl.trainer.optim.muon import Muon, _Bucket, _local, _Matrix, _offsets, _shape_class, orthogonalize
 from prime_rl.trainer.utils import empty_pinned
@@ -51,10 +52,17 @@ class Streams:
 
 class CPUMasterMuon(Muon):
     """Muon's param groups, hyperparameters and state over the CPU masters of a full offload. The masters are local
-    shards, so they get no matrices: ``OffloadedMuon`` plans and orthogonalizes the model parameters instead."""
+    shards, so they get no matrices: ``OffloadedMuon`` plans and orthogonalizes the model parameters instead. With
+    ``fp8_momentum``, the masters in ``fp32_momentum`` (by id: those whose model parameter is sharded along its last
+    dim, which the CPU kernels do not block along) keep an FP32 momentum."""
+
+    fp32_momentum: frozenset[int] = frozenset()
 
     def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> None:
         return None
+
+    def _fp8(self, param: Tensor, h: dict) -> bool:
+        return h["fp8_momentum"] and id(param) not in self.fp32_momentum
 
 
 @dataclass(eq=False)
@@ -118,6 +126,7 @@ def _prepare(
     streams: Streams,
     buffer: Tensor | None = None,
     staged: set[int] = frozenset(),
+    store_fp8: bool = True,
 ) -> tuple[Tensor, torch.cuda.Event]:
     """Form the unit's BF16 Newton-Schulz inputs on the CPU and queue them to the GPU, into its input buffer
     (``buffer``, where the gradient pipeline already staged those of ``staged``, by model parameter id). Returns the
@@ -126,7 +135,8 @@ def _prepare(
     ``masters`` and ``groups`` map each model parameter's id to its master and param group, and ``gradients`` each
     master's id to its unscaled gradient sum. ``scales_of(group)`` are ``(decay, correction, scale)``:
     ``momentum = decay * momentum + correction * sum``, then the input is ``mu * momentum + scale * sum`` with
-    Nesterov and ``momentum`` without.
+    Nesterov and ``momentum`` without. An FP8 momentum never holds the step's gradients before this: it takes
+    ``momentum = mu * momentum + scale * sum``, stored only with ``store_fp8``.
     """
     matrices = unit.inputs
     if buffer is None:
@@ -137,8 +147,12 @@ def _prepare(
             continue
         master, group = masters[param_id], groups[param_id]
         momentum_decay, momentum_correction, gradient_scale = scales_of(group)
-        momentum = optimizer.state[master]["momentum"].view(-1)
         gradient_sum = gradients[id(master)].view(-1)
+        state = optimizer.state[master]
+        if "momentum_fp8" in state:
+            _prepare_fp8(state, master, gradient_sum, view, group, gradient_scale, store_fp8, staging, streams)
+            continue
+        momentum = state["momentum"].view(-1)
         for start in range(0, master.numel(), staging.numel):
             end = min(start + staging.numel, master.numel())
             chunk, event = staging.acquire()
@@ -161,6 +175,34 @@ def _prepare(
     copied = torch.cuda.Event()
     copied.record(streams.h2d)
     return buffer, copied
+
+
+def _prepare_fp8(state, master, gradient_sum, view, group, gradient_scale, store, staging, streams) -> None:
+    """`_prepare`'s inputs of a master with an FP8 momentum, in chunks of whole rows (its blocks run along them)."""
+    cols = master.shape[-1]
+    values, scales_flat = state["momentum_fp8"].view(-1), state["momentum_scale"].view(-1)
+    blocks = math.ceil(cols / fp8_momentum.BLOCK)
+    rows_per_chunk = max(1, staging.numel // cols)
+    for row in range(0, master.numel() // cols, rows_per_chunk):
+        start, end = row * cols, min(master.numel(), (row + rows_per_chunk) * cols)
+        chunk, event = staging.acquire()
+        chunk = chunk[: end - start]
+        prepare_start = time.perf_counter()
+        muon_update_input_fp8_(
+            values[start:end],
+            scales_flat[row * blocks : end // cols * blocks],
+            gradient_sum[start:end],
+            chunk,
+            cols=cols,
+            mu=group["mu"],
+            gradient_scale=gradient_scale,
+            nesterov=group["nesterov"],
+            store=store,
+        )
+        timings["muon_prepare"] += time.perf_counter() - prepare_start
+        with torch.cuda.stream(streams.h2d):
+            view.view(-1)[start:end].copy_(chunk, non_blocking=True)
+            event.record()
 
 
 def _launch(
@@ -476,6 +518,7 @@ class OffloadedMuon:
         negate: bool = False,
         decay: float | None = None,
         upload: bool = True,
+        store_fp8: bool = True,
     ) -> list[MuonUnit]:
         """Update ``units`` in order on the current thread, the CPU work of one unit overlapping the GPU work of the
         next. Returns the units skipped for a matrix without a gradient."""
@@ -494,6 +537,7 @@ class OffloadedMuon:
                 self._prepare_staging,
                 scales_of,
                 self._streams,
+                store_fp8=store_fp8,
             )
             launched.append((unit, *_launch(unit, self._planner, buffer, copied, negate)))
             if len(launched) > 1:
@@ -696,6 +740,7 @@ class OffloadedMuon:
                     self._streams,
                     buffer,
                     staged,
+                    store_fp8=False,
                 )
             state.prepared.set()
 
@@ -741,16 +786,41 @@ class OffloadedMuon:
         self._stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(self._stream):
             self._run_leftovers([state.unit for state in hidden.states if state.skipped], gradients, lambda g: scales)
+            units = [state.unit for state in hidden.states if not state.skipped]
             if gradient_scale != accumulation_scale:
                 # Clipping scaled the gradients: take back each hidden update, recomputed exactly, and apply the
                 # clipped one. The momentum takes the clipped gradients through their BF16 sum.
-                units = [state.unit for state in hidden.states if not state.skipped]
                 unclipped = (1.0, 0.0, accumulation_scale)
-                self._run(units, gradients, lambda g: unclipped, decay=1.0, negate=True, upload=False)
+                self._run(units, gradients, lambda g: unclipped, decay=1.0, negate=True, upload=False, store_fp8=False)
                 self._run(units, gradients, lambda g: scales, decay=1.0)
+            else:
+                self._store_fp8_momenta(units, gradients, gradient_scale)
         torch.cuda.current_stream().wait_stream(self._stream)
         torch.cuda.current_stream().wait_stream(self._streams.h2d)
         self._step_adamw(gradients, gradient_scale)
+
+    def _store_fp8_momenta(self, units: list[MuonUnit], gradients: dict[int, Tensor], gradient_scale: float) -> None:
+        """Update the FP8 momenta of ``units``, whose step ran during backward without changing them."""
+        start = time.perf_counter()
+        for unit in units:
+            for matrix in unit.inputs:
+                master = self._masters[id(matrix.param)]
+                state = self.optimizer.state[master]
+                if "momentum_fp8" not in state or not master.numel():
+                    continue
+                group = self._group(id(matrix.param))
+                muon_update_input_fp8_(
+                    state["momentum_fp8"].view(-1),
+                    state["momentum_scale"].view(-1),
+                    gradients[id(master)].view(-1),
+                    None,
+                    cols=master.shape[-1],
+                    mu=group["mu"],
+                    gradient_scale=gradient_scale,
+                    nesterov=group["nesterov"],
+                    store=True,
+                )
+        timings["muon_prepare"] += time.perf_counter() - start
 
     def _step_adamw(self, gradients: dict[int, Tensor], gradient_scale: float) -> None:
         start = time.perf_counter()
