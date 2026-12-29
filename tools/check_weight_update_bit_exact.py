@@ -954,9 +954,6 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
             expected_full_reads[log.stem] = sorted(set(expected))
         if versions:
             full_reads[log.stem] = versions
-    if args.engine_restarts_at is not None:
-        restarted = "inference" if len(engines) == 1 else "inference_engine0"
-        expected_full_reads[f"{restarted}_restarted"] = [args.engine_restarts_at]
     report = {
         "model_dir": plan["model_dir"],
         "transport": args.transport,
@@ -1044,7 +1041,7 @@ def main() -> None:
     parser.add_argument(
         "--engine-restarts-at",
         type=int,
-        help="Kill the first engine before this step of a sparse run and start it again: only it must read all weights",
+        help="Kill the first engine before this step of a sparse run and start it again: it must catch up from the log",
     )
     parser.add_argument("--forward", action="store_true", help="Compare deterministic generation on every DP engine")
     parser.add_argument("--timeout", type=int, default=900, help="Seconds per handshake, install or fingerprint")

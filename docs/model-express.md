@@ -52,7 +52,7 @@ uv run python tools/check_weight_update_bit_exact.py MODEL_DIR OUTPUT_DIR \
 
 For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": "2,3", "role": "prefill", "vllm": {...}, "config": {"pd_kv_transfer": {}}}'` instead of `--inference-gpus` and `--vllm`. With `--trainer-hosts` and `hosts` in each `--engine`, the processes run on other nodes, and an engine with several hosts spans them, through `--remote-launcher` (`srun` by default). `--model '{"lora": {"merge_for_inference": true}}'` checks updates of merged LoRA adapters.
 
-`--sparse` takes four real optimizer steps, sends each as a sparse update, and compares the engines with cold loads of the trained weights. `--engine-restarts-at 2` kills the first engine before the third update and starts it again: it must read all weights, and the other engines only the changes.
+`--sparse` takes four real optimizer steps, sends each as a sparse update, and compares the engines with cold loads of the trained weights. `--engine-restarts-at 2` kills the first engine before the third update and starts it again: it must catch up from the trainer's log, and no engine may read all weights.
 
 The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run every architecture from one trainer GPU to one engine GPU, on H100 and B200. The nightly `modelexpress` suite in `regression.yml` runs them from four trainer GPUs to four engine GPUs in several layouts.
 
