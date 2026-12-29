@@ -4,9 +4,8 @@ from renderers.base import MODEL_RENDERER_MAP
 
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, trainer_ports
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, trainer_ports, validate_lora_broadcast
 from prime_rl.configs.components.trainer.data import SFTDataConfig, SFTValConfig
-from prime_rl.configs.components.trainer.model import validate_lora_broadcast
 
 
 class SFTTrainerSection(SupervisedTrainerSection):

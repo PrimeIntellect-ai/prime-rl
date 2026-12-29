@@ -7,11 +7,16 @@ from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig, trainer_ports
+from prime_rl.configs.components.trainer.base import (
+    BaseTrainerConfig,
+    TrainerRunConfig,
+    trainer_ports,
+    validate_lora_broadcast,
+)
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
-from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple, validate_lora_broadcast
+from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 
 
