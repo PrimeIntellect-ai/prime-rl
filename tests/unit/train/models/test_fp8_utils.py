@@ -174,6 +174,25 @@ def test_grad_floor_keeps_tiny_gradients_exact(cast, use_ue8m0):
     assert not torch.equal(q_act.view(torch.uint8), q.view(torch.uint8))
 
 
+def test_grouped_token_cast_gives_rows_past_the_groups_a_power_of_two_scale():
+    """DeepGEMM's UE8M0 packing on SM100 reads the scale of every row and traps on one that is not a power of two, so
+    the rows no group owns need one too. Deterministic mode fills `torch.empty` with NaN, so an unwritten scale shows."""
+    offs = torch.tensor([128, 128, 384], device="cuda", dtype=torch.int32)
+    rows = 640
+    _, block_to_group, _, starts, actual_ms, block_starts = build_grouped_layout(offs, rows)
+    x = torch.randn(rows, 256, device="cuda", dtype=torch.bfloat16)
+    torch.use_deterministic_algorithms(True)
+    try:
+        assert torch.empty(8, device="cuda").isnan().all(), "vacuous probe: uninitialized memory is not filled"
+        _, scale = grouped_per_token_cast_to_fp8_triton(
+            x, rows, block_to_group, starts, actual_ms, block_starts, use_ue8m0=True
+        )
+    finally:
+        torch.use_deterministic_algorithms(False)
+    mantissa, _ = torch.frexp(scale)
+    assert (mantissa == 0.5).all(), f"rows {(mantissa != 0.5).any(dim=1).nonzero().flatten().tolist()}"
+
+
 @pytest.mark.parametrize("use_ue8m0", [False, True])
 def test_token_and_channel_casts_propagate_nan(use_ue8m0):
     """A NaN makes its group's scale and every value of the group NaN instead of clamping to -448, and leaves the

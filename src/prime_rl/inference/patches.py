@@ -12,15 +12,23 @@ def apply_shared_vllm_patches():
     vLLM swallows plugin load failures (``load_plugins_by_group`` logs and continues), so a broken
     entry-point target silently skips ALL of these patches.
     """
+    from vllm.renderers.registry import RENDERER_REGISTRY
+    from vllm.tokenizers.registry import TokenizerRegistry
+
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
 
+    TokenizerRegistry.register("intellect4", "vllm.tokenizers.hf", "CachedHfTokenizer")
+    RENDERER_REGISTRY.register("intellect4", "prime_rl.inference.vllm.intellect4", "Intellect4ServingRenderer")
     patch_gpt_oss_weight_loading()
     patch_qwen38_weight_loading()
     patch_qwen4_moe()
+    _patch_fi1s_cutedsl()
+    _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()
+    monkey_patch_lora_on_latent_moe_projections()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
     monkey_patch_aux_output_deferred_head_rows()
@@ -69,17 +77,22 @@ def apply_shared_vllm_patches():
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
+    monkey_patch_keep_prefix_cache_across_lora_updates()
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
+    monkey_patch_trtllm_bf16_swiglu_clamp()
     monkey_patch_dspark_dp_compile_cache()
+    monkey_patch_dspark_draft_quantization_config()
     monkey_patch_nixl_bidirectional_single_pull()
     monkey_patch_nixl_sliding_window_backoff()
     monkey_patch_nixl_bidirectional_spec_decode_coverage()
+    monkey_patch_nixl_bidirectional_turn_start_state()
     monkey_patch_keep_pause_ignores_held_kv()
     monkey_patch_freeze_nixl_leases_during_keep_pause()
+    monkey_patch_dp_resume_scheduler_idempotent()
     monkey_patch_drop_reservation_of_failed_kv_load()
     monkey_patch_skip_store_lookup_after_match()
     monkey_patch_release_failed_kv_loads()
@@ -175,7 +188,7 @@ def trim_block_ids_to_tokens(block_ids, kv_cache_groups, num_tokens: int):
 
 
 def monkey_patch_nixl_bidirectional_spec_decode_coverage():
-    """Bidirectional NIXL with speculative decoding: decode's handle covers only tokens with valid KV.
+    """Bidirectional NIXL: decode's handle covers only tokens with valid KV, and recurrent state that matches them.
 
     When a request finishes, decode exports its retained blocks for the next turn's prefill with
     ``remote_num_tokens = request.num_computed_tokens``. With speculative decoding, the last step also computed the
@@ -188,15 +201,38 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
 
     Report ``num_tokens - 1`` and drop the blocks past it, per KV cache group, before vLLM clips sliding-window
     groups to their in-window tail (clipping a list with an extra trailing block would cut a block the window needs).
-    Without speculative decoding, ``num_computed_tokens`` is already ``num_tokens - 1`` and nothing changes.
+
+    Async scheduling computes past ``num_tokens - 1`` too: a turn that ends on a stop token has a step in flight that
+    feeds the stop token in. Attention KV is cut back as above, but a recurrent (Mamba) state is one running value that
+    has already absorbed the extra tokens, so prefill would continue from it and process them twice. Hybrid models
+    therefore hand back the copy of the state from the start of the turn (see
+    ``monkey_patch_nixl_bidirectional_turn_start_state``) and the KV up to it, and prefill recomputes the turn's
+    output. Without a copy, they hand back nothing. Reporting ``num_tokens`` instead does not help when routed experts
+    are returned, because vLLM refuses a load that covers the final token, whose routing rows the caller still needs.
+
+    With Mamba prefix caching and drafts, a turn without a step in flight can lack its final state too. vLLM hands back
+    the state block at a fixed distance from the end of the block table, but the table has a block too many when an
+    earlier step allocated for drafts that were then rejected. And when the accepted drafts end on a block boundary,
+    the state there overwrites the one at the turn's end. Such turns near a boundary also use the copy.
     """
     from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
     from vllm.v1.request import RequestStatus
 
     cls = pull_scheduler.NixlPullConnectorScheduler
     original = cls.request_finished
     if getattr(original, "_prime_rl_spec_decode_coverage", False):
         return
+
+    def state_slot_uncertain(self, block_ids, valid: int) -> bool:
+        """Whether the last step's drafts may have moved or overwritten the state after ``valid`` tokens."""
+        for group, blocks in zip(self.kv_cache_config.kv_cache_groups, block_ids):
+            if not issubclass(group.manager_cls, MambaManager):
+                continue
+            drafts, size = group.manager_config.params.num_speculative_blocks, group.block_size
+            if drafts and (len(blocks) - drafts != -(-valid // size) or (valid + drafts) // size * size >= valid):
+                return True
+        return False
 
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
@@ -206,8 +242,19 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
             and params
             and not params.get("do_remote_decode")
             and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
-            and 0 < valid < request.num_computed_tokens
+            and 0 < valid
+            and (valid < request.num_computed_tokens or state_slot_uncertain(self, block_ids, valid))
         ):
+            if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
+                state = turn_start_state(self, request.request_id)
+                if state is None:
+                    self._stop_heartbeat(request.request_id)
+                    # Clear the tracking of a possible send on the workers, as vLLM does when a turn offers nothing.
+                    self._reqs_not_processed.add(request.request_id)
+                    self._reqs_need_save.pop(request.request_id, None)
+                    return False, None
+                valid, state_block_ids = state
+                block_ids = tuple(state_block_ids.get(i, blocks) for i, blocks in enumerate(block_ids))
             block_ids = trim_block_ids_to_tokens(block_ids, self.kv_cache_config.kv_cache_groups, valid)
             computed = request.num_computed_tokens
             request.num_computed_tokens = valid
@@ -219,6 +266,115 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
 
     request_finished._prime_rl_spec_decode_coverage = True
     cls.request_finished = request_finished
+
+
+def turn_start_state(nixl_scheduler, request_id: str) -> tuple[int, dict[int, list[int]]] | None:
+    """The number of tokens a request's turn-start copy covers, and the copy's block ids per KV cache group."""
+    copies = {
+        i: manager._prime_rl_turn_start[request_id]
+        for i, manager in enumerate(getattr(nixl_scheduler, "_prime_rl_state_managers", ()))
+        if request_id in getattr(manager, "_prime_rl_turn_start", ())
+    }
+    if not copies:
+        return None
+    num_tokens = next(iter(copies.values()))[0]
+    return num_tokens, {i: [block.block_id] for i, (_, block) in copies.items()}
+
+
+def monkey_patch_nixl_bidirectional_turn_start_state():
+    """Bidirectional NIXL with hybrid models: decode keeps a copy of each turn's starting recurrent state to hand back.
+
+    The recurrent (Mamba) state is updated in place, so when a turn finishes with a step in flight, decode no longer
+    has a state that matches the turn's tokens. The state that prefill sent does: it covers the prompt but its last
+    token. Copy it, and any ring buffer that is overwritten the same way, in the step that finishes the prompt, with
+    vLLM's own copy-on-write block copies, which run before that step's forward. A copy takes one block per such
+    group for as long as decode keeps the request's other blocks. When the KV cache has no free block, the next step
+    tries again if the first output is still in flight, but not with drafts, whose tokens the state does not hold yet.
+    Models with other kinds of cache groups get no copy (a sliding window has dropped the blocks an earlier position
+    needs).
+    """
+    from vllm.distributed.kv_transfer.kv_connector.utils import clip_ssm_state_blocks
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import pull_scheduler
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        CircularBufferManager,
+        FullAttentionManager,
+        MambaManager,
+        SingleTypeKVCacheManager,
+    )
+
+    cls = pull_scheduler.NixlPullConnectorScheduler
+    original_bind = cls.bind_kv_cache_manager
+    if getattr(original_bind, "_prime_rl_turn_start_state", False):
+        return
+
+    def state_blocks(managers, request, num_new_tokens: int, num_new_computed_tokens: int) -> list:
+        """The (manager, block) pairs that hold a decode request's running state, if this step finishes its prompt."""
+        params = request.kv_transfer_params or {}
+        if (
+            params.get("do_remote_decode")
+            or not params.get("_remote_blocks_processed")
+            or num_new_computed_tokens
+            or request.num_output_tokens
+            # Drafts in flight count as computed before they are verified, and the state does not hold them.
+            or request.num_output_placeholders > 1
+            or not request.num_computed_tokens
+            or request.num_computed_tokens + num_new_tokens < request.num_prompt_tokens
+        ):
+            return []
+        found = []
+        for manager in managers:
+            if isinstance(manager, FullAttentionManager):
+                continue
+            if request.request_id in getattr(manager, "_prime_rl_turn_start", ()):
+                return []
+            blocks = manager.req_to_blocks.get(request.request_id) or []
+            blocks = clip_ssm_state_blocks(blocks, getattr(manager, "num_speculative_blocks", 0))
+            if not blocks or blocks[0].is_null:
+                return []
+            found.append((manager, blocks[0]))
+        return found
+
+    def bind_kv_cache_manager(self, kv_cache_manager):
+        original_bind(self, kv_cache_manager)
+        managers = kv_cache_manager.coordinator.single_type_managers
+        kinds = {type(manager) for manager in managers}
+        if (
+            not self.is_bidirectional_kv_xfer_enabled
+            or MambaManager not in kinds
+            or not kinds <= {FullAttentionManager, MambaManager, CircularBufferManager}
+        ):
+            return
+        self._prime_rl_state_managers = managers
+        original_allocate = kv_cache_manager.allocate_slots
+
+        def allocate_slots(request, num_new_tokens, num_new_computed_tokens=0, *args, **kwargs):
+            sources = state_blocks(managers, request, num_new_tokens, num_new_computed_tokens)
+            num_tokens = request.num_computed_tokens
+            new_blocks = original_allocate(request, num_new_tokens, num_new_computed_tokens, *args, **kwargs)
+            pool = kv_cache_manager.block_pool
+            if new_blocks is None or not sources or pool.get_num_free_blocks() < len(sources):
+                return new_blocks
+            for (manager, source), copy in zip(sources, pool.get_new_blocks(len(sources)), strict=True):
+                # The scheduler drops one reference to both blocks once the step that copies them has run.
+                manager._pending_cow_copies.append((source, copy))
+                source.ref_cnt += 1
+                copy.ref_cnt += 1
+                manager.__dict__.setdefault("_prime_rl_turn_start", {})[request.request_id] = (num_tokens, copy)
+            return new_blocks
+
+        kv_cache_manager.allocate_slots = allocate_slots
+
+    bind_kv_cache_manager._prime_rl_turn_start_state = True
+    cls.bind_kv_cache_manager = bind_kv_cache_manager
+
+    original_pop = SingleTypeKVCacheManager.pop_blocks_for_free
+
+    def pop_blocks_for_free(self, request_id: str) -> list:
+        blocks = original_pop(self, request_id)
+        _, copy = getattr(self, "_prime_rl_turn_start", {}).pop(request_id, (0, None))
+        return blocks if copy is None else [*blocks, copy]
+
+    SingleTypeKVCacheManager.pop_blocks_for_free = pop_blocks_for_free
 
 
 def monkey_patch_keep_pause_ignores_held_kv():
@@ -339,6 +495,45 @@ def monkey_patch_freeze_nixl_leases_during_keep_pause():
 
     resume_scheduler._prime_rl_freeze_leases = True
     EngineCore.resume_scheduler = resume_scheduler
+
+
+def monkey_patch_dp_resume_scheduler_idempotent():
+    """Keep vLLM's DP pause consensus guard and apply the configured CPU timeout to the resume barrier."""
+    import vllm.distributed.utils as vllm_dist_utils
+    from vllm.logger import init_logger
+    from vllm.v1.engine.core import DPEngineCoreProc
+
+    original = DPEngineCoreProc.resume_scheduler
+    if getattr(original, "_prime_rl_idempotent_dp_resume", False):
+        return
+
+    logger = init_logger("vllm.v1.engine.core")
+
+    def resume_scheduler(self) -> None:
+        if self.pending_pause or (self.engines_running and self.ignore_start_dp_wave):
+            raise RuntimeError(
+                "resume_scheduler called while pause is still in "
+                "flight. Wait for the pause future to resolve before "
+                "resuming."
+            )
+        # Only pause consensus sets this flag. A local pause must never enter the collective alone.
+        if not self.ignore_start_dp_wave:
+            logger.debug("Resume called while engines are not paused, ignoring.")
+            return
+
+        super(DPEngineCoreProc, self).resume_scheduler()
+        self.ignore_start_dp_wave = False
+
+        tensor = torch.tensor([int(self.scheduler.has_unfinished_requests())], dtype=torch.int32, device="cpu")
+        timeout = self.vllm_config.parallel_config.effective_cpu_distributed_timeout
+        vllm_dist_utils.cpu_all_reduce_(tensor, self.dp_group, timeout=timeout)
+        has_global_unfinished = bool(tensor.item())
+
+        if has_global_unfinished or (self.enable_fault_tolerance and self.ft_sentinel.coordinator_disabled):
+            self.engines_running = True
+
+    resume_scheduler._prime_rl_idempotent_dp_resume = True
+    DPEngineCoreProc.resume_scheduler = resume_scheduler
 
 
 def monkey_patch_release_failed_kv_loads():
@@ -643,6 +838,29 @@ def monkey_patch_dspark_dp_compile_cache():
     utils._get_dspark_parallel_config = _get_dspark_parallel_config
 
 
+def monkey_patch_dspark_draft_quantization_config():
+    """Give a DeepSeek-V4 DSpark draft the target's online-quantization arguments, not only its method.
+
+    vLLM sets such a draft's `quantization` to the target's but leaves its `quantization_config` unset, so the
+    target's ignore list (e.g. MXFP8's `*.wo_a`, which V4's grouped o_proj needs in bf16) does not reach the draft:
+    its `wo_a` gets quantized and the o_proj kernel rejects it at the first forward.
+    """
+    from vllm.v1.worker.gpu.spec_decode.dspark.config import DSparkSpeculatorConfig
+
+    original = DSparkSpeculatorConfig.adapt_draft_model_config.__func__
+    if getattr(original, "_prime_rl_copies_quantization_config", False):
+        return
+
+    def adapt_draft_model_config(cls, spec) -> None:
+        original(cls, spec)
+        draft, target = spec.draft_model_config, spec.target_model_config
+        if draft.speculator_config_class is None and draft.quantization == target.quantization:
+            draft.quantization_config = target.quantization_config
+
+    adapt_draft_model_config._prime_rl_copies_quantization_config = True
+    DSparkSpeculatorConfig.adapt_draft_model_config = classmethod(adapt_draft_model_config)
+
+
 @dataclass
 class PackedSamplingMask:
     """A finished request's sampling masks in CSR form: ``ids[sum(counts[:i]):][:counts[i]]``
@@ -910,8 +1128,7 @@ def _warn_pd_decode_load_refused(request, load_end: int) -> None:
         f"Refused {_PD_DECODE_LOADS_REFUSED['count']} P/D decode KV load(s) since the last warning (e.g. "
         f"routed_experts_prompt_start {request.sampling_params.routed_experts_prompt_start} before the loaded prompt "
         f"end {load_end}), so this decode instance recomputes the prompt for its routing rows. The router is not "
-        "sending routed_experts_prompt_start = prefill start + prefill rows; upgrade vllm-router to "
-        "0.2.9 or later."
+        "sending routed_experts_prompt_start = prefill start + prefill rows."
     )
     _PD_DECODE_LOADS_REFUSED.update(count=0, last_warning=now)
 
@@ -1058,6 +1275,29 @@ def monkey_patch_skip_prompt_routing_for_chat():
     init_logger("vllm.prime_rl.routed_experts").info("Chat requests return routed experts only for their completions.")
 
 
+def monkey_patch_keep_prefix_cache_across_lora_updates():
+    """A running rollout keeps its prefix cache when the policy's LoRA adapter is updated, as with full weights.
+
+    vLLM hashes the adapter's path into every block, so that re-pointing a name at another adapter does not reuse the
+    old one's KV. Each policy version is a new path, so an update would drop the cache of every running rollout. The
+    orchestrator's ``cache_salt`` already separates the versions: a rollout keeps the salt of the version it started
+    with. Requests with a salt therefore hash without the path; those without one keep vLLM's behaviour.
+    """
+    from vllm.v1.core import kv_cache_utils
+
+    original = kv_cache_utils._gen_lora_extra_hash_keys
+    if getattr(original, "_prime_rl_salted", False):
+        return
+
+    def _gen_lora_extra_hash_keys(request):
+        if request.lora_request and request.cache_salt:
+            return [("lora", request.lora_request.lora_name, "")]
+        return original(request)
+
+    _gen_lora_extra_hash_keys._prime_rl_salted = True
+    kv_cache_utils._gen_lora_extra_hash_keys = _gen_lora_extra_hash_keys
+
+
 def _patch_qwen35_moe_lora_format():
     """Force Qwen3.5-MoE onto vLLM's 2D per-expert LoRA format.
 
@@ -1108,6 +1348,33 @@ def _patch_lora_key_prefix():
 
     _validate_lora_modules._prime_rl_bare_expert_names = True
     LoRAModel._validate_lora_modules = classmethod(_validate_lora_modules)
+
+
+def monkey_patch_lora_on_latent_moe_projections():
+    """Apply LoRA on the projections into and out of a latent MoE (Nemotron-H's ``fc1_latent_proj``/``fc2_latent_proj``).
+
+    The MoE runner calls these projections through its own ``routed_input_transform``/``routed_output_transform``. vLLM
+    0.35 wraps the runner for LoRA first and then points those names at the wrapped projections on the runner's wrapper,
+    not on the runner, whose forward keeps calling the plain projections: an adapter loads, but has no effect on them.
+    """
+    from vllm.lora.layers.fused_moe import FusedMoEWithLoRA
+    from vllm.lora.model_manager import LoRAModelManager
+
+    original = LoRAModelManager._create_lora_modules
+    if getattr(original, "_prime_rl_latent_projections", False):
+        return
+
+    def _create_lora_modules(self):
+        original(self)
+        for module in self.model.modules():
+            if not isinstance(module, FusedMoEWithLoRA):
+                continue
+            for name in ("routed_input_transform", "routed_output_transform"):
+                if (projection := module._modules.get(name)) is not None:
+                    setattr(module.base_layer, name, projection)
+
+    _create_lora_modules._prime_rl_latent_projections = True
+    LoRAModelManager._create_lora_modules = _create_lora_modules
 
 
 def monkey_patch_minimax_m2_for_lora():
@@ -1321,3 +1588,89 @@ def monkey_patch_flashinfer_allreduce_trtllm_fallback():
 
         all_reduce._prime_rl_trtllm_guard = True
         cls.all_reduce = all_reduce
+
+
+def _patch_fi1s_cutedsl() -> None:
+    """Allow FlashInfer CuteDSL SM90 MoE experts with the flashinfer_nvlink_one_sided all2all backend."""
+    try:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_sm90_moe import (
+            FlashInferCuteDSLSm90Experts,
+        )
+    except ImportError:
+        return
+
+    orig = FlashInferCuteDSLSm90Experts._supports_parallel_config
+
+    @staticmethod
+    def _supports_parallel_config(moe_parallel_config) -> bool:
+        return orig(moe_parallel_config) or moe_parallel_config.use_fi_nvl_one_sided_kernels
+
+    FlashInferCuteDSLSm90Experts._supports_parallel_config = _supports_parallel_config
+
+
+def _patch_qwen4_mtp_aux_output() -> None:
+    """Clear aux_output_config on Qwen4 MTP draft VllmConfig so MTP works with enable_return_routed_experts (R3)."""
+    try:
+        import vllm.models.qwen4_exp.nvidia.mtp as q4_mtp
+        from vllm.config import AuxOutputConfig
+        from vllm.config.utils import replace as vllm_replace
+    except ImportError:
+        return
+
+    orig = q4_mtp._make_draft_vllm_config
+    if getattr(orig, "_prime_rl_aux_patched", False):
+        return
+
+    def _patched(vllm_config, *args, **kwargs):
+        if (
+            getattr(vllm_config, "aux_output_config", None) is not None
+            and vllm_config.aux_output_config.enable_return_routed_experts
+        ):
+            vllm_config = vllm_replace(vllm_config, aux_output_config=AuxOutputConfig())
+        return orig(vllm_config, *args, **kwargs)
+
+    _patched._prime_rl_aux_patched = True
+    q4_mtp._make_draft_vllm_config = _patched
+
+
+def monkey_patch_trtllm_bf16_swiglu_clamp():
+    """INTERIM workaround for a vLLM bug; remove once vLLM's BF16 TRTLLM experts forward ``swiglu_limit`` for SiLU.
+
+    ``TrtLlmBf16ExpertsBase`` passes the SwiGLU clamp to FlashInfer only for ``SWIGLUSTEP``. The unquantized experts of
+    GLM-5.3 and DeepSeek-V4 are ``SILU`` with a ``swiglu_limit``, so on SM100, where vLLM picks this backend by
+    default, they silently run without the clamp. vLLM's other backends apply it.
+
+    ``TrtLlmBf16LoRAExperts``, which vLLM picks for MoE LoRA on SM100, drops the clamp too. It raises for such
+    experts instead of running without it.
+    """
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_bf16_moe import TrtLlmBf16ExpertsBase
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_lora_moe import TrtLlmBf16LoRAExperts
+
+    original_init = TrtLlmBf16ExpertsBase.__init__
+    if getattr(original_init, "_prime_rl_swiglu_clamp", False):
+        return
+
+    def __init__(self, moe_config, quant_config):
+        original_init(self, moe_config, quant_config)
+        if moe_config.activation == MoEActivation.SILU and moe_config.swiglu_limit is not None:
+            self.gemm1_activation_params["gemm1_clamp_limit"] = torch.full(
+                (self.local_num_experts,),
+                float(moe_config.swiglu_limit),
+                dtype=torch.float32,
+                device=moe_config.device,
+            )
+
+    __init__._prime_rl_swiglu_clamp = True
+    TrtLlmBf16ExpertsBase.__init__ = __init__
+
+    original_lora_init = TrtLlmBf16LoRAExperts.__init__
+
+    def lora_init(self, moe_config, quant_config):
+        if moe_config.activation == MoEActivation.SILU and moe_config.swiglu_limit is not None:
+            raise NotImplementedError(
+                "vLLM's BF16 TRTLLM MoE LoRA experts drop swiglu_limit; set lora_target_modules without expert modules"
+            )
+        original_lora_init(self, moe_config, quant_config)
+
+    TrtLlmBf16LoRAExperts.__init__ = lora_init

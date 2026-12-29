@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "prl-router"
+description = "Minimal sticky least-loaded router fronting prime-rl vLLM engines"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[tool.maturin]
+# The wheel ships the `prl-router` executable into the environment's bin directory.
+bindings = "bin"
+strip = true

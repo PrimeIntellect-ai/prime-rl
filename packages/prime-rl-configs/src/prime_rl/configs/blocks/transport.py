@@ -4,11 +4,8 @@ from prime_rl.configs.base import BaseConfig
 class ZMQTransportConfig(BaseConfig):
     """Send rollouts from the orchestrator to the trainer over ZMQ."""
 
-    host: str = "localhost"
-    """Host address for ZMQ transport."""
-
     port: int = 5555
-    """Port for ZMQ transport."""
+    """Port the orchestrator binds on its node. The trainer finds the node in ``PRL_HOSTS``."""
 
     retain: bool = False
     """Keep every shipped step, and the training arrays the env worker pools hold for it,

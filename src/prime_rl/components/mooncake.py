@@ -15,20 +15,22 @@ from threading import Event, Thread
 from typing import Any
 
 from prime_rl.configs.components.engine import EngineConfig
-from prime_rl.configs.components.engine.kv_cache import KVCacheOffloadConfig, MooncakeKVCacheOffloadConfig
-from prime_rl.configs.components.mooncake import MooncakeMasterConfig
-from prime_rl.configs.entrypoints.inference import InferenceSection
+from prime_rl.configs.components.engine.kv_cache import (
+    MOONCAKE_CLIENT_PORT,
+    MOONCAKE_MAX_CLIENTS,
+    KVCacheOffloadConfig,
+    MooncakeKVCacheOffloadConfig,
+)
+from prime_rl.configs.components.mooncake import MOONCAKE_METADATA_PORT, MOONCAKE_RPC_PORT, MooncakeMasterConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.process import cleanup_processes, wait_for_port
+from prime_rl.utils.startup import start_component
+from prime_rl.utils.wiring import Wiring
 
-MOONCAKE_RPC_PORT = 50051
-MOONCAKE_METADATA_PORT = 8080
-MOONCAKE_CLIENT_PORT = 50052
 MOONCAKE_LOCAL_BUFFER_SIZE = 4294967296
 MOONCAKE_MASTER_WAIT_TIMEOUT_S = 3600.0
 MOONCAKE_CLIENT_WAIT_TIMEOUT_S = 600.0
-DEFAULT_MOONCAKE_CONFIG_PATH = Path("/tmp/prime-rl-mooncake/config.json")
 CACHELIB_SLAB_SIZE = 16 * 1024 * 1024
 _MPOL_BIND = 2
 
@@ -104,18 +106,6 @@ def build_standalone_store_config(
 
 def resolve_device_name(offload: MooncakeKVCacheOffloadConfig) -> str:
     return os.environ.get("MOONCAKE_DEVICE_NAME") or offload.device_name or ""
-
-
-def require_mooncake_store(inference: InferenceSection | None, *, slurm: object | None) -> None:
-    """Fail fast when a local launcher run enables Mooncake offload without SLURM or an external store."""
-    if slurm is not None or inference is None or inference.mooncake_master_config() is None:
-        return
-    if os.environ.get("MOONCAKE_MASTER_HOST", "").strip() or os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
-        return
-    raise ValueError(
-        "Mooncake KV cache offload requires SLURM ([slurm]) or an external Mooncake store "
-        "(MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH). Use type = 'native' for local runs."
-    )
 
 
 def _mbind_permitted() -> bool:
@@ -308,6 +298,11 @@ def plan_mooncake_clients(
 
     matching_nodes = sorted(device_numa_groups.keys() & gpu_numa_nodes)
     target_nodes = matching_nodes or sorted(device_numa_groups)
+    if len(target_nodes) > MOONCAKE_MAX_CLIENTS:
+        raise ValueError(
+            f"The RDMA NICs span {len(target_nodes)} NUMA nodes, but an engine node runs at most "
+            f"{MOONCAKE_MAX_CLIENTS} Mooncake clients, the ports that launch.json lists"
+        )
     shards = _split_segment_bytes(offload.cpu.num_bytes, len(target_nodes))
     plans = [
         (MOONCAKE_CLIENT_PORT + idx, ",".join(device_numa_groups[node]), shard, node)
@@ -437,7 +432,10 @@ def setup_mooncake_client(
             raise
 
     store_config = build_standalone_store_config(offload, master_host=master_host, device_name=store_device_name)
-    resolved_config_path = config_path or Path(os.environ.get("MOONCAKE_CONFIG_PATH") or DEFAULT_MOONCAKE_CONFIG_PATH)
+    # A dir of its own: a fixed path in /tmp may belong to another user's run on a shared node.
+    resolved_config_path = config_path or Path(
+        os.environ.get("MOONCAKE_CONFIG_PATH") or Path(tempfile.mkdtemp(prefix="prime-rl-mooncake-")) / "config.json"
+    )
     resolved_config_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(
         mode="w",
@@ -459,6 +457,27 @@ def setup_mooncake_client(
     return client_procs
 
 
+def wired_master_host() -> str | None:
+    """The host of the run's Mooncake master in ``PRL_HOSTS``, or None if the launcher wired no master."""
+    wiring = Wiring.from_env()
+    if "mooncake" not in (wiring.hosts or {}):
+        return None
+    return wiring.host("mooncake")
+
+
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "::1")
+
+
+def client_ip(master_host: str, wiring: Wiring) -> str | None:
+    """The address this engine gives the store for its memory segment. The other clients of the store reach it
+    there, so loopback serves only a store on this machine. None lets the client pick a routable address."""
+    if wiring.hosts is None:
+        return None
+    if wiring.is_local:
+        return "127.0.0.1" if master_host in LOOPBACK_HOSTS else None
+    return wiring.own_ip
+
+
 @contextmanager
 def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> Iterator[None]:
     """Ensure ``PYTHONHASHSEED=0`` for offloaded engines and manage Kubernetes ``mooncake_client`` lifecycle."""
@@ -467,12 +486,23 @@ def mooncake_client_context(kv_cache_offload: KVCacheOffloadConfig | None) -> It
     client_procs: list[subprocess.Popen] = []
     stopping = Event()
     if isinstance(kv_cache_offload, MooncakeKVCacheOffloadConfig):
-        if master_host := os.environ.get("MOONCAKE_MASTER_HOST", "").strip():
-            client_procs = setup_mooncake_client(kv_cache_offload, master_host=master_host)
-        elif not os.environ.get("MOONCAKE_CONFIG_PATH", "").strip():
+        # vLLM's store connector puts its lookup socket in this dir, /tmp by default, where a socket of another
+        # user's run on a shared node would block it. A server_per_rank engine gives each server its own dir.
+        os.environ.setdefault("VLLM_RPC_BASE_PATH", tempfile.mkdtemp(prefix="vllm-rpc-"))
+        # A launcher that already joined this node to the store (SLURM) sets MOONCAKE_CONFIG_PATH instead.
+        store_configured = bool(os.environ.get("MOONCAKE_CONFIG_PATH", "").strip())
+        master_host = os.environ.get("MOONCAKE_MASTER_HOST", "").strip() or (
+            None if store_configured else wired_master_host()
+        )
+        if master_host:
+            client_procs = setup_mooncake_client(
+                kv_cache_offload, master_host=master_host, local_ip=client_ip(master_host, Wiring.from_env())
+            )
+        elif not store_configured:
             raise RuntimeError(
-                "Mooncake KV cache offload requires MOONCAKE_MASTER_HOST or MOONCAKE_CONFIG_PATH "
-                "(run via `rl` on SLURM/Kubernetes, or start `mooncake` separately)"
+                "Mooncake KV cache offload requires a mooncake host in PRL_HOSTS, MOONCAKE_MASTER_HOST or "
+                "MOONCAKE_CONFIG_PATH (start the engine through `inference`, `rl` or `sft`, which start the master, or start "
+                "`mooncake` yourself)"
             )
     logger = get_logger()
     for proc in client_procs:
@@ -523,7 +553,9 @@ def run_mooncake_client(config: MooncakeClientConfig) -> None:
 
 
 def main() -> None:
-    run_mooncake_master(cli(MooncakeMasterConfig))
+    config = cli(MooncakeMasterConfig)
+    start_component("MooncakeMaster", config)
+    run_mooncake_master(config)
 
 
 def client_main() -> None:

@@ -36,7 +36,7 @@ jobs:
                 ((.uses | test("^actions/checkout@")) and .with.persist-credentials != false)
               )
             | filename + ":" + (line | tostring) + ": " + .uses
-          ' .github/workflows/{prerelease,release,image}.yml)
+          ' .github/workflows/{prerelease,release,image,prl-router,prl-router-wheels}.yml)
           if [[ -n "$invalid" ]]; then
             echo "::error::Pin external actions to full commit SHAs and disable checkout credential persistence"
             echo "$invalid"

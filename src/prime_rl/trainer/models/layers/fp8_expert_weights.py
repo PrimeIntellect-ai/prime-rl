@@ -10,7 +10,6 @@ otherwise flip. The input-gradient GEMM's blocks are their transpose.
 
 import torch
 from torch import nn
-from torch.distributed.tensor import DTensor
 
 from prime_rl.trainer.models.kernels.fp8_blocks import cast_weight, transpose_blocks
 from prime_rl.trainer.models.kernels.fp8_utils import (
@@ -23,7 +22,6 @@ from prime_rl.trainer.models.layers.quantized_weights import (
     QuantizedMaster,
     QuantizedWeight,
     cached_operand,
-    wrap_master,
 )
 
 
@@ -184,36 +182,23 @@ class Fp8ExpertMaster(QuantizedMaster):
         return Fp8ExpertWeight(*operands, dtype)
 
 
-def all_gather_expert_weights_in_fp8(experts: nn.Module, shard_size: int, interleave_gate_up: bool = False) -> None:
-    """Make FSDP all-gather ``experts``' 3-D weights as FP8 blocks. Call before ``fully_shard``, which shards them on
-    the expert dimension over ``shard_size`` ranks: each rank casts whole experts, so the blocks and their scales
-    line up after the all-gather only with equal shards. ``interleave_gate_up`` casts the gate_up weight's rows in the
-    gathered experts' interleaved order (`Fp8ExpertMaster`)."""
-    for name, param in list(experts.named_parameters(recurse=False)):
-        if param.ndim != 3:
-            continue
-        if interleave_gate_up and (param.shape[1] % GROUP_ALIGNMENT or param.shape[2] % GROUP_ALIGNMENT):
+class GatheredFp8ExpertMaster(Fp8ExpertMaster):
+    """The master of a gathered FP8 expert weight (`GatheredFp8Compute`): gate_up's blocks are cast in the gathered
+    experts' interleaved row order."""
+
+    @classmethod
+    def expert_master(cls, experts: nn.Module, name: str, num_shards: int):
+        shape = tuple(getattr(experts, name).shape)
+        if shape[1] % GROUP_ALIGNMENT or shape[2] % GROUP_ALIGNMENT:
             raise ValueError(
                 f'model.moe.compute.backend = "gathered" with deepgemm_fp8 casts whole {GROUP_ALIGNMENT} x '
                 f"{GROUP_ALIGNMENT} blocks: the expert weight {name} needs its last two dims to be multiples of "
-                f"{GROUP_ALIGNMENT}, got shape {tuple(param.shape)}"
+                f"{GROUP_ALIGNMENT}, got shape {shape}"
             )
-        if interleave_gate_up and name == "gate_up_proj" and param.shape[1] % (2 * GROUP_ALIGNMENT):
+        if name == "gate_up_proj" and shape[1] % (2 * GROUP_ALIGNMENT):
             raise ValueError(
                 f'model.moe.compute.backend = "gathered" with deepgemm_fp8 pairs each {GROUP_ALIGNMENT}-row block of '
                 f"gate rows with the matching up rows: the expert width (half of gate_up_proj's dim 1) needs to be a "
-                f"multiple of {GROUP_ALIGNMENT}, got gate_up_proj shape {tuple(param.shape)}"
+                f"multiple of {GROUP_ALIGNMENT}, got gate_up_proj shape {shape}"
             )
-        local_experts = param.to_local().shape[0] if isinstance(param, DTensor) else param.shape[0]
-        if local_experts % shard_size:
-            way_out = (
-                'set backend = "grouped", which does not need it'
-                if interleave_gate_up
-                else "set model.moe.compute.fp8_all_gather = false"
-            )
-            raise ValueError(
-                f"model.moe.compute.fp8_all_gather needs this rank's {local_experts} experts to split evenly over the "
-                f"{shard_size} FSDP ranks that shard them; {way_out}"
-            )
-        interleave_rows = interleave_gate_up and name == "gate_up_proj"
-        experts.register_parameter(name, wrap_master(param, lambda t: Fp8ExpertMaster(t, interleave_rows)))
+        return lambda t: cls(t, name == "gate_up_proj")

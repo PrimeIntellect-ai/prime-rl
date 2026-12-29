@@ -12,8 +12,13 @@ from prime_rl.trainer.distributed.per_rank.gathered_dispatcher import GatheredTo
 from prime_rl.trainer.distributed.per_rank.gathered_fp8 import GatheredFp8Compute
 from prime_rl.trainer.distributed.per_rank.transport import nccl_transport
 from prime_rl.trainer.models.kernels.fp8_blocks import cast_weight
-from prime_rl.trainer.models.kernels.fp8_utils import GROUP_ALIGNMENT, grouped_per_block_cast_to_fp8_triton
-from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertWeight, all_gather_expert_weights_in_fp8
+from prime_rl.trainer.models.kernels.fp8_utils import (
+    GROUP_ALIGNMENT,
+    grouped_per_block_cast_to_fp8_triton,
+    ue8m0_for_device,
+)
+from prime_rl.trainer.models.layers.fp8_expert_weights import Fp8ExpertMaster, Fp8ExpertWeight, GatheredFp8ExpertMaster
+from prime_rl.trainer.models.layers.quantized_weights import all_gather_expert_weights
 
 pytestmark = [
     pytest.mark.gpu,
@@ -22,6 +27,11 @@ pytestmark = [
         reason="the FP8 weight casts use Triton fp8e4nv, which needs Hopper (SM90) or newer",
     ),
 ]
+
+requires_sm90 = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="the gathered experts need SM90: its GEMM configs, weight-gradient kernel and fp32 block scales",
+)
 
 BF16_PARAMS = MixedPrecisionPolicy(param_dtype=torch.bfloat16)
 FP8_RTOL = 0.1
@@ -65,16 +75,18 @@ def expert_gather_worker(rank: int, world_size: int, init_file: str) -> None:
     mesh = init_worker(rank, world_size, init_file)
     experts = Experts(experts=4, width=128, latent=256)
     full = {name: param.detach().clone() for name, param in experts.named_parameters()}
-    all_gather_expert_weights_in_fp8(experts, world_size, interleave_gate_up=True)
+    ue8m0 = ue8m0_for_device()
+    all_gather_expert_weights(experts, Fp8ExpertMaster if ue8m0 else GatheredFp8ExpertMaster, world_size)
     fully_shard(experts, mesh=mesh, mp_policy=BF16_PARAMS)
-    for name, interleave in (("gate_up_proj", True), ("down_proj", False)):
+    for name, interleave in (("gate_up_proj", not ue8m0), ("down_proj", False)):
         data, scale = gathered(experts, name)
         weight = full[name].bfloat16()
-        expected_data, expected_scale = cast_weight(weight.contiguous(), interleave=interleave)
-        assert torch.equal(bits(data), bits(expected_data)), f"{name}: gathered FP8 blocks differ on rank {rank}"
-        assert torch.equal(scale, expected_scale), f"{name}: gathered block scales differ on rank {rank}"
+        if not ue8m0:
+            expected_data, expected_scale = cast_weight(weight.contiguous(), interleave=interleave)
+            assert torch.equal(bits(data), bits(expected_data)), f"{name}: gathered FP8 blocks differ on rank {rank}"
+            assert torch.equal(scale, expected_scale), f"{name}: gathered block scales differ on rank {rank}"
         if not interleave:
-            grouped_data, grouped_scale = grouped_per_block_cast_to_fp8_triton(weight, False, GROUP_ALIGNMENT)
+            grouped_data, grouped_scale = grouped_per_block_cast_to_fp8_triton(weight, ue8m0, GROUP_ALIGNMENT)
             assert torch.equal(bits(data), bits(grouped_data)), f"{name}: not the grouped path's cast on rank {rank}"
             assert torch.equal(scale, grouped_scale), f"{name}: not the grouped path's scales on rank {rank}"
     dist.destroy_process_group()
@@ -82,8 +94,9 @@ def expert_gather_worker(rank: int, world_size: int, init_file: str) -> None:
 
 @pytest.mark.parametrize("world_size", [pytest.param(n, marks=needs_gpus(n)) for n in (1, 2, 4)])
 def test_expert_weights_gather_to_the_blocks_of_the_full_master_weight(tmp_path, world_size):
-    """FSDP's FP8 all-gather of 3-D expert weights gives every rank `cast_weight` of the bf16 rounding of the full
-    master weight, with the gate_up rows interleaved, bitwise: the grouped FP8 path's cast of that bf16 weight."""
+    """FSDP's FP8 all-gather of 3-D expert weights gives every rank the grouped FP8 path's cast of the bf16 rounding of
+    the full master weight, bitwise. On SM90 that is also `cast_weight` of it, checked with the gate_up rows
+    interleaved as the gathered experts take them; SM100's power-of-two scales have no interleaved cast."""
     spawn(expert_gather_worker, world_size, tmp_path)
 
 
@@ -133,6 +146,7 @@ def fp8_vs_bf16_worker(rank: int, world_size: int, init_file: str) -> None:
     dist.destroy_process_group()
 
 
+@requires_sm90
 @pytest.mark.parametrize("world_size", [pytest.param(2, marks=needs_gpus(2))])
 def test_fp8_gathered_experts_hand_every_gradient_to_its_leaf(tmp_path, world_size):
     """The FP8 gathered experts (`GatheredFp8Compute`) on the copy engines on 2 ranks give the output and the gradients of the tokens, the
@@ -182,6 +196,7 @@ def nccl_transport_worker(rank: int, world_size: int, init_file: str) -> None:
     dist.destroy_process_group()
 
 
+@requires_sm90
 @pytest.mark.parametrize("world_size", [pytest.param(2, marks=needs_gpus(2))])
 def test_fp8_experts_are_bitwise_the_same_on_nccl_and_copy_engines(tmp_path, world_size):
     """The FP8 gathered experts give bitwise the same output and gradients on the NCCL transport as on the copy
@@ -201,6 +216,7 @@ def fp8_dispatch_worker(rank: int, world_size: int, init_file: str) -> None:
     dist.destroy_process_group()
 
 
+@requires_sm90
 @pytest.mark.parametrize("world_size", [pytest.param(2, marks=needs_gpus(2))])
 def test_fp8_dispatch_changes_only_the_gate_up_weight_gradient(tmp_path, world_size):
     """With ``fp8_dispatch`` the FP8 gathered experts give bitwise the same output and input, routing-weight and

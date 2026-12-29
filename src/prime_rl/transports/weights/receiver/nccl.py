@@ -1,4 +1,4 @@
-from prime_rl.transports.weights.base import resolve_weight_broadcast_host
+from prime_rl.transports.weights.base import trainer_host
 from prime_rl.transports.weights.receiver.base import WeightReceiver
 
 
@@ -10,7 +10,7 @@ class NCCLWeightReceiver(WeightReceiver):
 
     async def initialize(self) -> None:
         await self.admin_plane.initialize_nccl(
-            host=resolve_weight_broadcast_host(self.config.host),
+            host=trainer_host(),
             port=self.config.port,
             timeout=self.config.timeout,
             inference_world_size=self.config.inference_world_size,

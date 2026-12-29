@@ -7,6 +7,7 @@ from torch import nn
 from prime_rl.configs.components.trainer.model import DSABackend
 from prime_rl.trainer.models.kernels import cudnn_flashmla_error
 from prime_rl.trainer.models.kernels.fp8_indexer import fp8_indexer
+from prime_rl.trainer.models.kernels.fp8_utils import e4m3_round_trip
 from prime_rl.trainer.models.layers.attn import quadratic_attention_flops
 from prime_rl.trainer.models.layers.norms import LayerNorm, RMSNorm, RMSNormConfig
 from prime_rl.trainer.models.layers.rotary_emb import rotate_half
@@ -35,6 +36,7 @@ class SparseMlaAttentionArgs:
     index_head_dim: int
     index_topk: int
     dsa_backend: DSABackend
+    fp8_kv: bool = False
     use_index_cache: bool = False
     skip_topk: bool = False
 
@@ -159,6 +161,19 @@ class GlmMoeDsaAttention(nn.Module):
 
         self.cp_context = CPContext()
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Split q_b_proj per head; kv_b_proj, down-projections, indexer, and o_proj stay whole (DeepSeek-V4.1)
+        partitions: dict[nn.Parameter, tuple[int, ...] | None] = (
+            {p: None for p in self.indexer.parameters()} if self.indexer is not None else {}
+        )
+        return partitions | {
+            self.q_b_proj.weight: (self.qk_head_dim,) * self.num_heads,
+            self.kv_b_proj.weight: None,
+            self.q_a_proj.weight: None,
+            self.kv_a_proj_with_mqa.weight: None,
+            self.o_proj.weight: None,
+        }
+
     def attention_flops(self, seq_len: int) -> int:
         # MLA counted un-absorbed (qk = nope + rope); sparse attention attends `index_topk` tokens, and
         # the indexer scores every token with its own heads, forward only (it runs under no_grad).
@@ -177,7 +192,16 @@ class GlmMoeDsaAttention(nn.Module):
         q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
         k_compressed, k_rope = compressed_kv.split([self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
-        return q_latent, self.kv_a_layernorm(k_compressed), k_rope
+        if not self.args.fp8_kv:
+            return q_latent, self.kv_a_layernorm(k_compressed), k_rope
+        # vLLM's FP8 cache insert casts the fp32 RMSNorm output to e4m3, without a bf16 step in between.
+        k_fp32 = k_compressed.float()
+        k_fp32 = k_fp32 * torch.rsqrt(k_fp32.square().mean(-1, keepdim=True) + self.kv_a_layernorm.variance_epsilon)
+        k_compressed_normed = e4m3_round_trip(k_fp32 * self.kv_a_layernorm.weight.float(), k_compressed.dtype)
+        return q_latent, k_compressed_normed, k_rope
+
+    def _rope_input(self, x: torch.Tensor) -> torch.Tensor:
+        return x.float() if self.args.fp8_kv else x
 
     def mla_up_proj(
         self,
@@ -201,17 +225,23 @@ class GlmMoeDsaAttention(nn.Module):
             cos_local, sin_local = cos_full, sin_full
 
         q_rope_r = q_rope.transpose(1, 2)  # [B, H, S_local, rope_dim]
-        q_rope_r = apply_rope_interleave_single(q_rope_r, cos_local, sin_local)
+        q_rope_r = apply_rope_interleave_single(self._rope_input(q_rope_r), cos_local, sin_local)
         q_rope = q_rope_r.transpose(1, 2)
 
         k_rope_r = k_rope_full.unsqueeze(1)  # [B, 1, S_full, rope_dim]
-        k_rope_r = apply_rope_interleave_single(k_rope_r, cos_full, sin_full)
+        k_rope_r = apply_rope_interleave_single(self._rope_input(k_rope_r), cos_full, sin_full)
         k_rope_full = k_rope_r.squeeze(1)
 
         kv_b_w = self.kv_b_proj.weight.view(self.num_heads, self.qk_nope_head_dim + self.v_head_dim, self.kv_lora_rank)
         w_k_nope = kv_b_w[:, : self.qk_nope_head_dim, :]
         w_v = kv_b_w[:, self.qk_nope_head_dim :, :]
         q_absorbed = torch.einsum("bshd,hdk->bshk", q_nope, w_k_nope)
+
+        if self.args.fp8_kv:
+            # vLLM's SM10x FP8 attention reads unscaled e4m3 queries and keys; it casts the RoPE parts from fp32.
+            q_absorbed = e4m3_round_trip(q_absorbed, q_absorbed.dtype)
+            q_rope = e4m3_round_trip(q_rope, q_absorbed.dtype)
+            k_rope_full = e4m3_round_trip(k_rope_full, k_compressed_normed_full.dtype)
 
         sparse_q = torch.cat([q_absorbed, q_rope], dim=-1)
         sparse_kv = torch.cat([k_compressed_normed_full, k_rope_full], dim=-1).unsqueeze(2)

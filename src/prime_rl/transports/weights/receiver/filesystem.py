@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 
-from prime_rl.orchestrator.clients import load_lora_adapter
 from prime_rl.transports.weights.base import FINISHED_MARKER, RECEIVER_READY_MARKER, SENDER_READY_MARKER
 from prime_rl.transports.weights.receiver.base import WeightReceiver
 from prime_rl.utils.pathing import marker_exists
@@ -25,6 +24,6 @@ class FileSystemWeightReceiver(WeightReceiver):
                     self._ack(step)
             await asyncio.sleep(0.1)
         if (weights_dir / "adapter_config.json").exists():
-            await load_lora_adapter(self.admin_plane, self.model_name, weights_dir, step)
+            await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step)
         else:
             await self.admin_plane.update_weights(weights_dir, transport="filesystem", step=step)
