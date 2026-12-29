@@ -951,8 +951,11 @@ class CheckpointManager:
             return
         with self._finishing():
             self._close()
+        if self.remote is not None:
+            # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
+            torch.distributed.barrier(group=get_dcp_group())
 
-    def _close(self, *, sync_ranks: bool = True) -> None:
+    def _close(self) -> None:
         if self._closed:
             return
         self._wait(None)
@@ -962,9 +965,6 @@ class CheckpointManager:
             self.deleting = None
         if self.sync is not None:
             self._stop_sync()
-        if sync_ranks and self.remote is not None:
-            # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
-            torch.distributed.barrier(group=get_dcp_group())
         self._closed = True
 
     def _stop_sync(self) -> None:
@@ -1507,7 +1507,7 @@ class CheckpointManager:
             self.logger.warning("Stopping: finishing the checkpoint uploads first")
         try:
             # No post-close collectives run before exit_now(143), and the main thread may be blocked on get_dcp_group().
-            self._close(sync_ranks=False)
+            self._close()
         except Exception as error:
             self.logger.error(f"Stopping without a finished checkpoint: {error}")
         self.logger.warning("Stopping on SIGTERM")
@@ -1705,6 +1705,11 @@ class CheckpointManager:
         """Delete past checkpoints by the disk's and the remote's keep_last and keep_interval policies. With a remote,
         the deletions are queued on node 0's sync process after the uploads, so a step never leaves the disk before it
         is in the remote."""
+        if self.world.is_master and (deleting := self.deleting) is not None and not deleting.done():
+            self.logger.warning(
+                "Past checkpoints are deleted slower than new ones are saved; waiting for the deletions"
+            )
+            deleting.result()
         with self._finishing():
             self._maybe_clean()
 
@@ -1718,11 +1723,6 @@ class CheckpointManager:
         # can take minutes on a parallel FS, so it runs in the background; with one, node 0's sync process (the
         # master's) deletes it after its upload.
         if self.world.is_master:
-            if self.deleting is not None and not self.deleting.done():
-                self.logger.warning(
-                    "Past checkpoints are deleted slower than new ones are saved; waiting for the deletions"
-                )
-                self.deleting.result()
             for step in self.ckpt_steps:
                 if step in steps_to_keep:
                     continue
