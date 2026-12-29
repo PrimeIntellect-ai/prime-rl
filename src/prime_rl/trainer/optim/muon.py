@@ -617,7 +617,7 @@ class Muon(Optimizer):
         params: Iterable[dict],
         *,
         lr: float,
-        mu: float = 0.95,
+        mu: float = 0.9,
         betas: tuple[float, float] = (0.9, 0.95),
         weight_decay: float = 0.01,
         epsilon: float = 1e-8,

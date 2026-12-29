@@ -161,7 +161,7 @@ class MuonConfig(BaseOptimizerConfig):
 
     type: Literal["muon"] = "muon"
 
-    mu: float = Field(0.95, ge=0)
+    mu: float = Field(0.9, ge=0)
     """Momentum factor for the Muon algorithm."""
 
     update_rms: float = Field(0.18, gt=0, allow_inf_nan=False)
