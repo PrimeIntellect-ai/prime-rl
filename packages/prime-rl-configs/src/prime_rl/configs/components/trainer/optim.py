@@ -167,6 +167,10 @@ class MuonConfig(BaseOptimizerConfig):
 
     type: Literal["muon"] = "muon"
 
+    offload_defer_momentum: bool = False
+    """With full CPU offload, update matrix momentum once from the complete BF16 gradient sum.
+    This reduces CPU memory traffic during gradient accumulation and changes FP32 rounding."""
+
     mu: float = Field(0.95, ge=0)
     """Momentum factor for the Muon algorithm."""
 
