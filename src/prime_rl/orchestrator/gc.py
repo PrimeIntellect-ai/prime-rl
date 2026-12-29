@@ -32,6 +32,7 @@ class GarbageCollector:
     def __init__(self, interval: int):
         assert interval > 0, "gc interval must be a positive integer"
         self.interval = interval
+        self.last_step: int | None = None
         self.started_at: float | None = None
         self.max_pause = 0.0
         self.total_pause = 0.0
@@ -51,7 +52,10 @@ class GarbageCollector:
         )
 
     def run(self, step: int) -> None:
-        if step > 0 and step % self.interval == 0:
+        # A rollout checkpoint can skip calls across a boundary. On resume, count only from the first step.
+        previous = step - 1 if self.last_step is None else self.last_step
+        self.last_step = step
+        if step > 0 and step // self.interval > previous // self.interval:
             start = time.perf_counter()
             freed = gc.collect()
             get_logger().info(
