@@ -135,8 +135,9 @@ class EngineSection(BaseConfig):
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 """NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
 ``k``."""
-MODELEXPRESS_BASE_PORTS = {"MX_METADATA_PORT": 5555, "MX_WORKER_GRPC_PORT": 6555}
-"""Where ModelExpress' loader listens for engines that copy the weights: on these ports, plus the index of the GPU."""
+MODELEXPRESS_BASE_PORTS = {"MX_METADATA_PORT": 5855, "MX_WORKER_GRPC_PORT": 6855}
+"""Where ModelExpress' loader listens for engines that copy the weights: on these ports, plus the index of the GPU. Its
+own defaults, 5555 and 6555, are those of the rollout transport and of the trainer's manifests."""
 
 
 class EngineConfig(EngineSection, ComponentConfig):

@@ -157,6 +157,7 @@ def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict
         # Without another engine to copy from, MX would load from disk with InstantTensor, which leaves parts of the
         # weights 0 when an engine has several ranks
         env["MX_INSTANT_TENSOR"] = "0"
+        env |= {name: str(port) for name, port in MODELEXPRESS_BASE_PORTS.items()}
     if wiring.is_local:
         return env
     # FlashInfer autotune results on shared storage, so a restart reuses them on any host. A directory per node gives

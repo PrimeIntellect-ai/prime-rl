@@ -363,8 +363,8 @@ def test_servers_that_share_their_weights_listen_on_their_own_ports():
     }
     config = EngineConfig(server_per_rank=True, vllm=vllm)
     servers = rank_servers(config, Wiring({"engine": ["node-0"]}, "engine", 0), [0, 1, 2, 3])
-    assert [server.env["MX_METADATA_PORT"] for server in servers] == ["5555", "5557"]
-    assert [server.env["MX_WORKER_GRPC_PORT"] for server in servers] == ["6555", "6557"]
+    assert [server.env["MX_METADATA_PORT"] for server in servers] == ["5855", "5857"]
+    assert [server.env["MX_WORKER_GRPC_PORT"] for server in servers] == ["6855", "6857"]
 
 
 def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path: Path):

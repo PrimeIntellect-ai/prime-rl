@@ -2976,6 +2976,7 @@ ENTRYPOINTS = {
     "rl-multi-node-modelexpress": lambda: rl_config(
         deployment=MULTI_NODE_RL, inference={}, slurm={}, weight_broadcast=MODELEXPRESS
     ),
+    "rl-engine-copies-weights": lambda: rl_config(inference={"vllm": {"load_format": "modelexpress"}}),
     "sft": lambda: SFTConfig(),
     "sft-online-eval": lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}),
     "sft-online-eval-modelexpress": lambda: SFTConfig.model_validate(
