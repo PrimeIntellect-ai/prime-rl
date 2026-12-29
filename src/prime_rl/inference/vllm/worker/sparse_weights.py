@@ -66,19 +66,22 @@ def _places(write, r, c, mask):
 
 
 @triton.jit
-def _apply_kernel(
+def _changes_kernel(
     pages,
     starts,
     tables,
     writes,
     num_cols,
     addresses,
+    sums,
     BITS: tl.constexpr,
     PARAM_BITS: tl.constexpr,
     SHIFT: tl.constexpr,
     MAX_WRITES: tl.constexpr,
+    WRITE: tl.constexpr,
 ):
-    """Write each change to every place where the engine keeps its element."""
+    """Write each change to every place where the engine keeps its element, or only add up what that would add to the
+    checksums of the live weights."""
     pid = tl.program_id(0)
     page = tl.load(pages + pid)
     at = tl.load(starts + pid) + tl.arange(0, 1024)
@@ -89,12 +92,20 @@ def _apply_kernel(
     name = tl.load(tables + page * 5 + 4)
     width = tl.load(num_cols + name)
     row, col = index // width, index % width
+    added = tl.full([1024], 0, tl.int64)
     for k in tl.static_range(MAX_WRITES):
         write = writes + (name * MAX_WRITES + k) * 12
         r, c = row - tl.load(write), col - tl.load(write + 2)
         hit = mask & (r >= 0) & (r < tl.load(write + 1)) & (c >= 0) & (c < tl.load(write + 3))
         param = tl.load(addresses + tl.load(write + 4)).to(tl.pointer_type(PARAM_BITS))
-        tl.store(param + _places(write, r, c, hit), value.to(PARAM_BITS) << SHIFT, mask=hit)
+        place = param + _places(write, r, c, hit)
+        if WRITE:
+            tl.store(place, value.to(PARAM_BITS) << SHIFT, mask=hit)
+        else:
+            live = tl.load(place, mask=hit, other=0) >> SHIFT
+            added += tl.where(hit, value.to(tl.int64) - live.to(tl.int64), 0)
+    if not WRITE:
+        tl.atomic_add(sums + name, tl.sum((index + 1) * added))
 
 
 @triton.jit
@@ -459,7 +470,10 @@ class SparseWeights:
         model."""
         self.device = device
         self.held_version: int | None = None
-        """The version in the live parameters, None if that is unknown, as after a load from disk."""
+        """The version in the live parameters, None if that is unknown, as after a load from disk or from another
+        engine."""
+        self.sums: torch.Tensor | None = None
+        """The checksums of the elements of every tensor that this worker holds, at that version."""
 
         with together(self.device):
             self.stream = torch.cuda.Stream(device)
@@ -491,16 +505,22 @@ class SparseWeights:
         self._thread.shutdown()
         self.reader.memory.close()
 
-    def _mismatch(self, expected: torch.Tensor) -> str | None:
-        """Which live weights of the tensor-parallel group do not have the trainer's checksums, None if all do."""
-        with together(self.device):
-            self.writes.narrow()
-            # What the engine computes from the weights once, such as the matrices of latent attention
-            finalize_model_weights(self.writes.model)
-            live = torch.zeros_like(expected)
-            live[self.held] = self.writes.checksums()
-        wrong = self.whole & (live != expected)
-        wrong |= self.once & (sum_over_group(live) != expected)
+    def _finish_writes(self) -> None:
+        """Bring what the engine derives from the written weights up to date."""
+        self.writes.narrow()
+        # What the engine computes from the weights once, such as the matrices of latent attention
+        finalize_model_weights(self.writes.model)
+
+    def _live_sums(self) -> torch.Tensor:
+        """The checksums of the live elements of every tensor."""
+        sums = torch.zeros(len(self.names), dtype=torch.int64, device=self.device)
+        sums[self.held] = self.writes.checksums()
+        return sums
+
+    def _mismatch(self, sums: torch.Tensor, expected: torch.Tensor) -> str | None:
+        """Which weights of the tensor-parallel group do not have the trainer's checksums, None if all do."""
+        wrong = self.whole & (sums != expected)
+        wrong |= self.once & (sum_over_group(sums) != expected)
         wrong = wrong.nonzero().flatten().tolist()
         if not anywhere(bool(wrong), self.device):
             return None
@@ -520,7 +540,7 @@ class SparseWeights:
 
     @torch.no_grad()
     def pull(self, version_uid: str, version: int) -> None:
-        """Read the changes of a version from the trainer and check them. Leaves the live weights alone."""
+        """Read the changes that lead to a version from the trainer and check them. Leaves the live weights alone."""
         start = time.perf_counter()
         torch.cuda.set_device(self.device)
         changes, states = self.reader.read(version_uid, version, self.held_version)
@@ -531,11 +551,14 @@ class SparseWeights:
                 logger.warning("The changes of v%d do not match their checksums", version)
                 pages = None
             expected = torch.from_numpy(states.view(np.int64)).to(self.device)
+            if self.held_version is None and self.not_compared:
+                # The checksums cannot tell whether this worker holds the trainer's weights
+                pages = None
+            # Several updates can change the same element, and the later ones do not replace what is live now
+            is_one = pages is not None and self.sums is not None and self.reader.num_updates == 1
+            sums = self.sums + self._added(pages) if is_one else None
         self.stream.synchronize()
-        if self.held_version is None and self.not_compared:
-            # The checksums cannot tell whether this worker holds the trainer's weights
-            pages = None
-        self._pulled = version_uid, version, pages, expected
+        self._pulled = version_uid, version, pages, sums, expected
         if pages is not None:
             num_gb, check_s = self.reader.num_bytes / 1e9, time.perf_counter() - start - read_s
             message = "Pulled the changes of v%d: %.4f GB in %.3fs, checked in %.3fs"
@@ -563,40 +586,65 @@ class SparseWeights:
             _check_kernel[(len(programs[0]),)](*programs, table, sums, BITS=types["BITS"])
         return torch.equal(sums, torch.from_numpy(changes.checksums.view(np.int64)).to(self.device))
 
-    def _write(self, pages: list[tuple[torch.Tensor, list[tuple]]], addresses: torch.Tensor) -> None:
-        writes = self.writes
+    def _run_on_changes(self, pages: list[tuple[torch.Tensor, list[tuple]]], sums: torch.Tensor, write: bool) -> None:
+        writes, addresses = self.writes, self.writes.addresses()
         for table, variants in pages:
             for programs, types in variants:
-                _apply_kernel[(len(programs[0]),)](*programs, table, writes.writes, writes.num_cols, addresses, **types)
+                _changes_kernel[(len(programs[0]),)](
+                    *programs, table, writes.writes, writes.num_cols, addresses, sums, **types, WRITE=write
+                )
 
-    def _read_all_from_trainer(self, version_uid: str, addresses: torch.Tensor) -> None:
+    def _write(self, pages: list[tuple[torch.Tensor, list[tuple]]]) -> None:
+        self._run_on_changes(pages, self.held, write=True)
+
+    def _added(self, pages: list[tuple[torch.Tensor, list[tuple]]]) -> torch.Tensor:
+        """What it would add to the checksum of each tensor to write these changes now: 0 once they are written."""
+        held = torch.zeros(len(self.held), dtype=torch.int64, device=self.device)
+        self._run_on_changes(pages, held, write=False)
+        added = torch.zeros(len(self.names), dtype=torch.int64, device=self.device)
+        added[self.held] = held
+        return added
+
+    def _read_all_from_trainer(self, version_uid: str) -> None:
         """Write every weight that this worker holds from the trainer's copy into the live parameters. The checksums
         of the version tell afterwards whether they are right, wherever they came from."""
         for changes in self.reader.read_all(version_uid, self.every_offset.data_ptr()):
-            self._write([self._pages_on_gpu(part) for part in changes], addresses)
+            self._write([self._pages_on_gpu(part) for part in changes])
             torch.cuda.current_stream().synchronize()
 
     @torch.no_grad()
     def apply(self) -> None:
         """Bring the live parameters to the pulled version: write its changes, or all weights if they do not lead on
         from what is here. Returns only if the checksums are then the trainer's."""
-        version_uid, version, pages, expected = self._pulled
-        self.held_version = None
+        version_uid, version, pages, sums, expected = self._pulled
+        self.held_version = self.sums = None
         mismatch = "its changes do not lead on from the weights here"
         if not anywhere(pages is None, self.device):
-            with together(self.device):
-                self._write(pages, self.writes.addresses())
-            mismatch = self._mismatch(expected)
+            start = time.perf_counter()
+            is_checked = not anywhere(sums is None, self.device)
+            # Known before anything is written if the checksums of the live weights are
+            mismatch = self._mismatch(sums, expected) if is_checked else None
+            if mismatch is None:
+                with together(self.device):
+                    self._write(pages)
+                    if is_checked and self._added(pages).any():
+                        raise RuntimeError(f"The changes of v{version} did not reach the live weights")
+                    self._finish_writes()
+                    sums = sums if is_checked else self._live_sums()
+                mismatch = None if is_checked else self._mismatch(sums, expected)
+            seconds, known = time.perf_counter() - start, "their" if is_checked else "all"
+            logger.info("Wrote the changes of v%d in %.3fs, with %s checksums compared", version, seconds, known)
         for _ in range(MAX_FULL_READS):
             if mismatch is None:
                 break
             logger.info("Reading all weights of v%d: %s", version, mismatch)
             start = time.perf_counter()
             with together(self.device):
-                # The post-load hooks may have moved parameters
-                self._read_all_from_trainer(version_uid, self.writes.addresses())
+                self._read_all_from_trainer(version_uid)
+                self._finish_writes()
+                sums = self._live_sums()
             logger.info("Read all weights of v%d in %.3fs", version, time.perf_counter() - start)
-            mismatch = self._mismatch(expected)
+            mismatch = self._mismatch(sums, expected)
         if mismatch is not None:
             raise RuntimeError(f"After reading all weights of v{version} {MAX_FULL_READS} times, {mismatch}")
-        self.held_version = version
+        self.held_version, self.sums = version, sums

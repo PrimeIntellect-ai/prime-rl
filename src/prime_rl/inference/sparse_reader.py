@@ -20,7 +20,18 @@ from modelexpress.nixl_transfer import NixlTransferManager
 from modelexpress_rl import refit_pb2 as pb
 from modelexpress_rl import refit_pb2_grpc as rpc
 
-from prime_rl.utils.sparse_weights import ITEMSIZES, PAGE, Header, Index, Layout, checksum, held_pages, runs
+from prime_rl.utils.sparse_weights import (
+    HEADER_BYTES,
+    ITEMSIZES,
+    PAGE,
+    Header,
+    Index,
+    Layout,
+    Update,
+    checksum,
+    held_pages,
+    runs,
+)
 
 READ_TIMEOUT_S = 60
 LEASE_S = 20
@@ -31,7 +42,7 @@ BATCH_BYTES = 512 * 1024**2
 
 
 class RemotePart(NamedTuple):
-    """A part in the memory of a trainer rank: the buffer with its changes, and the copy of all its weights."""
+    """A part in the memory of a trainer rank: the buffer with its log of changes, and the copy of all its weights."""
 
     agent: str
     changes: int
@@ -163,22 +174,13 @@ class SparseReader:
     def __init__(self, memory: TrainerMemory, version_uid: str):
         """Read what stays the same between versions: the layouts of all parts."""
         self.memory = memory
-        size = Header.STRUCT.size
+        self._index_buffer = self._changes_buffer = None
         with memory.open(version_uid) as remote:
-            buffer = memory.larger(None, size * len(remote))
-            views = buffer.memory[: size * len(remote)].split(size)
-            memory.read([(part.agent, part.device, part.changes, view) for part, view in zip(remote, views)])
-            self.headers = [Header.unpack(view.numpy().tobytes()) for view in views]
-            sizes = [header.layout_bytes for header in self.headers]
-            self._index_buffer, self._changes_buffer = memory.larger(buffer, sum(sizes)), None
-            views = self._index_buffer.memory[: sum(sizes)].split(sizes)
-            memory.read(
-                [
-                    (part.agent, part.device, part.changes + header.layout_at, view)
-                    for part, header, view in zip(remote, self.headers, views)
-                ]
+            headers = self._read_headers(remote)
+            views = self._read_index(
+                [(part, header.layout_at, header.layout_bytes) for part, header in zip(remote, headers)]
             )
-        for header, view in zip(self.headers, views):
+        for header, view in zip(headers, views):
             if checksum(view.numpy().view("<u8")) != header.layout_checksum:
                 raise RuntimeError("A layout does not match its checksum")
         self.layouts = [Layout.decode(view.numpy().tobytes()) for view in views]
@@ -194,38 +196,61 @@ class SparseReader:
         self._pages = [held_pages(layout, rows) for layout in self.layouts]
 
     def read(self, version_uid: str, version: int, held: int | None) -> tuple[list[PageChanges] | None, np.ndarray]:
-        """The changes of a version, or None if they do not lead on from the held one, and the checksum of every
-        tensor after it. With None as the held one, the changes of a version that is its own base version lead on:
-        there are none, and the checksums say whether the engine holds it."""
+        """The changes that lead from the held version to this one, to be written in their order, or None if the log
+        does not have them all, and the checksum of every tensor after them. With None as the held one, all changes
+        that the log has. They lead on from any version that is not older, and also from a mix of such versions, which
+        a copy of an engine can be. The checksums say whether that was so."""
         with self.memory.open(version_uid) as remote:
-            sizes = [header.layout_at for header in self.headers]
-            self._index_buffer = self.memory.larger(self._index_buffer, sum(sizes))
-            views = self._index_buffer.memory[: sum(sizes)].split(sizes)
-            starts = [(part.agent, part.device, part.changes) for part in remote]
-            self.memory.read([(*start, view) for start, view in zip(starts, views, strict=True)])
-            headers, indexes = zip(*(self._check_index(*x, version) for x in zip(self.headers, views)))
-            leads_on = all(x.base_version == (version if held is None else held) for x in headers)
-            changes = self._read_changes(remote, indexes) if leads_on else None
+            headers = self._read_headers(remote)
+            chains = [header.updates_to(version, held) for header in headers]
+            leads_on = None not in chains
+            if not leads_on:
+                # Only for the checksums
+                chains = [header.updates_to(version, version) for header in headers]
+            updates = [(number, update) for number, chain in enumerate(chains) for update in chain]
+            views = self._read_index(
+                [(remote[number], update.index_at, headers[number].index_bytes) for number, update in updates]
+            )
+            found = [
+                (number, headers[number], update, self._check_index(headers[number], update, view))
+                for (number, update), view in zip(updates, views)
+            ]
+            changes = self._read_changes(remote, found) if leads_on else None
+        self.num_updates = max(map(len, chains), default=0)
         states = np.zeros(len(self.tensors), np.uint64)
-        for tensors, index in zip(self._piece_tensors, indexes):
-            np.add.at(states, tensors, index.states)
+        for number, _, update, index in found:
+            if update.version == version:
+                np.add.at(states, self._piece_tensors[number], index.states)
         return changes, states
 
-    def _check_index(self, known: Header, view: torch.Tensor, version: int) -> tuple[Header, Index]:
-        header = Header.unpack(view.numpy()[: Header.STRUCT.size].tobytes())
-        if header.layout_checksum != known.layout_checksum or header.version != version:
-            raise RuntimeError(f"Told to read v{version}, but found v{header.version} or another layout")
-        index = Index(view.numpy()[header.index_at :], header.num_pages, header.num_pieces)
-        if checksum(index.words) != header.index_checksum:
-            raise RuntimeError("An index does not match its checksum")
-        return header, index
+    def _read_headers(self, remote: list[RemotePart]) -> list[Header]:
+        views = self._read_index([(part, 0, HEADER_BYTES) for part in remote])
+        return [Header.unpack(view.numpy()[: Header.STRUCT.size].tobytes()) for view in views]
 
-    def _read_changes(self, remote: list[RemotePart], indexes: list[Index]) -> list[PageChanges]:
+    def _read_index(self, ranges: list[tuple[RemotePart, int, int]]) -> list[torch.Tensor]:
+        """Bytes of the parts' buffers with changes, from a start on. They stay in place until the next call."""
+        sizes = [size for _, _, size in ranges]
+        self._index_buffer = self.memory.larger(self._index_buffer, sum(sizes))
+        views = self._index_buffer.memory[: sum(sizes)].split(sizes)
+        self.memory.read(
+            [(part.agent, part.device, part.changes + start, view) for (part, start, _), view in zip(ranges, views)]
+        )
+        return list(views)
+
+    def _check_index(self, header: Header, update: Update, view: torch.Tensor) -> Index:
+        index = Index(view.numpy(), header.num_pages, header.num_pieces)
+        if checksum(index.words) != update.index_checksum:
+            raise RuntimeError("An index does not match its checksum")
+        return index
+
+    def _read_changes(
+        self, remote: list[RemotePart], updates: list[tuple[int, Header, Update, Index]]
+    ) -> list[PageChanges]:
         reads, changes, num_bytes = [], [], 0
-        for source, header, layout, tensors, pages, index in zip(
-            remote, self.headers, self.layouts, self._piece_tensors, self._pages, indexes
-        ):
+        for number, header, update, index in updates:
+            source, layout, tensors = remote[number], self.layouts[number], self._piece_tensors[number]
             itemsize = ITEMSIZES[layout.dtype]
+            pages = self._pages[number]
             pages = pages[index.counts[pages] > 0]
             if not len(pages):
                 continue
@@ -236,7 +261,8 @@ class SparseReader:
             padded = -(-sizes // 8) * 8
             placed = num_bytes + np.cumsum(padded).reshape(sizes.shape) - padded
             num_bytes += int(padded.sum())
-            addresses = np.stack([header.offsets_at + 2 * begins, header.values_at + itemsize * begins], 1)
+            offsets_at, values_at = header.changes_at(update)
+            addresses = np.stack([offsets_at + 2 * begins, values_at + itemsize * begins], 1)
             reads += zip(
                 [source] * sizes.size,
                 (source.changes + addresses).ravel().tolist(),

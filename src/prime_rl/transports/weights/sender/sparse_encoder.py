@@ -272,7 +272,7 @@ class SparseEncoder:
 
 class _Part:
     """The pieces of one dtype: their bits in the last version, the tables of the kernels, and the buffer with the
-    changes. Engines read the changes, or all bits."""
+    changes of the last versions. Engines read the changes, or all bits."""
 
     def __init__(
         self,
@@ -291,8 +291,8 @@ class _Part:
             "BITS": _TL_BITS[self.itemsize],
         }
         numel = self.layout.numel
-        # An optimizer step changes nearly every fp32 value
-        capacity = numel if self.itemsize >= 4 else max(math.ceil(numel * buffer_fraction), min(numel, 4096))
+        # An optimizer step changes nearly every fp32 value, of which there are few
+        capacity = 8 * numel if self.itemsize >= 4 else max(math.ceil(numel * buffer_fraction), min(numel, 4096))
         self.buffer = PartBuffer(self.layout, self.itemsize, capacity)
         self.memory = empty_pinned((self.buffer.num_bytes,), torch.uint8)
         self.buffer.attach(self.memory.numpy())
@@ -300,6 +300,8 @@ class _Part:
         self.old: torch.Tensor | None = None
         """The last version on the GPU, only between ``snapshot`` and ``write``."""
         self.num_changes = 0
+        self.states = np.zeros(len(pieces), np.uint64)
+        """The pieces' checksums."""
 
         header = self.buffer.header
         counts = np.array([piece.count for piece in pieces], np.int64)
@@ -319,8 +321,7 @@ class _Part:
         self.blocks = table(counts), table(block_pieces, torch.int32), table(block_starts)
         self.starts, self.block_pages = table([piece.start for piece in pieces]), table(block_pages, torch.int32)
         self.last_blocks = table(np.searchsorted(block_pages, np.arange(header.num_pages), side="right") - 1)
-        address = device_address(self.memory)
-        self.outputs = table([address + header.offsets_at, address + header.values_at])
+        self.address = device_address(self.memory)
 
     def _live(self, addresses: dict[str, int]) -> torch.Tensor:
         live = np.array([addresses[key] for key, _ in self.sources], np.int64) + self.source_offsets
@@ -341,16 +342,16 @@ class _Part:
         self.old = torch.empty(self.previous.numel(), dtype=torch.uint8, device=self.held.device)
         states = self._copy_live(addresses, self._last())
         # Forward passes change some buffers, such as a router's bias, so these differ from the last version already
-        for number in np.flatnonzero(states != self.buffer.index.states):
+        for number in np.flatnonzero(states != self.states):
             at = int(self.places[number]) * self.itemsize
             piece = slice(at, at + self.layout.pieces[number].count * self.itemsize)
             self.old[piece].copy_(self.previous[piece])
 
     @property
     def fill(self) -> float:
-        """How much of the buffer the counted changes need. They do not fit if it is more than 1. 0 for a buffer that
-        has room for every element."""
-        capacity = self.buffer.header.capacity
+        """How much of the log the counted changes need. They do not fit if it is more than 1. 0 for a log that has room
+        for every element."""
+        capacity = self.buffer.capacity
         return self.num_changes / capacity if capacity < self.layout.numel else 0.0
 
     def count(self, addresses: dict[str, int]) -> None:
@@ -362,22 +363,25 @@ class _Part:
         _count_kernel[grid](*tables, self.starts, counts, states, **self.constants)
         self.ends = counts.cumsum(0)
         self.num_changes = int(self.ends[-1])
-        self.buffer.index.states[:] = states.cpu().numpy().view(np.uint64)
+        self.states = states.cpu().numpy().view(np.uint64)
 
     def write(self, addresses: dict[str, int], version: int, base_version: int) -> None:
-        grid, index = (len(self.block_pages),), self.buffer.index
+        if base_version == version:
+            self.num_changes = 0
+        grid, (update, index) = (len(self.block_pages),), self.buffer.begin(version, base_version, self.num_changes)
+        index.states[:] = self.states
         if base_version == version:
             self._copy_live(addresses, self.held)
             index.first[:] = index.counts[:] = index.checksums[:] = 0
-            self.num_changes = 0
         else:
             checksums = torch.zeros(self.buffer.header.num_pages, dtype=torch.int64, device=self.held.device)
             tables = self._live(addresses), self._last(), self.held, *self.blocks
-            _write_kernel[grid](*tables, self.block_pages, self.ends, checksums, self.outputs, **self.constants)
+            outputs = torch.tensor(self.buffer.header.changes_at(update), device=self.held.device) + self.address
+            _write_kernel[grid](*tables, self.block_pages, self.ends, checksums, outputs, **self.constants)
             page_ends = self.ends[self.last_blocks].cpu().numpy()
             index.first[:] = np.concatenate([[0], page_ends[:-1]])
             index.counts[:] = page_ends - index.first
             # Copying them waits for the kernel, whose changes are then in host memory
             index.checksums[:] = checksums.cpu().numpy().view(np.uint64)
         self.old = None
-        self.buffer.seal(version, base_version, self.num_changes)
+        self.buffer.seal(update, index)

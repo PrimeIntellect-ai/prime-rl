@@ -299,28 +299,64 @@ def test_engine_holds_the_trainers_bits_after_every_step(pair):
     assert not sparse.reader.memory.full_reads
 
 
-@pytest.mark.parametrize("reason", ["missed a version", "too many changes", "damaged changes"])
+def test_an_engine_that_missed_versions_catches_up_from_the_log(pair):
+    trainer, engine, encoder, sparse = pair
+    for version in range(1, 8):
+        train(trainer)
+        send(encoder, version, version - 1)
+        if version in (1, 3, 5, 7):
+            sparse.pull("", version)
+            sparse.apply()
+            assert_same(trainer, engine)
+    assert not sparse.reader.memory.full_reads
+
+
+def test_a_copy_of_an_engine_that_was_updated_meanwhile_catches_up_from_the_log(connect):
+    """It has weights of several versions then, and does not know which."""
+    trainer, source, copy = Trainer().cuda(), *(Engine(ROWS, (0, COLS)).cuda() for _ in range(2))
+    source.load_weights(wire_weights(trainer))
+    encoder, sparse = connect(trainer, source)
+    sparse.pull("", 0)
+    sparse.apply()
+    with torch.no_grad():
+        for version, (param, live) in enumerate(zip(copy.parameters(), source.parameters()), start=1):
+            param.copy_(live)
+            if version < 4:
+                train(trainer)
+                send(encoder, version, version - 1)
+                sparse.pull("", version)
+                sparse.apply()
+    joined = type(sparse)(copy, "", sparse.device, "")
+    joined.pull("", 3)
+    joined.apply()
+    assert_same(trainer, copy)
+    assert not joined.reader.memory.full_reads
+
+
+@pytest.mark.parametrize("reason", ["fell behind the log", "too many changes", "damaged changes"])
 def test_an_engine_that_cannot_use_the_changes_reads_all_weights(pair, reason):
     trainer, engine, encoder, sparse = pair
-    if reason == "missed a version":
-        train(trainer)
-        send(encoder, 1, 0)
+    if reason == "fell behind the log":
+        for version in range(-5, 2):
+            train(trainer)
+            send(encoder, version + 10, version + 9)
     train(trainer, share=0.5 if reason == "too many changes" else 0.03)
     encoder.count()
     assert any(part.fill > 1 for part in encoder.parts) == (reason == "too many changes")
-    encoder.write(2, {"missed a version": 1, "too many changes": 2, "damaged changes": 0}[reason])
+    encoder.write(12, {"fell behind the log": 11, "too many changes": 12, "damaged changes": 0}[reason])
     if reason == "damaged changes":
         part = max(encoder.parts, key=lambda part: part.num_changes)
-        part.memory[part.buffer.header.values_at] ^= 1
+        header = part.buffer.header
+        part.memory[header.changes_at(header.updates[-1])[1]] ^= 1
     held = [param.clone() for param in engine.parameters()]
-    sparse.pull("", 2)
+    sparse.pull("", 12)
     assert all(torch.equal(param, before) for param, before in zip(engine.parameters(), held))
     sparse.apply()
     assert_same(trainer, engine)
     assert sparse.reader.memory.full_reads
     train(trainer)
-    send(encoder, 3, 2)
-    sparse.pull("", 3)
+    send(encoder, 13, 12)
+    sparse.pull("", 13)
     sparse.apply()
     assert_same(trainer, engine)
 
@@ -356,8 +392,8 @@ def test_a_damaged_index_is_noticed_before_the_weights_change(pair, damage):
     train(trainer)
     send(encoder, 1, 0)
     part = max(encoder.parts, key=lambda part: part.num_changes)
-    # In the header, a bit of the number of changes
-    part.memory[{"header": 32, "index": part.buffer.header.index_at}[damage]] ^= 1
+    # In the header, a bit of the number of updates
+    part.memory[{"header": 72, "index": part.buffer.header.updates[-1].index_at}[damage]] ^= 1
     held = [param.clone() for param in engine.parameters()]
     with pytest.raises((RuntimeError, ValueError), match="checksum"):
         sparse.pull("", 1)
