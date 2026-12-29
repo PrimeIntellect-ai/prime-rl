@@ -430,6 +430,15 @@ def split(ids: np.ndarray, counts: np.ndarray, size: int, device) -> tuple[torch
     return torch.from_numpy(ids[owners].astype(np.int64)).to(device), torch.from_numpy(starts).to(device)
 
 
+def gpu_memory(num_bytes: int, device: torch.device) -> torch.Tensor | None:
+    """Memory for ``num_bytes``, or None if the GPU has little room."""
+    # Updates tend to grow a bit each time. PyTorch would then take new memory for every one, and keep all of it.
+    size = 1 << (num_bytes - 1).bit_length()
+    if torch.cuda.mem_get_info(device)[0] < 2 * size:
+        return None
+    return torch.empty(size, dtype=torch.uint8, device=device)[:num_bytes]
+
+
 def sum_over_group(values: torch.Tensor, group: GroupCoordinator | None = None) -> torch.Tensor:
     """The sum over the workers of ``group``, by default the tensor-parallel group."""
     group = group or get_tp_group()
@@ -570,9 +579,10 @@ class SparseWeights:
     def _to_gpu(self, changes: list[PageChanges]) -> list[PageChanges]:
         """The changes in GPU memory, which shortens the pause, or where they are if there is little room."""
         data = self.reader.changes
-        if torch.cuda.mem_get_info(self.device)[0] < 2 * data.numel():
+        self._changes = gpu_memory(data.numel(), self.device)
+        if self._changes is None:
             return changes
-        self._changes = data.to(self.device)
+        self._changes.copy_(data)
         moved = self._changes.data_ptr() - data.data_ptr()
         return [part._replace(offsets=part.offsets + moved, values=part.values + moved) for part in changes]
 

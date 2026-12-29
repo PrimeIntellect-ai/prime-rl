@@ -296,6 +296,16 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
         other.result()
 
 
+def test_updates_that_grow_reuse_gpu_memory():
+    from prime_rl.inference.vllm.worker.sparse_weights import gpu_memory
+
+    torch.cuda.empty_cache()
+    before = torch.cuda.memory_reserved()
+    for num_mb in range(33, 64):
+        assert gpu_memory(num_mb << 20, torch.device("cuda", 0)).numel() == num_mb << 20
+    assert torch.cuda.memory_reserved() - before <= 64 << 20
+
+
 def test_engine_holds_the_trainers_bits_after_every_step(pair):
     trainer, engine, encoder, sparse = pair
     for version in range(1, 5):
