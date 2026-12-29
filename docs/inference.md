@@ -385,6 +385,8 @@ For optimal P/D disaggregation deployment, we automatically set the decode `all2
 
 For KV cache transfer, we utilize the NIXL connector. This is the default and only currently supported connector.
 
+NIXL uses active InfiniBand ports, falling back to active RoCE ports and then UCX's `all` default. This also applies when starting `engine` directly on Kubernetes. Set `UCX_NET_DEVICES` to a nonempty value to override the selection.
+
 Each single-GPU engine (DP + EP, `tensor_parallel_size = 1`) sends its NIXL traffic through the RDMA port nearest its GPU in the PCIe tree, on one rail (`UCX_NET_DEVICES`, `UCX_MAX_RMA_RAILS=1`). Spreading GPUDirect RDMA over every NIC routes part of it across CPU sockets, and under sustained transfer load that has stalled GPUs (Xid 119 followed by Xid 154). Set `inference.deployment.nixl_nic_affinity = false` to use every port again.
 
 #### Bidirectional KV transfer

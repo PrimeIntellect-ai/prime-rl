@@ -69,6 +69,8 @@ def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatc
     monkeypatch.setattr(engine_module, "interface_of", lambda ip: "bond0")
     monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "mlx5_0:1,mlx5_1:1")
     config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={}).components()["engine-decode"]
+    # A standalone engine has no launcher-provided hosts or shared run directory.
+    assert engine_module.node_env(config, Wiring(), None) == {"UCX_NET_DEVICES": "mlx5_0:1,mlx5_1:1"}
     env = engine_module.node_env(config, Wiring({"engine-decode": ["node-a"]}, "engine-decode", 0), tmp_path)
     assert env["GLOO_SOCKET_IFNAME"] == "bond0"
     assert env["UCX_NET_DEVICES"] == "mlx5_0:1,mlx5_1:1"
@@ -106,6 +108,9 @@ def test_an_engine_sets_its_node_env_where_neither_its_launcher_nor_its_env_vars
     monkeypatch.setenv(autotune, "/shared")
     engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": "all"}))
     assert (os.environ["GLOO_SOCKET_IFNAME"], os.environ["UCX_NET_DEVICES"]) == ("eth9", "all")
+    monkeypatch.setenv("UCX_NET_DEVICES", "")
+    engine_module.setup_engine_process(EngineConfig(env_vars={"UCX_NET_DEVICES": ""}))
+    assert os.environ["UCX_NET_DEVICES"] == "mlx5_0:1"
     # The base that the launcher set still gets a dir per node, so each autotune file keeps a single writer.
     assert os.environ[autotune] == "/shared/engine/node_1"
 

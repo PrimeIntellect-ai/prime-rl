@@ -147,6 +147,8 @@ def serve_per_rank(config: EngineConfig) -> int:
 def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict[str, str]:
     """Env defaults of an engine node that depend on its hardware and on the run's shared storage."""
     env: dict[str, str] = {}
+    if config.pd_kv_transfer is not None:
+        env["UCX_NET_DEVICES"] = rdma_net_devices()
     if wiring.is_local:
         return env
     # FlashInfer autotune results on shared storage, so a restart reuses them on any host. A directory per node gives
@@ -158,8 +160,6 @@ def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict
         # NIC names vary across clusters (bond0, eth0, ...). Without a match, gloo picks an interface itself.
         if interface := interface_of(wiring.own_ip):
             env["GLOO_SOCKET_IFNAME"] = interface
-    if config.pd_kv_transfer is not None:
-        env["UCX_NET_DEVICES"] = rdma_net_devices()
     return env
 
 
@@ -183,6 +183,9 @@ def setup_engine_process(config: EngineConfig) -> None:
     # An autotune dir that the launcher or env_vars set is only the base of the node's dir.
     autotune = node.pop(AUTOTUNE_CACHE_VAR, None)
     os.environ.update(unset_defaults(node, config))
+    # An empty device list from the launcher or config is not a NIC selection.
+    if "UCX_NET_DEVICES" in node and os.environ.get("UCX_NET_DEVICES") == "":
+        os.environ["UCX_NET_DEVICES"] = node["UCX_NET_DEVICES"]
     if autotune is not None:
         os.environ[AUTOTUNE_CACHE_VAR] = autotune
     if config.pd_kv_transfer is not None and run_dir is not None:
