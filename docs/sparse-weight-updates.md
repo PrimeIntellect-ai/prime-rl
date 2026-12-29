@@ -4,6 +4,8 @@ With `[weight_broadcast] sparse = true`, the trainer sends only the values that 
 
 An engine that missed versions, or that copied the weights of another engine while that one was updated, catches up from the log. One that cannot, such as one that started with random weights, reads all its weights from the trainer's copy instead, while it is paused.
 
+![Sparse weight updates: the trainer keeps a log of what each step changed. Running engines read it while they serve and pause only to write. A new engine copies a running engine and catches up from the log.](assets/sparse-weight-updates.svg)
+
 ```toml
 [weight_broadcast]
 type = "modelexpress"

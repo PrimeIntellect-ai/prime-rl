@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 572" width="960" height="572" role="img" aria-labelledby="t d" font-family="ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace">
+<!-- prime-intellect-data-viz: trusted -->
+<title id="t">Sparse weight updates</title>
+<desc id="d">The trainer finds which weights a step changed and adds them to a log in its host memory. Running engines read and check the changes over RDMA while they serve, and pause only to write them. A new engine copies all weights from a running engine and catches up from the log. The trainer goes on with its next step meanwhile.</desc>
+<rect width="960" height="572" fill="#111111"/>
+<rect x="24" y="24" width="328" height="336" fill="none" stroke="#4A4A4A"/>
+<text x="40" y="48" font-size="13" fill="#8C8C8C" letter-spacing="0.12em">TRAINER</text>
+<rect x="40" y="62" width="296" height="84" fill="none" stroke="#4A4A4A"/>
+<text x="54" y="90" font-size="17" fill="#B6FF3C">1</text>
+<text x="78" y="90" font-size="17" fill="#FFFFFF">Find what changed</text>
+<text x="78" y="112" font-size="14" fill="#BCBCBC">Compare with a copy from</text>
+<text x="78" y="131" font-size="14" fill="#BCBCBC">right before the step</text>
+<path d="M 188 152 L 188 170" fill="none" stroke="#BCBCBC" stroke-width="1.5"/>
+<path d="M 192.5 162.5 L 188 170 L 183.5 162.5" fill="none" stroke="#BCBCBC" stroke-width="1.5"/>
+<rect x="40" y="176" width="296" height="96" fill="none" stroke="#4A4A4A"/>
+<text x="54" y="202" font-size="17" fill="#FFFFFF">Log of the last changes</text>
+<rect x="54" y="220" width="46" height="34" fill="none" stroke="#4A4A4A"/>
+<text x="77" y="242" font-size="14" fill="#BCBCBC" text-anchor="middle">v5</text>
+<rect x="108" y="220" width="46" height="34" fill="none" stroke="#4A4A4A"/>
+<text x="131" y="242" font-size="14" fill="#BCBCBC" text-anchor="middle">v6</text>
+<rect x="162" y="220" width="46" height="34" fill="none" stroke="#4A4A4A"/>
+<text x="185" y="242" font-size="14" fill="#BCBCBC" text-anchor="middle">v7</text>
+<rect x="216" y="220" width="46" height="34" fill="none" stroke="#4A4A4A"/>
+<text x="239" y="242" font-size="14" fill="#BCBCBC" text-anchor="middle">v8</text>
+<rect x="270" y="220" width="46" height="34" fill="none" stroke="#B6FF3C"/>
+<text x="293" y="242" font-size="14" fill="#B6FF3C" text-anchor="middle">v9</text>
+<rect x="40" y="284" width="296" height="62" fill="none" stroke="#4A4A4A"/>
+<text x="54" y="309" font-size="17" fill="#FFFFFF">Copy of all weights</text>
+<text x="54" y="331" font-size="14" fill="#BCBCBC">Only if the log can't help</text>
+<path d="M 342 224 L 444 224 M 444 104 L 444 300 M 444 104 L 578 104 M 444 300 L 578 300" fill="none" stroke="#B6FF3C" stroke-width="1.5"/>
+<path d="M 570.5 108.5 L 578 104 L 570.5 99.5" fill="none" stroke="#B6FF3C" stroke-width="1.5"/>
+<path d="M 570.5 304.5 L 578 300 L 570.5 295.5" fill="none" stroke="#B6FF3C" stroke-width="1.5"/>
+<text x="362" y="214" font-size="14" fill="#BCBCBC">RDMA</text>
+<text x="454" y="94" font-size="14" fill="#BCBCBC">only changes</text>
+<text x="454" y="290" font-size="14" fill="#BCBCBC">what it missed</text>
+<rect x="584" y="24" width="352" height="152" fill="none" stroke="#4A4A4A"/>
+<text x="600" y="48" font-size="13" fill="#8C8C8C" letter-spacing="0.12em">RUNNING ENGINE</text>
+<text x="600" y="82" font-size="17" fill="#B6FF3C">2</text>
+<text x="624" y="82" font-size="17" fill="#FFFFFF">Read and check</text>
+<text x="624" y="103" font-size="14" fill="#BCBCBC">while it serves requests</text>
+<text x="600" y="136" font-size="17" fill="#B6FF3C">3</text>
+<text x="624" y="136" font-size="17" fill="#FFFFFF">Pause, write, resume</text>
+<text x="624" y="157" font-size="14" fill="#BCBCBC">the only time requests stop</text>
+<path d="M 640 182 L 640 226" fill="none" stroke="#BCBCBC" stroke-width="1.5"/>
+<path d="M 644.5 218.5 L 640 226 L 635.5 218.5" fill="none" stroke="#BCBCBC" stroke-width="1.5"/>
+<text x="656" y="209" font-size="14" fill="#BCBCBC">all weights, GPU to GPU</text>
+<rect x="584" y="232" width="352" height="128" fill="none" stroke="#4A4A4A"/>
+<text x="600" y="256" font-size="13" fill="#8C8C8C" letter-spacing="0.12em">NEW ENGINE</text>
+<text x="600" y="289" font-size="17" fill="#FFFFFF">Copy a running engine,</text>
+<text x="600" y="312" font-size="17" fill="#FFFFFF">then catch up from the log</text>
+<text x="600" y="338" font-size="14" fill="#BCBCBC">The trainer sends only changes</text>
+<path d="M 24 388 L 936 388" fill="none" stroke="#4A4A4A" stroke-width="1.5"/>
+<text x="24" y="416" font-size="13" fill="#8C8C8C" letter-spacing="0.12em">ONE UPDATE OVER TIME</text>
+<text x="936" y="416" font-size="14" fill="#8C8C8C" text-anchor="end">not to scale</text>
+<text x="24" y="453" font-size="15" fill="#BCBCBC">Trainer</text>
+<text x="24" y="503" font-size="15" fill="#BCBCBC">Engine</text>
+<rect x="120" y="432" width="210" height="32" fill="none" stroke="#4A4A4A"/>
+<text x="225.0" y="453.0" font-size="14" fill="#FFFFFF" text-anchor="middle">step 9</text>
+<rect x="336" y="432" width="138" height="32" fill="none" stroke="#B6FF3C"/>
+<text x="405.0" y="453.0" font-size="14" fill="#B6FF3C" text-anchor="middle">1 find changes</text>
+<rect x="480" y="432" width="456" height="32" fill="none" stroke="#4A4A4A"/>
+<text x="708.0" y="453.0" font-size="14" fill="#FFFFFF" text-anchor="middle">step 10</text>
+<rect x="120" y="482" width="596" height="32" fill="none" stroke="#4A4A4A"/>
+<text x="418.0" y="503.0" font-size="14" fill="#FFFFFF" text-anchor="middle">serves v8</text>
+<rect x="722" y="482" width="38" height="32" fill="#FF6B4A" stroke="#FF6B4A"/>
+<text x="741.0" y="503.0" font-size="14" fill="#111111" text-anchor="middle">3</text>
+<rect x="766" y="482" width="170" height="32" fill="none" stroke="#4A4A4A"/>
+<text x="851.0" y="503.0" font-size="14" fill="#FFFFFF" text-anchor="middle">serves v9</text>
+<rect x="480" y="520" width="236" height="28" fill="none" stroke="#B6FF3C"/>
+<text x="598.0" y="539.0" font-size="14" fill="#B6FF3C" text-anchor="middle">2 read and check v9</text>
+<text x="727" y="539" font-size="14" fill="#FF6B4A">pause</text>
+</svg>
