@@ -149,6 +149,7 @@ pub fn prefill_body(
 /// where prefill's rows end, so it uses the transferred KV instead of recomputing the prompt.
 pub fn decode_body(
     fields: &Fields,
+    path: &str,
     kv_transfer_params: Option<&RawValue>,
     routed_experts_start: Option<usize>,
 ) -> serde_json::Result<Vec<u8>> {
@@ -159,12 +160,20 @@ pub fn decode_body(
     if let Some(params) = kv_transfer_params {
         out.insert("kv_transfer_params", params);
     }
-    let sampling_params;
-    if let (Some(start), Some(params)) = (routed_experts_start, fields.get("sampling_params")) {
-        let mut params: Map<String, Value> = serde_json::from_str(params.get())?;
-        params.insert("routed_experts_prompt_start".into(), json!(start));
-        sampling_params = raw(&Value::Object(params));
-        out.insert("sampling_params", &sampling_params);
+    let routed_start;
+    if let Some(start) = routed_experts_start {
+        if path == GENERATE_PATH {
+            let mut params: Map<String, Value> = match fields.get("sampling_params") {
+                Some(v) if v.get() != "null" => serde_json::from_str(v.get())?,
+                _ => Map::new(),
+            };
+            params.insert("routed_experts_prompt_start".into(), json!(start));
+            routed_start = raw(&Value::Object(params));
+            out.insert("sampling_params", &routed_start);
+        } else {
+            routed_start = raw(&json!(start));
+            out.insert("routed_experts_prompt_start", &routed_start);
+        }
     }
     to_json(&out)
 }
@@ -369,7 +378,8 @@ mod tests {
             br#"{"choices":[],"kv_transfer_params":{"remote_engine_id":"e"}}"#,
         )
         .unwrap();
-        let decode = json(&decode_body(&fields, response.kv_transfer_params, None).unwrap());
+        let decode =
+            json(&decode_body(&fields, GENERATE_PATH, response.kv_transfer_params, None).unwrap());
         assert_eq!(decode["kv_transfer_params"]["remote_engine_id"], "e");
         assert_eq!(decode["stream"], true);
     }
@@ -396,7 +406,7 @@ mod tests {
         let prefill: PrefillResponse = serde_json::from_str(&prefill_json).unwrap();
         let end = prefill.routed_experts().unwrap().map(|rows| rows.end());
         assert_eq!(end, Some(2));
-        let decode = json(&decode_body(&fields, None, end).unwrap());
+        let decode = json(&decode_body(&fields, GENERATE_PATH, None, end).unwrap());
         assert_eq!(decode["sampling_params"]["routed_experts_prompt_start"], 2);
         assert_eq!(decode["sampling_params"]["max_tokens"], 8);
     }
