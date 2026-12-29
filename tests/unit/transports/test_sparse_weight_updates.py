@@ -280,7 +280,7 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
         barrier.wait()
 
     for name in ("get_tp_group", "get_world_group"):
-        monkeypatch.setattr(engine_side, name, lambda: SimpleNamespace(world_size=2, device_group=None))
+        monkeypatch.setattr(engine_side, name, lambda: SimpleNamespace(world_size=2, device_group=None, cpu_group=None))
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
     def update(sparse):

@@ -436,7 +436,8 @@ def sum_over_group(values: torch.Tensor, group: GroupCoordinator | None = None) 
     if group.world_size == 1:
         return values
     values = values.clone()
-    torch.distributed.all_reduce(values, group=group.device_group)
+    is_on_cpu = values.device.type == "cpu"
+    torch.distributed.all_reduce(values, group=group.cpu_group if is_on_cpu else group.device_group)
     return values
 
 
@@ -627,7 +628,8 @@ class SparseWeights:
     def apply(self) -> None:
         """Bring the live parameters to the pulled version. Raises on all ranks of a data parallel engine if one
         fails: vLLM resumes them only as a whole, so the others would wait for the one that stays paused."""
-        with together(self.device, get_world_group()):
+        # On the CPU, as the first collective of a group on GPUs takes seconds, and nothing else uses this group's
+        with together(torch.device("cpu"), get_world_group()):
             self._apply()
 
     def _apply(self) -> None:
