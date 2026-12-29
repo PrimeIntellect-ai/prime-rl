@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import os
+import time
 from argparse import Namespace
 from typing import Literal
 
@@ -107,13 +108,24 @@ async def pull_sparse_weights(request: Request):
 
 @admin_router.post("/apply_sparse_weights")
 async def apply_sparse_weights(request: Request):
-    """Bring the engine to the version that it pulled last. Call while it is paused. If this fails, the weights are
-    wrong and the engine must stay paused."""
-    version = (await request.json())["weight_version"]
+    """Bring the engine to the version that it pulled last, in a pause unless ``is_paused`` says that it is in one. If
+    this fails, the weights are wrong and the engine stays paused. Every server of a data parallel group must get the
+    request: vLLM pauses and resumes a group only as a whole."""
+    data = await request.json()
     client = engine_client(request)
+    times = [time.perf_counter()]
+    if not data["is_paused"]:
+        # ``pause_generation`` would also sleep, only to return after the last outputs
+        await client.engine_core.pause_generation_async(mode="keep", clear_cache=False)
+    times.append(time.perf_counter())
     await on_every_worker(client, "apply_sparse_weights")
-    await client.update_weight_version(str(version))
-    return {"status": "ok"}
+    await client.update_weight_version(str(data["weight_version"]))
+    times.append(time.perf_counter())
+    if not data["is_paused"]:
+        await client.resume_generation()
+    times.append(time.perf_counter())
+    pause, transfer, resume = (end - start for start, end in zip(times, times[1:]))
+    return {"pause": pause, "transfer": transfer, "resume": resume}
 
 
 @admin_router.post("/update_draft_weights")

@@ -117,6 +117,9 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
     def update_weights_from_modelexpress(self, version_uid: str) -> None:
         if not version_uid:
             raise ValueError("modelexpress requires version_uid")
+        if self._sparse is not None:
+            # A sparse update has to compare all weights again after this one
+            self._sparse.held_version = self._sparse.sums = None
         version = WeightVersionRef(version_uid)
         staged = self._generator.stage_weight(version=version)
         try:

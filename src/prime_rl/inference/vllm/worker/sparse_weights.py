@@ -15,7 +15,7 @@ import triton.language as tl
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn import Module
 from torch.utils._python_dispatch import TorchDispatchMode
-from vllm.distributed.parallel_state import get_tp_group
+from vllm.distributed.parallel_state import GroupCoordinator, get_tp_group, get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import convert_to_unquantized_kernel_format
 from vllm.model_executor.model_loader.weight_utils import finalize_model_weights
@@ -430,9 +430,9 @@ def split(ids: np.ndarray, counts: np.ndarray, size: int, device) -> tuple[torch
     return torch.from_numpy(ids[owners].astype(np.int64)).to(device), torch.from_numpy(starts).to(device)
 
 
-def sum_over_group(values: torch.Tensor) -> torch.Tensor:
-    """The sum over the workers of the tensor-parallel group."""
-    group = get_tp_group()
+def sum_over_group(values: torch.Tensor, group: GroupCoordinator | None = None) -> torch.Tensor:
+    """The sum over the workers of ``group``, by default the tensor-parallel group."""
+    group = group or get_tp_group()
     if group.world_size == 1:
         return values
     values = values.clone()
@@ -440,25 +440,25 @@ def sum_over_group(values: torch.Tensor) -> torch.Tensor:
     return values
 
 
-def anywhere(flag: bool, device: torch.device) -> bool:
-    """Whether ``flag`` is set on a worker of the tensor-parallel group."""
-    return bool(sum_over_group(torch.tensor(int(flag), device=device)))
+def anywhere(flag: bool, device: torch.device, group: GroupCoordinator | None = None) -> bool:
+    """Whether ``flag`` is set on a worker of ``group``, by default the tensor-parallel group."""
+    return bool(sum_over_group(torch.tensor(int(flag), device=device), group))
 
 
 @contextmanager
-def together(device: torch.device) -> Iterator[None]:
-    """Raise on every worker of the tensor-parallel group if one of them does, so that none waits for it in a
-    collective."""
+def together(device: torch.device, group: GroupCoordinator | None = None) -> Iterator[None]:
+    """Raise on every worker of ``group``, by default the tensor-parallel group, if one of them does, so that none
+    waits for it in a collective."""
     error = None
     try:
         yield
     except Exception as caught:
         error = caught
-    failed = anywhere(error is not None, device)
+    failed = anywhere(error is not None, device, group)
     if error is not None:
         raise error
     if failed:
-        raise RuntimeError("Another worker of the tensor-parallel group failed")
+        raise RuntimeError("Another worker of the engine failed")
 
 
 class SparseWeights:
@@ -625,8 +625,14 @@ class SparseWeights:
 
     @torch.no_grad()
     def apply(self) -> None:
-        """Bring the live parameters to the pulled version: write its changes, or all weights if they do not lead on
-        from what is here. Returns only if the checksums are then the trainer's."""
+        """Bring the live parameters to the pulled version. Raises on all ranks of a data parallel engine if one
+        fails: vLLM resumes them only as a whole, so the others would wait for the one that stays paused."""
+        with together(self.device, get_world_group()):
+            self._apply()
+
+    def _apply(self) -> None:
+        """Write the changes of the pulled version, or all weights if they do not lead on from what is here. Returns
+        only if the checksums are then the trainer's."""
         version_uid, version, pages, sums, expected = self._pulled
         self._pulled = self.held_version = self.sums = None
         mismatch = "its changes do not lead on from the weights here"

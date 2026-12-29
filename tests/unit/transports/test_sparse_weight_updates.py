@@ -152,7 +152,8 @@ def connect(monkeypatch):
         encoder = SparseEncoder(trainer, is_master=True, buffer_fraction=0.1)
         send(encoder, 0, 0)
         monkeypatch.setattr(engine_side, "TrainerMemory", lambda *args: LocalMemory(encoder))
-        monkeypatch.setattr(engine_side, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+        for group in ("get_tp_group", "get_world_group"):
+            monkeypatch.setattr(engine_side, group, lambda: SimpleNamespace(world_size=1))
         return encoder, engine_side.SparseWeights(engine, "", torch.device("cuda", 0), "")
 
     torch.manual_seed(0)
@@ -278,7 +279,8 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
         values.copy_(sum(sent[-2:]))
         barrier.wait()
 
-    monkeypatch.setattr(engine_side, "get_tp_group", lambda: SimpleNamespace(world_size=2, device_group=None))
+    for name in ("get_tp_group", "get_world_group"):
+        monkeypatch.setattr(engine_side, name, lambda: SimpleNamespace(world_size=2, device_group=None))
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
     def update(sparse):
@@ -290,7 +292,7 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
     with ThreadPoolExecutor(2) as threads:
         failed, other = [threads.submit(update, sparse) for sparse in group]
     assert isinstance(failed.exception(), ConnectionError)
-    with pytest.raises(RuntimeError, match="Another worker of the tensor-parallel group failed"):
+    with pytest.raises(RuntimeError, match="Another worker of the engine failed"):
         other.result()
 
 
