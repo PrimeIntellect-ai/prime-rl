@@ -34,14 +34,16 @@ def _inputs():
 
 @pytest.mark.parametrize("head", list(HEADS))
 @pytest.mark.parametrize("chunk_size", [1, 5, 64])
-def test_lm_head_labels_without_temperature_returns_summed_cross_entropy(head, chunk_size):
+@pytest.mark.parametrize("scored_only", [False, True])
+def test_lm_head_labels_without_temperature_returns_summed_cross_entropy(head, chunk_size, scored_only):
     hidden, weight, target_ids, loss_mask = _inputs()
     reference, ref_hidden_grad, ref_weight_grad = _reference_and_grads(hidden, weight, target_ids, loss_mask)
 
     lm_head = HEADS[head](chunk_size)
     lm_head.weight = torch.nn.Parameter(weight.clone())
     hidden = hidden.clone().requires_grad_(True)
-    out = lm_head(hidden, target_ids.masked_fill(~loss_mask, IGNORE_INDEX))
+    num_labels = int(loss_mask.sum()) if scored_only else None
+    out = lm_head(hidden, target_ids.masked_fill(~loss_mask, IGNORE_INDEX), num_labels=num_labels)
     assert set(out) == {"loss"}
     (out["loss"] * UPSTREAM).backward()
 

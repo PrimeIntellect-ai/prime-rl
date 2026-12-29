@@ -1234,6 +1234,8 @@ def forward(
     # True when seq_lens holds the full pre-CP-shard document boundaries
     # (kept global because documents can straddle the shard cut).
     seq_lens_are_pre_shard: bool = False,
+    # How many labels are scored, counted on the host: the LM head then skips the other positions.
+    num_labels: int | None = None,
 ) -> PrimeLmOutput:
     kwargs = {
         "input_ids": input_ids,
@@ -1242,6 +1244,8 @@ def forward(
         "temperature": temperature,
         "support": support,
     }
+    if num_labels is not None:
+        kwargs["num_labels"] = num_labels
 
     if mm_kwargs:
         kwargs.update(mm_kwargs)
