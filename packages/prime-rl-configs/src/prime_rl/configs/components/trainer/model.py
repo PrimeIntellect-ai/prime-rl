@@ -440,8 +440,11 @@ class TrainerModelConfig(BaseModelConfig):
                     f"{flag} does not support LoRA: LoRA modules hold their adapters, not the base weights, as their "
                     "parameters."
                 )
-            # Full offload recasts the GPU parameters to their compute dtype after fully_shard, which drops the masters
-            if self.offload == "full":
+            # The Mega MoE row gather preserves its expert wrapper across the full-offload BF16 cast.
+            # Other quantized gather paths still require GPU masters.
+            if self.offload == "full" and not (
+                flag == "model.moe.dispatch.quantized_all_gather" and self.mxfp8_forward_row_gather
+            ):
                 raise ValueError(f'{flag} does not support model.offload = "full".')
         if self.cache_quantized_casts and not flags:
             raise ValueError("model.cache_quantized_casts needs a quantized all-gather flag.")

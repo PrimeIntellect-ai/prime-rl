@@ -640,6 +640,17 @@ def test_moe_runtime_defaults_are_independent_from_dense_quantization():
                 "dispatch": {"type": "deepep"},
             },
         },
+        {
+            "offload": "full",
+            "ep": 8,
+            "ep_prefetch_layers": 2,
+            "mxfp8_forward_row_gather": True,
+            "bf16_grad_transport": True,
+            "moe": {
+                "compute": {"type": "mxfp8"},
+                "dispatch": {"type": "mega_moe", "precision": "mxfp8", "quantized_all_gather": True, "llep": {}},
+            },
+        },
         # The FP8 gathered experts run on every transport of the per-rank dispatch.
         {
             "ep": 8,
@@ -733,6 +744,27 @@ def test_moe_compute_apply_to_cli(selection, selected):
                 "lora": {},
             },
             "quantized_all_gather does not support LoRA",
+        ),
+        (
+            {"mxfp8_forward_row_gather": True},
+            "mxfp8_forward_row_gather requires",
+        ),
+        (
+            {
+                "ep": 8,
+                "mxfp8_forward_row_gather": True,
+                "reshard_after_forward": False,
+                "moe": {"dispatch": {"type": "mega_moe", "precision": "mxfp8", "quantized_all_gather": True}},
+            },
+            "mxfp8_forward_row_gather requires",
+        ),
+        (
+            {
+                "offload": "full",
+                "ep": 8,
+                "moe": {"dispatch": {"type": "mega_moe", "precision": "mxfp8", "quantized_all_gather": True}},
+            },
+            'model.moe.dispatch.quantized_all_gather does not support model.offload = "full"',
         ),
         (
             {"quantization": {"type": "mxfp8", "quantized_all_gather": True}, "offload": "full"},

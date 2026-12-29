@@ -17,8 +17,15 @@ class ForwardRowGather(DefaultAllGather):
         self.sizes = []
         for param in params.fsdp_params:
             weight = param._sharded_local_tensor
-            if weight.ndim != 3 or weight.numel() % 128:
-                raise ValueError("Expected MXFP8 expert shards with whole scale packs")
+            if (
+                weight.ndim != 3
+                or weight.numel() % 128
+                or param.fsdp_placement.dim != 0
+                or param._orig_size[0] % param.mesh_info.shard_mesh_size
+            ):
+                raise ValueError(
+                    "MXFP8 forward row gathering requires evenly sharded whole experts and whole scale packs"
+                )
             self.sizes.append(weight.numel() + weight.numel() // 32)
 
     def __call__(self, output_tensor, input_tensor, group, async_op=False):
