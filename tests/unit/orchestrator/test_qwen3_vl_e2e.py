@@ -100,15 +100,15 @@ def test_generate_qwen3_vl_sends_raw_content_and_uses_expanded_prompt_ids():
         }
     ]
 
+    rendered = renderer.render(messages, add_generation_prompt=True)
     result = asyncio.run(
         generate(
             client=fake,
             renderer=renderer,
-            messages=messages,
             model=_MODEL,
+            prompt_ids=rendered.token_ids,
+            media=rendered.media,
             sampling_params={"max_tokens": 16},
-            # Explicit cap so generate() skips the /v1/models discovery round-trip.
-            max_prompt_len=1_000_000,
         )
     )
 
