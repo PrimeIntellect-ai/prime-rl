@@ -620,8 +620,7 @@ class RLConfig(EntrypointConfig):
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses ModelExpress, or the filesystem for LoRA that sends only its adapter, a run without ``[inference]``, and
-    ``rollout_transport.retain``."""
+    uses ModelExpress, or the filesystem for LoRA that sends only its adapter or a run without ``[inference]``."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
