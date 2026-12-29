@@ -48,7 +48,8 @@ class TrainerMemory:
     """Finds the buffers of a version through ModelExpress, and reads ranges of them."""
 
     def __init__(self, server_url: str, device: int, version_uid: str):
-        self._service = rpc.RefitServiceStub(auth.with_auth(grpc.insecure_channel(server_url)))
+        self._channel = grpc.insecure_channel(server_url)
+        self._service = rpc.RefitServiceStub(auth.with_auth(self._channel))
         self._trainer = self._trainer_of(version_uid)
         self._worker_id = f"sparse-{uuid.uuid4().hex}"
         self._manager = NixlTransferManager(agent_name=self._worker_id, device_id=device)
@@ -75,9 +76,13 @@ class TrainerMemory:
         lease["lease_id"] = self.renew()
         try:
             listed = self._service.ListWeightVersionShards(pb.ListWeightVersionShardsRequest(version_id=version_uid))
-            yield [part for shard in listed.shards for part in self._parts(shard)]
+            shards = sorted(listed.shards, key=lambda shard: (shard.metadata_endpoint, shard.stable_metadata_digest))
+            yield [part for shard in shards for part in self._parts(shard)]
         finally:
-            self._service.DeleteVersionLease(pb.DeleteVersionLeaseRequest(**lease))
+            try:
+                self._service.DeleteVersionLease(pb.DeleteVersionLeaseRequest(**lease))
+            except grpc.RpcError:
+                pass
 
     def renew(self) -> str:
         """Hold the open version for another ``LEASE_S`` seconds."""
@@ -136,6 +141,7 @@ class TrainerMemory:
 
     def close(self) -> None:
         self._manager.shutdown()
+        self._channel.close()
 
 
 class PageChanges(NamedTuple):
@@ -251,6 +257,8 @@ class SparseReader:
             changes.append(PageChanges(itemsize, counts, offsets, values, starts, numbers, index.checksums[pages]))
         self.num_bytes = num_bytes
         self._changes_buffer = self.memory.larger(self._changes_buffer, max(num_bytes, 1))
+        # Page-locking a new changes buffer can take seconds; renew the lease before posting RDMA reads.
+        self.memory.renew()
         memory = self._changes_buffer.memory
         self.memory.read(
             [(part.agent, part.device, address, memory[at : at + size]) for part, address, at, size in reads]
