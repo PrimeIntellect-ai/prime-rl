@@ -1,6 +1,8 @@
 """What both sides of a weight broadcast share. The trainer imports ``sender``, its consumer ``receiver``."""
 
+import asyncio
 import shutil
+import time
 from pathlib import Path
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
@@ -9,10 +11,9 @@ from prime_rl.utils.wiring import Wiring
 
 # Broadcast-dir sentinels. Every transport goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
-# joins the transfer and replies ``.receiver_ready`` (for NCCL with the
-# engines paused inside the receive RPC), the trainer raises ``.started`` and
-# moves the weights, then raises ``.finished`` — for filesystem, the weights
-# are fully on disk.
+# joins the transfer and replies ``.receiver_ready``, the trainer raises
+# ``.started`` and moves the weights, then raises ``.finished`` — for
+# filesystem, the weights are fully on disk.
 SENDER_READY_MARKER = ".sender_ready"
 RECEIVER_READY_MARKER = ".receiver_ready"
 STARTED_MARKER = ".started"
@@ -23,10 +24,25 @@ FINISHED_MARKER = ".finished"
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
 
+# Seconds between two looks for a marker. The trainer is blocked during a broadcast, and an update waits for several
+# markers in a row.
+MARKER_POLL_INTERVAL = 0.01
 
-def trainer_host() -> str:
-    """The host of the trainer's rank 0, where the NCCL weight broadcast meets."""
-    return Wiring.from_env().host("trainer")
+
+class MarkerPoll:
+    """Paces a consumer's looks for markers. Each look blocks the event loop for a few calls to a shared filesystem, so
+    a wait that lasts more than a second looks less often."""
+
+    def __init__(self) -> None:
+        self.restart()
+
+    def restart(self) -> None:
+        """Start the next wait."""
+        self._start = time.monotonic()
+
+    async def sleep(self) -> None:
+        waited = time.monotonic() - self._start
+        await asyncio.sleep(MARKER_POLL_INTERVAL if waited < 1 else 10 * MARKER_POLL_INTERVAL)
 
 
 def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:

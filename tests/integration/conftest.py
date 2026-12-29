@@ -38,6 +38,8 @@ def ref_inference(output_dir: Path) -> Generator[subprocess.Popen, None, None]:
         ref_log_dir.as_posix(),
         "--vllm.model",
         "PrimeIntellect/Qwen3-0.6B-Reverse-Text-RL",
+        "--output-dir",
+        ref_log_dir.as_posix(),
         "--server.port",
         str(REF_PORT),
         "--vllm.max-model-len",

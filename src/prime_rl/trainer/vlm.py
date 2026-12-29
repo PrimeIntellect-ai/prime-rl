@@ -29,11 +29,6 @@ def get_language_model(model: nn.Module) -> nn.Module:
     return getattr(model.model, "language_model", model.model)
 
 
-def get_layer_prefix(model: nn.Module) -> str:
-    """Weight key prefix of the decoder layers."""
-    return "model.language_model.layers." if hasattr(model.model, "language_model") else "model.layers."
-
-
 def to_rgb(image: Image.Image) -> Image.Image:
     """Convert an image like vLLM, so training sees the picture that inference saw: apply the EXIF rotation and put
     transparent pixels on white."""
