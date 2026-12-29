@@ -10,7 +10,7 @@ from pathlib import Path
 from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.endpoints import WILDCARD_HOSTS
-from prime_rl.configs.components.engine import NIXL_SIDE_CHANNEL_BASE_PORT, EngineConfig
+from prime_rl.configs.components.engine import MODELEXPRESS_BASE_PORTS, NIXL_SIDE_CHANNEL_BASE_PORT, EngineConfig
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import attempt_run_dir
@@ -81,6 +81,10 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
             base = int(os.environ.get("VLLM_NIXL_SIDE_CHANNEL_PORT", NIXL_SIDE_CHANNEL_BASE_PORT))
             env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(base + k)
             env["VLLM_NIXL_SIDE_CHANNEL_HOST"] = os.environ.get("VLLM_NIXL_SIDE_CHANNEL_HOST", wiring.own_ip)
+        if vllm.load_format == "modelexpress":
+            # Every server counts its GPUs from 0, so the same ports would collide, and MX then loads from disk
+            for name, base in MODELEXPRESS_BASE_PORTS.items():
+                env[name] = str(int(os.environ.get(name, base)) + k * gpus_per_server)
         result.append(RankServer(EngineConfig.model_validate(data), server_gpus, env))
     return result
 
@@ -149,6 +153,10 @@ def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict
     env: dict[str, str] = {}
     if config.pd_kv_transfer is not None or config.weight_broadcast.type == "modelexpress":
         env["UCX_NET_DEVICES"] = rdma_net_devices()
+    if config.vllm.load_format == "modelexpress":
+        # Without another engine to copy from, MX would load from disk with InstantTensor, which leaves parts of the
+        # weights 0 when an engine has several ranks
+        env["MX_INSTANT_TENSOR"] = "0"
     if wiring.is_local:
         return env
     # FlashInfer autotune results on shared storage, so a restart reuses them on any host. A directory per node gives

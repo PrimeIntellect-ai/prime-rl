@@ -64,7 +64,10 @@ def test_engine_nodes_keep_autotune_files_per_node_on_shared_storage(tmp_path: P
     env = engine_module.node_env(EngineConfig(), wiring, None)
     assert env == {engine_module.AUTOTUNE_CACHE_VAR: "/shared/autotune/engine/node_1"}
 
-    assert engine_module.node_env(EngineConfig(), Wiring({"engine": ["localhost"]}, "engine", 0), tmp_path) == {}
+    local = Wiring({"engine": ["localhost"]}, "engine", 0)
+    assert engine_module.node_env(EngineConfig(), local, tmp_path) == {}
+    copies_weights = EngineConfig(vllm={"load_format": "modelexpress"})
+    assert engine_module.node_env(copies_weights, local, tmp_path) == {"MX_INSTANT_TENSOR": "0"}
 
 
 def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatch):
