@@ -6,6 +6,7 @@ from pydantic import Field, field_validator, model_validator
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
     MegaMoeMoEDispatchConfig,
@@ -209,6 +210,25 @@ class PretrainedInit(BaseConfig):
 
 
 InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
+
+
+def validate_lora_broadcast(lora: LoRAConfig | None, broadcast: WeightBroadcastConfig) -> None:
+    """Reject the ways to send weights that do not work with LoRA."""
+    if lora is None or broadcast.type != "modelexpress":
+        return
+    if not lora.merge_for_inference:
+        raise ValueError(
+            "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
+            "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
+            "Set model.lora.merge_for_inference = true to send merged weights instead."
+        )
+    if broadcast.staging_mode == "IN_PLACE":
+        raise ValueError(
+            "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+            "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
+        )
+    if broadcast.sparse:
+        raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
 
 
 def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
