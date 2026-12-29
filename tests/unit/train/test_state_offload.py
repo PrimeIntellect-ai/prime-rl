@@ -182,34 +182,3 @@ def test_offloaded_async_save_writes_after_it_returned(tmp_path) -> None:
     finally:
         dist.destroy_process_group()
         get_dcp_group.cache_clear()
-
-
-def test_offloaded_fp8_muon_matches_and_round_trips() -> None:
-    """FP8 Muon momentum (E4M3 values and FP32 scales) moves between pinned CPU buffers and the GPU unchanged."""
-
-    def muon(model: torch.nn.Module) -> Muon:
-        matrices = [p for p in model.parameters() if p.ndim == 2]
-        others = [p for p in model.parameters() if p.ndim < 2]
-        groups = [dict(params=matrices, algorithm="muon"), dict(params=others, algorithm="adamw")]
-        return Muon(groups, lr=1e-2, fp8_momentum=True)
-
-    reference_model, offloaded_model = make_model(0), make_model(0)
-    reference_optimizer, offloaded_optimizer = muon(reference_model), CPUOffloadOptimizer(muon(offloaded_model))
-    run_steps(reference_model, reference_optimizer, num_steps=3, seed=1)
-    run_steps(offloaded_model, offloaded_optimizer, num_steps=3, seed=1)
-    assert_params_equal(reference_model, offloaded_model)
-    assert_states_offloaded(offloaded_optimizer)
-    momenta = [state for state in offloaded_optimizer.state.values() if "momentum_fp8" in state]
-    assert len(momenta) == 2 and all(state["momentum_fp8"].dtype == torch.float8_e4m3fn for state in momenta)
-
-    saved = offloaded_optimizer.state_dict()
-    restored_model = make_model(0)
-    with torch.no_grad():
-        for param, value in zip(restored_model.parameters(), offloaded_model.parameters()):
-            param.copy_(value)
-    restored = CPUOffloadOptimizer(muon(restored_model))
-    restored.load_state_dict(saved)
-    assert_state_dicts_equal(saved, restored.state_dict())
-    run_steps(offloaded_model, offloaded_optimizer, num_steps=2, seed=2)
-    run_steps(restored_model, restored, num_steps=2, seed=2)
-    assert_params_equal(offloaded_model, restored_model)

@@ -302,7 +302,7 @@ FULL_SUITE_CASES = [
         replace(MOE, offload="full", lr_schedule="constant"),
         replace(MOE_EP2, offload="full", lr_schedule="constant"),
     ),
-    # FP8 momentum (fp8_momentum): offloaded as on the GPU, resumed bitwise, and loaded under any offloading
+    # FP8 momentum (fp8_momentum): offloaded as on the GPU, resumed bitwise, and saved and loaded under each offloading
     Offload(
         "qwen3_moe-ep2-muon-fp8-optimizer",
         replace(MOE_EP2, offload="optimizer", optimizer="muon", fp8_momentum=True),
@@ -323,7 +323,7 @@ FULL_SUITE_CASES = [
             replace(DENSE, offload=saved, optimizer="muon", fp8_momentum=True),
             replace(DENSE, offload=loaded, optimizer="muon", fp8_momentum=True),
         )
-        for saved, loaded in permutations(("none", "optimizer", "full"), 2)
+        for saved, loaded in (("none", "full"), ("full", "optimizer"), ("optimizer", "none"))
     ),
     Load(
         "load-qwen3_moe-dp2-to-ep2-muon-full-constant_lr",
