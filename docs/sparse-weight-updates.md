@@ -115,6 +115,10 @@ Every engine pauses on its own, so the others go on while one reads all weights.
 
 An engine with `load_format = "modelexpress"` copies its weights from the GPUs of another one with the same layout, over RDMA, and the trainer has no part in it. MX's own loader does this. It finds the other engine at the server in `MODEL_EXPRESS_URL`, and loads from disk if there is none. Every engine that others may copy from needs both settings too, and listens on `MX_METADATA_PORT` and `MX_WORKER_GRPC_PORT` plus the index of the GPU. Engines that share a node need different ports, which `server_per_rank` takes care of; if they collide, MX loads from disk. The other engine goes on serving and is updated during the copy, so the weights can be of several versions. The first update repairs them from the log.
 
+MX can also copy what the other engine compiled (torch, Triton and FlashInfer kernels), and FlashInfer's autotune results, so that a new engine need not compile and tune again. Set `MX_ARTIFACT_TRANSFER = "1"` in the `env_vars` of all engines for that. Qwen3-30B-A3B was then healthy after 167 s instead of 223 s, and after 202 s instead of 303 s in MXFP8, which takes longer to tune.
+
+It is off by default, because MX packs whole cache folders and unpacks them over what is there. Use it only if every engine has cache folders of its own that start empty, as in a new pod, and not with a shared `~/.cache`. MX tries it once per folder, and keeps a marker for that in the temporary directory (`modelexpress-artifacts/locks`). Delete the marker if you empty the folders, or MX skips the copy without a message.
+
 ## Limitations
 
 - The weights must be sharded along their first dimension, and every checkpoint tensor must be a contiguous slice of a trainer tensor. That does not hold for the trainer's Qwen3.5-MoE, Qwen3.8 Flash Next, Inkling 2 and gpt-oss. LoRA is not supported.
