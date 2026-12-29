@@ -437,16 +437,20 @@ class HCAExchange:
         # their predecessor by the same number of keys.
         kv_rows = torch.arange(size * (width + left), device=device)
         stripe = kv_rows // (width + left)
-        kv_rows = (kv_rows - (stripe + 1) * left).clamp_max(n_queries - 1) + halo.rows
+        # Even a fully padded stripe starts with the last real query's complete window.
+        start = (stripe * width).clamp_max(n_queries - 1)
+        kv_rows = (start + kv_rows % (width + left) - left).clamp_max(n_queries - 1) + halo.rows
 
         # Received stripes are in source rank order. Repeat the last token for padding
         # so even a fully padded stripe has valid positions. Drop it on the way back.
         row = torch.arange(size * width, device=device)
         source = row // width
-        token = source * n_queries + (halo.cp_rank * width + row % width).clamp_max(n_queries - 1)
+        first = min(halo.cp_rank * width, n_queries - 1)
+        local = (first + row % width).clamp_max(n_queries - 1)
+        token = source * n_queries + local
         doc = torch.searchsorted(cu_seqlens[1:].to(token.dtype), token, right=True)
         pos = token - cu_seqlens[doc]
-        key = row + (source + 1) * left
+        key = source * (width + left) + left + (local - first)
         slots = (key - pos.clamp_max(left))[:, None] + torch.arange(window, device=device)
         indices = torch.where(slots <= key[:, None], slots, IGNORE_SLOT).int()
         for tensor in (query_rows, kv_rows, doc, pos, indices):
