@@ -124,7 +124,7 @@ with nothing to read holds `IGNORE_SLOT` (-1), which the kernel masks on, so a s
 surplus pick cost only their loads.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import torch
@@ -974,11 +974,8 @@ class DeepseekV4HCACompressor(DeepseekV4Compressor):
         layout = packed.compression_layouts[self.compress_rate]
         # `threshold` counts entries within the query's own document, so it selects how far into
         # that document's range to read, and the document's own base turns that into an entry index.
-        exchange = packed.hca_exchange
-        positions = packed.position_ids if exchange is None else exchange.position_ids[None]
-        docs = packed.tok_doc_idx if exchange is None else exchange.tok_doc_idx
-        threshold = self.causal_threshold(positions).unsqueeze(-1)  # (1, seq_len, 1)
-        base = layout.first_entry_of_doc[docs][None, :, None]  # (1, seq_len, 1)
+        threshold = self.causal_threshold(packed.position_ids).unsqueeze(-1)  # (1, seq_len, 1)
+        base = layout.first_entry_of_doc[packed.tok_doc_idx][None, :, None]  # (1, seq_len, 1)
         offsets = torch.arange(layout.max_entries_per_doc, device=hidden_states.device)
         picks = torch.where(offsets < threshold, base + offsets, IGNORE_SLOT)
         return compressed_kv.unsqueeze(1), picks.expand(batch, -1, -1)
@@ -1120,19 +1117,25 @@ class DeepseekV4Attention(nn.Module):
 
         q_residual = self.q_a_norm(self.q_a_proj(hidden_states))  # (b, t, r)
         exchange = packed.hca_exchange if self.layer_type == "heavily_compressed_attention" else None
-        positions, windows = packed.position_ids, packed.window_indices
         if exchange is not None:
             # Exchange the low-rank queries before expanding the heads. The compressor
             # still pools from the original contiguous hidden states.
             group_name = self.cp_context.cp_group.group_name
             q_residual = exchange.exchange(q_residual[:, exchange.query_rows], group_name)
             kv = exchange.exchange(kv[:, exchange.kv_rows], group_name)
-            positions, windows = exchange.position_ids[None], exchange.window_indices
+            # Keep every query-indexed field in stripe order, including the output rotation.
+            packed = replace(
+                packed,
+                position_ids=exchange.position_ids[None],
+                tok_doc_idx=exchange.tok_doc_idx,
+                window_indices=exchange.window_indices,
+                index_row_lengths=None,
+            )
         # Keep the query in the sparse kernel's (batch, tokens, heads, dim) layout.
         input_shape = q_residual.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
         q = dsv4_q_norm_rope(
-            self.q_b_proj(q_residual).view(*hidden_shape), cos_sin_cache, positions, self.q_b_norm.eps
+            self.q_b_proj(q_residual).view(*hidden_shape), cos_sin_cache, packed.position_ids, self.q_b_norm.eps
         )  # (b, t, h, d)
 
         compressed = (
@@ -1155,7 +1158,7 @@ class DeepseekV4Attention(nn.Module):
             kv=kv,
             compressed_kv=compressed_kv,
             top_k_indices=top_k_indices,
-            window_indices=windows,
+            window_indices=packed.window_indices,
         )
         attn_output, _ = dsv4_sparse_attn(
             q,
@@ -1169,7 +1172,7 @@ class DeepseekV4Attention(nn.Module):
 
         # The value stream is the key stream, so it arrived rotated. Rotating the output
         # by the conjugate angle at the query position cancels that out.
-        attn_output = dsv4_rope(attn_output, cos_sin_cache, positions, inverse=True)
+        attn_output = dsv4_rope(attn_output, cos_sin_cache, packed.position_ids, inverse=True)
 
         # (b, t, g, h * d // g) -> (b, t, g, l) -> (b, t, g * l)
         grouped = self.o_a_proj(attn_output.reshape(*input_shape, self.config.o_groups, -1)).flatten(2)
