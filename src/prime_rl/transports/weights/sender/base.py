@@ -52,6 +52,10 @@ class WeightSender(ABC):
             self._clean(step)
             self.logger.debug(f"Broadcasted weights for step {step} in {time.perf_counter() - start_time:.2f}s")
 
+    def before_optimizer_step(self) -> None:
+        """Called while the weights are still those of the last broadcast, if an optimizer step and the next broadcast
+        follow."""
+
     def step_dir(self, step: int) -> Path:
         return get_step_path(get_broadcast_dir(self.output_dir), step)
 

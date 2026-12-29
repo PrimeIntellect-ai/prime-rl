@@ -198,6 +198,23 @@ def test_an_engine_that_loaded_the_checkpoint_reads_no_weights(connect, holds):
     assert not sparse.reader.memory.full_reads
 
 
+def test_a_snapshot_on_the_gpu_gives_the_same_update(connect):
+    """Also if a forward pass changed a buffer after the last version, before the snapshot."""
+    trainer = Trainer().cuda()
+    encoders = [connect(trainer, Engine().cuda())[0] for _ in range(2)]
+    for version in range(1, 4):
+        trainer.bias[version] += 1
+        encoders[0].snapshot()
+        train(trainer)
+        for encoder in encoders:
+            send(encoder, version, version - 1)
+        for part, wanted in zip(*(encoder.parts for encoder in encoders)):
+            assert torch.equal(part.memory, wanted.memory)
+            assert torch.equal(part.previous, wanted.previous)
+            assert part.old is None
+        assert encoders[0].parts[0].num_changes
+
+
 def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):
     engine = Engine().cuda()
     engine.other_scale = nn.Parameter(torch.zeros(4, device="cuda"))

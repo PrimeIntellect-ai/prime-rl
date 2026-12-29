@@ -27,6 +27,10 @@ class SparseModelExpressWeightSender(ModelExpressWeightSender):
         self._step: int | None = None
         self._offered: WeightVersionRef | None = None
 
+    def before_optimizer_step(self) -> None:
+        if self._encoder is not None:
+            self._encoder.snapshot()
+
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
         if self._encoder is None:
             self._encoder = self._start(model)
