@@ -714,6 +714,11 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         ignored_params=ignored_params or None,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
+    if config.mxfp8_forward_row_gather:
+        from prime_rl.trainer.models.layers.phase_gather import use_forward_row_gather
+
+        count = use_forward_row_gather(model)
+        get_logger().info(f"FSDP gathers only forward MXFP8 rows for {count} expert groups")
     if config.bf16_grad_transport:
         from prime_rl.trainer.distributed.bf16_grad_transport import use_bf16_grad_transport
 
