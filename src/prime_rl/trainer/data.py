@@ -187,12 +187,12 @@ class CatDataset(StatefulIterableDataset):
                     raise ValueError("Cannot pack multimodal samples with mixed mm_token_type_ids")
 
                 if packed_samples["mm_kwargs"] is None:
-                    packed_samples["mm_kwargs"] = dict(sample_mm_kwargs)
+                    packed_samples["mm_kwargs"] = {key: [value] for key, value in sample_mm_kwargs.items()}
                 else:
                     if packed_samples["mm_kwargs"].keys() != sample_mm_kwargs.keys():
                         raise ValueError("Cannot pack multimodal samples with different mm_kwargs keys")
                     for key, value in sample_mm_kwargs.items():
-                        packed_samples["mm_kwargs"][key] = torch.cat([packed_samples["mm_kwargs"][key], value], dim=0)
+                        packed_samples["mm_kwargs"][key].append(value)
 
                 if packed_samples["mm_token_type_ids"] is None and sample_mm_type_ids is not None:
                     packed_samples["mm_token_type_ids"] = [np.zeros(seq_len, dtype=np.int64)]
@@ -238,7 +238,9 @@ class CatDataset(StatefulIterableDataset):
             result["loss_mask"] = np.concatenate([result["loss_mask"], np.zeros(pad_len, dtype=bool)])
             result["target_ids"] = np.concatenate([result["target_ids"], np.zeros(pad_len, dtype=np.int64)])
             result["seq_lens"][-1] += pad_len
-        result["mm_kwargs"] = packed["mm_kwargs"]
+        # Joined once per pack: joining per sample copies the pack's pixels again for every image.
+        mm_kwargs = packed["mm_kwargs"]
+        result["mm_kwargs"] = {key: torch.cat(values) for key, values in mm_kwargs.items()} if mm_kwargs else None
         if packed["mm_token_type_ids"] is not None:
             type_ids = np.concatenate(packed["mm_token_type_ids"])[:seq_len]
             result["mm_token_type_ids"] = np.concatenate([type_ids, np.zeros(pad_len, dtype=np.int64)])
