@@ -4,7 +4,6 @@ from pathlib import Path
 
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch import BatchReceiver, BatchSender
-from prime_rl.transports.batch.log import BatchLog
 from prime_rl.transports.batch.types import SampleRef, StepBatch
 from prime_rl.utils.utils import get_free_port
 
@@ -126,34 +125,3 @@ def test_restarted_ranks_get_the_retained_steps_until_a_checkpoint_covers_them(t
     assert sender.log.read(1) is not None
     for transport in [sender, *receivers, *restarted]:
         transport.close()
-
-
-def test_recover_only_offers_with_a_durable_sampler_snapshot(tmp_path: Path):
-    log = BatchLog(tmp_path)
-    log.write(1, b"first")
-    assert log.recover() is None
-    checkpoint = log.path(1).parent
-    (checkpoint / "progress.pt").touch()
-    assert log.recover() == (1, checkpoint)
-    assert log.read(1) == b"first"
-    log.write(2, b"unfinished")
-    assert log.recover() == (1, checkpoint)
-    assert log.read(2) is None
-
-
-def test_waiting_ranks_retry_after_sender_replacement(tmp_path: Path):
-    sender, receivers, transport = _zmq(tmp_path, retain=True)
-
-    async def restart() -> None:
-        waits = [asyncio.create_task(asyncio.to_thread(r.wait)) for r in receivers]
-        # Lose a request that the original orchestrator has already received.
-        await asyncio.wait_for(sender.socket.recv_multipart(), timeout=5)
-        sender.close()
-        replacement = BatchSender(tmp_path, current_step=0, transport=transport)
-        await asyncio.wait_for(asyncio.gather(replacement.send(BATCH), *waits), timeout=10)
-        replacement.close()
-
-    asyncio.run(restart())
-    for receiver in receivers:
-        assert receiver.receive() == BATCH
-        receiver.close()
