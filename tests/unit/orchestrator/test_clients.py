@@ -145,13 +145,40 @@ def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attem
     requests = fake_router(admin_plane, statuses=statuses)
 
     if transport == "modelexpress":
-        with pytest.raises(httpx.HTTPStatusError):
+        with pytest.raises(httpx.HTTPStatusError) as error:
             asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+        assert error.value.response.status_code == 503
+        assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
     else:
         asyncio.run(admin_plane.update_weights(Path("/w"), step=1))
+        assert [request.url.path for request in requests] == [
+            "/admin/pause",
+            *["/admin/update_weights"] * attempts,
+            "/admin/resume",
+        ]
 
-    transfers = [request for request in requests if request.url.path.startswith("/admin/update_weights")]
-    assert len(transfers) == attempts
+
+def test_failed_transfer_reports_every_failed_engine_without_resuming():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 200], [400, 504]])
+    with patch("prime_rl.orchestrator.clients.get_logger") as logger, pytest.raises(httpx.HTTPStatusError) as error:
+        asyncio.run(admin_plane.update_weights(Path("/w")))
+
+    assert error.value.response.status_code == 400
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+    errors = [call.args[0] for call in logger.return_value.error.call_args_list]
+    assert len(errors) == 2
+    assert ENGINES[0]["url"] in errors[0] and "400" in errors[0]
+    assert ENGINES[1]["url"] in errors[1] and "504" in errors[1]
+
+
+def test_update_weights_does_not_resume_when_draft_swap_fails():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+    admin_plane.after_transfer = AsyncMock(side_effect=RuntimeError("draft swap failed"))
+    with pytest.raises(RuntimeError, match="draft swap failed"):
+        asyncio.run(admin_plane.update_weights(Path("/w")))
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
 
 
 def test_wait_for_ready_checks_the_model_on_every_engine():

@@ -168,13 +168,12 @@ def _launch(
     planner: Muon,
     buffer: Tensor,
     copied: torch.cuda.Event,
-    epsilons: dict[int, float],
     negate: bool = False,
 ) -> tuple[list[Tensor], torch.cuda.Event]:
     """Queue the unit's orthogonalization, its all-to-alls included, on the current stream, as the native Muon's
     step does it. Returns the BF16 orthogonalized shards of ``unit.inputs`` and an event after them; ``negate``
     flips their sign. Every rank must launch the same units in the same order and at the same point of its program,
-    as it does FSDP's collectives. ``epsilons`` maps each model parameter's id to its Newton-Schulz epsilon."""
+    as it does FSDP's collectives."""
     torch.cuda.current_stream().wait_event(copied)
     buffer.record_stream(torch.cuda.current_stream())
     if unit.bucket is not None:
@@ -183,8 +182,7 @@ def _launch(
         work = dist.all_to_all_single(
             received, buffer, bucket.recv_splits, bucket.send_splits, group=bucket.group, async_op=True
         )
-        hyperparameters = {m.param: {"ns_epsilon": epsilons[id(m.param)]} for m in bucket.owned}
-        work, received, _ = planner._orthogonalize_and_scatter(bucket, work, received, buffer, hyperparameters)
+        work, received, _ = planner._orthogonalize_and_scatter(bucket, work, received, buffer)
         work.wait()
         outputs = Muon._shard_views(received, bucket.sent)
     else:
@@ -193,7 +191,6 @@ def _launch(
             Muon._shard_views(buffer, matrices),
             [m.partitions for m in matrices],
             planner.schedule,
-            [epsilons[id(m.param)] for m in matrices],
         )
     if negate and outputs:
         torch._foreach_neg_(outputs)
@@ -456,9 +453,6 @@ class OffloadedMuon:
             return None
         return gradients
 
-    def _epsilons(self) -> dict[int, float]:
-        return {param_id: self._group(param_id)["epsilon"] for param_id in self._group_index}
-
     def _scales(self, decay: float | None):
         """``scales_of(matrix)`` for ``_apply``: the decay (by default the native Muon's ``1 - lr * weight_decay``,
         in FP32) and the element ranges with ``-adjusted_lr``, ``adjusted_lr = lr_ratio * lr`` in FP32."""
@@ -487,7 +481,6 @@ class OffloadedMuon:
         next. Returns the units skipped for a matrix without a gradient."""
         skipped, launched = [], deque()
         apply_scales = self._scales(decay)
-        epsilons = self._epsilons()
         for unit in units:
             if self._gradients(unit, gradients) is None:
                 skipped.append(unit)
@@ -502,7 +495,7 @@ class OffloadedMuon:
                 scales_of,
                 self._streams,
             )
-            launched.append((unit, *_launch(unit, self._planner, buffer, copied, epsilons, negate)))
+            launched.append((unit, *_launch(unit, self._planner, buffer, copied, negate)))
             if len(launched) > 1:
                 self._apply_now(*launched.popleft(), apply_scales, upload)
         while launched:
@@ -645,9 +638,7 @@ class OffloadedMuon:
                 raise RuntimeError("The Muon step during backward failed") from hidden.error
             if not state.skipped:
                 with torch.no_grad(), torch.cuda.stream(self._stream):
-                    state.outputs, state.updated = _launch(
-                        state.unit, self._planner, state.buffer, state.copied, self._epsilons()
-                    )
+                    state.outputs, state.updated = _launch(state.unit, self._planner, state.buffer, state.copied)
                 state.buffer = None
             hidden.next_launch += 1
             with self._condition:

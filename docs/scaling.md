@@ -138,6 +138,18 @@ max_recv = 1.3     # routes a rank's buffers hold, as a multiple of its own rout
 chunk_tokens = 16384  # optional: tokens per rank per kernel call (long sequences)
 ```
 
+The `torch` dispatch runs LLEP on the gathered experts too: with `model.moe.compute.backend = "gathered"` (BF16) on every MoE layer and the expert-parallel group inside one node, `[trainer.model.moe.dispatch.llep]` plans the same way, dispatches every route to the rank that computes it, and pushes the moved experts' weights to their helpers on the copy engines (no SMs) as the layer starts; each grouped GEMM runs once on the rank's own experts and once on the experts it holds for others. Outputs and gradients are those of the same routes computed on the experts' own ranks, and a moved expert's weight gradient is summed in fp32 and rounded once. It runs with or without `copy_engine = true`, and needs the prime-mega-moe build with LLEP support and a CUDA 13.0 driver. `alpha` defaults to 1.0 here, since the busiest rank's GEMMs set the layer time; `max_recv` and `chunk_tokens` are Mega MoE's.
+
+```toml
+[trainer.model.moe.dispatch]
+type = "torch"
+token_copies = "per_rank"
+copy_engine = true
+
+[trainer.model.moe.dispatch.llep]
+max_foreign = 8    # experts a rank can compute for others (bf16 weights + fp32 gradients of memory each)
+```
+
 ### Context Parallelism
 
 CP shards a single sequence across multiple GPUs along the token dimension, for long-context sequences. It uses Ulysses: an all-to-all turns sequence-sharded Q/K/V into head-sharded Q/K/V over the full sequence, attention runs locally, and a second all-to-all shards the output back. Hybrid linear-attention/Mamba models (Qwen3.5, NemotronH) redistribute their recurrent layers the same way. Inkling 2 runs its relative-bias flex attention head-sharded like that, and its short convolutions read the three tokens before a shard from the rank that holds them. The sparse-attention models (DeepSeek-V4, DeepSeek-V4.1, GLM-5 DSA) keep queries sequence-sharded instead, which needs no head sharding. GLM-5 DSA and DeepSeek-V4.1 all-gather their keys. DeepSeek-V4 receives from the ranks before it only the tokens its sliding windows and compressors reach back into, pools the compressed entries that end in its own shard, and all-gathers those entries.
@@ -195,19 +207,48 @@ Every chunk runs the MoE's EP all-to-alls, so all ranks of an EP group must run 
 
 State-only optimizer offload is enabled by default (`model.offload = "optimizer"`). For full offload, set `model.offload = "full"`; this keeps BF16 compute weights on GPU and runs CPU optimizer chunks as gradients become ready during backward. With AdamW and SignSGD (`optim.type = "sign_sgd"`), full offload disables gradient clipping. SignSGD is stateless, so it halves the host RAM footprint versus AdamW (8 instead of 16 bytes per parameter: FP32 master + FP32 accumulated gradient, no moments).
 
+With full offload, `optim.offload_grad_budget_mib` limits how many MiB of gradient data each rank can queue for CPU accumulation (default 4096). Backward waits if the next gradient would exceed the budget. A larger gradient can proceed alone once the queue drains. The budget excludes the gradient being produced and Muon staging buffers. Set it to 0 to disable the limit.
+
 With Muon, gradient clipping stays available. A Muon matrix takes 10 bytes per parameter of host RAM: each micro-batch's gradient goes straight into the FP32 momentum, next to the FP32 master and a BF16 sum of the step's gradients for the Nesterov term and clipping. Only the BF16 Newton-Schulz inputs and updates cross PCIe. The step runs during the final backward, bucket by bucket of Muon's plan (see below) as their gradients complete: the final gradient accumulation also forms each matrix's BF16 Newton-Schulz input, the backward launches each bucket's all-to-alls and Newton-Schulz on a side stream at fixed points, so that every rank issues them in the same order relative to FSDP's collectives, and a worker thread applies the updates to the masters on the CPU. The first step runs after backward, to compile and load every kernel of the step outside the backward. The step assumes that clipping leaves the gradients unscaled; when clipping does scale them, the step recomputes each update exactly, takes it back and applies the clipped one, and corrects the momentum with the BF16 sum. The non-matrix parameters (embeddings, norms) take AdamW's 16 bytes and step after backward.
 
 With expert parallelism, FSDP shards each rank's experts over the remaining data-parallel ranks. Under full offload, when the expert count does not divide evenly (e.g. 32 experts over 6 ranks would shard 6/6/6/6/6/2), the expert weights are sharded on their last dimension that does, other than a fused parameter's packing dimension, so every rank holds an even share of the host RAM. The other offload modes keep FSDP's dim-0 layout.
 
-### Muon
+### Muon and Dimuon
 
-`optim.type = "muon"` updates matrices with the orthogonalized (Newton-Schulz) Nesterov momentum and the remaining parameters with AdamW. Orthogonalization needs whole matrices, and the optimizer gets them without any setting:
+`optim.type = "muon"` updates weight matrices with orthogonalized (Newton-Schulz) Nesterov momentum and remaining parameters with AdamW. `optim.type = "dimuon"` implements [Dimuon](https://github.com/anpaure/dimuon) with EMA momentum (`mu = 0.9`, no Nesterov), diagonal row/column conditioners from the previous momentum around Newton-Schulz (`damping = 1e-4`), and a fixed per-matrix Frobenius update norm.
 
-- Expert stacks sharded only along the expert dim (EP, or FSDP over the experts) already hold whole matrices on every rank and are orthogonalized in place, batched over the experts.
-- Matrices that FSDP shards along a row or column dim are gathered onto one rank of their shard group with uneven all-to-alls, orthogonalized there and scattered back. Ranks own matrices by Newton-Schulz FLOPs, matrices move in buckets of a few layers, and the next bucket gathers while the current one is orthogonalized. The all-to-alls run on Muon's own NCCL communicators, next to FSDP's.
-- Newton-Schulz runs in bf16, batched over all matrices of one shape, on QuACK's symmetric GEMM where available (`quack` extra, SM80+).
+Both optimizers use `optim.update_rms` (default `0.18`) to scale matrix and Sinkhorn updates before applying the learning rate. Changing it leaves AdamW updates unchanged.
 
-Packed parameters (runtime fusions) are orthogonalized per logical matrix. `optim.newton_schulz_schedule` picks the Newton-Schulz coefficient schedule and `optim.update_rms` the RMS of each update (0.2, which matches AdamW's learning rates).
+- Expert stacks sharded only along the expert dim orthogonalize in place; FSDP-sharded matrices gather/scatter in FLOP-balanced buckets on dedicated NCCL communicators, with batched Newton-Schulz (QuACK symmetric GEMM on SM80+ where available).
+- Packed parameters (runtime fusions, `GroupedLinear`) orthogonalize per logical matrix, prime-rl attention modules always orthogonalize Q, K, and output gates per head while keeping V and O whole (DeepSeek-V4.1; HuggingFace models and LoRA adapters stay whole), vision encoders (`visual`, `vision_tower`, `vision_model`) stay on AdamW, and biases / 1-D non-norm scales always get zero weight decay.
+
+Options (no model-named presets — set the knobs directly):
+
+- **`[optim.newton_schulz]`**: `method = "default" | "quintic" | "polar_express"`, `steps`, `refine_steps` (trailing `(2.0, -1.5, 0.5)` steps), `dtype = "bf16" | "fp16"`.
+  - Default Muon: `default`, `steps = 5`, `dtype = "bf16"` · DeepSeek-V4.1: `quintic`, `steps = 8`, `refine_steps = 2`, `dtype = "bf16"` · Polar Express: `polar_express`, `steps = 5`, `dtype = "bf16"` · Step 3.5 Flash: `polar_express`, `steps = 6`, `dtype = "fp16"` · Dimuon default: `polar_express`, `steps = 5`, `dtype = "fp16"`.
+- **`optim.decay_norms`**: apply weight decay to normalization weights (default `true`, matching DeepSeek-V4.1; set `false` for no weight decay on norms).
+- **`optim.sinkhorn_embeddings`**: use Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1: 11 iterations, `tau = 1e-3`, `5x` LR on n-gram tables) instead of AdamW for embeddings, LM head, and n-gram tables.
+- **`optim.bf16_momentum`**: store matrix (and Sinkhorn) momentum buffers in BF16 between steps while accumulating in FP32 during the step.
+
+```toml
+# DeepSeek-V4.1 Muon recipe
+[optim]
+type = "muon"
+sinkhorn_embeddings = true
+
+[optim.newton_schulz]
+method = "quintic"
+steps = 8
+refine_steps = 2
+dtype = "bf16"
+```
+
+```toml
+# Dimuon (defaults to Tinker's mu = 0.9, nesterov = false, 5-step fp16 Polar Express, damping = 1e-4)
+[optim]
+type = "dimuon"
+bf16_momentum = true
+```
 
 ### LM Head Chunking
 

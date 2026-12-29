@@ -7,16 +7,26 @@ import pytest
 
 from prime_rl.components.engine import rank_servers
 from prime_rl.components.router import router_command
+from prime_rl.configs.base import dump_launch
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.entrypoints.inference import InferenceConfig
 from prime_rl.configs.entrypoints.rl import RLConfig
 from prime_rl.configs.entrypoints.sft import SFTConfig
-from prime_rl.entrypoints.inference import write_slurm_script
+from prime_rl.entrypoints.inference import inference, write_slurm_script
+from prime_rl.entrypoints.launcher import launch as supervised
+from prime_rl.entrypoints.rl import rl
 from prime_rl.utils.config import cli
 from prime_rl.utils.pathing import write_component_configs
 from prime_rl.utils.wiring import Wiring
+
+MULTI_NODE_RL = {
+    "deployment": {"type": "multi_node", "num_train_nodes": 2, "num_infer_nodes": 2},
+    "inference": {},
+    "trainer": {},
+    "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
+}
 
 
 def _script(tmp_path: Path, prefill_vllm_overrides: dict) -> str:
@@ -33,6 +43,24 @@ def test_a_one_node_multi_node_deployment_runs_its_engine_per_rank(tmp_path: Pat
     assert "python -m prime_rl.entrypoints.node_agent" in script
     assert "uv run inference" not in script
     assert type(config.components()["engine"]).command == ["engine"]
+
+
+@pytest.mark.parametrize(
+    ("launch", "config"),
+    [
+        (inference, lambda: InferenceConfig(deployment={"type": "disaggregated"})),
+        (rl, lambda: RLConfig(**MULTI_NODE_RL)),
+        (supervised, lambda: SFTConfig(deployment={"type": "multi_node", "num_train_nodes": 2})),
+    ],
+)
+def test_a_deployment_across_nodes_is_only_launched_with_slurm(launch, config):
+    with pytest.raises(ValueError, match=r"spans nodes: add \[slurm\]"):
+        launch(config())
+
+
+def test_slurm_does_not_change_where_a_multi_node_run_places_its_components():
+    without, with_slurm = (dump_launch(RLConfig(**MULTI_NODE_RL, **extra)) for extra in ({}, {"slurm": {}}))
+    assert without["launch.json"] == with_slurm["launch.json"]
 
 
 def test_prefill_keeps_breakable_cudagraphs_unless_it_runs_deepep_high_throughput():

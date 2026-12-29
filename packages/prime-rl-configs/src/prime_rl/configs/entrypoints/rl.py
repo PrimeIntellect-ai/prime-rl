@@ -53,7 +53,7 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import InitConfig
+from prime_rl.configs.components.trainer.model import InitConfig, validate_frozen_engram_tables
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
 from prime_rl.configs.entrypoints.inference import InferenceSection
 
@@ -677,8 +677,6 @@ class RLConfig(EntrypointConfig):
     @model_validator(mode="after")
     def validate_deployment(self):
         if self.deployment.type == "multi_node":
-            if self.slurm is None:
-                raise ValueError("Must use SLURM for multi-node deployment.")
             num_infer_nodes = self.deployment.total_infer_nodes
             if num_infer_nodes > 0 and not self.inference:
                 raise ValueError("Must configure inference when using multi-node deployment with inference nodes.")
@@ -806,6 +804,13 @@ class RLConfig(EntrypointConfig):
                 "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
                 "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
                 "send merged weights instead."
+            )
+        if self.inference is not None:
+            validate_frozen_engram_tables(
+                self.trainer.model,
+                self.inference.vllm.model,
+                "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
+                "the HF model that its run started from.",
             )
         return self
 

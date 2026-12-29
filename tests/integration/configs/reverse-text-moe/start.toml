@@ -32,4 +32,5 @@ serve.pool = { type = "elastic", max_workers = 1 }
 [inference]
 
 [orchestrator.renderer]
-name = "default"
+name = "custom"
+import_path = "tests/integration/configs/reverse-text-moe/renderer.py:GLM4Renderer"

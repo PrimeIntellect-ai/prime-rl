@@ -303,7 +303,7 @@ import_path = "my_renderers.glm53_no_thinking.NoThinkingGLM53Renderer"
 clear_thinking = true
 ```
 
-The same config selects the renderer for RL under `[orchestrator.renderer]`. The [`renderers` README](https://github.com/PrimeIntellect-ai/renderers#custom-renderers) shows the class behind this example.
+The same config selects the renderer for RL under `[orchestrator.renderer]`. The [`renderers` docs](https://github.com/PrimeIntellect-ai/renderers/blob/main/docs/custom-renderers.md) show the class behind this example.
 
 **Renderer-backed tokenization.** SFT tokenization is renderer-only. The [`renderers`](algorithms.md#renderers) package owns message-to-token conversion and loss attribution end-to-end, so position-dependent chat templates (for example templates that strip past `<think>` blocks across user turns) do not corrupt the loss mask. `[renderer]` defaults to `name = "auto"`; set a typed renderer config only when you need model-specific template controls. Hand-coded renderers ship for Qwen3, Qwen3.5, Qwen3.8, Qwen4, GLM-5, GLM-4.5, Kimi K2/K2.5, MiniMax M2, DeepSeek V3, Nemotron 3, GPT-OSS, and VLM families such as Qwen3-VL/Qwen3.5/Qwen3.8/Qwen4.
 
@@ -544,7 +544,7 @@ Some things to know:
 - **One save at a time.** A save first waits for the previous write to finish. If the checkpoint interval is shorter than a write takes, the trainer waits for the write.
 - **Completeness.** DCP writes `trainer/.metadata` after every rank has written its shards. A resume skips any step whose trainer checkpoint has no `.metadata`, for example one that was still being written when the job died. `keep_last` and `keep_interval` only count checkpoints that finished writing, so cleanup never deletes the newest finished checkpoint to make room for one that is still in flight.
 - **Failures.** If a background write fails, the trainer raises its error at the next optimizer step, the next save or the end of training, and stops. The final checkpoint, and any checkpoint requested through the control API, is written before the trainer exits or reports it as saved.
-- **Exiting during a write.** If the trainer fails while a write is in flight, it waits up to 10 minutes for the write to finish before it exits, so the step is kept on local disk. Ctrl-C, SIGTERM and SIGKILL end the trainer without waiting, and a resume skips the step that was being written.
+- **Exiting during a write.** If the trainer fails while a write is in flight, it waits up to 10 minutes for the write to finish before it exits, so the step is kept on local disk. SIGTERM finishes the write and its uploads within `ckpt.stop_grace_s`, then stops the trainer. Ctrl-C and SIGKILL end the trainer without waiting, and a resume skips the step that was being written.
 
 #### Remote Checkpoints
 
