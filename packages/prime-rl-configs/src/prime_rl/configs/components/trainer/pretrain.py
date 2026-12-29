@@ -11,6 +11,7 @@ from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
+    DimuonConfig,
     LinearSchedulerConfig,
     MuonConfig,
     SignSGDConfig,
@@ -31,8 +32,15 @@ class PretrainMuonConfig(MuonConfig):
     """Peak learning rate."""
 
 
+class PretrainDimuonConfig(DimuonConfig):
+    """Dimuon optimizer, with a peak learning rate for pretraining."""
+
+    lr: float = Field(1e-3, ge=0)
+    """Peak learning rate."""
+
+
 PretrainOptimizerConfig: TypeAlias = Annotated[
-    PretrainAdamWConfig | PretrainMuonConfig | SignSGDConfig, Field(discriminator="type")
+    PretrainAdamWConfig | PretrainMuonConfig | PretrainDimuonConfig | SignSGDConfig, Field(discriminator="type")
 ]
 
 

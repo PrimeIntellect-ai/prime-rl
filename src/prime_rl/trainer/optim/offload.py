@@ -100,6 +100,7 @@ class GradientOffloadManager:
         self,
         chunks: list[list[nn.Parameter]],
         dp_replicate: int,
+        grad_budget_bytes: int,
         buffer_count: int,
         max_inflight_backwards: int,
         timeout_seconds: float,
@@ -210,6 +211,8 @@ class GradientOffloadManager:
             )
 
         self._d2h_stream = torch.cuda.Stream()
+        self._grad_budget_bytes = grad_budget_bytes
+        self._pending_grad_bytes = 0
         self._transfer_requests: queue.SimpleQueue[_GradientTransferRequest | _BackwardBoundaryTask | None] = (
             queue.SimpleQueue()
         )
@@ -332,6 +335,7 @@ class GradientOffloadManager:
         return (
             f"step={self._step_generation}, backward={self._backward_generation}, "
             f"pending_gradients={len(pending)}, pending_sample={pending[:8]}, "
+            f"pending_grad_bytes={self._pending_grad_bytes}, grad_budget_bytes={self._grad_budget_bytes}, "
             f"completed_chunks={self._completed_chunks}/{len(self._chunks)}, "
             f"scheduled_chunks={len(self._scheduled_chunks)}, "
             f"free_d2h_slots={self._total_free_slot_count(self._free_input_slots)}/"
@@ -518,6 +522,7 @@ class GradientOffloadManager:
                         raise RuntimeError(
                             f"Gradient generation {generation} disappeared before its transfer completed"
                         )
+                    self._pending_grad_bytes -= request.local_grad.nbytes
                     buffer.pending_generations.remove(generation)
                     buffer.initialized = True
                     buffer.pending = bool(buffer.pending_generations)
@@ -649,6 +654,13 @@ class GradientOffloadManager:
                     raise RuntimeError(
                         f"Gradient event window exhausted before an older contribution drained ({self._diagnostics()})"
                     )
+                # The pinned slots only bound copies already scheduled. Queued requests still hold GPU gradients.
+                # Let one oversized gradient through when the queue is empty.
+                if self._grad_budget_bytes:
+                    available = max(0, self._grad_budget_bytes - local_grad.nbytes)
+                    if self._pending_grad_bytes > available:
+                        self._wait_for(lambda: self._pending_grad_bytes <= available, "gradient offload budget")
+                self._pending_grad_bytes += local_grad.nbytes
                 buffer.pending = True
                 buffer.pending_generations.add(generation)
                 buffer.pending_step, buffer.pending_backward = min(buffer.pending_generations)
@@ -848,6 +860,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self,
         optimizer: Optimizer,
         master_weights: dict[int, _MasterWeight],
+        grad_budget_bytes: int,
         dp_replicate: int = 1,
         matrix_partitions: dict[torch.Tensor, tuple[int, ...]] | None = None,
     ):
@@ -898,6 +911,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self._gradient_manager = GradientOffloadManager(
             [[master_weights[id(param)].model_param for param in chunk] for chunk in self._chunks],
             dp_replicate,
+            grad_budget_bytes=grad_budget_bytes,
             buffer_count=self._TRANSFER_BUFFER_COUNT,
             max_inflight_backwards=self._MAX_INFLIGHT_BACKWARDS,
             timeout_seconds=self._TIMEOUT_SECONDS,

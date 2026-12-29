@@ -300,10 +300,12 @@ class AdminPlane:
         # The router pauses prefill engines before decode engines, and each group gets the full timeout.
         phases = 2 if path == "/pause" else 1
         engines = await self.engines()
+        if not engines:
+            raise RuntimeError("router reported no engines")
         direct = engines[0].get("direct", False)
         results: dict[int, dict] = {}
         async for attempt in AsyncRetrying(
-            retry=retry_if_exception(retry) if retry is not None else retry_never,
+            retry=retry_if_exception(retry) if retry is not None and not allow_failures else retry_never,
             stop=stop_after_delay(retry_for_s or 2 * timeout_s) | stop_after_attempt(10),
             wait=wait_exponential(multiplier=1, min=1, max=10),
             reraise=True,
@@ -331,7 +333,12 @@ class AdminPlane:
                         response.raise_for_status()
                         raise
                     results.update((result["index"], result) for result in attempt_results)
-                    if not allow_failures:
+                    if not allow_failures and not response.is_success:
+                        for result in attempt_results:
+                            if not 200 <= result["status"] < 300:
+                                get_logger().error(
+                                    f"Admin {method} {path} failed on {result['url']}: HTTP {result['status']}"
+                                )
                         response.raise_for_status()
         return [results[index] for index in sorted(results)]
 
@@ -340,13 +347,20 @@ class AdminPlane:
         start = time.perf_counter()
         response = await self.client.request(method, path, timeout=timeout_s, **kwargs)
         is_json = response.headers.get("content-type", "").startswith("application/json")
+        if is_json:
+            try:
+                body = response.json()
+            except ValueError:
+                body = response.text
+        else:
+            body = response.text
         return {
             "index": 0,
             "url": engine["url"],
             "role": engine["role"],
             "status": response.status_code,
             "elapsed_s": time.perf_counter() - start,
-            "body": response.json() if is_json else response.text,
+            "body": body,
         }
 
     async def update_weights(
@@ -356,25 +370,23 @@ class AdminPlane:
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
     ) -> None:
-        """Load the checkpoint in ``weight_dir`` on every inference engine."""
+        """Resume only after every engine has installed the policy and any draft swap has succeeded."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
 
         pause_times = await self._pause(step)
-        try:
-            if on_paused is not None:
-                on_paused()
-            transfer_times = _elapsed(
-                await self.fanout(
-                    "POST",
-                    "/update_weights",
-                    json={"weight_dir": weight_dir_posix, "weight_version": step},
-                    timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-                )
+        if on_paused is not None:
+            on_paused()
+        transfer_times = _elapsed(
+            await self.fanout(
+                "POST",
+                "/update_weights",
+                json={"weight_dir": weight_dir_posix, "weight_version": step},
+                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
             )
-            if self.after_transfer is not None:
-                await self.after_transfer()
-        finally:
-            resume_times = await self._resume()
+        )
+        if self.after_transfer is not None:
+            await self.after_transfer()
+        resume_times = await self._resume()
         self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def update_draft_weights(self, weight_dir: Path) -> None:

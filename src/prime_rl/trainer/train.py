@@ -5,6 +5,7 @@ import math
 import time
 import asyncio
 from datetime import timedelta
+from functools import partial
 
 # Import environment before any other imports
 # ruff: noqa: I001
@@ -46,6 +47,7 @@ from prime_rl.trainer.model import (
     setup_model,
     take_moe_routing_stats,
 )
+from prime_rl.trainer.moe_balance import MoEBalancer
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
 from prime_rl.trainer.perf import get_perf_counter
@@ -231,7 +233,9 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
 
     # Set up the dataset and dataloader
     logger.info(f"Initializing data ({config.data})")
-    multimodal = config.model.vlm is not None
+    process_images = getattr(model, "process_images", None) if config.model.vlm is not None else None
+    if process_images is not None:
+        process_images = partial(process_images, processor=processor)
     dp_rank, dp_size = parallel_dims.data_parallel
     if isinstance(config, PretrainTrainerConfig):
         rows = dp_size * config.data.num_workers * config.data.micro_batch_size
@@ -288,8 +292,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             dp_rank=dp_rank,
             dp_size=dp_size,
             renderer_config=config.renderer,
-            processor=processor,
-            multimodal=multimodal,
+            process_images=process_images,
         )
     dataloader = setup_dataloader(dataset, config.data, config.model.cp)
 
@@ -300,6 +303,25 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     validation = None
     if config.val is not None and isinstance(config, PretrainTrainerConfig):
         validation = Validation(config.val, tokenizer, parallel_dims, config.run_dir)
+
+    cp_enabled = parallel_dims.cp_enabled
+    cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
+    dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
+    cp_size = parallel_dims.cp
+
+    balancer: MoEBalancer | None = None
+    if config.model.moe_balance is not None:
+        if is_tt_moe_model(model):
+            balancer = MoEBalancer(
+                model,
+                config.model.moe_balance,
+                seq_rows=config.data.micro_batch_size,
+                dp_cp_group=dp_cp_group,
+            )
+        else:
+            logger.warning("model.moe_balance is set, but this model has no MoE layers; ignoring it")
+    elif isinstance(config, PretrainTrainerConfig) and is_tt_moe_model(model):
+        logger.warning("Training a MoE without load balancing: model.moe_balance is not set")
 
     # Optionally, resume training from a checkpoint
     progress = Progress()
@@ -314,6 +336,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             progress,
             dataloader=dataloader if not skip.skip_dataloader else None,
             path=external_local_path,
+            moe_balancer=balancer,
         )
         # The checkpoint finished step ``checkpoint_step``; resume training at the next step.
         progress.step += 1
@@ -343,11 +366,6 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     # an already-running worker (the run silently restarts the data from the beginning
     # and re-saves the stale position).
     dataiter = iter(dataloader)
-
-    cp_enabled = parallel_dims.cp_enabled
-    cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if cp_enabled else 0
-    dp_cp_group = parallel_dims.get_mesh("dp_cp").get_group()
-    cp_size = parallel_dims.cp
 
     def compute_loss(micro_batch: dict) -> tuple[torch.Tensor, torch.Tensor]:
         """Forward pass returning (loss_sum, token_count) over unmasked tokens."""
@@ -440,8 +458,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             max_epochs=1,
             raw_datasets=val_raw_datasets,
             renderer_config=config.renderer,
-            processor=processor,
-            multimodal=multimodal,
+            process_images=process_images,
         )
         val_dataloader = setup_dataloader(val_dataset, config.val.data, config.model.cp)
         mean_loss, nan_count = run_eval_loop(val_dataloader)
@@ -549,6 +566,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         loss_tokens = torch.zeros((), dtype=torch.float64, device="cuda")
 
         def summed_loss(micro_batch: dict) -> torch.Tensor:
+            if balancer is not None:
+                balancer.set_loss_mask(micro_batch["loss_mask"])
             loss_sum, token_count = compute_loss(micro_batch)
             loss_tokens.add_(token_count)
             return loss_sum
@@ -593,6 +612,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
         logger.debug("Optimizer step")
         optimizer.step()
         optimizer.zero_grad()
+        balance_metrics = balancer.update(expert_counts=step_stats.get("expert_counts")) if balancer is not None else {}
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -603,8 +623,10 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             if grad_norm is not None
             else {}
         )
-        step_stats, norms = to_host(step_stats, norms)
+        step_stats, norms, balance_metrics = to_host(step_stats, norms, balance_metrics)
         result = step_result(step_stats, parallel_dims)
+        if balance_metrics:
+            result.metrics.update({name: value.item() for name, value in balance_metrics.items()})
         loss = result.loss_sum / step_stats["loss_tokens"].item() if step_stats["loss_tokens"] > 0 else 0.0
         grad_norm_value = norms["grad_norm"].item() if norms else None
         forward_backward_time = forward_backward_start.elapsed_time(forward_backward_end) / 1000
@@ -625,7 +647,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
             controller.progress.report("saving_checkpoint", step=progress.step)
             logger.info(f"Saving checkpoint at step {progress.step}")
             save_ckpt_start_time = time.perf_counter()
-            ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
+            ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
@@ -772,7 +794,7 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     if config.ckpt is not None or step_action is not None:
         controller.progress.report("saving_checkpoint", step=progress.step)
         logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader)
+        ckpt_manager.save(progress.step, model, [optimizer], progress, dataloader=dataloader, moe_balancer=balancer)
         ckpt_manager.wait()
         if not paused:
             ckpt_manager.maybe_clean()

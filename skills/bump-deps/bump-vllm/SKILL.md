@@ -72,7 +72,7 @@ Start each config from a recipe under `recipes/` that uses the path. A run cover
 config turns on. To find the request that fails, serve the config with `uv run inference` and send
 requests by hand. Send them as the orchestrator does:
 
-- Call `renderers.client.generate` with the production sampling. Pass the session in the
+- Call `verifiers.v1.clients.generate.generate` with the production sampling. Pass the session in the
   `x-session-id` header: the router pins the session by it.
 - Set `extra_args = {"prl_replay": True}` when `top_p` or `top_k` truncates. Without it, the response
   holds no replayed sampling support and the run skips that path.

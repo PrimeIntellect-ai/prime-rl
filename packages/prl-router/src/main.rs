@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use clap::Parser;
 use futures_util::future::join_all;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE};
 use hyper::server::conn::http1;
@@ -51,6 +51,8 @@ const SESSION_TTL: Duration = Duration::from_secs(2 * 60 * 60);
 const PD_TURN_RETRIES: u32 = 2;
 /// Sessions that may hold a live decode KV handle at once (bidirectional KV transfer).
 const MAX_HANDLES: usize = 100_000;
+/// Maximum request body size buffered in memory for P/D and `/admin/*` endpoints.
+const MAX_BUFFERED_BODY_BYTES: usize = 256 * 1024 * 1024;
 /// Largest read buffer of a client or engine connection. hyper's default (~400 KiB) lets each of thousands of
 /// agent connections hold that much after one large prompt: 32 KiB cut the router's memory 2.5-4.5x and its p99
 /// latency under 2k concurrent streams, at the same throughput for 64-512 KiB request bodies.
@@ -216,6 +218,14 @@ impl Router {
         for (role, urls) in groups {
             for url in urls {
                 let base = url.trim_end_matches('/').to_string();
+                let uri: Uri = base
+                    .parse()
+                    .map_err(|e| format!("invalid engine URL {base:?}: {e}"))?;
+                if uri.scheme_str() != Some("http") || uri.authority().is_none() {
+                    return Err(format!(
+                        "engine URL {base:?} must be an http:// URL with a host"
+                    ));
+                }
                 if engines.iter().any(|e: &Engine| e.base == base) {
                     return Err(format!("engine {base} is given twice"));
                 }
@@ -348,14 +358,9 @@ impl Router {
     /// after one read.
     async fn pd_turn(&self, req: Request<Incoming>) -> Resp {
         let (mut parts, body) = req.into_parts();
-        let body = match body.collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(e) => {
-                return text(
-                    StatusCode::BAD_REQUEST,
-                    format!("reading request body: {e}"),
-                )
-            }
+        let body = match collect_bounded(body).await {
+            Ok(body) => body,
+            Err(response) => return response,
         };
         let fields = match pd::parse(&body) {
             Ok(fields) => fields,
@@ -376,14 +381,6 @@ impl Router {
         let path = parts.uri.path().to_owned();
         let streaming = fields.get("stream").is_some_and(|v| v.get() == "true");
         parts.headers.remove(CONTENT_LENGTH);
-        let request_id = format!(
-            "prl-{:x}",
-            self.next_request_id.fetch_add(1, Ordering::Relaxed)
-        );
-        parts.headers.insert(
-            REQUEST_ID_HEADER,
-            HeaderValue::from_str(&request_id).unwrap(),
-        );
         let turn = self.bidirectional_turn(&path, session.as_deref(), &fields);
         let mut decode_handle = turn.as_ref().and_then(|turn| {
             let handles = self.handles.as_ref()?;
@@ -393,6 +390,14 @@ impl Router {
 
         let mut attempt = 0;
         loop {
+            let request_id = format!(
+                "prl-{:x}",
+                self.next_request_id.fetch_add(1, Ordering::Relaxed)
+            );
+            parts.headers.insert(
+                REQUEST_ID_HEADER,
+                HeaderValue::from_str(&request_id).unwrap(),
+            );
             let prefill_body = match pd::prefill_body(&fields, &path, decode_handle.take().as_ref())
             {
                 Ok(body) => Bytes::from(body),
@@ -650,39 +655,38 @@ impl Router {
     /// prefill engine's pause waits on.
     async fn fanout(&self, req: Request<Incoming>, target: &str) -> Resp {
         let (mut parts, body) = req.into_parts();
-        let body = match body.collect().await {
-            Ok(body) => body.to_bytes(),
-            Err(e) => {
-                return text(
-                    StatusCode::BAD_REQUEST,
-                    format!("reading request body: {e}"),
-                )
-            }
+        let body = match collect_bounded(body).await {
+            Ok(body) => body,
+            Err(response) => return response,
         };
         let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
         let selected: Vec<usize> = match header(ENGINES_HEADER) {
             None => (0..self.engines.len()).collect(),
-            Some(list) => match list
-                .split(',')
-                .map(|i| {
-                    i.trim()
+            Some(list) => {
+                let mut seen = vec![false; self.engines.len()];
+                let mut indices = Vec::new();
+                for part in list.split(',') {
+                    let Some(i) = part
+                        .trim()
                         .parse::<usize>()
                         .ok()
                         .filter(|&i| i < self.engines.len())
-                })
-                .collect::<Option<Vec<usize>>>()
-            {
-                Some(indices) => indices,
-                None => {
-                    return text(
-                        StatusCode::BAD_REQUEST,
-                        format!(
-                            "{ENGINES_HEADER} must list engine indices below {}",
-                            self.engines.len()
-                        ),
-                    )
+                    else {
+                        return text(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "{ENGINES_HEADER} must list engine indices below {}",
+                                self.engines.len()
+                            ),
+                        );
+                    };
+                    if !seen[i] {
+                        seen[i] = true;
+                        indices.push(i);
+                    }
                 }
-            },
+                indices
+            }
         };
         let timeout = match header(TIMEOUT_HEADER).map(str::parse::<f64>) {
             None => None,
@@ -869,7 +873,7 @@ impl Router {
     }
 
     fn finish_session(&self, uri: &Uri) -> Resp {
-        let Some(session) = query_param(uri, "session_id") else {
+        let Some(session) = query_param(uri, "session_id").filter(|s| !s.is_empty()) else {
             return text(StatusCode::BAD_REQUEST, "missing session_id");
         };
         for pool in &self.pools {
@@ -879,6 +883,20 @@ impl Router {
             handles.finish(&session);
         }
         text(StatusCode::OK, "")
+    }
+}
+
+async fn collect_bounded(body: Incoming) -> Result<Bytes, Resp> {
+    match Limited::new(body, MAX_BUFFERED_BODY_BYTES).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) if e.is::<LengthLimitError>() => Err(text(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("request body exceeds {MAX_BUFFERED_BODY_BYTES} bytes"),
+        )),
+        Err(e) => Err(text(
+            StatusCode::BAD_REQUEST,
+            format!("reading request body: {e}"),
+        )),
     }
 }
 

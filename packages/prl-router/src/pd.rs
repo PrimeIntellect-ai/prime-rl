@@ -116,8 +116,8 @@ pub fn prefill_body(
     let mut top = Map::new();
     if path == GENERATE_PATH {
         let mut sampling: Map<String, Value> = match fields.get("sampling_params") {
-            Some(v) => serde_json::from_str(v.get())?,
-            None => Map::new(),
+            Some(v) if v.get() != "null" => serde_json::from_str(v.get())?,
+            _ => Map::new(),
         };
         cap_tokens(&mut sampling, &["max_tokens"]);
         owned.push(("sampling_params", raw(&Value::Object(sampling))));

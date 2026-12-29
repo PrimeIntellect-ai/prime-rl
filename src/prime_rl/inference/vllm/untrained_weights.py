@@ -41,7 +41,8 @@ def drop_unbuilt_parameters(model: nn.Module) -> None:
         for name in [name for name, parameter in module.named_parameters(recurse=False) if parameter.is_meta]:
             delattr(module, name)
             # A reload would restore the parameter from here
-            LAYERWISE_INFO[module].restore_metadata[0].pop(name)
+            if (info := LAYERWISE_INFO.get(module)) is not None:
+                info.restore_metadata[0].pop(name, None)
 
 
 def patch_untrained_weight_capture() -> None:

@@ -183,6 +183,7 @@ impl Pool {
         } = &mut *state;
         if let Some(entry) = sessions.remove(session) {
             pinned[entry.worker as usize] -= 1;
+            *nested -= usize::from(session.contains(':'));
         }
         if *nested > 0 {
             sessions.retain(|id, entry| {
@@ -328,7 +329,7 @@ mod tests {
         }
         pool.finish("t");
         assert_eq!(pool.pinned().iter().sum::<u32>(), 2);
-        pool.finish("u");
+        pool.finish("u:a");
         assert_eq!(pool.pinned().iter().sum::<u32>(), 1);
         assert_eq!(pool.state.lock().nested, 0);
     }

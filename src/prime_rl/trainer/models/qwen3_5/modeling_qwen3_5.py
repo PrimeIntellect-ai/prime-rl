@@ -22,8 +22,8 @@ from prime_rl.trainer.models.qwen3_5.rotary_embedding import (
     Qwen3_5RotaryEmbedding,
     build_qwen3_5_mrope_position_ids,
 )
-from prime_rl.trainer.models.qwen3_5.vision import Qwen3_5VisionModel, materialize_qwen_vl_images
-from prime_rl.trainer.vlm import get_language_model
+from prime_rl.trainer.models.qwen3_5.vision import Qwen3_5VisionModel
+from prime_rl.trainer.vlm import get_language_model, process_qwen_vl_images
 from prime_rl.utils.cp import CPContext, shard_for_cp, shard_position_ids_for_cp
 from prime_rl.utils.sequence import get_cu_seqlens_from_seq_lens
 
@@ -326,7 +326,7 @@ class Qwen3_5ForCausalLM(Qwen3_5PreTrainedModel):
     def set_input_embeddings(self, embeddings: nn.Embedding) -> None:
         self.model.set_input_embeddings(embeddings)
 
-    materialize_images = staticmethod(materialize_qwen_vl_images)
+    process_images = staticmethod(process_qwen_vl_images)
 
     def num_active_params(self) -> int:
         # The vision encoder runs per image, not per text token.

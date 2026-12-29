@@ -424,7 +424,6 @@ class Float8BlockwiseLinear(nn.Linear):
     Requires:
     - SM90 (Hopper) or SM100 (Blackwell) GPU
     - bfloat16 inputs/weights
-    - No bias
     - in_features and out_features divisible by 128
     """
 
@@ -434,8 +433,10 @@ class Float8BlockwiseLinear(nn.Linear):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if isinstance(self.weight, Fp8LinearWeight):
-            return _PrequantizedLinear.apply(x, self.weight, self.block_size)
-        return _fp8_blockwise_mm(x, self.weight, self.block_size)
+            output = _PrequantizedLinear.apply(x, self.weight, self.block_size)
+        else:
+            output = _fp8_blockwise_mm(x, self.weight, self.block_size)
+        return output if self.bias is None else output + self.bias
 
     @classmethod
     def from_linear(cls, mod: nn.Linear) -> "Float8BlockwiseLinear":

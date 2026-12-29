@@ -135,6 +135,17 @@ def check_dashboard_smoke(output_dir: Path, run_name: str) -> None:
             assert page.locator("#overview-filter-wrap .flt-btn").count() == 1
             assert page.locator("#trace-filter-wrap .flt-env").count() == 1
 
+            # Both row formats keep zero counts visible and leave non-numeric counts blank.
+            counts = page.evaluate(
+                """() => {
+                    const body = document.createElement("tbody");
+                    body.innerHTML = episodeRowHtml({line: 1, turns: "<em>unknown</em>", branches: 0})
+                        + liveRowHtml({stage: "running", turns: 0, branches: "<em>unknown</em>"});
+                    return [...body.rows].map(row => [row.cells[7].innerHTML, row.cells[8].innerHTML]);
+                }"""
+            )
+            assert counts == [["", "0"], ["0", ""]]
+
             # metrics: every key in metrics.jsonl, one pane each, for every run type
             page.click("#tabs [data-tab=metrics]")
             page.wait_for_timeout(PAGE_SETTLE_MS)

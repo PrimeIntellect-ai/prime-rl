@@ -134,6 +134,50 @@ MoEComputeConfig: TypeAlias = Annotated[
 ]
 
 
+class LLEPConfig(BaseConfig):
+    """Least-loaded expert parallelism (https://arxiv.org/abs/2601.17111): a rank whose experts are overloaded hands
+    part of their routes, with a copy of the experts' weights, to the least-loaded ranks. The computation stays exact."""
+
+    alpha: float = Field(1.05, ge=1.0)
+    """A rank counts as full at ``alpha`` times the mean routes per rank."""
+
+    min_chunk: int = Field(1024, ge=1)
+    """Fewest routes worth copying an expert's weights to another rank."""
+
+    lam: float = Field(1.1, ge=0.0)
+    """Below this busiest-rank over mean-rank load, every expert stays on its own rank (standard EP)."""
+
+    max_foreign: int = Field(8, ge=1)
+    """Experts a rank can compute for other ranks; each costs one expert's weights (and gradients) of memory."""
+
+
+class GatheredLLEPConfig(LLEPConfig):
+    """`LLEPConfig` on the gathered dispatch, whose GEMMs on the busiest rank set the layer time: each rank is full at
+    the mean load."""
+
+    alpha: float = Field(1.0, ge=1.0)
+    """A rank counts as full at ``alpha`` times the mean routes per rank."""
+
+
+class MegaMoeLLEPConfig(LLEPConfig):
+    """`LLEPConfig` in the Mega MoE kernels, whose symmetric buffers hold a fixed number of routes."""
+
+    chunk_tokens: int | None = Field(None, ge=1)
+    """Tokens per rank per kernel call. A larger batch runs as several calls, so the symmetric buffers hold one chunk
+    instead of the whole batch (for long sequences). ``None``: one call per layer."""
+
+    max_recv: float = Field(1.3, gt=0.0)
+    """Routes a rank's buffers hold, as a multiple of its own routes (``max_tokens_per_rank * top_k``). The plan keeps
+    every rank within about ``max(alpha, lam)`` of the mean, so this can be far below the ``ep`` multiple plain Mega MoE
+    reserves. A plan that would exceed it (only when helpers run out of foreign slots) stops the kernel with an error."""
+
+    @model_validator(mode="after")
+    def validate_max_recv(self):
+        if self.max_recv < max(self.alpha, self.lam):
+            raise ValueError("model.moe.dispatch.llep.max_recv must be at least max(alpha, lam).")
+        return self
+
+
 class TorchMoEDispatchConfig(BaseConfig):
     """Dispatch and combine routed tokens with torch all-to-all collectives."""
 
@@ -158,6 +202,14 @@ class TorchMoEDispatchConfig(BaseConfig):
     two send buffers of the largest transfer in symmetric memory (8 ranks x 8,192 tokens of a 1,792-wide model:
     2 x 243 MB). Needs a CUDA 13.0 driver."""
 
+    llep: GatheredLLEPConfig | None = None
+    """With the BF16 gathered expert compute and expert parallelism inside one node, balance imbalanced routing with
+    least-loaded expert parallelism: a rank whose experts get more routes than the mean hands part of them to less
+    loaded ranks, which compute them on copies of the experts' weights, pushed on copy engines as the layer starts. The
+    outputs and gradients are those of the same routes on the experts' own ranks, and a split expert's weight gradient
+    is summed in fp32 and rounded once. Every GPU holds ``max_foreign`` experts' weights in bf16 and their gradients in
+    fp32 in symmetric memory. Needs a prime-mega-moe ``deep_gemm`` build with LLEP and a CUDA 13.0 driver."""
+
     @model_validator(mode="after")
     def per_rank_requires_bf16_transport(self):
         if self.token_copies == "per_rank" and self.transport != "bf16":
@@ -173,38 +225,6 @@ class DeepEPMoEDispatchConfig(BaseConfig):
     type: Literal["deepep"] = "deepep"
     num_sms: int = Field(32, ge=1)
     """SMs allocated to DeepEP communication kernels."""
-
-
-class LLEPConfig(BaseConfig):
-    """Least-loaded expert parallelism (https://arxiv.org/abs/2601.17111): a rank whose experts are overloaded hands
-    part of their routes, with a copy of the experts' weights, to the least-loaded ranks. The computation stays exact."""
-
-    alpha: float = Field(1.05, ge=1.0)
-    """A rank counts as full at ``alpha`` times the mean routes per rank."""
-
-    min_chunk: int = Field(1024, ge=1)
-    """Fewest routes worth copying an expert's weights to another rank."""
-
-    lam: float = Field(1.1, ge=0.0)
-    """Below this busiest-rank over mean-rank load, every expert stays on its own rank (standard EP)."""
-
-    max_foreign: int = Field(8, ge=1)
-    """Experts a rank can compute for other ranks; each costs one expert's weights (and gradients) of memory."""
-
-    chunk_tokens: int | None = Field(None, ge=1)
-    """Tokens per rank per kernel call. A larger batch runs as several calls, so the symmetric buffers hold one chunk
-    instead of the whole batch (for long sequences). ``None``: one call per layer."""
-
-    max_recv: float = Field(1.3, gt=0.0)
-    """Routes a rank's buffers hold, as a multiple of its own routes (``max_tokens_per_rank * top_k``). The plan keeps
-    every rank within about ``max(alpha, lam)`` of the mean, so this can be far below the ``ep`` multiple plain Mega MoE
-    reserves. A plan that would exceed it (only when helpers run out of foreign slots) stops the kernel with an error."""
-
-    @model_validator(mode="after")
-    def validate_max_recv(self):
-        if self.max_recv < max(self.alpha, self.lam):
-            raise ValueError("model.moe.dispatch.llep.max_recv must be at least max(alpha, lam).")
-        return self
 
 
 class MegaMoeMoEDispatchConfig(BaseConfig):
@@ -234,7 +254,7 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     this value divided by 2 (3 under HSDP) when it is unset and requires it to be at most that. ``auto`` is 32 with
     ``llep``, whose weight copies run next to the grid, and 16 without."""
 
-    llep: LLEPConfig | None = None
+    llep: MegaMoeLLEPConfig | None = None
     """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` (SM90),
     ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
@@ -328,4 +348,85 @@ class MoERuntimeConfig(BaseConfig):
             raise ValueError(
                 'model.moe.dispatch.copy_engine requires model.moe.compute.backend = "gathered" on every layer.'
             )
+        llep = isinstance(self.dispatch, TorchMoEDispatchConfig) and self.dispatch.llep is not None
+        if llep and not (
+            isinstance(self.compute, BF16MoEComputeConfig) and gathered and self.compute.apply_to == "all"
+        ):
+            raise ValueError(
+                'model.moe.dispatch.llep requires the bf16 model.moe.compute.backend = "gathered" on every layer.'
+            )
         return self
+
+
+class MoEBalanceConfigBase(BaseConfig):
+    """Shared optional auxiliary routing losses and kernel settings for MoE load balancing."""
+
+    fast_router_kernels: bool = False
+    """Use faster router kernels with the same results: the ``histogram`` estimator counts required biases in one fused
+    Triton kernel per MoE layer (atomic adds), and ``router_topk`` takes one warp per token."""
+
+    seq_aux_coeff: float = Field(0.0, ge=0.0)
+    """Coefficient of DeepSeek-V3 / Trinity Large's sequence-wise balance loss (``alpha * sum_i f_i P_i`` per packed
+    row, from unbiased top-k selections, summed over CP shards when context parallelism is enabled). 0 disables it."""
+
+    lei_coeff: float = Field(0.0, ge=0.0)
+    """Coefficient of Load-Error Injection (arXiv 2609.28053): pushes router gate gradients by each expert's bounded
+    relative load error without changing routing. 0 disables it."""
+
+    lei_bound: float = Field(1.0, gt=0.0)
+    """Bound ``B`` in Load-Error Injection's ``tanh(max_e |error_e| / B) / (max_e |error_e| / B)`` scaling."""
+
+
+class AuxLossFreeBalanceConfig(MoEBalanceConfigBase):
+    """Auxiliary-loss-free load balancing (Wang et al. 2024 / DeepSeek-V3): updates each expert's router selection
+    bias after every optimizer step by ``update_rate * sign(mean_load - expert_load)``."""
+
+    type: Literal["aux_loss_free"] = "aux_loss_free"
+
+    update_rate: float = Field(1e-3, ge=0.0)
+    """Step size ``gamma`` applied to the sign of each expert's load violation."""
+
+    center_bias: bool = True
+    """Subtract the mean bias across experts after each update to prevent global drift."""
+
+
+class SMEBUBalanceConfig(MoEBalanceConfigBase):
+    """Soft-clamped Momentum Expert Bias Updates (SMEBU, Arcee Trinity Large, arXiv 2602.17004): normalizes each
+    expert's load violation by the mean load, soft-clamps with ``tanh(scale * v)``, mean-centers the update, and
+    smooths it with exponential momentum before adding to ``selection_bias``."""
+
+    type: Literal["smebu"] = "smebu"
+
+    update_rate: float = Field(5e-4, ge=0.0)
+    """Step size ``lambda`` scaling the soft-clamped violation before momentum smoothing."""
+
+    momentum: float = Field(0.5, ge=0.0, lt=1.0)
+    """Exponential moving average coefficient ``beta`` on the bias updates (0 disables momentum)."""
+
+    scale: float = Field(2.0, gt=0.0)
+    """Slope ``kappa`` inside ``tanh(kappa * (mean_load - expert_load) / mean_load)``."""
+
+
+class QuantileBalanceConfig(MoEBalanceConfigBase):
+    """Quantile Balancing (QB-H from Kimi K3 and Exact Quantile Balancing from arXiv 2609.28053): sets each expert's
+    router selection bias after every optimizer step to the ``top_k / num_experts`` quantile of the bias it would have
+    needed to be selected on each token of the step, mean-centered across experts."""
+
+    type: Literal["quantile"] = "quantile"
+
+    quantile_estimator: Literal["histogram", "exact"] = "histogram"
+    """``histogram`` (QB-H, Kimi K3) accumulates a per-expert histogram on ``[b_min - 1, b_max + 1]`` and interpolates
+    the quantile (requires scores in ``[0, 1]``, i.e. ``sigmoid`` or ``softmax``). ``exact`` (QB-E, arXiv 2609.28053)
+    counts exact BF16 values per expert and finds the exact quantile via two 256-bin radix all-reduces."""
+
+    quantile_bins: int = Field(1024, ge=2)
+    """Number of histogram bins per expert for ``quantile_estimator = "histogram"``."""
+
+    seq_aux_coeff: float = Field(1e-4, ge=0.0)
+    """Weight of DeepSeek-V3's sequence-wise balance loss (DeepSeek-V3's default ``1e-4``). 0 turns it off."""
+
+
+MoEBalanceConfig: TypeAlias = Annotated[
+    AuxLossFreeBalanceConfig | SMEBUBalanceConfig | QuantileBalanceConfig,
+    Field(discriminator="type"),
+]

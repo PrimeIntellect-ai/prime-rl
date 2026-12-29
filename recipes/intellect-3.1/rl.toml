@@ -10,13 +10,13 @@ seq_len = 131072
 [model]
 name = "PrimeIntellect/INTELLECT-3-Base"
 
+[orchestrator.renderer]
+name = "intellect-3"
+
 [trainer.optim]
 type = "muon"
 lr = 1e-6
 weight_decay = 0.01
-
-[orchestrator.renderer]
-name = "default"
 
 [inference.vllm]
 max_model_len = 131072

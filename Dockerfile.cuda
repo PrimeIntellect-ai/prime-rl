@@ -122,6 +122,7 @@ RUN apt-get update && apt-get install -y \
     ibverbs-providers \
     librdmacm1 \
     libhwloc15 \
+    tini \
     && ln -sf /usr/bin/python3.12 /usr/local/bin/python \
     && apt-get clean autoclean \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
@@ -231,5 +232,6 @@ ARG GROUP_ID=1000
 COPY --link --from=application-builder --chown=${USER_ID}:${GROUP_ID} /out/app /app
 # Preserve the executable Git mode; --chmod disables BuildKit's linked-copy optimization.
 COPY --link --chown=${USER_ID}:${GROUP_ID} scripts/docker-entrypoint.sh /app/docker-entrypoint.sh
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
+# The kernel drops a SIGTERM sent to PID 1 unless it has a handler, and the setup shell has none.
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/docker-entrypoint.sh"]
 CMD ["sleep", "infinity"]

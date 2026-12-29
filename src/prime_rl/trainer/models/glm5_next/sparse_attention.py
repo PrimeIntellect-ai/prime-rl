@@ -237,6 +237,17 @@ class SparseMlaAttention(nn.Module):
 
         self.cp_context = CPContext()
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        # Split q_b_proj per head; kv_b_proj, down-projections, indexer, and o_proj stay whole (DeepSeek-V4.1)
+        partitions: dict[nn.Parameter, tuple[int, ...] | None] = {p: None for p in self.indexer.parameters()}
+        return partitions | {
+            self.q_b_proj.weight: (self.qk_head_dim,) * self.num_heads,
+            self.kv_b_proj.weight: None,
+            self.q_a_proj.weight: None,
+            self.kv_a_proj_with_mqa.weight: None,
+            self.o_proj.weight: None,
+        }
+
     def forward(self, hidden_states: torch.Tensor, layout: PoolLayout) -> torch.Tensor:
         batch_size, local_tokens, _ = hidden_states.shape
         q_latent = self.q_a_layernorm(self.q_a_proj(hidden_states))
