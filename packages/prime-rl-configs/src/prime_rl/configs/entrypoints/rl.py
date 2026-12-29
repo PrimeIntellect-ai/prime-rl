@@ -33,6 +33,7 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
+    served_model_name,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -420,8 +421,12 @@ class RLConfig(EntrypointConfig):
         return monitors
 
     def _weight_broadcast_config(self) -> dict[str, Any]:
+        inference = self.resolved_inference()
         return weight_broadcast_config(
-            self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
+            self.weight_broadcast,
+            self.inference_world_size,
+            self.modelexpress_server_config() is not None,
+            model_name=served_model_name(inference.vllm) if inference is not None else None,
         )
 
     def trainer_config(self) -> TrainerConfig:

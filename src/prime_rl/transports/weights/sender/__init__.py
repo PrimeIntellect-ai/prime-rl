@@ -22,8 +22,9 @@ def setup_weight_sender(
     elif config.type == "modelexpress":
         from prime_rl.transports.weights.sender.modelexpress import ModelExpressWeightSender
 
-        if model_name is None:
+        resolved_model_name = config.model_name or model_name
+        if not resolved_model_name:
             raise ValueError("modelexpress requires model_name")
-        return ModelExpressWeightSender(output_dir, config, model_name=model_name)
+        return ModelExpressWeightSender(output_dir, config, model_name=resolved_model_name)
     else:
         raise ValueError(f"Invalid weight broadcast type: {config.type}")
