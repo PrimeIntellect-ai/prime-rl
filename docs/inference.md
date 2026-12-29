@@ -200,11 +200,14 @@ Enable router-managed membership in an RL run with a compatible operator and rou
 type = "modelexpress"
 elastic = true
 staging_mode = "COPY_TO_HOST"
+
+[rollout_transport]
+retain = true
 ```
 
 The router resolves each inference Service through DNS. The orchestrator sends the desired weight version to the router and reasserts it after a router restart. The router pauses prefill before decode and waits for installation before resuming workers. A joining pod must load the current version on all its rank servers before admission. A failed group stays out of rotation. Disaggregated inference needs at least one complete group in each role.
 
-The trainer keeps one immutable host snapshot available between publications. Budget for the staged weights on each trainer host. With no capacity, new admissions stop and the next broadcast can wait up to `weight_broadcast.timeout`. Restore capacity within that window. Requests interrupted by a failure can still fail.
+The trainer keeps one immutable host snapshot available between publications. Budget for the staged weights on each trainer host. With no capacity, new admissions stop and the next broadcast can wait up to `weight_broadcast.timeout`. Restore capacity within that window. Requests interrupted by a failure can still fail. Retaining batches on the shared run volume lets a single-node trainer replay from its checkpoint and the orchestrator recover the last batch it offered.
 
 Elastic mode requires one pod per inference group and excludes live draft updates. Leave `elastic` unset for static launchers including SLURM.
 
