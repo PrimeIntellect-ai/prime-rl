@@ -586,7 +586,8 @@ double muon_accumulate_span(
     int64_t begin,
     int64_t end,
     float gradient_scale,
-    bool update_momentum) {
+    bool update_momentum,
+    bool momentum_from_sum) {
   using Vec = at::vec::Vectorized<float>;
   using BVec = at::vec::Vectorized<at::BFloat16>;
 
@@ -597,8 +598,8 @@ double muon_accumulate_span(
       span.grad_bfloat16 ? static_cast<const at::BFloat16*>(span.grad) + begin : nullptr;
   at::BFloat16* update = span.update == nullptr ? nullptr : span.update + begin;
   const int64_t size = end - begin;
-  // The step's first gradient also applies the momentum decay.
-  const Vec decay_vec(span.first ? span.mu : 1.0f);
+  // Apply decay once, either on the first increment or on the complete sum.
+  const Vec decay_vec((momentum_from_sum || span.first) ? span.mu : 1.0f);
   const Vec gradient_scale_vec(gradient_scale);
   const Vec mu_vec(span.mu);
   // Squares sum in FP32 over runs of up to 4K elements and the runs in FP64, as in squared_norm.
@@ -625,13 +626,14 @@ double muon_accumulate_span(
     const BVec sum = at::vec::convert_from_float<at::BFloat16>(grad0 + old0, grad1 + old1);
     sum.store(gradient_sum + i, count);
     auto [rounded0, rounded1] = at::vec::convert_to_float<at::BFloat16>(sum);
-    // The momentum takes the BF16 sum's increment, so it holds mu * M + scale * sum exactly and a clipped step can
-    // correct it with the sum for any clip factor.
+    // Both paths use the rounded BF16 sum for consistency with the clipping correction.
     Vec momentum0;
     Vec momentum1;
     if (update_momentum) {
-      momentum0 = Vec::loadu(momentum + i, count0) * decay_vec + (rounded0 - old0) * gradient_scale_vec;
-      momentum1 = Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + (rounded1 - old1) * gradient_scale_vec;
+      const Vec delta0 = momentum_from_sum ? rounded0 : rounded0 - old0;
+      const Vec delta1 = momentum_from_sum ? rounded1 : rounded1 - old1;
+      momentum0 = Vec::loadu(momentum + i, count0) * decay_vec + delta0 * gradient_scale_vec;
+      momentum1 = Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + delta1 * gradient_scale_vec;
       momentum0.store(momentum + i, count0);
       momentum1.store(momentum + i + Vec::size(), count1);
     }
@@ -681,6 +683,7 @@ void muon_accumulate_multi_(
     const std::vector<double>& mus,
     double gradient_scale,
     bool update_momentum,
+    bool momentum_from_sum,
     const c10::optional<torch::Tensor>& squared_norms,
     const std::vector<bool>& write_updates,
     const std::vector<bool>& nesterov) {
@@ -745,7 +748,8 @@ void muon_accumulate_multi_(
       TORCH_INTERNAL_ASSERT(span_it != spans.end());
       const int64_t span_begin = begin - span_it->begin;
       const int64_t span_end = std::min(end, span_it->end) - span_it->begin;
-      const double norm = muon_accumulate_span(*span_it, span_begin, span_end, gradient_scale_value, update_momentum);
+      const double norm = muon_accumulate_span(
+          *span_it, span_begin, span_end, gradient_scale_value, update_momentum, momentum_from_sum);
       if (span_it->squared_norm != nullptr) {
         std::lock_guard<std::mutex> lock(norm_mutex);
         *span_it->squared_norm += norm;
