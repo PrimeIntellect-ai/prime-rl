@@ -87,6 +87,8 @@ def apply_shared_vllm_patches():
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
+    monkey_patch_fast_network_safetensors_loader()
+    monkey_patch_flashinfer_autotune_cache_hash_stable()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_trtllm_bf16_swiglu_clamp()
     monkey_patch_dspark_dp_compile_cache()
@@ -820,6 +822,284 @@ def monkey_patch_flashinfer_autotune_cache_per_environment():
 
     flashinfer_autotune_root._prime_rl_keyed_by_environment = True
     flashinfer_autotune_cache.flashinfer_autotune_root = flashinfer_autotune_root
+
+
+def monkey_patch_fast_network_safetensors_loader():
+    """Avoid Lustre/NFS mmap page-fault traps and lockstep shard contention during safetensors weight loading.
+
+    vLLM's ``safetensors_weights_iterator`` yields ``safetensors.safe_open`` mmap views in identical shard order on
+    every rank. On Lustre, calling ``param.copy_(mmap_tensor)`` from 8 concurrent EP ranks triggers 4 KB Lustre client
+    page-fault traps on every tensor even after OS page-cache prefetch finishes, collapsing throughput to ~0.15 GB/s
+    per rank (~250-300 s for a 530 GB BF16 MoE checkpoint).
+
+    Replacing the default lazy/prefetch path on network filesystems (``lustre``, ``nfs``, ``nfs4``) with a 2-thread
+    pipelined ``fp.readinto`` into a reusable pinned host ring buffer + per-rank shard shuffle cuts weight loading by
+    ~3.5-4x (~72 s for the same checkpoint) while preserving ``local_expert_ids`` EP filtering.
+
+    Set ``PRIME_FAST_SAFETENSORS=0`` to disable, or ``PRIME_FAST_SAFETENSORS=force`` to enable on any filesystem.
+    """
+    import json
+    import queue
+    import random
+    import struct
+    import threading
+    from functools import wraps
+
+    from vllm.model_executor.model_loader import default_loader, weight_utils
+    from vllm.model_executor.model_loader.ep_weight_filter import should_skip_weight
+
+    mode = os.environ.get("PRIME_FAST_SAFETENSORS", "1").lower()
+    if mode in ("0", "false", "off"):
+        return
+
+    original = weight_utils.safetensors_weights_iterator
+    if getattr(original, "_prime_rl_fast_network_loader", False):
+        return
+
+    _DTYPE_MAP = {
+        "BF16": torch.bfloat16,
+        "F16": torch.float16,
+        "F32": torch.float32,
+        "F64": torch.float64,
+        "F8_E4M3": torch.float8_e4m3fn,
+        "F8_E5M2": torch.float8_e5m2,
+        "F8_E8M0": getattr(torch, "float8_e8m0fnu", torch.uint8),
+        "U8": torch.uint8,
+        "I8": torch.int8,
+        "I16": torch.int16,
+        "I32": torch.int32,
+        "I64": torch.int64,
+        "BOOL": torch.bool,
+    }
+    _NETWORK_FS = frozenset({"lustre", "nfs", "nfs4"})
+
+    @wraps(original)
+    def fast_safetensors_weights_iterator(
+        hf_weights_files,
+        use_tqdm_on_load,
+        safetensors_load_strategy=None,
+        local_expert_ids=None,
+        *,
+        safetensors_prefetch_num_threads=weight_utils.DEFAULT_SAFETENSORS_PREFETCH_NUM_THREADS,
+        safetensors_prefetch_block_size=weight_utils.DEFAULT_SAFETENSORS_PREFETCH_BLOCK_SIZE,
+        shuffle_safetensors_files=False,
+    ):
+        sorted_files = sorted(hf_weights_files, key=weight_utils._natural_sort_key)
+        fs_type = weight_utils._get_fs_type(sorted_files) if sorted_files else None
+        use_fast = (
+            bool(sorted_files)
+            and safetensors_load_strategy not in ("eager", "torchao")
+            and (mode == "force" or fs_type in _NETWORK_FS)
+        )
+        if not use_fast:
+            yield from original(
+                hf_weights_files,
+                use_tqdm_on_load,
+                safetensors_load_strategy,
+                local_expert_ids,
+                safetensors_prefetch_num_threads=safetensors_prefetch_num_threads,
+                safetensors_prefetch_block_size=safetensors_prefetch_block_size,
+                shuffle_safetensors_files=shuffle_safetensors_files,
+            )
+            return
+
+        if safetensors_load_strategy in (None, "prefetch"):
+            weight_utils._prefetch_all_checkpoints(
+                sorted_files,
+                num_prefetch_threads=safetensors_prefetch_num_threads,
+                block_size=safetensors_prefetch_block_size,
+            )
+
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        shuffled = list(sorted_files)
+        random.Random(rank + 1337).shuffle(shuffled)
+
+        pin_memory = torch.cuda.is_available()
+        n_readers = min(2, len(shuffled))
+        n_slots = 6
+        slot_size = 128 * 1024 * 1024
+        free_q: queue.Queue = queue.Queue()
+        ready_q: queue.Queue = queue.Queue()
+        for _ in range(n_slots):
+            buf = torch.empty(slot_size, dtype=torch.uint8, pin_memory=pin_memory)
+            free_q.put((buf, memoryview(buf.numpy()), slot_size))
+
+        file_q: queue.Queue = queue.Queue()
+        for st_file in shuffled:
+            file_q.put(st_file)
+
+        err_box: list[BaseException | None] = [None]
+
+        def _reader() -> None:
+            try:
+                while True:
+                    try:
+                        st_file = file_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    with open(st_file, "rb", buffering=0) as fp:
+                        hdr_len = struct.unpack("<Q", fp.read(8))[0]
+                        hdr = json.loads(fp.read(hdr_len))
+                        base = 8 + hdr_len
+                        items = []
+                        for name, meta in hdr.items():
+                            if name == "__metadata__":
+                                continue
+                            if should_skip_weight(name, local_expert_ids):
+                                continue
+                            a, b = meta["data_offsets"]
+                            items.append((a, b, name, meta["dtype"], meta["shape"]))
+                        items.sort(key=lambda x: x[0])
+
+                        for a, b, name, dtype_str, shape in items:
+                            if err_box[0] is not None:
+                                return
+                            nb = b - a
+                            dtype = _DTYPE_MAP[dtype_str]
+                            if nb == 0:
+                                ready_q.put((name, torch.empty(shape, dtype=dtype), None))
+                                continue
+                            buf, mv, cap = free_q.get()
+                            if nb > cap:
+                                cap = ((nb + 64 * 1024 * 1024 - 1) // (64 * 1024 * 1024)) * (64 * 1024 * 1024)
+                                buf = torch.empty(cap, dtype=torch.uint8, pin_memory=pin_memory)
+                                mv = memoryview(buf.numpy())
+                            fp.seek(base + a)
+                            view = mv[:nb]
+                            got = 0
+                            while got < nb:
+                                n = fp.readinto(view[got:])
+                                if not n:
+                                    break
+                                got += n
+                            t = buf[:nb].view(dtype).reshape(shape)
+                            ready_q.put((name, t, (buf, mv, cap)))
+            except BaseException as exc:
+                err_box[0] = exc
+
+        def _coordinator() -> None:
+            threads = [threading.Thread(target=_reader, daemon=True) for _ in range(n_readers)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            ready_q.put(None)
+
+        coord = threading.Thread(target=_coordinator, daemon=True)
+        coord.start()
+        try:
+            while True:
+                item = ready_q.get()
+                if item is None:
+                    break
+                name, t, slot = item
+                try:
+                    yield name, t
+                finally:
+                    if slot is not None:
+                        free_q.put(slot)
+        finally:
+            if err_box[0] is None:
+                while not file_q.empty():
+                    try:
+                        file_q.get_nowait()
+                    except queue.Empty:
+                        break
+            coord.join()
+        if err_box[0] is not None:
+            raise err_box[0]
+
+    fast_safetensors_weights_iterator._prime_rl_fast_network_loader = True
+    weight_utils.safetensors_weights_iterator = fast_safetensors_weights_iterator
+    default_loader.safetensors_weights_iterator = fast_safetensors_weights_iterator
+
+
+def monkey_patch_flashinfer_autotune_cache_hash_stable():
+    """Keep FlashInfer autotune cache keys stable across checkpoints and CUDA graph capture schedules.
+
+    vLLM hashes ``vllm_config.compile_factors(include_version=False)`` for the autotune directory name. That dict
+    includes ``model.model`` (the checkpoint path) and the CUDA graph capture schedule (``cudagraph_mode``,
+    ``cudagraph_capture_sizes``, ``prefill_cudagraph_capture_token_sizes``, ``decode_cudagraph_capture_request_sizes``,
+    ``max_cudagraph_capture_size``, etc.). None of those change FlashInfer's GEMM or MoE tactic selections — the
+    model architecture, dtype, quantization, EP/TP/DP sizes, and ``max_num_batched_tokens`` remain in the hash — so
+    stripping them lets every RL/SFT checkpoint and capture schedule reuse the same tuned tactics instead of spending
+    ~13+ min re-tuning on every boot.
+
+    Set ``PRIME_FLASHINFER_STABLE_AUTOTUNE_HASH=0`` to opt out.
+    """
+    from functools import wraps
+
+    from vllm.config.utils import hash_factors
+    from vllm.model_executor.warmup import flashinfer_autotune_cache
+
+    if os.environ.get("PRIME_FLASHINFER_STABLE_AUTOTUNE_HASH", "1") == "0":
+        return
+
+    original = flashinfer_autotune_cache.flashinfer_autotune_cache_hash
+    if getattr(original, "_prime_rl_stable_hash", False):
+        return
+
+    _MODEL_IGNORED = frozenset({"model", "model_weights", "revision", "code_revision", "original_arch"})
+    _COMPILATION_IGNORED = frozenset(
+        {
+            "cudagraph_mode",
+            "cudagraph_capture_sizes",
+            "max_cudagraph_capture_size",
+            "prefill_cudagraph_capture_token_sizes",
+            "max_prefill_cudagraph_capture_tokens",
+            "decode_cudagraph_capture_request_sizes",
+            "max_decode_cudagraph_capture_requests",
+            "max_decode_cudagraph_capture_tokens",
+            "decoder_replay_cudagraph_capture_sizes",
+        }
+    )
+
+    def _strip_name_or_path(val):
+        import json
+
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except Exception:
+                return val
+            if isinstance(parsed, dict) and "_name_or_path" in parsed:
+                parsed.pop("_name_or_path", None)
+                return json.dumps(parsed, sort_keys=True)
+            return val
+        if isinstance(val, dict) and "_name_or_path" in val:
+            return {k: v for k, v in val.items() if k != "_name_or_path"}
+        return val
+
+    def _sanitize_model_factors(d: dict) -> dict:
+        out = {}
+        for k, v in d.items():
+            if k in _MODEL_IGNORED:
+                continue
+            if k in ("hf_config", "hf_text_config"):
+                v = _strip_name_or_path(v)
+            out[k] = v
+        return out
+
+    @wraps(original)
+    def flashinfer_autotune_cache_hash(runner):
+        vllm_config = runner.vllm_config
+        cache_config = flashinfer_autotune_cache._normalize_cache_config_for_hash(vllm_config.cache_config)
+        if cache_config is not vllm_config.cache_config:
+            vllm_config = replace(vllm_config, cache_config=cache_config)
+        factors = dict(vllm_config.compile_factors(include_version=False))
+        model_factors = factors.get("model")
+        if isinstance(model_factors, dict):
+            factors["model"] = _sanitize_model_factors(model_factors)
+        spec_factors = factors.get("speculative")
+        if isinstance(spec_factors, dict):
+            factors["speculative"] = _sanitize_model_factors(spec_factors)
+        comp_factors = factors.get("compilation")
+        if isinstance(comp_factors, dict):
+            factors["compilation"] = {k: v for k, v in comp_factors.items() if k not in _COMPILATION_IGNORED}
+        return hash_factors(factors)
+
+    flashinfer_autotune_cache_hash._prime_rl_stable_hash = True
+    flashinfer_autotune_cache.flashinfer_autotune_cache_hash = flashinfer_autotune_cache_hash
 
 
 def monkey_patch_dspark_dp_compile_cache():
