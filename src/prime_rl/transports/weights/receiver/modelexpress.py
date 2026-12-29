@@ -49,7 +49,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
                         continue
                 else:
                     await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-                    await asyncio.to_thread(self._control.delete_weight_version, uid)
+                await asyncio.to_thread(self._control.delete_weight_version, uid)
                 installed = uid
                 with contextlib.suppress(FileNotFoundError):
                     pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")

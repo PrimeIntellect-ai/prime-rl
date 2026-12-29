@@ -153,6 +153,7 @@ def test_elastic_router_has_one_address_per_rank(monkeypatch, gpus):
     )
     components = config.components()
     router = components["router"]
+    assert components["trainer"].weight_broadcast.staging_mode == "IN_PLACE"
     assert components["engine"].vllm.data_parallel_size_local == gpus
     assert router.admin_token_use().sends == "PRIME_RL_ADMIN_TOKEN"
     command = router_command(router, Wiring({"engine": ["pool"], "router": ["router"]}, "router", 0))

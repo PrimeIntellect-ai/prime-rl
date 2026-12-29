@@ -807,9 +807,8 @@ class RLConfig(EntrypointConfig):
         self.weight_broadcast = resolve_weight_broadcast(
             self.weight_broadcast, sends_adapter, has_inference=self.inference is not None
         )
-        if self.elastic_inference:
-            if self.inference is None or self.weight_broadcast.staging_mode != "COPY_TO_HOST":
-                raise ValueError("Elastic MX requires managed inference and COPY_TO_HOST staging")
+        if self.elastic_inference and self.inference is None:
+            raise ValueError("Elastic MX requires managed inference")
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "

@@ -635,3 +635,47 @@ async fn elastic_admission_waits_for_install_and_rejects_a_stale_target() {
         .collect();
     assert_eq!(resumed, [&json!("replacement")]);
 }
+
+#[tokio::test]
+async fn elastic_join_uses_a_peer_at_the_same_version_after_router_restart() {
+    let donor = mock_engine(|path, _| match path {
+        "/elastic/status" => ok(json!({"id":"donor", "version":"v7", "paused":false})),
+        _ => ok(json!({})),
+    })
+    .await;
+    let joining = mock_engine(|path, _| match path {
+        "/elastic/status" => ok(json!({"id":"new", "version":null, "paused":false})),
+        _ => ok(json!({})),
+    })
+    .await;
+    let router = start_router(&["--elastic", "--worker-urls", &donor.url, &joining.url]).await;
+    for (version, peer) in [(7, true), (8, false)] {
+        let target =
+            json!({"version_uid":format!("v{version}"), "weight_version":version, "init":{}});
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while call(
+                Method::POST,
+                &format!("{router}/admin/elastic"),
+                &[("x-prime-admin-token", "test-secret")],
+                target.clone(),
+            )
+            .await
+            .1["installed"]
+                != true
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let requests = joining.requests.lock().unwrap();
+        let (_, body) = requests
+            .iter()
+            .rev()
+            .find(|(path, _)| path == "/elastic/install")
+            .unwrap();
+        assert_eq!(body["peer"], peer);
+        assert_eq!(body["role"], "worker");
+        assert_eq!(body["weight_version"], version);
+    }
+}

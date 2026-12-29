@@ -35,6 +35,7 @@ struct Member {
     base: String,
     id: String,
     current: bool,
+    peer: bool,
     group: (std::net::IpAddr, &'static str),
     ports: usize,
 }
@@ -207,6 +208,7 @@ impl Live {
                         group: (ip, role),
                         ports,
                         id: status["id"].as_str()?.to_owned(),
+                        peer: false,
                         current: status["version"] == target.version_uid
                             && status["paused"] == false,
                     })
@@ -236,6 +238,8 @@ impl Live {
                     "weight_version": target.weight_version,
                     "init": target.init,
                     "id": member.id,
+                    "peer": member.peer,
+                    "role": member.role,
                 });
                 self.rpc(&member.base, action, Some(body)).await?;
             }
@@ -252,11 +256,28 @@ impl Live {
             let Some(target) = self.state.read().target.clone() else {
                 continue;
             };
-            let members = Self::complete_groups(self.discover(&args, &target).await);
+            let mut members = Self::complete_groups(self.discover(&args, &target).await);
+            // On router restart, a live group can already be serving the target.
+            // Its trainer publication may have been retired long ago.
+            let serving = self.state.read().serving.is_some();
+            let donors: std::collections::BTreeSet<_> = members
+                .iter()
+                .filter(|m| m.current)
+                .map(|m| m.role)
+                .collect();
+            for member in &mut members {
+                member.peer = serving || donors.contains(member.role);
+            }
             let (prefill, rest) = members.into_iter().partition(|m| m.role == "prefill");
             let mut paused = self.phase(prefill, &target, "pause").await;
             paused.extend(self.phase(rest, &target, "pause").await);
-            let installed = self.phase(paused, &target, "install").await;
+            // Abandon obsolete joins. The worker serializes retries and drains
+            // donor leases before allowing the next mutation.
+            let installed = tokio::select! {
+                biased;
+                _ = self.wake.notified() => continue,
+                installed = self.phase(paused, &target, "install") => installed,
+            };
             if self
                 .state
                 .read()

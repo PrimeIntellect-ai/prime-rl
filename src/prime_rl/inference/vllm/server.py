@@ -84,8 +84,10 @@ async def elastic_update(action: str, request: Request):
         elif action == "install" and state.elastic_paused:
             if state.elastic_version != data["version_uid"]:
                 state.elastic_version = None
-                await client.collective_rpc("init_broadcaster", kwargs=data["init"])
-                await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],))
+                await client.collective_rpc("init_broadcaster", kwargs={**data["init"], "peer_role": data["role"]})
+                await client.collective_rpc(
+                    "update_weights_from_modelexpress", args=(data["version_uid"], data["peer"])
+                )
                 await client.update_weight_version(str(data["weight_version"]))
                 state.elastic_version = data["version_uid"]
         elif action == "resume" and state.elastic_version == data["version_uid"]:
