@@ -133,3 +133,29 @@ def test_autotune_hash_stable_across_checkpoints_and_cudagraph_schedules(monkeyp
     assert flashinfer_autotune_cache.flashinfer_autotune_cache_hash(r1) != (
         flashinfer_autotune_cache.flashinfer_autotune_cache_hash(r_diff_arch)
     )
+
+
+def test_autotune_hash_normalizes_cache_with_runtime_fields(monkeypatch):
+    from pydantic import ConfigDict, Field
+    from pydantic.dataclasses import dataclass
+
+    @dataclass(config=ConfigDict(extra="forbid"))
+    class Config:
+        cache_config: int
+        num_hash_lookahead_tokens: int = Field(default=0, init=False)
+
+        def compile_factors(self, *, include_version):
+            return {"cache": self.cache_config}
+
+    monkeypatch.setattr(flashinfer_autotune_cache, "_normalize_cache_config_for_hash", lambda cache: 1)
+    monkeypatch.setattr(
+        flashinfer_autotune_cache,
+        "flashinfer_autotune_cache_hash",
+        flashinfer_autotune_cache.flashinfer_autotune_cache_hash,
+    )
+    monkey_patch_flashinfer_autotune_cache_hash_stable()
+    runner = SimpleNamespace(vllm_config=Config(cache_config=2))
+    normalized = SimpleNamespace(vllm_config=Config(cache_config=1))
+    fn = flashinfer_autotune_cache.flashinfer_autotune_cache_hash
+    assert fn(runner) == fn(normalized)
+    assert runner.vllm_config.cache_config == 2
