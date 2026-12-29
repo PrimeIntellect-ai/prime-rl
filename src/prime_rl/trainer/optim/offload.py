@@ -90,8 +90,8 @@ class GradientOffloadManager:
     """Full-offload gradient pipeline with pageable FP32 accumulators and bounded pinned transfer buffers.
 
     Parameters in ``momentum_targets`` (model parameter id -> CPU momentum and its factor mu, for Muon) have no FP32
-    accumulator. The BF16 gradient sum serves both Nesterov and clipping. By default each change in that sum
-    updates momentum. With ``defer_momentum`` the complete sum updates momentum once at the final backward. A step
+    accumulator. The BF16 gradient sum serves both Nesterov and clipping. By default the complete sum updates
+    momentum once during the final backward. With ``defer_momentum=False`` each change in the sum updates momentum. A step
     begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the momenta alone and keeps
     only the BF16 sums.
     """
@@ -114,7 +114,7 @@ class GradientOffloadManager:
         progress_callback: Callable[[int | None], None] | None = None,
         input_stager: OffloadedMuon | None = None,
         num_threads: int | None = None,
-        defer_momentum: bool = False,
+        defer_momentum: bool = True,
     ):
         momentum_targets = momentum_targets or {}
         self._chunks = chunks
@@ -871,7 +871,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         grad_budget_bytes: int,
         dp_replicate: int = 1,
         matrix_partitions: dict[torch.Tensor, tuple[int, ...]] | None = None,
-        defer_momentum: bool = False,
+        defer_momentum: bool = True,
     ):
         """``matrix_partitions`` maps each packed model parameter to the row counts of its matrices (Muon)."""
         self.optimizer = optimizer

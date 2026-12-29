@@ -152,6 +152,8 @@ def test_config_validation():
     )
     assert valid.optim.type == "muon"
     assert valid.optim.update_rms == 0.20
+    assert valid.optim.offload_defer_momentum is True
+    assert MuonConfig(offload_defer_momentum=False).offload_defer_momentum is False
 
 
 def test_lr_ratios_scale_each_packed_matrix_of_a_row_shard():
