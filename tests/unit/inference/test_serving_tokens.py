@@ -90,6 +90,7 @@ def test_subclass_overrides_serve_tokens_full_generator():
     assert PrimeRlServingTokens.serve_tokens_full_generator is not upstream.serve_tokens_full_generator
 
 
+@pytest.mark.asyncio
 async def test_only_reusable_token_turns_request_decode_kv(monkeypatch):
     async def upstream(self, request, raw_request):
         return request.kv_transfer_params
