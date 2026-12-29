@@ -46,6 +46,7 @@ class EchoAlgorithm(GRPOAlgorithm):
         return not has_uniform_reward(traces) and super().charges_length(traces, passed)
 
     async def score_episode(self, episode: vf.Episode) -> None:
+        await super().score_episode(episode)
         for trace in episode.traces:
             if not trace.has_error and trace.agent.trainable:
                 self._weight_observations(trace)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
@@ -8,7 +10,20 @@ from verifiers.v1.trace import min_new_input_tokens
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces, shaping_passed
-from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
+from prime_rl.orchestrator.algo.behavioral_cost import (
+    TURN_COSTS_INFO_KEY,
+    capped_turn_costs,
+    compute_turn_costs,
+    localized_branch_advantages,
+)
+from prime_rl.orchestrator.algo.routing import (
+    assign_advantages,
+    assign_reward_advantage,
+    assign_rl_weight,
+    token_layout,
+)
+from prime_rl.orchestrator.credit import SHAPED_REWARD_KEY
+from prime_rl.utils.utils import import_object
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, TraceHead
@@ -67,9 +82,23 @@ class GRPOAlgorithm(Algorithm):
         self.length_penalty = config.length_penalty
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
+        self.behavioral_cost = config.behavioral_cost
+        self.behavioral_detector: Callable[[vf.Trace], dict[int, float]] | None = None
+        if config.behavioral_cost is not None and config.behavioral_cost.detector is not None:
+            det = config.behavioral_cost.detector
+            self.behavioral_detector = partial(import_object(det.import_path), **det.kwargs)
 
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
+
+    async def score_episode(self, episode: vf.Episode) -> None:
+        if self.behavioral_cost is None:
+            return
+        for _, trace in iter_trainable_traces([episode]):
+            turn_costs, metrics = compute_turn_costs(trace, self.behavioral_cost, self.behavioral_detector)
+            if turn_costs:
+                trace.info[TURN_COSTS_INFO_KEY] = turn_costs
+            trace.metrics.update(metrics)
 
     def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:
         """Whether a group pays the length penalty. Not when no rollout passed and none scored above
@@ -82,10 +111,12 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
+        behavioral_cost = self.behavioral_cost
         env = episodes[0].env
-        passed = shaping_passed(traces, env.name or env.id) if length_penalty is not None else []
+        needs_passed = length_penalty is not None or behavioral_cost is not None
+        passed = shaping_passed(traces, env.name or env.id) if needs_passed else []
         if length_penalty is None or not self.charges_length(traces, passed):
-            shaped_rewards = rewards
+            base_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
             # Subagent tokens count like the main agent's.
@@ -103,7 +134,7 @@ class GRPOAlgorithm(Algorithm):
                 [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
             )
             penalty = penalty.masked_fill(exempt, 0.0)
-            shaped_rewards = rewards - penalty.to(rewards.dtype)
+            base_rewards = rewards - penalty.to(rewards.dtype)
         else:
             subagent_weight = (
                 length_penalty.subagent_token_weight
@@ -125,13 +156,94 @@ class GRPOAlgorithm(Algorithm):
             )
             pass_rate = sum(passed) / len(passed)
             penalty = pass_rate * penalty_frac
-            shaped_rewards = rewards - penalty
-        baseline = shaped_rewards.mean()
-        if self.length_weighted_baseline:
-            lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
-            baseline = (lengths * shaped_rewards).sum() / lengths.sum()
-        for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
+            base_rewards = rewards - penalty
+
+        if behavioral_cost is None:
+            shaped_rewards = base_rewards
+            baseline = shaped_rewards.mean()
+            if self.length_weighted_baseline:
+                lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
+                baseline = (lengths * shaped_rewards).sum() / lengths.sum()
+            for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
+                assign_reward_advantage(trace, shaped_reward, baseline.item())
+        else:
+            charge_group = self.charges_length(traces, passed)
+            aligned_costs: list[dict[int, list[float]]] = []
+            applied_totals: list[float] = []
+            for trace, did_pass in zip(traces, passed, strict=True):
+                eligible = (
+                    charge_group
+                    and (behavioral_cost.apply_to == "all" or did_pass)
+                    and trace.stop_condition not in behavioral_cost.skip_stop_conditions
+                )
+                layout = token_layout(trace)
+                if eligible and trace.turn_costs:
+                    aligned, total = capped_turn_costs(trace.turn_costs, layout, behavioral_cost.max_cost)
+                else:
+                    aligned, total = ({b: [0.0] * len(c) for b, c in layout.items()}, 0.0)
+                aligned_costs.append(aligned)
+                applied_totals.append(total)
+
+            if behavioral_cost.mode == "terminal":
+                shaped_rewards = base_rewards - torch.tensor(applied_totals, dtype=rewards.dtype)
+                baseline = shaped_rewards.mean()
+                if self.length_weighted_baseline:
+                    lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
+                    baseline = (lengths * shaped_rewards).sum() / lengths.sum()
+                baseline_val = baseline.item()
+                for trace, shaped_reward, total, aligned in zip(
+                    traces, shaped_rewards.tolist(), applied_totals, aligned_costs, strict=True
+                ):
+                    assign_reward_advantage(trace, shaped_reward, baseline_val)
+                    adv = shaped_reward - baseline_val
+                    trace.metrics["behavioral_cost/applied_total"] = total
+                    layout = token_layout(trace)
+                    has_clean = any(
+                        cost == 0.0 and count > 0
+                        for branch, counts in layout.items()
+                        for cost, count in zip(aligned[branch], counts, strict=True)
+                    )
+                    has_viol = any(
+                        cost > 0.0 and count > 0
+                        for branch, counts in layout.items()
+                        for cost, count in zip(aligned[branch], counts, strict=True)
+                    )
+                    if has_clean:
+                        trace.metrics["behavioral_cost/clean_turn_advantage"] = adv
+                    if has_viol:
+                        trace.metrics["behavioral_cost/violation_turn_advantage"] = adv
+            else:
+                baseline = base_rewards.mean()
+                if self.length_weighted_baseline:
+                    lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
+                    baseline = (lengths * base_rewards).sum() / lengths.sum()
+                baseline_val = baseline.item()
+                mass_matched = behavioral_cost.mode == "localized_mass_matched"
+                for trace, base_reward, total, aligned in zip(
+                    traces, base_rewards.tolist(), applied_totals, aligned_costs, strict=True
+                ):
+                    base_adv = base_reward - baseline_val
+                    trace.metrics["behavioral_cost/applied_total"] = total
+                    if total <= 0.0:
+                        assign_reward_advantage(trace, base_reward, baseline_val)
+                        trace.metrics["behavioral_cost/mass_scale"] = 1.0
+                        if trace.trainable_tokens:
+                            trace.metrics["behavioral_cost/clean_turn_advantage"] = base_adv
+                        continue
+                    layout = token_layout(trace)
+                    branch_advs, _, loc_metrics = localized_branch_advantages(
+                        base_adv,
+                        aligned,
+                        layout,
+                        mass_matched=mass_matched,
+                        max_mass_scale=behavioral_cost.max_mass_scale,
+                    )
+                    if trace.trainable_tokens:
+                        trace.info[SHAPED_REWARD_KEY] = float(base_reward)
+                    for branch, values in branch_advs.items():
+                        assign_advantages(trace, branch, values)
+                    trace.metrics.update(loc_metrics)
+
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the

@@ -40,6 +40,7 @@ import verifiers.v1 as vf
 from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.behavioral_cost import BehavioralCostConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig
 from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
 from prime_rl.utils.diff import Live
@@ -180,6 +181,9 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
     loss_aggregation: Literal["token", "prompt"] = "token"
     """How the rl loss weights tokens across prompt groups. ``token``: every loss token in the batch weighs the same, so groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), and the trainer divides the rl loss by the summed weights, i.e. the number of groups. All rl envs of a run must use the same value."""
+
+    behavioral_cost: BehavioralCostConfig | None = None
+    """Optional turn-level behavioral cost function (``terminal``, ``localized``, or ``localized_mass_matched``) targeting specific violating turns rather than diluting credit across an entire rollout. None disables it."""
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):
