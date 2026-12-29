@@ -422,6 +422,29 @@ def test_uneven_shard_raises_on_every_rank():
             Fp8LinearMaster(torch.zeros(rows, 256)).fsdp_pre_all_gather(mesh, (7, 256), None, None, BF16_PARAMS)
 
 
+@SM100
+@MEGA_MOE
+@pytest.mark.parametrize("gate_up", [True, False])
+def test_fused_mega_moe_cast_matches_both_operand_layouts(gate_up):
+    from prime_rl.trainer.models.kernels import fused_weight
+    from prime_rl.trainer.models.layers.mega_moe import mxfp8_down_operands, mxfp8_gate_up_operands
+    from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master
+
+    w = torch.randn(2, 4096, 4096 if gate_up else 2048, device="cuda", dtype=torch.bfloat16)
+    if not fused_weight.supported(w, gate_up):
+        pytest.skip("requires SM100")
+    w[:, :32, :128] = 0
+    w[:, 32:64, :128] = 1e-11
+    if gate_up:
+        row, col = mxfp8_gate_up_operands(w, transposed=True)
+    else:
+        row, col = mxfp8_down_operands(w, forward=True, transposed=True)
+    actual = MegaMoeMXFP8Master(w, gate_up).cast(w)
+    for packed, expected in zip(actual, (row[0], row[1].mT, col[0], col[1].mT), strict=True):
+        assert packed.stride() == expected.stride()
+        assert torch.equal(packed.view(torch.uint8), expected.view(torch.uint8))
+
+
 MEGA_E, MEGA_K, MEGA_H, MEGA_I, MEGA_T = 16, 4, 1024, 512, 512
 
 
