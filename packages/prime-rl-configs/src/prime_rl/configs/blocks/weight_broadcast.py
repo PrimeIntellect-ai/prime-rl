@@ -38,6 +38,9 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     """Base port of the trainer's gRPC server that describes its shards. Each local rank serves on this plus its device
     id."""
 
+    elastic: bool = False
+    """Let the router discover ready replicas and keep the latest MX snapshot available for joins."""
+
     staging_mode: Literal["COPY_TO_HOST", "COPY_TO_DEVICE", "IN_PLACE"] = "COPY_TO_HOST"
     """Trainer storage policy passed to ModelExpress."""
 

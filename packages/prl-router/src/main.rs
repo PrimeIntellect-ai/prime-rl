@@ -4,6 +4,7 @@
 //! engine (`/admin/<path>`), so nothing else needs the engines' addresses.
 
 mod body;
+mod elastic;
 mod handles;
 mod metrics;
 mod pd;
@@ -68,9 +69,12 @@ const HOP_HEADERS: [&str; 8] = [
     "host",
 ];
 
-#[derive(Parser)]
+#[derive(Clone, Parser)]
 #[command(version, about)]
 struct Args {
+    /// Resolve headless Services continuously, admitting only the requested MX version.
+    #[arg(long)]
+    elastic: bool,
     #[arg(long, default_value = "0.0.0.0")]
     host: String,
     #[arg(long, default_value_t = 8000)]
@@ -98,6 +102,7 @@ struct Args {
 
 /// One engine process, as admin requests address it.
 struct Engine {
+    id: String,
     base: String,
     role: &'static str,
 }
@@ -229,7 +234,11 @@ impl Router {
                 if engines.iter().any(|e: &Engine| e.base == base) {
                     return Err(format!("engine {base} is given twice"));
                 }
-                engines.push(Engine { base, role });
+                engines.push(Engine {
+                    id: base.clone(),
+                    base,
+                    role,
+                });
             }
             pools.push(Arc::new(Pool::new(role, urls, dp, SESSION_TTL)));
         }
@@ -805,7 +814,7 @@ impl Router {
             out.extend_from_slice(
                 format!(
                     "{{\"index\":{index},\"url\":{},\"role\":\"{}\",\"status\":{},\"elapsed_s\":{elapsed},\"body\":{body_json}}}",
-                    serde_json::to_string(&engine.base).unwrap(),
+                    serde_json::to_string(&engine.id).unwrap(),
                     engine.role,
                     status.as_u16(),
                 )
@@ -843,7 +852,7 @@ impl Router {
         let engines: Vec<serde_json::Value> = self
             .engines
             .iter()
-            .map(|engine| serde_json::json!({"url": engine.base, "role": engine.role}))
+            .map(|engine| serde_json::json!({"url": engine.id, "role": engine.role}))
             .collect();
         json(
             StatusCode::OK,
@@ -968,6 +977,7 @@ fn main() {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        let router = elastic::Live::start(&args, router);
         if let Some(port) = args.prometheus_port {
             let addr = SocketAddr::new(addr.ip(), port);
             match listen(addr) {
@@ -1013,7 +1023,7 @@ fn listen(addr: SocketAddr) -> std::io::Result<TcpListener> {
 }
 
 /// Accept connections on `listener`: inference and admin requests, or with `metrics_only` the Prometheus endpoint.
-async fn serve(router: Arc<Router>, listener: TcpListener, metrics_only: bool) {
+async fn serve(router: Arc<elastic::Live>, listener: TcpListener, metrics_only: bool) {
     let mut last_error: Option<Instant> = None;
     loop {
         let (stream, _) = match listener.accept().await {
@@ -1033,13 +1043,7 @@ async fn serve(router: Arc<Router>, listener: TcpListener, metrics_only: bool) {
         tokio::spawn(async move {
             let service = service_fn(move |req| {
                 let router = Arc::clone(&router);
-                async move {
-                    if metrics_only {
-                        Ok(router.metrics_response())
-                    } else {
-                        router.handle(req).await
-                    }
-                }
+                async move { router.handle(req, metrics_only).await }
             });
             let _ = http1::Builder::new()
                 .max_buf_size(MAX_BUF_SIZE)

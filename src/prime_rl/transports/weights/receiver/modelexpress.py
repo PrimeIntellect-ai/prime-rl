@@ -43,8 +43,13 @@ class ModelExpressWeightReceiver(WeightReceiver):
         while not marker_exists(step_dir / FINISHED_MARKER):
             uid = self._announced(step)
             if uid is not None and uid != installed and await self._is_ready(uid):
-                await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-                await asyncio.to_thread(self._control.delete_weight_version, uid)
+                if self.config.elastic:
+                    if not await self.admin_plane.reconcile_elastic(uid, step):
+                        await poll.sleep()
+                        continue
+                else:
+                    await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
+                    await asyncio.to_thread(self._control.delete_weight_version, uid)
                 installed = uid
                 with contextlib.suppress(FileNotFoundError):
                     pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
@@ -52,6 +57,11 @@ class ModelExpressWeightReceiver(WeightReceiver):
                     pending.replace(step_dir / INSTALLED_MARKER)
                 poll.restart()
             await poll.sleep()
+        if installed is None and self.config.elastic:
+            uid = (step_dir / INSTALLED_MARKER).read_text()
+            while not await self.admin_plane.reconcile_elastic(uid, step):
+                await poll.sleep()
+            return
         if installed is None:
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"

@@ -254,6 +254,8 @@ class AdminPlane:
         self._skip_model_check = client_config.skip_model_check
         self._wait_for_ready_timeout = client_config.wait_for_ready_timeout
         self._modelexpress_lock = asyncio.Lock()
+        self.elastic = False
+        self.elastic_target: dict | None = None
         self._engines: list[dict] | None = None
 
     async def wait_for_ready(self, model_name: str) -> None:
@@ -299,6 +301,13 @@ class AdminPlane:
         headers = {**(headers or {}), TIMEOUT_HEADER: str(timeout_s)}
         # The router pauses prefill engines before decode engines, and each group gets the full timeout.
         phases = 2 if path == "/pause" else 1
+        if self.elastic:
+            response = await self.client.request(
+                method, f"/admin{path}", headers=headers, timeout=timeout_s + 10, **kwargs
+            )
+            if not allow_failures or "results" not in response.json():
+                response.raise_for_status()
+            return response.json()["results"]
         engines = await self.engines()
         if not engines:
             raise RuntimeError("router reported no engines")
@@ -408,6 +417,20 @@ class AdminPlane:
             for worker in result["body"]["results"]
         ]
 
+    async def reconcile_elastic(self, version_uid: str | None = None, step: int = 0) -> bool:
+        """Reassert the desired policy after router replacement. The router owns membership and the barrier."""
+        async with self._modelexpress_lock:
+            if version_uid is not None:
+                self.elastic_target = {"version_uid": version_uid, "weight_version": step, "init": self._elastic_init}
+            if self.elastic_target is None:
+                return False
+            try:
+                response = await self.client.post("/admin/elastic", json=self.elastic_target, timeout=5)
+            except httpx.TransportError:
+                return False
+            response.raise_for_status()
+            return response.json()["installed"]
+
     async def update_modelexpress_weights(
         self,
         *,
@@ -453,6 +476,9 @@ class AdminPlane:
             "staging_buffer_bytes": staging_buffer_bytes,
             "staging_buffers_count": staging_buffers_count,
         }
+        if self.elastic:
+            self._elastic_init = payload
+            return
         await self.fanout(
             "POST", "/init_broadcaster", json=payload, timeout_s=max(ADMIN_TIMEOUT_S, timeout), retry=None
         )

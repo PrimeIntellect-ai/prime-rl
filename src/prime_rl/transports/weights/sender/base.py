@@ -32,6 +32,9 @@ class WeightSender(ABC):
         self.output_dir = output_dir
         self.timeout = timeout
 
+    def finish(self) -> None:
+        """Release any retained publication while all trainer ranks are still present."""
+
     @final
     def broadcast(self, model: nn.Module, step: int) -> None:
         """Broadcast policy v{step} to the inference pool."""

@@ -191,6 +191,26 @@ The router has no settings of its own. The launcher derives its command line fro
 
 The router needs two open files per request in flight. It raises its own soft limit to the hard limit and warns at startup when that is below 65,536. Past the limit, requests fail with 502, so raise the hard limit (`ulimit -Hn`) on hosts and containers that set it low.
 
+### Elastic ModelExpress on Kubernetes
+
+Enable router-managed membership in an RL run with a compatible operator and router binary.
+
+```toml
+[weight_broadcast]
+type = "modelexpress"
+elastic = true
+staging_mode = "COPY_TO_HOST"
+
+[rollout_transport]
+retain = true
+```
+
+The router resolves each inference Service through DNS. The orchestrator sends the desired weight version to the router and reasserts it after a router restart. The router pauses prefill before decode and waits for installation before resuming workers. A joining pod must load the current version on all its rank servers before admission. A failed group stays out of rotation. Disaggregated inference needs at least one complete group in each role.
+
+The trainer keeps one immutable host snapshot available between publications. Budget for the staged weights on each trainer host. With no capacity, new admissions stop and the next broadcast can wait up to `weight_broadcast.timeout`. Restore capacity within that window. Requests interrupted by a failure can still fail. Retaining batches on the shared run volume lets a single-node trainer replay from its checkpoint and the orchestrator recover the last batch it offered.
+
+Elastic mode requires one pod per inference group and excludes live draft updates. Leave `elastic` unset for static launchers including SLURM.
+
 ### Routing
 
 The router places requests with sticky least-loaded routing on the `x-session-id` header. The verifiers clients send one session ID per rollout.
@@ -221,9 +241,9 @@ A request to `/admin/<path>` goes to every engine at `<path>`, with the same met
 - `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
 - `x-prl-timeout-s: <seconds>`: how long each engine may take.
 
-The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries a ModelExpress weight transfer: a failed one leaves inference paused. A metrics scrape keeps the engines that answered.
+With static membership, the orchestrator retries transient failures on the affected engines. A failed ModelExpress transfer leaves inference paused. A metrics scrape keeps the engines that answered.
 
-The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
+With static membership, the orchestrator uses `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
 
 ### Routes
 

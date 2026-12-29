@@ -111,6 +111,7 @@ async fn start_router(args: &[&str]) -> RouterProcess {
         let mut child = Command::new(env!("CARGO_BIN_EXE_prl-router"))
             .args(["--host", "127.0.0.1", "--port", &port])
             .env("TOKIO_WORKER_THREADS", "2")
+            .env("PRIME_RL_ADMIN_TOKEN", "test-secret")
             .args(["--prometheus-port", &metrics_port])
             .args(args)
             .stdout(Stdio::null())
@@ -567,4 +568,70 @@ async fn metrics_count_inference_requests_errors_and_load_per_worker() {
         );
     }
     assert!(!text.contains("bidirectional"));
+}
+
+#[tokio::test]
+async fn elastic_admission_waits_for_install_and_rejects_a_stale_target() {
+    let engine = mock_engine(|path, body| match path {
+        "/elastic/status" => ok(json!({"id":"worker-a", "version":null, "paused":false})),
+        "/elastic/install" if body["version_uid"] == "failed" => (500, json!({}), Duration::ZERO),
+        _ => ok(json!({})),
+    })
+    .await;
+    let router = start_router(&["--elastic", "--worker-urls", &engine.url]).await;
+    let url = format!("{router}/admin/elastic");
+    let auth = [("x-prime-admin-token", "test-secret")];
+    let target = json!({"version_uid":"failed","weight_version":2,"init":{}});
+    assert_eq!(
+        call(Method::POST, &url, &[], target.clone()).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(Method::POST, &url, &auth, target.clone()).await.0,
+        StatusCode::ACCEPTED
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !engine
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(path, _)| path == "/elastic/install")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        call(Method::GET, &format!("{router}/engines"), &[], Value::Null)
+            .await
+            .1["engines"],
+        json!([])
+    );
+    let replacement = json!({"version_uid":"replacement","weight_version":3,"init":{}});
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while call(Method::POST, &url, &auth, replacement.clone()).await.1["installed"] != true {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        call(Method::POST, &url, &auth, target).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(Method::GET, &format!("{router}/engines"), &[], Value::Null)
+            .await
+            .1["engines"],
+        json!([{"url":"worker-a","role":"worker"}])
+    );
+    let requests = engine.requests.lock().unwrap();
+    let resumed: Vec<_> = requests
+        .iter()
+        .filter(|(path, _)| path == "/elastic/resume")
+        .map(|(_, body)| &body["version_uid"])
+        .collect();
+    assert_eq!(resumed, [&json!("replacement")]);
 }

@@ -303,6 +303,7 @@ class InferenceMetricsCollector:
         admin_plane: AdminPlane,
         on_load: Callable[[list[EngineLoadSample]], None] | None = None,
         log_metrics: bool = True,
+        elastic: bool = False,
     ):
         self.admin_plane = admin_plane
         self.endpoints: list[MetricsEndpoint] = []
@@ -312,12 +313,14 @@ class InferenceMetricsCollector:
         self.has_pd_roles = False
         self.on_load = on_load
         self.log_metrics = log_metrics
+        self.elastic = elastic
 
     def bind_endpoints(self, results: list[dict]) -> None:
-        """Name the engines of the router's first answer; the router's engine set is fixed."""
-        if self.endpoints:
+        endpoints = build_metrics_endpoints(results)
+        if endpoints == self.endpoints or (self.endpoints and not self.elastic):
             return
-        self.endpoints = build_metrics_endpoints(results)
+        self.endpoints = endpoints
+        self.max_model_len_by_endpoint.clear()
         self.has_pd_roles = {endpoint.role for endpoint in self.endpoints if endpoint.role is not None} == PD_ROLES
         get_logger().info(
             "Collecting inference metrics from "
@@ -354,6 +357,8 @@ class InferenceMetricsCollector:
     async def collect_and_log(self):
         now = time.monotonic()
         try:
+            if self.elastic:
+                await self.admin_plane.reconcile_elastic()
             results = await self.admin_plane.fanout("GET", "/metrics", timeout_s=FETCH_TIMEOUT, allow_failures=True)
         except Exception as e:
             get_logger().debug(f"Failed to fetch engine metrics from {self.admin_plane.client.base_url}: {e!r}")
@@ -365,6 +370,12 @@ class InferenceMetricsCollector:
             if result["status"] == 200 and isinstance(result["body"], str)
             for engine_label, snapshot in sorted(parse_prometheus_text(result["body"]).items())
         ]
+        if self.elastic:
+            if len({sample.endpoint.key for sample in samples}) != len(results):
+                return
+            self.previous = {s.key: self.previous[s.key] for s in samples if s.key in self.previous}
+            if not results and self.on_load is not None:
+                self.on_load([])
         if not samples:
             return
 
@@ -394,6 +405,8 @@ class InferenceMetricsCollector:
         except Exception as e:
             get_logger().debug(f"Failed to fetch max_model_len from {self.admin_plane.client.base_url}: {e!r}")
             return
+        if self.elastic and build_metrics_endpoints(results) != self.endpoints:
+            return
         for endpoint, result in zip(self.endpoints, results):
             if result["status"] != 200 or not isinstance(result["body"], dict):
                 continue
@@ -417,7 +430,7 @@ class InferenceMetricsCollector:
 
         previous = self.previous.get(sample.key)
         return EngineLoadSample(
-            engine_id=sample.engine_id,
+            engine_id=f"{sample.endpoint.key}.{sample.engine_label}" if self.elastic else sample.engine_id,
             role=sample.endpoint.role,
             kv_capacity_tokens=kv_capacity_tokens,
             max_model_len=self.max_model_len_by_endpoint.get(sample.endpoint.key),

@@ -75,6 +75,35 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Migrate pins for surviving ranks. Outstanding leases finish against the old pool.
+    pub fn inherit(&self, previous: &Pool) {
+        let old = previous.state.lock();
+        let mut state = self.state.lock();
+        let ranks: Vec<_> = previous
+            .workers
+            .iter()
+            .map(|w| {
+                self.workers
+                    .iter()
+                    .position(|n| n.base == w.base && n.dp_rank == w.dp_rank)
+            })
+            .collect();
+        for (key, session) in &old.sessions {
+            if let Some(worker) = ranks[session.worker as usize] {
+                state.sessions.insert(
+                    key.clone(),
+                    Session {
+                        worker: worker as u32,
+                        last: session.last,
+                        inflight: 0,
+                    },
+                );
+                state.nested += usize::from(key.contains(':'));
+                state.pinned[worker] += 1;
+            }
+        }
+    }
+
     /// One worker per URL and data-parallel rank behind it.
     pub fn new(role: &'static str, urls: &[String], dp_size: u32, ttl: Duration) -> Self {
         let mut workers = Vec::new();

@@ -1,6 +1,6 @@
 from pydantic import Field
 
-from prime_rl.configs.base import ComponentConfig, LaunchPort, Placement
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
 
 
@@ -31,6 +31,14 @@ class RouterConfig(ComponentConfig):
     pd_bidirectional_ttl_s: int | None = Field(None, ge=1)
     """How long the router keeps a session's decode KV handle for its next prefill
     (``deployment.bidirectional_kv_transfer``). None disables bidirectional KV transfer."""
+
+    elastic: bool = False
+    """Discover engine addresses through DNS and gate routing on the installed MX version."""
+
+    def admin_token_use(self) -> AdminTokenUse:
+        if self.elastic:
+            return AdminTokenUse(sends="PRIME_RL_ADMIN_TOKEN")
+        return super().admin_token_use()
 
     def ports(self, placement: Placement) -> list[LaunchPort]:
         ports = [LaunchPort(name="http", port=self.port)]
