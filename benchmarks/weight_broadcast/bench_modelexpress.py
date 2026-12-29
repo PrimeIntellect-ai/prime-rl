@@ -108,13 +108,21 @@ def train(plan: dict) -> None:
     sender = setup_weight_sender(output_dir, broadcast_config, model_name=SERVED_MODEL)
     seconds = []
     for step in range(plan["updates"] + 1):
+        snapshot = 0.0
         if optimizer is not None and step:
+            # The rest of a training step, in which the engines take the last version
+            time.sleep(plan["step_seconds"])
+            started = time.perf_counter()
+            sender.before_optimizer_step()
+            torch.cuda.synchronize()
+            snapshot = time.perf_counter() - started
             optimizer_step(model, optimizer, step)
             torch.cuda.synchronize()
             dist.barrier()
         started = time.perf_counter()
         sender.broadcast(model, step)
-        seconds.append(time.perf_counter() - started)
+        seconds.append(snapshot + time.perf_counter() - started)
+    sender.finish()
     if get_world().is_master:
         result = {"model_bytes": model_bytes, "ep": config.ep, "dtype": config.optimization_dtype, "seconds": seconds}
         (output_dir / "trainer.json").write_text(json.dumps(result))
@@ -188,7 +196,7 @@ def read_sparse_updates(logs: Path) -> dict:
     seconds = r"([\d.]+)s"
     share = r"([\d.]+)%"
     changed = re.findall(
-        rf"v[1-9]\d* changed {share} of the weights, fullest buffer {share} of [\d.]+%, ([\d.]+) GB \(encoded in {seconds}\)",
+        rf"v[1-9]\d* changed {share} of the weights, fullest buffer {share} of [\d.]+%, ([\d.]+) GB \(encoded in {seconds}, last version from \w+ memory\)",
         trainer,
     )
     pulled = re.findall(rf"Pulled the changes of v[1-9]\d*: ([\d.]+) GB in {seconds}, checked in {seconds}", engine)
@@ -256,6 +264,7 @@ def bench(args: argparse.Namespace) -> dict:
         "trainer_gpus": len(trainer_gpus),
         "updates": args.updates,
         "optimizer": json.loads(args.optimizer),
+        "step_seconds": args.step_seconds,
         "remote_launcher": args.remote_launcher,
         "weight_broadcast": {
             "type": "modelexpress",
@@ -310,6 +319,7 @@ def main() -> None:
     parser.add_argument("--engine", default="{}", help="Engine config fields over the recipe's, as JSON")
     parser.add_argument("--weight-broadcast", default="{}", help="ModelExpress config fields, as JSON")
     parser.add_argument("--optimizer", default="null", help="Optimizer that steps before every update, as JSON")
+    parser.add_argument("--step-seconds", type=float, default=3, help="Seconds between updates, with an optimizer")
     parser.add_argument("--updates", type=int, default=10, help="Updates to measure, after the first one")
     parser.add_argument("--trainer-gpus", default="0,1,2,3,4,5,6,7", help="GPU indices on every trainer host")
     parser.add_argument("--inference-gpus", default="0,1,2,3,4,5,6,7", help="GPU indices on the inference host")

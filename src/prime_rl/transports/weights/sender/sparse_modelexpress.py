@@ -98,6 +98,7 @@ class SparseModelExpressWeightSender(ModelExpressWeightSender):
             return
         room = self.config.sparse_buffer_fraction
         changed = f"v{step} changed {num_changes / numel:.3%} of the weights, fullest buffer {fill.item() * room:.3%}"
+        seconds += f", last version from {'GPU' if encoder.has_snapshot else 'host'} memory"
         changed += f" of {100 * room:g}%, {num_bytes / 1e9:.3f} GB ({seconds})"
         if fits:
             self.logger.info(changed)

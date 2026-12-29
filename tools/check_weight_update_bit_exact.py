@@ -389,6 +389,7 @@ def train(plan: dict) -> None:
         if has_lora:
             set_adapters(model, version)
         elif is_trained and step > start:
+            sender.before_optimizer_step()
             optimizer_step(model, optimizer, step)
             align_replicas(model)
             export_version(model, plan["model_dir"], Path(plan["checkpoints"][step]), plan["frozen"])
@@ -398,6 +399,7 @@ def train(plan: dict) -> None:
             # The engine side has acknowledged the offer and knows the version, whose shards never come
             sender._trainer.publish_version = lambda version: os.kill(os.getpid(), signal.SIGKILL)
         sender.broadcast(model, step)
+    sender.finish()
     dist.barrier()
     dist.destroy_process_group()
 

@@ -203,6 +203,8 @@ class SparseEncoder:
         self._is_first = True
         self._peak_memory: int | None = None
         """The most that was allocated without a snapshot, None before the first optimizer step."""
+        self.has_snapshot = False
+        """Whether the last ``count`` had the last version on the GPU."""
 
     def _pieces(self) -> dict[tuple[str, torch.dtype], list[tuple[Piece, Source]]]:
         """This rank's pieces by their dtype on the wire and in the trainer."""
@@ -275,6 +277,7 @@ class SparseEncoder:
         must follow."""
         if not self._is_first:
             snapshots = sum(part.old.numel() for part in self.parts if part.old is not None)
+            self.has_snapshot = snapshots > 0
             self._peak_memory = max(self._peak_memory or 0, torch.cuda.max_memory_allocated() - snapshots)
         self._is_first = False
         addresses = self._addresses()
