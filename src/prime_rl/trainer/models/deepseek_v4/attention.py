@@ -146,6 +146,7 @@ from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_kv_fake_quant import (
 )
 from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import (
     VLLM_INDEXER_FP8_AMAX_FLOOR,
+    dsv4_grouped_o_rope,
     dsv4_indexer_q_rope_quant,
     dsv4_q_norm_rope,
     dsv4_rope,
@@ -1098,7 +1099,15 @@ class DeepseekV4Attention(nn.Module):
 
         # The value stream is the key stream, so it arrived rotated. Rotating the output
         # by the conjugate angle at the query position cancels that out.
-        attn_output = dsv4_rope(attn_output, cos_sin_cache, packed.position_ids, inverse=True)
+        if (
+            attn_output.shape[2:] == (64, 512)
+            and self.config.o_groups == 8
+            and self.config.qk_rope_head_dim == 64
+            and attn_output.dtype == torch.bfloat16
+        ):
+            attn_output = dsv4_grouped_o_rope(attn_output, cos_sin_cache, packed.position_ids)
+        else:
+            attn_output = dsv4_rope(attn_output, cos_sin_cache, packed.position_ids, inverse=True)
 
         # (b, t, g, h * d // g) -> (b, t, g, l) -> (b, t, g * l)
         grouped = self.o_a_proj(attn_output.reshape(*input_shape, self.config.o_groups, -1)).flatten(2)
