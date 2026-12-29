@@ -234,25 +234,34 @@ def monkey_patch_nixl_bidirectional_spec_decode_coverage():
                 return True
         return False
 
+    def skip_export(self, request_id: str):
+        self._stop_heartbeat(request_id)
+        # Clear tracking of a possible send on the workers, as vLLM does when a turn offers nothing.
+        self._reqs_not_processed.add(request_id)
+        self._reqs_need_save.pop(request_id, None)
+        return False, None
+
     def request_finished(self, request, block_ids):
         params = request.kv_transfer_params
-        valid = request.num_tokens - 1
-        if (
+        if not (
             getattr(self, "is_bidirectional_kv_xfer_enabled", False)
             and params
             and not params.get("do_remote_decode")
+            and not params.get("do_remote_prefill")  # A pending prompt pull still needs vLLM's cleanup.
             and request.status in (RequestStatus.FINISHED_LENGTH_CAPPED, RequestStatus.FINISHED_STOPPED)
-            and 0 < valid
-            and (valid < request.num_computed_tokens or state_slot_uncertain(self, block_ids, valid))
         ):
+            return original(self, request, block_ids)
+
+        sampling = request.sampling_params
+        if sampling is not None and (sampling.extra_args or {}).get("prl_decode_kv") == "discard":
+            return skip_export(self, request.request_id)
+
+        valid = request.num_tokens - 1
+        if 0 < valid and (valid < request.num_computed_tokens or state_slot_uncertain(self, block_ids, valid)):
             if any(issubclass(group.manager_cls, MambaManager) for group in self.kv_cache_config.kv_cache_groups):
                 state = turn_start_state(self, request.request_id)
                 if state is None:
-                    self._stop_heartbeat(request.request_id)
-                    # Clear the tracking of a possible send on the workers, as vLLM does when a turn offers nothing.
-                    self._reqs_not_processed.add(request.request_id)
-                    self._reqs_need_save.pop(request.request_id, None)
-                    return False, None
+                    return skip_export(self, request.request_id)
                 valid, state_block_ids = state
                 block_ids = tuple(state_block_ids.get(i, blocks) for i, blocks in enumerate(block_ids))
             block_ids = trim_block_ids_to_tokens(block_ids, self.kv_cache_config.kv_cache_groups, valid)

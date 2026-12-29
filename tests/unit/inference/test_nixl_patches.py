@@ -92,6 +92,7 @@ class _FakeFinish:
         self.num_tokens = num_tokens
         self.num_computed_tokens = num_computed_tokens
         self.kv_transfer_params = params
+        self.sampling_params = None
 
 
 def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monkeypatch):
@@ -133,6 +134,29 @@ def test_decode_handle_covers_only_valid_tokens_under_speculative_decoding(monke
     ):
         _, params = scheduler.request_finished(request, ([5, 6, 7],))
         assert params["remote_num_tokens"] == request.num_computed_tokens and seen[-1][1] == ([5, 6, 7],)
+
+    # Only a finished decode with an explicit opt-out may skip the return transfer.
+    discard = SimpleNamespace(extra_args={"prl_decode_kv": "discard"})
+    for status, transfer in (
+        (RequestStatus.FINISHED_STOPPED, {"do_remote_decode": True}),
+        (RequestStatus.FINISHED_STOPPED, {"do_remote_prefill": True}),
+        (RequestStatus.FINISHED_ABORTED, dict(decode)),
+    ):
+        request = _FakeFinish(status, 39, 38, transfer)
+        request.sampling_params = discard
+        assert scheduler.request_finished(request, ([5, 6, 7],))[0]
+
+    stopped = []
+    scheduler._stop_heartbeat = stopped.append
+    for status in (RequestStatus.FINISHED_STOPPED, RequestStatus.FINISHED_LENGTH_CAPPED):
+        request = _FakeFinish(status, 39, 42, dict(decode))
+        request.sampling_params = discard
+        scheduler._reqs_not_processed = set()
+        scheduler._reqs_need_save = {request.request_id: True}
+        assert scheduler.request_finished(request, ([5, 6, 7],)) == (False, None)
+        assert stopped.pop() == request.request_id
+        assert scheduler._reqs_not_processed == {request.request_id}
+        assert not scheduler._reqs_need_save
 
 
 def test_hybrid_turn_is_handed_back_from_its_start(monkeypatch):
