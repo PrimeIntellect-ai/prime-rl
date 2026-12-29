@@ -10,7 +10,6 @@ An engine that missed versions, or that copied the weights of another engine whi
 
 ```toml
 [weight_broadcast]
-type = "modelexpress"
 sparse = true
 sparse_buffer_fraction = 0.05
 ```

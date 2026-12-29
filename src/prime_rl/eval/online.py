@@ -17,7 +17,6 @@ import json
 
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
-from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
 from prime_rl.orchestrator.clients import wire_inference_client
@@ -58,13 +57,10 @@ class OnlineEval:
         await self.runner.setup(skip_first_step=config.skip_first_step, is_resumed=config.resume_step is not None)
 
         assert config.broadcasts_dir is not None  # resolved by the config validator
-        # A hand-written config may omit the transport; broadcasts are then plain
-        # filesystem checkpoints.
-        weight_broadcast = config.weight_broadcast or FileSystemWeightBroadcastConfig()
-        get_logger().info(f"Initializing weight broadcast ({weight_broadcast})")
+        get_logger().info(f"Initializing weight broadcast ({config.weight_broadcast})")
         self.receiver = setup_weight_receiver(
             config.broadcasts_dir,
-            weight_broadcast,
+            config.weight_broadcast,
             admin_plane=self.runner.admin_plane,
             model_name=config.model,
         )
@@ -82,9 +78,8 @@ class OnlineEval:
         assert config.broadcasts_dir is not None
 
         # Rendezvous with the trainer's startup broadcast (v0 fresh, the checkpoint step
-        # on resume) — always, for every transport: an in-memory trainer blocks inside
-        # its startup broadcast until this receive, and for filesystem it guarantees the
-        # served weights match the trainer's incoming policy.
+        # on resume) — always: the trainer blocks inside its startup broadcast until this
+        # receive, and the served weights then match the trainer's incoming policy.
         startup_step = config.resume_step or 0
         await self.receiver.sync_startup(startup_step, timeout=STARTUP_BROADCAST_TIMEOUT_S)
         self.runner.policy.version = startup_step

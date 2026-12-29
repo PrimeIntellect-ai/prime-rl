@@ -10,7 +10,7 @@ import torch.distributed as dist
 from modelexpress_rl import WeightVersionRef
 from torch import nn
 
-from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.transports.weights.sender.modelexpress import ModelExpressWeightSender
 from prime_rl.transports.weights.sender.sparse_encoder import SparseEncoder
 
@@ -22,7 +22,7 @@ class SparseModelExpressWeightSender(ModelExpressWeightSender):
 
     lockstep = False
 
-    def __init__(self, output_dir: Path, config: ModelExpressWeightBroadcastConfig, *, model_name: str):
+    def __init__(self, output_dir: Path, config: WeightBroadcastConfig, *, model_name: str):
         config = config.model_copy(update={"staging_mode": "IN_PLACE"})
         super().__init__(output_dir, config, model_name=model_name)
         self._encoder: SparseEncoder | None = None

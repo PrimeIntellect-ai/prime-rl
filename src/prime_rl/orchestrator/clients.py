@@ -189,8 +189,8 @@ class InferenceClient:
 # that tenacity retries. Sized for `/pause`, which drains in-flight requests
 # (mode="keep") and so can legitimately take a while.
 ADMIN_TIMEOUT_S = 300.0
-# `/update_weights` reads the whole checkpoint on every engine, which can take
-# longer than the other admin ops.
+# An update moves the whole model to every engine, which can take longer than the
+# other admin ops.
 UPDATE_WEIGHTS_TIMEOUT_S = 720.0
 
 
@@ -210,7 +210,7 @@ TIMEOUT_HEADER = "X-Prl-Timeout-S"
 
 
 def _is_retryable_admin_error(exception: BaseException) -> bool:
-    """Check if an exception should trigger a retry for an admin op (pause/resume/update_weights)."""
+    """Check if an exception should trigger a retry for an admin op (pause/resume)."""
     if isinstance(exception, httpx.HTTPStatusError):
         # Retry on transient server errors (5xx, e.g. engine briefly unresponsive);
         # client errors (4xx) won't fix themselves on retry.
@@ -242,7 +242,7 @@ class AdminPlane:
     ``/admin/<path>`` request to each engine at ``<path>`` and answers with one result per engine, in the order of
     its ``/engines``; it pauses prefill engines before decode engines."""
 
-    # Per-engine times of the last update_weights phases (pause, transfer, resume).
+    # Per-engine times of the last update's phases (pause, transfer, resume).
     # Replaced, never mutated.
     update_times: dict[str, list[float]] = {}
 
@@ -368,32 +368,6 @@ class AdminPlane:
             "body": body,
         }
 
-    async def update_weights(
-        self,
-        weight_dir: Path | None,
-        *,
-        step: int = 0,
-        on_paused: Callable[[], None] | None = None,
-    ) -> None:
-        """Resume only after every engine has installed the policy and any draft swap has succeeded."""
-        weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
-
-        pause_times = await self._pause(step)
-        if on_paused is not None:
-            on_paused()
-        transfer_times = _elapsed(
-            await self.fanout(
-                "POST",
-                "/update_weights",
-                json={"weight_dir": weight_dir_posix, "weight_version": step},
-                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-            )
-        )
-        if self.after_transfer is not None:
-            await self.after_transfer()
-        resume_times = await self._resume()
-        self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
-
     async def update_draft_weights(self, weight_dir: Path) -> None:
         """Load a draft checkpoint from disk on every engine. Call while the engines are paused."""
         await self.fanout(
@@ -420,7 +394,8 @@ class AdminPlane:
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
     ) -> None:
-        """Install an exact MX version; keep inference paused if installation is uncertain."""
+        """Install an exact MX version. Resume only after every engine has installed it and any draft swap has succeeded:
+        inference stays paused if the installation is uncertain."""
         async with self._modelexpress_lock:
             if not version_uid:
                 raise ValueError("modelexpress requires version_uid")

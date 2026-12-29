@@ -10,12 +10,11 @@ from prime_rl.transports.weights.receiver.base import WeightReceiver
 from prime_rl.utils.pathing import marker_exists
 
 
-class FileSystemWeightReceiver(WeightReceiver):
-    """Loads broadcasts from the shared filesystem. The acknowledgement lets
-    the trainer start writing; the engines are only touched once the weights
-    are fully on disk. An adapter broadcast (PEFT dir) is hot-swapped under
-    live traffic — an in-place adapter reload is a vLLM-native op that needs
-    no engine pause; a full checkpoint pauses the engines for the load."""
+class AdapterReceiver(WeightReceiver):
+    """Loads LoRA adapters from the run directory. The acknowledgement lets
+    the trainer start writing; the engines are only touched once the adapter
+    is fully on disk. It is hot-swapped under live traffic: an in-place adapter
+    reload is a vLLM-native op that needs no engine pause."""
 
     async def receive(self, step: int) -> None:
         weights_dir = self.step_dir(step)
@@ -28,7 +27,4 @@ class FileSystemWeightReceiver(WeightReceiver):
                 with contextlib.suppress(FileNotFoundError):
                     self._ack(step)
             await poll.sleep()
-        if (weights_dir / "adapter_config.json").exists():
-            await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step)
-        else:
-            await self.admin_plane.update_weights(weights_dir, step=step)
+        await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step)

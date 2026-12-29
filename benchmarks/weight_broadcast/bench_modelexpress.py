@@ -80,7 +80,7 @@ def train(plan: dict) -> None:
     import torch
     import torch.distributed as dist
 
-    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
     from prime_rl.configs.components.trainer.model import TrainerModelConfig
     from prime_rl.trainer.model import setup_model
     from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
@@ -104,7 +104,7 @@ def train(plan: dict) -> None:
         for name, tensor in transfer_state_dict(model).items()
     )
     output_dir = Path(plan["output_dir"])
-    broadcast_config = ModelExpressWeightBroadcastConfig(**plan["weight_broadcast"])
+    broadcast_config = WeightBroadcastConfig(**plan["weight_broadcast"])
     sender = setup_weight_sender(output_dir, broadcast_config, model_name=SERVED_MODEL)
     seconds = []
     for step in range(plan["updates"] + 1):
@@ -138,7 +138,6 @@ def engine_config(engine: dict, model: str, gpus: int, port: int) -> dict:
     return {
         **{key: value for key, value in engine.items() if key not in ("vllm", "env_vars")},
         "server": {"host": "0.0.0.0", "port": port},
-        "weight_broadcast": {"type": "modelexpress"},
         "vllm": vllm,
     }
 
@@ -147,7 +146,7 @@ async def update(plan: dict, processes, engine_url: str) -> list[dict]:
     """Install every version that the trainer offers. Returns the seconds of each phase."""
     from prime_rl.components.router import router_binary
     from prime_rl.configs.blocks.client import VLLMClientConfig
-    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
     from prime_rl.orchestrator.clients import AdminPlane
     from prime_rl.transports.weights.receiver import setup_weight_receiver
     from prime_rl.utils.pathing import get_broadcast_dir
@@ -157,7 +156,7 @@ async def update(plan: dict, processes, engine_url: str) -> list[dict]:
     command = [router_binary(), "--host", "127.0.0.1", "--port", str(router_port), "--worker-urls", engine_url]
     processes.start("router", command, env=dict(os.environ), log_path=output_dir / "logs" / "router.log")
     admin_plane = AdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router_port}/v1"))
-    config = ModelExpressWeightBroadcastConfig(**plan["weight_broadcast"])
+    config = WeightBroadcastConfig(**plan["weight_broadcast"])
     try:
         receiver = setup_weight_receiver(get_broadcast_dir(output_dir), config, admin_plane, plan["trainer"]["name"])
         await watched(admin_plane.wait_for_ready(SERVED_MODEL), processes, READY_TIMEOUT_S)
@@ -267,7 +266,6 @@ def bench(args: argparse.Namespace) -> dict:
         "step_seconds": args.step_seconds,
         "remote_launcher": args.remote_launcher,
         "weight_broadcast": {
-            "type": "modelexpress",
             "host": socket.gethostname() if args.trainer_hosts or args.inference_host else "localhost",
             "port": free_port_range(),
             "metadata_port": metadata_port,

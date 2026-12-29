@@ -56,19 +56,21 @@ def test_nccl_and_ucx_use_only_the_rdma_ports_they_can_open(tmp_path: Path, monk
 
 def test_engine_nodes_keep_autotune_files_per_node_on_shared_storage(tmp_path: Path, monkeypatch):
     monkeypatch.delenv(engine_module.AUTOTUNE_CACHE_VAR, raising=False)
+    monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "all")
     wiring = Wiring({"engine": ["node-a", "node-b"]}, "engine", 1)
     env = engine_module.node_env(EngineConfig(), wiring, tmp_path)
-    assert env == {engine_module.AUTOTUNE_CACHE_VAR: f"{tmp_path}/flashinfer-autotune/engine/node_1"}
+    nics = {"UCX_NET_DEVICES": "all"}
+    assert env == nics | {engine_module.AUTOTUNE_CACHE_VAR: f"{tmp_path}/flashinfer-autotune/engine/node_1"}
 
     monkeypatch.setenv(engine_module.AUTOTUNE_CACHE_VAR, "/shared/autotune")
     env = engine_module.node_env(EngineConfig(), wiring, None)
-    assert env == {engine_module.AUTOTUNE_CACHE_VAR: "/shared/autotune/engine/node_1"}
+    assert env == nics | {engine_module.AUTOTUNE_CACHE_VAR: "/shared/autotune/engine/node_1"}
 
     local = Wiring({"engine": ["localhost"]}, "engine", 0)
-    assert engine_module.node_env(EngineConfig(), local, tmp_path) == {}
+    assert engine_module.node_env(EngineConfig(), local, tmp_path) == nics
     copies_weights = EngineConfig(vllm={"load_format": "modelexpress"})
     env = {"MX_INSTANT_TENSOR": "0", "MX_METADATA_PORT": "5855", "MX_WORKER_GRPC_PORT": "6855"}
-    assert engine_module.node_env(copies_weights, local, tmp_path) == env
+    assert engine_module.node_env(copies_weights, local, tmp_path) == nics | env
 
 
 def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatch):
@@ -86,18 +88,17 @@ def test_engines_bind_gloo_and_ucx_to_their_node_nics(tmp_path: Path, monkeypatc
         wiring = Wiring({"engine": ["node-a", "node-b"]}, "engine", 1)
         env = engine_module.node_env(config.components()["engine"], wiring, tmp_path)
         assert env.get("GLOO_SOCKET_IFNAME") == gloo
-        assert "UCX_NET_DEVICES" not in env
 
 
 def test_modelexpress_uses_the_rdma_ports_ucx_can_open(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(engine_module, "rdma_net_devices", lambda: "mlx5_0:1")
     monkeypatch.setattr(torchrun, "rdma_net_devices", lambda: "mlx5_0:1")
     local = Wiring({"engine": ["localhost"]}, "engine", 0)
-    for transport, devices in (("modelexpress", "mlx5_0:1"), ("filesystem", None)):
-        engine = EngineConfig(weight_broadcast={"type": transport})
-        assert engine_module.node_env(engine, local, tmp_path).get("UCX_NET_DEVICES") == devices
-        for trainer in (TrainerConfig, SFTTrainerConfig):
-            config = trainer(weight_broadcast={"type": transport})
+    assert engine_module.node_env(EngineConfig(), local, tmp_path)["UCX_NET_DEVICES"] == "mlx5_0:1"
+    for trainer in (TrainerConfig, SFTTrainerConfig):
+        for adapter_only, devices in ((False, "mlx5_0:1"), (True, None)):
+            lora = {"model": {"lora": {}}} if adapter_only else {}
+            config = trainer(weight_broadcast={"adapter_only": adapter_only}, **lora)
             assert torchrun.trainer_defaults(config).get("UCX_NET_DEVICES") == devices
 
 

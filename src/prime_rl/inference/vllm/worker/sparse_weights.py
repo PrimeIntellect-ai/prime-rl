@@ -161,15 +161,119 @@ def recorded_writes(
         tensor.untyped_storage()._cdata: name for name, tensor in (*model.named_parameters(), *model.named_buffers())
     }
 
-    def record_copy(target: torch.Tensor, source: torch.Tensor) -> None:
-        if target.is_meta:
-            # vLLM leaves parameters that it does not use without storage, such as vision weights of a text-only engine
-            return
-        name = sources.get(StorageWeakRef(source.untyped_storage()))
-        param = params.get(target.untyped_storage()._cdata)
-        if name is None or param is None or source.shape != target.shape:
-            raise NotImplementedError(
-                f"The engine's loader does more than copy blocks of {name or 'the checkpoint'} into {param}"
+        def placeholders() -> Iterator[tuple[str, torch.Tensor]]:
+            for name, (shape, dtype) in tensors.items():
+                tensor = torch.empty(shape, dtype=dtype, device=device)
+                sources[StorageWeakRef(tensor.untyped_storage())] = name
+                yield name, tensor
+
+        owners = {
+            tensor.untyped_storage()._cdata: name
+            for name, tensor in (*model.named_parameters(), *model.named_buffers())
+        }
+
+        def check_write(operation: str, tensor: torch.Tensor) -> None:
+            storage = tensor.untyped_storage()._cdata
+            name = owners.get(storage) or sources.get(StorageWeakRef(tensor.untyped_storage()))
+            if name is None or not tensor.numel():
+                return
+            start, end = extent(tensor)
+            is_padding = storage in owners and all(end <= first or last <= start for first, last in copied[storage])
+            if not is_padding or operation not in ("aten::fill_", "aten::zero_"):
+                raise NotImplementedError(f"The engine's loader changes {name} in place, not only by copying")
+
+        with InPlaceWrites(record_copy, check_write):
+            model.load_weights(placeholders())
+        self.model = model
+        self.param_names = [name for _, name, _ in params.values()]
+        self.written = {self.param_names[write.param] for writes in records.values() for write in writes}
+        """The parameters that hold a tensor of the trainer."""
+        if kept := never_written(model, self.written):
+            raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")
+        self.records = dict(records)
+        live = dict(model.named_parameters())
+        sent = {(self.param_names[write.param], tensors[name][1]) for name in records for write in records[name]}
+        self.wide = {name: live[name].to(dtype) for name, dtype in sent if NARROWED.get(dtype) == live[name].dtype}
+        """Copies, in the dtype that the trainer sends, of the parameters that the engine keeps in a narrower one.
+        Updates write these, and the checksums are of their values."""
+        self.names = {name: index for index, name in enumerate(records)}
+        self.elements = {name: sum(write.rows * write.cols for write in writes) for name, writes in records.items()}
+        self.arrangements = {
+            params[param.untyped_storage()._cdata][0]: arrangement
+            for param, arrangement in self._arranged_experts(model, device)
+            if param.untyped_storage()._cdata in params
+        }
+        for writes in records.values():
+            writes[:] = [self.arrangements[x.param].move(x) if x.param in self.arrangements else x for x in writes]
+        self.max_writes = max(map(len, records.values()), default=1)
+        padding = Write(0, 0, 0, 1, 0, 0, 0, 0)
+        table = [[*writes, *[padding] * (self.max_writes - len(writes))] for writes in records.values()]
+        self.writes = torch.tensor(table, dtype=torch.int64, device=device).view(-1, len(Write._fields))
+        widths = [tensors[name][0][-1] if tensors[name][0] else 1 for name in records]
+        self.num_cols = torch.tensor(widths, dtype=torch.int64, device=device)
+        # (Bytes of a value on the wire, bytes of the parameter's elements) -> the tensors' names
+        self.sizes: dict[tuple[int, int], list[str]] = defaultdict(list)
+        self.kept_sizes = np.zeros(len(records), np.int64)
+        targets = self.targets()
+        for name, writes in records.items():
+            kept = {targets[self.param_names[write.param]].itemsize for write in writes}
+            if len(kept) > 1:
+                raise NotImplementedError(f"The engine keeps {name} in several dtypes")
+            self.kept_sizes[self.names[name]] = kept.pop()
+            self.sizes[tensors[name][1].itemsize, int(self.kept_sizes[self.names[name]])].append(name)
+
+    @staticmethod
+    def _arranged_experts(model: Module, device) -> Iterator[tuple[torch.Tensor, Arrangement]]:
+        """The expert parameters, which vLLM rearranges in place after loading."""
+        known = {}
+        for module in model.modules():
+            backend = getattr(getattr(module, "quant_method", None), "unquantized_backend", None)
+            if backend is None:
+                continue
+            weights = module.w13_weight, module.w2_weight
+            shapes = tuple(tuple(weight.shape[1:]) for weight in weights)
+            key = backend, shapes, module.moe_config.is_act_and_mul
+            if key not in known:
+                known[key] = expert_arrangements(backend, module.moe_config, shapes, device)
+            yield from zip(weights, known[key])
+
+    def rows(self) -> dict[str, tuple[int, int]]:
+        """The rows of each checkpoint tensor that this worker holds."""
+        return {
+            name: (min(write.row for write in writes), max(write.row + write.rows for write in writes))
+            for name, writes in self.records.items()
+        }
+
+    def targets(self) -> dict[str, torch.Tensor]:
+        """What updates write: the live parameters, or their ``wide`` copies."""
+        return {**dict(self.model.named_parameters()), **self.wide}
+
+    def narrow(self) -> None:
+        """Bring the live parameters to what their ``wide`` copies hold."""
+        live = dict(self.model.named_parameters())
+        for name, wide in self.wide.items():
+            live[name].copy_(wide)
+
+    def addresses(self) -> torch.Tensor:
+        """Where the parameters are."""
+        targets = self.targets()
+        return torch.tensor([targets[name].data_ptr() for name in self.param_names]).to(self.writes.device)
+
+    def types(self, wire: int, kept: int) -> dict:
+        """The kernel variant for values of ``wire`` bytes in parameters of ``kept``: bf16 is the upper half of fp32."""
+        return {"PARAM_BITS": _TL_BITS[kept], "SHIFT": 8 * (kept - wire), "MAX_WRITES": self.max_writes}
+
+    def checksums(self) -> torch.Tensor:
+        """The checksums of the live elements of each tensor in ``names``."""
+        device = self.writes.device
+        sums = torch.zeros(len(self.names), dtype=torch.int64, device=device)
+        addresses = self.addresses()
+        for sizes, names in self.sizes.items():
+            numbers = [self.names[name] * self.max_writes + k for name in names for k in range(len(self.records[name]))]
+            counts = [write.rows * write.cols for name in names for write in self.records[name]]
+            programs = split(np.array(numbers), np.array(counts), BLOCK, device)
+            _sum_kernel[(len(programs[0]),)](
+                *programs, self.writes, self.num_cols, addresses, sums, **self.types(*sizes)
             )
         copied[target.untyped_storage()._cdata].append(extent(target))
         shape = tensors[name][0]

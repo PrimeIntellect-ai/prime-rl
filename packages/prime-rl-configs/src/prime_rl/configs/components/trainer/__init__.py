@@ -6,7 +6,7 @@ from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Pl
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
-from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.trainer.base import (
     BaseTrainerConfig,
     TrainerRunConfig,
@@ -107,8 +107,8 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
-    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
-    """Transport used to broadcast updated weights from trainer to inference."""
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+    """How updated weights go to inference."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory: checkpoints, weights, rollouts, and logs are written as subdirectories. The ``rl`` entrypoint sets it to its ``output_dir / run.name``. Standalone, it defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
