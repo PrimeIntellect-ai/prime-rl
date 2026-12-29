@@ -642,6 +642,9 @@ def run_offload(case: Offload, env: Env) -> dict:
     if (case.setup.offload == "full") != (case.reference.offload == "full"):
         state, reference = (training_state(env.train(setup)) for setup in (case.setup, case.reference))
         tolerances = MUON_TOLERANCES if case.setup.optimizer == "muon" else TOLERANCES
+        if case.setup.fp8_momentum:
+            # FP8 momenta of slightly different sums (BF16 here) round apart by E4M3 steps (1/16)
+            tolerances = {**tolerances, "state": 5e-2}
         return tolerance_errors(state, reference, env.initial_weights[case.setup.model], tolerances)
     return {"differing": differing(env.straight(case.setup), env.straight(case.reference))}
 

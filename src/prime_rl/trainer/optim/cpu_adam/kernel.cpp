@@ -835,12 +835,10 @@ void fp8_block_avx512(
     float* scale,
     const at::BFloat16* sums,
     at::BFloat16* update,
-    bool correct,
     float mu,
-    float decay,
-    float correction,
     float gradient_scale,
-    bool nesterov) {
+    bool nesterov,
+    bool store) {
   using Vec = at::vec::Vectorized<float>;
   constexpr int64_t lanes = Vec::size();
   __m512 momentum[kFp8Block / lanes];
@@ -850,10 +848,7 @@ void fp8_block_avx512(
     __m512 q, sum;
     at::vec::cvtfp8e4m3_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(values + g * lanes)), q);
     at::vec::cvtbf16_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sums + g * lanes)), sum);
-    Vec m = Vec(q) * old_scale;
-    if (correct) {
-      m = m * Vec(decay) + Vec(sum) * Vec(correction);
-    }
+    const Vec m = Vec(q) * old_scale * Vec(mu) + Vec(sum) * Vec(gradient_scale);
     momentum[g] = m;
     amax = at::vec::maximum(amax, m.abs());
     if (update != nullptr) {
@@ -861,7 +856,7 @@ void fp8_block_avx512(
       _mm256_storeu_si256(reinterpret_cast<__m256i*>(update + g * lanes), at::vec::cvtfp32_bf16(u));
     }
   }
-  if (!correct) {
+  if (!store) {
     return;
   }
   const float new_scale = std::max(_mm512_reduce_max_ps(amax), kFp8AmaxFloor) / kFp8Max;
@@ -874,9 +869,10 @@ void fp8_block_avx512(
 }
 #endif
 
-// muon_update_input_ on an FP8 momentum of rows of ``cols`` values: ``momentum = decay * momentum + correction *
-// sum`` (requantized), then the optional BF16 ``update`` is ``mu * momentum + gradient_scale * sum`` with Nesterov and
-// ``momentum`` without.
+// The Muon step's momentum and Newton-Schulz input of an FP8 momentum (rows of ``cols`` values, one FP32 scale per
+// kFp8Block values of a row): ``momentum = mu * momentum + gradient_scale * gradient_sum``; the optional BF16
+// ``update`` is ``mu * momentum + gradient_scale * gradient_sum`` with Nesterov and ``momentum`` without. ``store``
+// requantizes the new momentum into ``values`` and ``scales``; without, they stay as they are.
 void muon_update_input_fp8_(
     torch::Tensor& values,
     torch::Tensor& scales,
@@ -884,10 +880,9 @@ void muon_update_input_fp8_(
     const c10::optional<torch::Tensor>& update,
     int64_t cols,
     double mu,
-    double momentum_decay,
-    double momentum_correction,
     double gradient_scale,
-    bool nesterov) {
+    bool nesterov,
+    bool store) {
   TORCH_CHECK(values.device().is_cpu() && values.is_contiguous(), "values must be contiguous on CPU");
   TORCH_CHECK(values.scalar_type() == torch::kFloat8_e4m3fn, "values must be float8_e4m3fn");
   check_tensor(scales, "scales");
@@ -908,10 +903,7 @@ void muon_update_input_fp8_(
   auto* value_data = values.data_ptr<c10::Float8_e4m3fn>();
   float* scale_data = scales.data_ptr<float>();
   const at::BFloat16* sum_data = gradient_sum.const_data_ptr<at::BFloat16>();
-  const bool correct = momentum_decay != 1.0 || momentum_correction != 0.0;
   const float mu_value = static_cast<float>(mu);
-  const float decay = static_cast<float>(momentum_decay);
-  const float correction = static_cast<float>(momentum_correction);
   const float scale_value = static_cast<float>(gradient_scale);
 
   at::parallel_for(0, rows * blocks, 256, [&](int64_t begin, int64_t end) {
@@ -928,12 +920,10 @@ void muon_update_input_fp8_(
             scale_data + block,
             sum_data + offset,
             update_data == nullptr ? nullptr : update_data + offset,
-            correct,
             mu_value,
-            decay,
-            correction,
             scale_value,
-            nesterov);
+            nesterov,
+            store);
         continue;
       }
 #endif
@@ -941,17 +931,14 @@ void muon_update_input_fp8_(
       float amax = 0.0f;
       for (int64_t k = 0; k < count; ++k) {
         const float sum = static_cast<float>(sum_data[offset + k]);
-        float m = static_cast<float>(value_data[offset + k]) * scale;
-        if (correct) {
-          m = m * decay + sum * correction;
-        }
+        const float m = static_cast<float>(value_data[offset + k]) * scale * mu_value + sum * scale_value;
         momentum[k] = m;
         amax = std::max(amax, std::abs(m));
         if (update_data != nullptr) {
           update_data[offset + k] = static_cast<at::BFloat16>(nesterov ? m * mu_value + sum * scale_value : m);
         }
       }
-      if (!correct) {
+      if (!store) {
         continue;
       }
       const float new_scale = std::max(amax, kFp8AmaxFloor) / kFp8Max;

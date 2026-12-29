@@ -14,6 +14,7 @@ import triton
 import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._dtensor_spec import DTensorSpec, TensorMeta
 
 from prime_rl.trainer.models.kernels.fp8_utils import (
     GRAD_AMAX_FLOOR,
@@ -64,12 +65,13 @@ def empty_state(param: Tensor, dim: int) -> tuple[Tensor, Tensor]:
 
 
 def like(param: Tensor, local: Tensor, shape: torch.Size) -> Tensor:
-    """``local`` as a DTensor of global ``shape`` with ``param``'s mesh and placements (``local`` itself if ``param`` is
-    a plain tensor)."""
+    """``local`` (aliased) as a DTensor of global ``shape`` with ``param``'s mesh and placements, or ``local`` itself if
+    ``param`` is a plain tensor."""
     if not isinstance(param, DTensor):
         return local
     stride = torch.empty(shape, device="meta").stride()
-    return DTensor.from_local(local, param.device_mesh, param.placements, shape=shape, stride=stride, run_check=False)
+    spec = DTensorSpec(param.device_mesh, param.placements, tensor_meta=TensorMeta(shape, stride, local.dtype))
+    return DTensor(local, spec, requires_grad=False)
 
 
 def _rows(x: Tensor, dim: int) -> Tensor:

@@ -172,18 +172,15 @@ def muon_update_input_fp8_(
     *,
     cols: int,
     mu: float,
-    momentum_decay: float,
-    momentum_correction: float,
     gradient_scale: float,
     nesterov: bool,
+    store: bool,
 ) -> None:
-    """``muon_update_input_`` on an FP8 momentum (``fp8_momentum``: E4M3 ``values`` of rows of ``cols``, one FP32 scale
-    per 128 values of a row): ``momentum = momentum_decay * momentum + momentum_correction * gradient_sum``,
-    requantized, then the optional BF16 ``update`` is ``mu * momentum + gradient_scale * gradient_sum`` with Nesterov
-    and ``momentum`` without."""
-    _extension().muon_update_input_fp8_(
-        values, scales, gradient_sum, update, cols, mu, momentum_decay, momentum_correction, gradient_scale, nesterov
-    )
+    """The Muon step on an FP8 momentum (``fp8_momentum``: E4M3 ``values`` of rows of ``cols``, one FP32 scale per 128
+    values of a row): ``momentum = mu * momentum + gradient_scale * gradient_sum``, then the optional BF16 ``update``
+    is ``mu * momentum + gradient_scale * gradient_sum`` with Nesterov and ``momentum`` without. ``store`` requantizes
+    the new momentum in place; without it, the momentum is left as it was."""
+    _extension().muon_update_input_fp8_(values, scales, gradient_sum, update, cols, mu, gradient_scale, nesterov, store)
 
 
 @torch.no_grad()

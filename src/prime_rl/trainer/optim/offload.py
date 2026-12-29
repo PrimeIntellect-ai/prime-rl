@@ -37,7 +37,7 @@ class _CPUGradientBuffer:
     template: DTensor
     # FP32 sum of the step's gradients, or the BF16 sum where gradients accumulate into a Muon momentum
     accumulator: torch.Tensor
-    # The FP32 Muon momentum, or an FP8 one (fp8_momentum), updated once its sum is complete
+    # The FP32 Muon momentum, or an FP8 one (fp8_momentum) that only the Muon step updates
     momentum: torch.Tensor | fp8_momentum.CPUMomentum | None = None
     mu: float = 0.0
     # The squared norm of the complete sum, from its final-backward accumulation; None until then this step.
@@ -95,8 +95,8 @@ class GradientOffloadManager:
     Parameters in ``momentum_targets`` (model parameter id -> CPU momentum and its factor mu, for Muon) have no FP32
     accumulator: each gradient goes straight into the momentum (``mu * momentum`` with the step's first one), scaled
     by the step's gradient scale, and a BF16 sum of the gradients is kept for the Nesterov term and clipping. An FP8
-    momentum takes the step's gradients at once from the complete sum, with its final gradient, so it is requantized
-    once per step. A step begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the
+    momentum is left to the Muon step, which updates it once the step's gradient scale is known (a requantized
+    momentum cannot take back a clipped step's excess exactly). A step begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the
     momenta alone and keeps only the BF16 sums.
     """
 
@@ -487,21 +487,22 @@ class GradientOffloadManager:
                     nesterov=nesterov,
                 )
                 for position, index in enumerate(momentum_indices):
-                    if fp8[position] and self._momentum_in_backward and batch[index].request.final_backward:
+                    if fp8[position] and writes is not None and writes[position]:
+                        # An FP8 momentum cannot take back a clipped step's excess exactly: it changes only once
+                        # the step's gradient scale is known (OffloadedMuon), so its input here leaves it as it is.
                         buffer = buffers[index]
                         native_muon_update_input_fp8_(
                             buffer.momentum.values,
                             buffer.momentum.scales,
                             buffer.accumulator,
-                            sources[index] if writes is not None and writes[position] else None,
+                            sources[index],
                             cols=buffer.momentum.cols,
                             mu=buffer.mu,
-                            momentum_decay=buffer.mu,
-                            momentum_correction=self._accumulation_scale,
                             gradient_scale=self._accumulation_scale,
-                            nesterov=nesterov is not None and nesterov[position],
+                            nesterov=nesterov[position],
+                            store=False,
                         )
-                    if writes is not None and writes[position] and (self._momentum_in_backward or not fp8[position]):
+                    if writes is not None and writes[position]:
                         # The slot holds the input now: it returns to the free slots once copied to the GPU.
                         staged_slots[index] = self._input_stager.stage(batch[index].request.param_id, sources[index])
                 if final:
