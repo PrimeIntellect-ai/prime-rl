@@ -1,223 +1,110 @@
-"""Turn-level behavioral cost detection and token-localized advantage assignment."""
+"""Turn-level behavioral cost alignment and localized advantage assignment."""
 
 from __future__ import annotations
 
-import json
 import math
-import re
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import numpy as np
-import verifiers.v1 as vf
 
-from prime_rl.configs.blocks.behavioral_cost import BehavioralCostConfig
 from prime_rl.orchestrator.trajectories import iter_trainable_branches
 
 if TYPE_CHECKING:
-    from verifiers.v1.types import Message
+    import verifiers.v1 as vf
+
+    from prime_rl.configs.blocks.behavioral_cost import BehavioralCostConfig
 
 TURN_COSTS_INFO_KEY = "_turn_costs"
-"""Transient ``trace.info`` key carrying per-branch turn costs from ``score_episode`` to ``TraceHead``."""
-
-_LEAKED_TOOL_RE = re.compile(r"<tool_call>\s*\{|<\|tool_call\|>|<function=[a-zA-Z0-9_.:-]+>")
+"""Internal ``trace.info`` key transporting aligned per-branch turn costs from env workers to ``TraceHead``."""
 
 
-def is_empty_turn(message: Message) -> bool:
-    """Whether an assistant message emitted neither structured tool calls nor non-whitespace content."""
-    if not isinstance(message, vf.AssistantMessage):
-        return False
-    return not message.tool_calls and not (message.content or "").strip()
-
-
-def has_malformed_tool_call(message: Message) -> bool:
-    """Structural check for malformed function tool calls or leaked unparsed tool-call markup."""
-    if not isinstance(message, vf.AssistantMessage):
-        return False
-    if message.tool_calls:
-        for call in message.tool_calls:
-            if not call.name or not call.name.strip():
-                return True
-            if call.type == "function":
-                try:
-                    parsed = json.loads(call.arguments)
-                except (TypeError, ValueError):
-                    return True
-                if not isinstance(parsed, dict):
-                    return True
-        return False
-    content = message.content or ""
-    return bool(_LEAKED_TOOL_RE.search(content))
-
-
-def _normalize_arguments(raw: str) -> str:
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return raw.strip()
-    return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
-
-
-def tool_call_signature(message: Message) -> tuple[tuple[str, str, str], ...] | None:
-    """Canonical signature of an assistant turn's tool calls, or None when it made none."""
-    if not isinstance(message, vf.AssistantMessage) or not message.tool_calls:
-        return None
-    return tuple((call.type, call.name.strip(), _normalize_arguments(call.arguments)) for call in message.tool_calls)
-
-
-def _intercepted_nodes(trace: vf.Trace, handlers: list[str] | None) -> set[int]:
-    allowed = set(handlers) if handlers is not None else None
-    nodes: set[int] = set()
-    for record in (*trace.request_rewrites, *trace.response_rewrites):
-        if record.node is None:
-            continue
-        if allowed is None or record.handler in allowed:
-            nodes.add(record.node)
-    return nodes
-
-
-def _custom_node_costs(trace: vf.Trace, detector_fn: Callable[[vf.Trace], dict[int, float]]) -> dict[int, float]:
-    raw = detector_fn(trace)
+def _validate_node_costs(raw: object, *, source: str) -> dict[int, float]:
+    if raw is None:
+        return {}
     if not isinstance(raw, dict):
-        raise ValueError(
-            f"behavioral_cost detector must return dict[int, float] mapping node index to cost, got {type(raw).__name__}"
-        )
-    num_nodes = len(trace.nodes)
-    costs: dict[int, float] = {}
-    for node_idx, cost in raw.items():
-        if not isinstance(node_idx, int) or node_idx < 0 or node_idx >= num_nodes:
-            raise ValueError(
-                f"behavioral_cost detector returned out-of-range node index {node_idx!r} (nodes={num_nodes})"
-            )
-        value = float(cost)
-        if not math.isfinite(value) or value < 0.0:
-            raise ValueError(f"behavioral_cost detector returned invalid cost {cost!r} for node {node_idx}")
-        if value > 0.0:
-            costs[node_idx] = value
-    return costs
+        raise ValueError(f"{source} must be a dict[int, float], got {type(raw).__name__}")
+    out: dict[int, float] = {}
+    for key, value in raw.items():
+        try:
+            node_idx = int(key)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{source} keys must be integer node indices, got {key!r}") from exc
+        cost = float(value)
+        if not math.isfinite(cost) or cost < 0.0:
+            raise ValueError(f"{source} cost for node {node_idx} must be finite and >= 0, got {value!r}")
+        if cost > 0.0:
+            out[node_idx] = out.get(node_idx, 0.0) + cost
+    return out
 
 
-def compute_turn_costs(
+def collect_turn_costs(
     trace: vf.Trace,
     config: BehavioralCostConfig,
-    detector_fn: Callable[[vf.Trace], dict[int, float]] | None = None,
+    detector: Callable[[vf.Trace], dict[int, float]] | None = None,
 ) -> tuple[dict[int, list[float]], dict[str, float]]:
-    """Evaluate turn-level behavioral costs aligned 1-to-1 with ``trainable_token_layout(trace)``.
+    """Collect per-node costs from ``trace.info[config.source_key]`` and/or ``detector``,
+    aligned 1:1 with ``trainable_token_layout(trace)``.
 
-    Returns ``(turn_costs_by_branch, metrics)``. When every trainable turn is clean,
-    ``turn_costs_by_branch`` is ``{}`` so clean traces carry zero extra head payload.
+    Non-trainable nodes are ignored; shared prefix nodes across forked branches are counted
+    once on the first branch that owns them, matching ``trainable_token_layout``.
     """
-    node_to_index = {id(node): idx for idx, node in enumerate(trace.nodes)}
-    intercepted = _intercepted_nodes(trace, config.intercept_handlers) if config.intercept_cost > 0.0 else set()
-    custom = _custom_node_costs(trace, detector_fn) if detector_fn is not None else {}
+    node_costs = _validate_node_costs(trace.info.get(config.source_key), source=f"trace.info[{config.source_key!r}]")
+    if detector is not None:
+        for node_idx, cost in _validate_node_costs(detector(trace), source="behavioral_cost.detector").items():
+            node_costs[node_idx] = node_costs.get(node_idx, 0.0) + cost
 
-    turn_costs: dict[int, list[float]] = {}
-    total_turns = 0
-    total_tokens = 0
-    violation_turns = 0
-    violation_tokens = 0
+    node_index_by_id = {id(node): idx for idx, node in enumerate(trace.nodes)}
+    aligned: dict[int, list[float]] = {}
     raw_total = 0.0
-    any_nonzero = False
-
-    empty_turns = 0
-    malformed_turns = 0
-    repeated_turns = 0
-    intercept_turns = 0
-    long_turns = 0
-    detector_turns = 0
-
+    violating_turns = 0
+    violating_tokens = 0
     for branch, mask in iter_trainable_branches(trace):
-        branch_costs: list[float] = []
+        costs: list[float] = []
         offset = 0
-        prev_sig: tuple[tuple[str, str, str], ...] | None = None
         for node in branch.nodes:
-            span = len(node.mask)
-            count = int(np.count_nonzero(mask[offset : offset + span]))
-            offset += span
-            sig = tool_call_signature(node.message) if node.sampled else None
+            count = int(np.count_nonzero(mask[offset : offset + len(node.mask)]))
+            offset += len(node.mask)
             if count:
-                node_idx = node_to_index.get(id(node))
-                cost = 0.0
-                if config.empty_turn_cost > 0.0 and is_empty_turn(node.message):
-                    cost += config.empty_turn_cost
-                    empty_turns += 1
-                if config.malformed_tool_call_cost > 0.0 and has_malformed_tool_call(node.message):
-                    cost += config.malformed_tool_call_cost
-                    malformed_turns += 1
-                if config.repeated_tool_call_cost > 0.0 and sig is not None and sig == prev_sig:
-                    cost += config.repeated_tool_call_cost
-                    repeated_turns += 1
-                if config.intercept_cost > 0.0 and node_idx in intercepted:
-                    cost += config.intercept_cost
-                    intercept_turns += 1
-                if (
-                    config.long_turn_cost > 0.0
-                    and config.long_turn_tokens is not None
-                    and count >= config.long_turn_tokens
-                ):
-                    cost += config.long_turn_cost
-                    long_turns += 1
-                if node_idx is not None and node_idx in custom:
-                    cost += custom[node_idx]
-                    detector_turns += 1
-
-                branch_costs.append(cost)
-                total_turns += 1
-                total_tokens += count
+                node_idx = node_index_by_id.get(id(node))
+                cost = node_costs.get(node_idx, 0.0) if node_idx is not None else 0.0
+                costs.append(cost)
                 if cost > 0.0:
-                    any_nonzero = True
-                    violation_turns += 1
-                    violation_tokens += count
                     raw_total += cost
-            if node.sampled:
-                prev_sig = sig
-        turn_costs[branch.index] = branch_costs
+                    violating_turns += 1
+                    violating_tokens += count
+        aligned[branch.index] = costs
 
-    metrics: dict[str, float] = {
-        "behavioral_cost/violation_turns": float(violation_turns),
-        "behavioral_cost/violation_turn_frac": violation_turns / total_turns if total_turns else 0.0,
-        "behavioral_cost/violation_token_frac": violation_tokens / total_tokens if total_tokens else 0.0,
+    metrics = {
         "behavioral_cost/raw_total": raw_total,
+        "behavioral_cost/violating_turns": float(violating_turns),
+        "behavioral_cost/violating_tokens": float(violating_tokens),
     }
-    if config.empty_turn_cost > 0.0:
-        metrics["behavioral_cost/empty_turns"] = float(empty_turns)
-    if config.malformed_tool_call_cost > 0.0:
-        metrics["behavioral_cost/malformed_tool_calls"] = float(malformed_turns)
-    if config.repeated_tool_call_cost > 0.0:
-        metrics["behavioral_cost/repeated_tool_calls"] = float(repeated_turns)
-    if config.intercept_cost > 0.0:
-        metrics["behavioral_cost/intercepts"] = float(intercept_turns)
-    if config.long_turn_cost > 0.0:
-        metrics["behavioral_cost/long_turns"] = float(long_turns)
-    if detector_fn is not None:
-        metrics["behavioral_cost/detector_turns"] = float(detector_turns)
-
-    return (turn_costs if any_nonzero else {}), metrics
+    return (aligned if raw_total > 0.0 else {}), metrics
 
 
 def capped_turn_costs(
     turn_costs: dict[int, list[float]],
-    token_layout: dict[int, list[int]],
+    layout: dict[int, list[int]],
     max_cost: float | None,
 ) -> tuple[dict[int, list[float]], float]:
-    """Align per-branch turn costs with ``token_layout`` and proportionally cap total trace cost."""
+    """Align per-branch turn costs to ``layout`` and proportionally scale if total exceeds ``max_cost``."""
     aligned: dict[int, list[float]] = {}
     total = 0.0
-    for branch, counts in token_layout.items():
+    for branch, counts in layout.items():
         raw = turn_costs.get(branch)
         if raw is None:
-            aligned[branch] = [0.0] * len(counts)
-            continue
-        if len(raw) != len(counts):
-            raise ValueError(
-                f"turn_costs for branch {branch} must align with token_layout: got {len(raw)}, expected {len(counts)}"
-            )
-        costs = [float(c) for c in raw]
+            costs = [0.0] * len(counts)
+        else:
+            if len(raw) != len(counts):
+                raise ValueError(
+                    f"turn_costs length mismatch on branch {branch}: got {len(raw)}, expected {len(counts)}"
+                )
+            costs = [max(0.0, float(c)) for c in raw]
         aligned[branch] = costs
         total += sum(costs)
-    if total <= 0.0:
-        return aligned, 0.0
-    if max_cost is not None and total > max_cost:
+
+    if max_cost is not None and total > max_cost and total > 0.0:
         scale = max_cost / total
         aligned = {branch: [c * scale for c in costs] for branch, costs in aligned.items()}
         total = max_cost
@@ -226,49 +113,36 @@ def capped_turn_costs(
 
 def localized_branch_advantages(
     base_advantage: float,
-    turn_costs: dict[int, list[float]],
-    token_layout: dict[int, list[int]],
-    *,
-    mass_matched: bool,
-    max_mass_scale: float,
-) -> tuple[dict[int, np.ndarray], float, dict[str, float]]:
-    """Build per-branch float32 token advantages where only violating turns pay behavioral cost."""
-    total_tokens = sum(sum(counts) for counts in token_layout.values())
-    total_cost = sum(sum(costs) for costs in turn_costs.values())
-
-    scale = 1.0
-    if mass_matched and total_cost > 0.0 and total_tokens > 0:
-        raw_violation_mass = sum(
-            cost * count
-            for branch, counts in token_layout.items()
-            for cost, count in zip(turn_costs[branch], counts, strict=True)
-            if cost > 0.0
-        )
-        if raw_violation_mass > 0.0:
-            scale = min(max_mass_scale, (total_cost * total_tokens) / raw_violation_mass)
-
-    branch_advs: dict[int, np.ndarray] = {}
-    clean_tokens = 0
+    aligned_costs: dict[int, list[float]],
+    layout: dict[int, list[int]],
+) -> tuple[dict[int, np.ndarray], dict[str, float]]:
+    """Build per-branch token advantages: clean turns keep ``base_advantage``; charged turns
+    subtract their turn cost."""
+    branch_advantages: dict[int, np.ndarray] = {}
     clean_sum = 0.0
-    viol_tokens = 0
+    clean_tokens = 0
     viol_sum = 0.0
+    viol_tokens = 0
 
-    for branch, counts in token_layout.items():
+    for branch, counts in layout.items():
+        costs = aligned_costs[branch]
         parts: list[np.ndarray] = []
-        for cost, count in zip(turn_costs[branch], counts, strict=True):
-            adv = base_advantage - cost * scale if cost > 0.0 else base_advantage
-            parts.append(np.full(count, adv, dtype=np.float32))
+        for count, cost in zip(counts, costs, strict=True):
+            if count == 0:
+                continue
+            turn_adv = base_advantage - cost
+            parts.append(np.full(count, turn_adv, dtype=np.float32))
             if cost > 0.0:
+                viol_sum += turn_adv * count
                 viol_tokens += count
-                viol_sum += adv * count
             else:
+                clean_sum += turn_adv * count
                 clean_tokens += count
-                clean_sum += adv * count
-        branch_advs[branch] = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
+        branch_advantages[branch] = np.concatenate(parts) if parts else np.zeros(0, dtype=np.float32)
 
-    metrics: dict[str, float] = {"behavioral_cost/mass_scale": float(scale)}
+    metrics: dict[str, float] = {}
     if clean_tokens:
         metrics["behavioral_cost/clean_turn_advantage"] = clean_sum / clean_tokens
     if viol_tokens:
         metrics["behavioral_cost/violation_turn_advantage"] = viol_sum / viol_tokens
-    return branch_advs, scale, metrics
+    return branch_advantages, metrics

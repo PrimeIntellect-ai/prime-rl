@@ -9,11 +9,11 @@ from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces, shaping_passed
+from prime_rl.orchestrator.algo.base import Algorithm, has_uniform_reward, iter_trainable_traces, shaping_passed
 from prime_rl.orchestrator.algo.behavioral_cost import (
     TURN_COSTS_INFO_KEY,
     capped_turn_costs,
-    compute_turn_costs,
+    collect_turn_costs,
     localized_branch_advantages,
 )
 from prime_rl.orchestrator.algo.routing import (
@@ -22,7 +22,6 @@ from prime_rl.orchestrator.algo.routing import (
     assign_rl_weight,
     token_layout,
 )
-from prime_rl.orchestrator.credit import SHAPED_REWARD_KEY
 from prime_rl.utils.utils import import_object
 
 if TYPE_CHECKING:
@@ -83,6 +82,8 @@ class GRPOAlgorithm(Algorithm):
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
         self.behavioral_cost = config.behavioral_cost
+        if config.behavioral_cost is not None and config.behavioral_cost.apply_to_uniform_groups:
+            self.skip_uniform_reward = False
         self.behavioral_detector: Callable[[vf.Trace], dict[int, float]] | None = None
         if config.behavioral_cost is not None and config.behavioral_cost.detector is not None:
             det = config.behavioral_cost.detector
@@ -95,7 +96,7 @@ class GRPOAlgorithm(Algorithm):
         if self.behavioral_cost is None:
             return
         for _, trace in iter_trainable_traces([episode]):
-            turn_costs, metrics = compute_turn_costs(trace, self.behavioral_cost, self.behavioral_detector)
+            turn_costs, metrics = collect_turn_costs(trace, self.behavioral_cost, self.behavioral_detector)
             if turn_costs:
                 trace.info[TURN_COSTS_INFO_KEY] = turn_costs
             trace.metrics.update(metrics)
@@ -104,6 +105,17 @@ class GRPOAlgorithm(Algorithm):
         """Whether a group pays the length penalty. Not when no rollout passed and none scored above
         0: charging length there would teach the policy to give up early."""
         return any(passed) or any(trace.reward > 0.0 for trace in traces)
+
+    def charges_behavioral_cost(self, traces: list[TraceHead], passed: list[bool]) -> bool:
+        """Whether a group pays behavioral costs. Never charges all-failing groups; uniform-reward
+        groups are charged only when ``behavioral_cost.apply_to_uniform_groups`` is enabled."""
+        if self.behavioral_cost is None:
+            return False
+        if not (any(passed) or any(trace.reward > 0.0 for trace in traces)):
+            return False
+        if has_uniform_reward(traces) and not self.behavioral_cost.apply_to_uniform_groups:
+            return False
+        return True
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
@@ -167,7 +179,7 @@ class GRPOAlgorithm(Algorithm):
             for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
                 assign_reward_advantage(trace, shaped_reward, baseline.item())
         else:
-            charge_group = self.charges_length(traces, passed)
+            charge_group = self.charges_behavioral_cost(traces, passed)
             aligned_costs: list[dict[int, list[float]]] = []
             applied_totals: list[float] = []
             for trace, did_pass in zip(traces, passed, strict=True):
@@ -218,7 +230,6 @@ class GRPOAlgorithm(Algorithm):
                     lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
                     baseline = (lengths * base_rewards).sum() / lengths.sum()
                 baseline_val = baseline.item()
-                mass_matched = behavioral_cost.mode == "localized_mass_matched"
                 for trace, base_reward, total, aligned in zip(
                     traces, base_rewards.tolist(), applied_totals, aligned_costs, strict=True
                 ):
@@ -226,20 +237,17 @@ class GRPOAlgorithm(Algorithm):
                     trace.metrics["behavioral_cost/applied_total"] = total
                     if total <= 0.0:
                         assign_reward_advantage(trace, base_reward, baseline_val)
-                        trace.metrics["behavioral_cost/mass_scale"] = 1.0
                         if trace.trainable_tokens:
                             trace.metrics["behavioral_cost/clean_turn_advantage"] = base_adv
                         continue
                     layout = token_layout(trace)
-                    branch_advs, _, loc_metrics = localized_branch_advantages(
+                    branch_advs, loc_metrics = localized_branch_advantages(
                         base_adv,
                         aligned,
                         layout,
-                        mass_matched=mass_matched,
-                        max_mass_scale=behavioral_cost.max_mass_scale,
                     )
-                    if trace.trainable_tokens:
-                        trace.info[SHAPED_REWARD_KEY] = float(base_reward)
+                    # Do not stamp SHAPED_REWARD_KEY: per-token advantages subtract turn costs
+                    # and are no longer a single scalar `shaped_reward - baseline`.
                     for branch, values in branch_advs.items():
                         assign_advantages(trace, branch, values)
                     trace.metrics.update(loc_metrics)

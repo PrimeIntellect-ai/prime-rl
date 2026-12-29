@@ -445,13 +445,13 @@ type = "grpo"
 loss_aggregation = "prompt"
 ```
 
-**Turn-localized behavioral cost** (`behavioral_cost` on `grpo` and `echo`) lets you ablate terminal vs turn-localized behavioral credit assignment using the same turn-level detectors (`empty_turn_cost`, `malformed_tool_call_cost`, `repeated_tool_call_cost`, `intercept_cost`, `long_turn_tokens` / `long_turn_cost`, or a custom `detector` returning `dict[int, float]` over `Trace.nodes`). In `mode = "terminal"`, the trace's capped behavioral cost is subtracted from its reward before the group baseline (uniform across all tokens). In `mode = "localized"`, clean turns keep the uncorrupted group-relative base advantage while only violating turns subtract their cost via `TraceHead.branch_advantages`. In `mode = "localized_mass_matched"`, violating turns additionally scale their per-token cost up to `max_mass_scale` so total negative token-weighted advantage mass matches `terminal`. Per-trace metrics (`behavioral_cost/violation_turns`, `behavioral_cost/clean_turn_advantage`, `behavioral_cost/violation_turn_advantage`, `behavioral_cost/mass_scale`) log directly to W&B.
+**Turn-localized behavioral cost** (`behavioral_cost` on `grpo` and `echo`) lets you ablate terminal vs turn-localized credit assignment over environment-supplied per-node costs (`trace.info[source_key]`, default `"node_costs"`, mapping `Trace.nodes` indices to nonnegative floats) and/or an optional pluggable `detector` callable returning `dict[int, float]`. Only trainable assistant nodes are charged; non-trainable nodes are ignored and shared prefix nodes across forked branches are counted once. In `mode = "localized"`, clean turns keep the uncorrupted group-relative base advantage while charged turns subtract their cost via `TraceHead.branch_advantages`. In `mode = "terminal"`, the trace's capped cost is subtracted from its reward before the group baseline. Set `apply_to_uniform_groups = true` to admit uniform-reward groups (e.g., all-pass groups with distinct violations) and charge them; by default (`false`), uniform-reward groups remain skipped under GRPO and receive zero RL advantage under Echo.
 
 ```toml
 [orchestrator.train.algo.behavioral_cost]
-mode = "localized"                # "terminal" | "localized" | "localized_mass_matched"
-malformed_tool_call_cost = 0.25
-empty_turn_cost = 0.1
+mode = "localized"                # "terminal" | "localized"
+source_key = "node_costs"
+apply_to_uniform_groups = true
 max_cost = 0.5
 ```
 
