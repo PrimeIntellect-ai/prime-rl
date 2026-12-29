@@ -733,27 +733,30 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
     # the rest of the function handles only that
 
     transformer_blocks = list(language_model.layers)
-    next_transformer_blocks = transformer_blocks[1:] + [None]
+
+    def prefetch_targets(blocks: list[nn.Module], index: int) -> list[nn.Module]:
+        modules = []
+        for block in blocks[index + 1 : index + 1 + config.ep_prefetch_layers]:
+            modules.append(block)
+            mlp = getattr(block, "mlp", None)
+            if isinstance(mlp, MoE) and isinstance(mlp.router, FSDPModule):
+                modules.append(mlp.router)
+        return modules
 
     embed_module = getattr(language_model, "embed_tokens", None) or getattr(language_model, "embeddings", None)
     if embed_module is not None and len(language_model.layers) > 0:
         if shard_norm_and_lm_head:
             embed_module.set_modules_to_forward_prefetch([transformer_blocks[0]])
 
-    for transformer_block, next_transformer_block in zip(transformer_blocks, next_transformer_blocks):
-        if next_transformer_block is not None:
-            next_mlp = getattr(next_transformer_block, "mlp", None)
-            prefetch_modules = [next_transformer_block]
-            if isinstance(next_mlp, MoE) and isinstance(next_mlp.router, FSDPModule):
-                prefetch_modules.append(next_mlp.router)
-            transformer_block.set_modules_to_forward_prefetch(prefetch_modules)
+    for i, transformer_block in enumerate(transformer_blocks):
+        if targets := prefetch_targets(transformer_blocks, i):
+            transformer_block.set_modules_to_forward_prefetch(targets)
         elif final_module is not None and model.lm_head is not None:
             if shard_norm_and_lm_head:
                 transformer_block.set_modules_to_forward_prefetch([final_module, model.lm_head])
 
     # backward
     reversed_transformer_blocks = list(reversed(language_model.layers))
-    prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
 
     if final_module is not None and model.lm_head is not None and len(language_model.layers) > 0:
         last_transformer_block = reversed_transformer_blocks[0]
@@ -767,13 +770,9 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         else:
             model.set_modules_to_backward_prefetch(prefetch_modules)
 
-    for transformer_block, prev_transformer_block in zip(reversed_transformer_blocks, prev_transformer_blocks):
-        if prev_transformer_block is not None:
-            prev_mlp = getattr(prev_transformer_block, "mlp", None)
-            prefetch_modules = [prev_transformer_block]
-            if isinstance(prev_mlp, MoE) and isinstance(prev_mlp.router, FSDPModule):
-                prefetch_modules.append(prev_mlp.router)
-            transformer_block.set_modules_to_backward_prefetch(prefetch_modules)
+    for i, transformer_block in enumerate(reversed_transformer_blocks):
+        if targets := prefetch_targets(reversed_transformer_blocks, i):
+            transformer_block.set_modules_to_backward_prefetch(targets)
         elif embed_module is not None:
             if shard_norm_and_lm_head:
                 transformer_block.set_modules_to_backward_prefetch([embed_module])
