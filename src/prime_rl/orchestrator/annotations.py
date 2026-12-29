@@ -14,7 +14,13 @@ from typing import TYPE_CHECKING, Any
 from prime_rl import monitors
 from prime_rl.monitors.base import Kind
 from prime_rl.monitors.file.traces.update import make_update
-from prime_rl.orchestrator.credit import branch_token_advantages, trace_advantage
+from prime_rl.orchestrator.credit import (
+    branch_token_advantages,
+    trace_advantage,
+    trace_baseline,
+    trace_rl_weight,
+    trace_shaped_reward,
+)
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, EpisodeRecord
@@ -55,8 +61,9 @@ def stamp_effective_traces(trace_ids: list[str], step: int) -> list[dict[str, An
 
 def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
     """The updates a batched cohort adds over its arrival records: membership, the step
-    it ties to, and the trace's advantage with the branches it credits; for a trace credited
-    per token, each branch's advantages over its trainable tokens."""
+    it ties to, and the trace's advantage, shaping provenance (``shaped_reward``,
+    ``baseline``, ``rl_weight``), and credited branches; for a trace credited per token,
+    each branch's advantages over its trainable tokens."""
     now = time.time()
     updates = []
     for episode in episodes:
@@ -68,5 +75,11 @@ def stamp_batch(episodes: list[EpisodeHead], step: int) -> list[dict[str, Any]]:
                 info["advantage_branches"] = trace.trainable_branches
                 if (values := branch_token_advantages(trace)) is not None:
                     branches = {branch: {"token_advantages": v} for branch, v in values.items()}
+            if (shaped_reward := trace_shaped_reward(trace)) is not None:
+                info["shaped_reward"] = shaped_reward
+            if (baseline := trace_baseline(trace)) is not None:
+                info["baseline"] = baseline
+            if (rl_weight := trace_rl_weight(trace)) is not None:
+                info["rl_weight"] = rl_weight
             updates.append(make_update(trace.id, info=info, branches=branches))
     return updates

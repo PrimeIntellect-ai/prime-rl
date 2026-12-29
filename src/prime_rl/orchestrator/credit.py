@@ -26,6 +26,10 @@ SHAPED_REWARD_KEY = "shaped_reward"
 shaping: ``advantage = shaped_reward - baseline``. Unset where the advantage is not a reward minus a
 baseline."""
 
+BASELINE_KEY = "baseline"
+"""``trace.info`` key of the baseline subtracted from ``shaped_reward`` to form the advantage.
+Unset where the advantage is not a reward minus a baseline."""
+
 
 def branch_token_advantages(trace: TraceHead) -> dict[int, np.ndarray] | None:
     """The advantages of a trace credited per token, by branch index: one per trainable token
@@ -73,3 +77,8 @@ def trace_rl_weight(trace: TraceHead) -> float | None:
 def trace_shaped_reward(trace: TraceHead) -> float | None:
     """The reward the trace's advantage derives from, or None if it was assigned none."""
     return trace.info.get(SHAPED_REWARD_KEY)
+
+
+def trace_baseline(trace: TraceHead) -> float | None:
+    """The baseline subtracted from ``shaped_reward``, or None if it was assigned none."""
+    return trace.info.get(BASELINE_KEY)

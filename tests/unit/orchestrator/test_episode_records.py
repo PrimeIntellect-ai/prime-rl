@@ -24,7 +24,12 @@ from prime_rl.monitors.file.traces.live import get_live_dir, read_live
 from prime_rl.monitors.file.traces.update import fold_trace_updates
 from prime_rl.monitors.prime import RecordUpload
 from prime_rl.orchestrator import dispatcher
-from prime_rl.orchestrator.algo.routing import assign_advantage, assign_advantages
+from prime_rl.orchestrator.algo.routing import (
+    assign_advantage,
+    assign_advantages,
+    assign_reward_advantage,
+    assign_rl_weight,
+)
 from prime_rl.orchestrator.annotations import log_arrival, stamp_arrival, stamp_batch
 from prime_rl.utils.staging import StagingBuffer
 from tests.unit.orchestrator.test_train_sink import trace, whole_episode
@@ -228,6 +233,33 @@ def test_folded_token_advantages_land_on_the_tokens_they_credit():
     assign_advantages(received.traces[0], b2, [-1.0])
     fold_trace_updates(record["traces"][0], stamp_batch([received], step=1))
     assert [node.get("advantages") for node in record["traces"][0]["nodes"]] == [None, [1.0, 2.0], [3.0, 4.0], [-1.0]]
+
+
+def test_stamp_batch_records_credit_provenance_when_present():
+    credited = recorded_head(whole_episode([trace()]))
+    record = msgspec.json.decode(credited.take_record().json)
+    assign_reward_advantage(credited.traces[0], shaped_reward=0.8, baseline=0.3)
+    assign_rl_weight(credited.traces[0], 0.25)
+
+    updates = stamp_batch([credited], step=4)
+    info = updates[0]["info"]
+    assert info["advantage"] == 0.5
+    assert info["shaped_reward"] == 0.8
+    assert info["baseline"] == 0.3
+    assert info["rl_weight"] == 0.25
+
+    fold_trace_updates(record["traces"][0], updates)
+    folded_info = record["traces"][0]["info"]
+    assert folded_info["shaped_reward"] == 0.8
+    assert folded_info["baseline"] == 0.3
+    assert folded_info["rl_weight"] == 0.25
+
+    plain = recorded_head(whole_episode([trace()]))
+    assign_advantage(plain.traces[0], 0.5)
+    plain_info = stamp_batch([plain], step=4)[0]["info"]
+    assert "shaped_reward" not in plain_info
+    assert "baseline" not in plain_info
+    assert "rl_weight" not in plain_info
 
 
 def test_sampled_episodes_keep_their_arrival_under_a_trace_sample(tmp_path, monkeypatch):
