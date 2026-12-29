@@ -100,3 +100,22 @@ def test_receiver_rejects_a_broadcast_that_another_run_finished(broadcast):
     with pytest.raises(RuntimeError, match="from another run"):
         asyncio.run(receiver.receive(STEP))
     assert not installed
+
+
+def test_a_long_wait_looks_for_markers_less_often(monkeypatch):
+    from prime_rl.transports.weights import base
+
+    now, naps = [100.0], []
+
+    async def sleep(seconds):
+        naps.append(seconds)
+
+    monkeypatch.setattr(base, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(base, "asyncio", SimpleNamespace(sleep=sleep))
+    poll = base.MarkerPoll()
+    for elapsed in (0.5, 1.5):
+        now[0] = 100.0 + elapsed
+        asyncio.run(poll.sleep())
+    poll.restart()
+    asyncio.run(poll.sleep())
+    assert naps == pytest.approx([0.01, 0.1, 0.01])

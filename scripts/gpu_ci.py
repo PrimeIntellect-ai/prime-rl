@@ -111,6 +111,7 @@ MODELEXPRESS_LAYOUTS = tuple(
         "merged_lora_update_is_bit_exact_across_layouts",
         "update_is_bit_exact_from_a_restarted_trainer_across_layouts",
         "update_is_bit_exact_on_prefill_and_decode",
+        "update_is_bit_exact_with_a_shared_host_table",
         "distributed_quantized_update_is_bit_exact",
     )
 )

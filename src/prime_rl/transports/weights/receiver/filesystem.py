@@ -1,7 +1,11 @@
-import asyncio
 import contextlib
 
-from prime_rl.transports.weights.base import FINISHED_MARKER, RECEIVER_READY_MARKER, SENDER_READY_MARKER
+from prime_rl.transports.weights.base import (
+    FINISHED_MARKER,
+    RECEIVER_READY_MARKER,
+    SENDER_READY_MARKER,
+    MarkerPoll,
+)
 from prime_rl.transports.weights.receiver.base import WeightReceiver
 from prime_rl.utils.pathing import marker_exists
 
@@ -15,6 +19,7 @@ class FileSystemWeightReceiver(WeightReceiver):
 
     async def receive(self, step: int) -> None:
         weights_dir = self.step_dir(step)
+        poll = MarkerPoll()
         # A trainer restarted mid-broadcast offers the version again: acknowledge every offer.
         while not marker_exists(weights_dir / FINISHED_MARKER):
             offered = marker_exists(weights_dir / SENDER_READY_MARKER)
@@ -22,7 +27,7 @@ class FileSystemWeightReceiver(WeightReceiver):
                 # The trainer resets the directory for a new offer; the next pass acknowledges it.
                 with contextlib.suppress(FileNotFoundError):
                     self._ack(step)
-            await asyncio.sleep(0.1)
+            await poll.sleep()
         if (weights_dir / "adapter_config.json").exists():
             await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step)
         else:

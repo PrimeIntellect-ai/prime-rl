@@ -88,7 +88,7 @@ inference = [
     # downloads the trtllm-gen cubins and JIT-builds its modules into its node-local cache at startup.
     "flashinfer-cubin==0.7.6.post1 ; sys_platform == 'linux'",
     "flashinfer-jit-cache==0.7.6.post1+cu130 ; sys_platform == 'linux'",
-    "modelexpress==0.10.0.dev20261221 ; sys_platform == 'linux'",
+    "modelexpress==0.10.0.dev20261222 ; sys_platform == 'linux'",
     "modelexpress-server==0.8.0 ; sys_platform == 'linux'",
 ]
 gpu = [

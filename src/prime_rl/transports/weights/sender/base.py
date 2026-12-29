@@ -9,6 +9,7 @@ import torch.nn as nn
 from prime_rl.trainer.world import get_world, wait_for_master
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
+    MARKER_POLL_INTERVAL,
     RECEIVER_READY_MARKER,
     SENDER_READY_MARKER,
     STARTED_MARKER,
@@ -71,7 +72,7 @@ class WeightSender(ABC):
                 # raise weight_broadcast.timeout if this trips on long eval epochs.
                 self.logger.warning(f"Still waiting for the broadcast receiver after {now - start:.0f}s")
                 last_log = now
-            time.sleep(0.1)
+            time.sleep(MARKER_POLL_INTERVAL)
         self.logger.debug("Receiver ready, starting the transfer")
 
     @abstractmethod

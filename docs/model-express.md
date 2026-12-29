@@ -4,7 +4,7 @@ By default the trainer sends its weights to vLLM through [ModelExpress](https://
 
 ## Setup
 
-The `inference` extra installs the MX client (`modelexpress==0.10.0.dev20261221`) and the `modelexpress-server` package, which puts the server (0.8.0) and Valkey (the Redis-compatible store it keeps its state in) into the environment's `bin/`. Nothing else needs to be built.
+The `inference` extra installs the MX client (`modelexpress==0.10.0.dev20261222`) and the `modelexpress-server` package, which puts the server (0.8.0) and Valkey (the Redis-compatible store it keeps its state in) into the environment's `bin/`. Nothing else needs to be built.
 
 `uv run rl`, and `uv run sft` with online evals, start a run-scoped server and Valkey (logs under `logs/modelexpress/`). Multi-node SLURM jobs start them on the trainer head node. To use an existing server instead, set `slurm.launch_modelexpress = false` and configure `weight_broadcast.host` and `weight_broadcast.port`.
 
