@@ -1047,6 +1047,8 @@ def train(config: TrainerConfig):
         if step_action is not None:
             controller.mark_saved(progress.step)
 
+    if weight_sender is not None:
+        weight_sender.finish()
     if gradient_manager is not None:
         gradient_manager.close()
     micro_batch_workers.close()

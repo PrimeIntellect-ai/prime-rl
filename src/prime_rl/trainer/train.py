@@ -807,6 +807,8 @@ def train(config: SFTTrainerConfig | PretrainTrainerConfig):
     if weight_sender is not None and not paused:
         logger.info("Broadcasting final weights")
         weight_sender.broadcast(model, step=progress.step)
+    if weight_sender is not None:
+        weight_sender.finish()
 
     if gradient_manager is not None:
         gradient_manager.close()

@@ -24,7 +24,11 @@ class WeightSender(ABC):
     offered (``.sender_ready``), acknowledged by the consumer
     (``.receiver_ready``), transferred (``.started``), and committed
     (``.finished``). The trainer therefore runs in lockstep with its consumer
-    on every transport — a broadcast nobody receives blocks and then fails."""
+    on every transport — a broadcast nobody receives blocks and then fails.
+    A transport that is not ``lockstep`` commits a version as soon as it can be
+    read, and only the next broadcast or ``finish`` waits for the consumer."""
+
+    lockstep = True
 
     def __init__(self, output_dir: Path, timeout: int):
         self.logger = get_logger()
@@ -36,6 +40,8 @@ class WeightSender(ABC):
     def broadcast(self, model: nn.Module, step: int) -> None:
         """Broadcast policy v{step} to the inference pool."""
         start_time = time.perf_counter()
+        # Before the offer: a consumer that sees a newer version may skip this one
+        self.finish()
         step_dir = self.step_dir(step)
         if self.world.is_master:
             # Reset per attempt so a re-broadcast (e.g. on resume) never trips
@@ -43,7 +49,8 @@ class WeightSender(ABC):
             shutil.rmtree(step_dir, ignore_errors=True)
             step_dir.mkdir(parents=True)
             (step_dir / SENDER_READY_MARKER).touch()
-            self._wait_for_receiver_ready(step_dir)
+            if self.lockstep:
+                self._wait_for_receiver_ready(step_dir)
             (step_dir / STARTED_MARKER).touch()
         wait_for_master(f"weight_broadcast/{step}", self.timeout)
         self._broadcast(model, step, step_dir)
@@ -55,6 +62,9 @@ class WeightSender(ABC):
     def before_optimizer_step(self) -> None:
         """Called while the weights are still those of the last broadcast, if an optimizer step and the next broadcast
         follow."""
+
+    def finish(self) -> None:
+        """Wait until the consumer has taken the last version. Call before the trainer exits."""
 
     def step_dir(self, step: int) -> Path:
         return get_step_path(get_broadcast_dir(self.output_dir), step)

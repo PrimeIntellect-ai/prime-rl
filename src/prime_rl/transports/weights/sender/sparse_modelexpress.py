@@ -18,7 +18,9 @@ from prime_rl.transports.weights.sender.sparse_encoder import SparseEncoder
 class SparseModelExpressWeightSender(ModelExpressWeightSender):
     """Offers what changed since the last version, next to a copy of all weights. An engine that does not hold the last
     version reads the copy. So do all engines if a rank has more changes than fit. A version stays readable until the
-    next one."""
+    next one, so the trainer goes on while the engines read it, and waits for them only when it has the next one."""
+
+    lockstep = False
 
     def __init__(self, output_dir: Path, config: ModelExpressWeightBroadcastConfig, *, model_name: str):
         config = config.model_copy(update={"staging_mode": "IN_PLACE"})
@@ -38,8 +40,11 @@ class SparseModelExpressWeightSender(ModelExpressWeightSender):
             self._retire()
         self._encode(self._encoder, step)
         self._offered = self._offer(step, step_dir)
-        self._wait_for_installation(self._offered, step_dir)
         dist.barrier()
+
+    def finish(self) -> None:
+        if self._offered is not None:
+            self._wait_for_installation(self._offered, self.step_dir(self._step))
 
     def _start(self, model: nn.Module) -> SparseEncoder:
         encoder = SparseEncoder(model, self.world.is_master, self.config.sparse_buffer_fraction)
