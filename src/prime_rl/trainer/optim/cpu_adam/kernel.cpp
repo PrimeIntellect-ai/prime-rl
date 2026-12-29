@@ -827,6 +827,53 @@ constexpr int64_t kFp8Block = 128;
 constexpr float kFp8Max = 448.0f;
 constexpr float kFp8AmaxFloor = 1e-30f;
 
+#if defined(CPU_CAPABILITY_AVX512)
+// One block of kFp8Block values with ATen's AVX-512 E4M3 and BF16 conversions (round to nearest even, as the scalar
+// path below): the same arithmetic, 16 values at a time.
+void fp8_block_avx512(
+    c10::Float8_e4m3fn* values,
+    float* scale,
+    const at::BFloat16* sums,
+    at::BFloat16* update,
+    bool correct,
+    float mu,
+    float decay,
+    float correction,
+    float gradient_scale,
+    bool nesterov) {
+  using Vec = at::vec::Vectorized<float>;
+  constexpr int64_t lanes = Vec::size();
+  __m512 momentum[kFp8Block / lanes];
+  const Vec old_scale(*scale);
+  Vec amax(0.0f);
+  for (int64_t g = 0; g < kFp8Block / lanes; ++g) {
+    __m512 q, sum;
+    at::vec::cvtfp8e4m3_fp32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(values + g * lanes)), q);
+    at::vec::cvtbf16_fp32(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sums + g * lanes)), sum);
+    Vec m = Vec(q) * old_scale;
+    if (correct) {
+      m = m * Vec(decay) + Vec(sum) * Vec(correction);
+    }
+    momentum[g] = m;
+    amax = at::vec::maximum(amax, m.abs());
+    if (update != nullptr) {
+      const Vec u = nesterov ? m * Vec(mu) + Vec(sum) * Vec(gradient_scale) : m;
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(update + g * lanes), at::vec::cvtfp32_bf16(u));
+    }
+  }
+  if (!correct) {
+    return;
+  }
+  const float new_scale = std::max(_mm512_reduce_max_ps(amax), kFp8AmaxFloor) / kFp8Max;
+  const Vec inverse(1.0f / new_scale);
+  for (int64_t g = 0; g < kFp8Block / lanes; ++g) {
+    const Vec q = at::vec::clamp(Vec(momentum[g]) * inverse, Vec(-kFp8Max), Vec(kFp8Max));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(values + g * lanes), at::vec::cvtfp32_fp8e4m3(q));
+  }
+  *scale = new_scale;
+}
+#endif
+
 // muon_update_input_ on an FP8 momentum of rows of ``cols`` values: ``momentum = decay * momentum + correction *
 // sum`` (requantized), then the optional BF16 ``update`` is ``mu * momentum + gradient_scale * sum`` with Nesterov and
 // ``momentum`` without.
@@ -874,6 +921,22 @@ void muon_update_input_fp8_(
       const int64_t column = (block % blocks) * kFp8Block;
       const int64_t count = std::min(kFp8Block, cols - column);
       const int64_t offset = row * cols + column;
+#if defined(CPU_CAPABILITY_AVX512)
+      if (count == kFp8Block) {
+        fp8_block_avx512(
+            value_data + offset,
+            scale_data + block,
+            sum_data + offset,
+            update_data == nullptr ? nullptr : update_data + offset,
+            correct,
+            mu_value,
+            decay,
+            correction,
+            scale_value,
+            nesterov);
+        continue;
+      }
+#endif
       const float scale = scale_data[block];
       float amax = 0.0f;
       for (int64_t k = 0; k < count; ++k) {
