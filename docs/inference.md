@@ -208,7 +208,7 @@ Between updates, each joining rank pulls the exact serving version from an infer
 
 Keep at least one synchronized group per role throughout scaling. For disaggregated inference that means one prefill and one decode group. Set the HPA minimum accordingly. Losing the last donor in a role requires a run restart. In-flight requests can fail during replacement.
 
-Elastic mode requires one pod per group, identical parallelism and weight layouts within a role, contiguous GPU weights and MX peer metadata. It excludes live draft updates. The default elastic staging mode, `IN_PLACE`, reads stable trainer shards in their source dtype, which can increase wire traffic for FP32 weights. Use `COPY_TO_HOST` for changing storage addresses or merged LoRA. This allocates reusable pinned buffers on the trainer. Leave `elastic` unset for static launchers including SLURM.
+Elastic mode requires one pod per group, identical parallelism and weight layouts within a role, contiguous GPU weights and MX peer metadata. It excludes live draft updates. The default elastic staging mode, `IN_PLACE`, reads stable trainer shards in their source dtype, which can increase wire traffic for FP32 weights. With FSDP and parameter fusions, elastic `IN_PLACE` defaults `trainer.model.fusions.shard_fused_on_dim1` to true so the split weights share stable storage. This requires the hidden size to be divisible by the shard count. Use `COPY_TO_HOST` for changing storage addresses, incompatible sharding or merged LoRA. This allocates reusable pinned buffers on the trainer. Leave `elastic` unset for static launchers including SLURM.
 
 ### Routing
 

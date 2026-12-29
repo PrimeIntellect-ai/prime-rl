@@ -119,7 +119,11 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         if peer_role is not None:
             from prime_rl.inference.vllm.worker.mx_peers import PeerWeights
 
-            self._peers = PeerWeights(model, self.vllm_config, f"{host}:{port}", peer_role)
+            try:
+                self._peers = PeerWeights(model, self.vllm_config, f"{host}:{port}", peer_role)
+            except Exception as error:
+                logger.exception("Resetting worker after failed MX peer initialization")
+                raise SystemExit(1) from error
             atexit.register(self._peers.close)
 
     @torch.no_grad()

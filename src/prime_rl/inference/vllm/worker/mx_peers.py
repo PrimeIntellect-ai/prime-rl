@@ -2,6 +2,7 @@
 
 import hashlib
 import logging
+import os
 
 import grpc
 import torch
@@ -28,7 +29,7 @@ class PeerWeights:
         ctx.mx_client.close()
         ctx.mx_client = MxClient(server_url=server_url)
         ctx.mx_server_url = server_url
-        ctx.port_offset = 32 * config.parallel_config.data_parallel_rank
+        ctx.port_offset = int(os.environ.get("PRL_MX_PORT_OFFSET", "0"))
         ctx.tensors = dict(model.named_parameters())
         if not ctx.tensors or any(not t.is_cuda or not t.is_contiguous() for t in ctx.tensors.values()):
             raise ValueError("Peer transfer requires contiguous GPU model weights")

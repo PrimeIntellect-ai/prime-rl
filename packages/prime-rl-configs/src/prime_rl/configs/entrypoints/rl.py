@@ -826,6 +826,29 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
+    def resolve_elastic_fused_shards(self):
+        broadcast = self.weight_broadcast
+        if broadcast.type != "modelexpress" or not broadcast.elastic or broadcast.staging_mode != "IN_PLACE":
+            return self
+        deployment = self.deployment
+        ranks = (
+            deployment.num_train_gpus
+            if deployment.type == "single_node"
+            else deployment.num_train_nodes * deployment.gpus_per_node
+        )
+        fusions = self.trainer.model.fusions
+        if ranks <= self.trainer.model.dp_replicate or not fusions.enabled or fusions.shard_fused_on_dim1:
+            return self
+        # Splitting a fused parameter along the FSDP shard dimension creates new storage every step.
+        if "shard_fused_on_dim1" in fusions.model_fields_set:
+            raise ValueError(
+                "Elastic IN_PLACE requires stable fused shards. Set trainer.model.fusions.shard_fused_on_dim1 "
+                "to true, disable fusions, or use COPY_TO_HOST."
+            )
+        self.trainer.model.fusions = copy_validated(fusions, shard_fused_on_dim1=True)
+        return self
+
+    @model_validator(mode="after")
     def validate_client_endpoints(self):
         if self.inference is not None:
             orchestrator = self.orchestrator
