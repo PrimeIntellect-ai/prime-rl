@@ -38,7 +38,14 @@ def _reduce_scatter_worker(rank: int, world_size: int, init_file: str) -> None:
         nccl = torch.empty(numel // world_size, device="cuda")
         dist.reduce_scatter_single(nccl, grads.clone(), op=op)
         ours = torch.empty_like(nccl)
-        BF16TransportReduceScatter()(ours, grads.clone(), dist.group.WORLD, op)
+        transport = BF16TransportReduceScatter(input_numel=numel)
+        packed = transport.allocate(grads.shape, dtype=torch.float32, device=grads.device)
+        assert packed.dtype == torch.bfloat16
+        packed.copy_(grads)
+        transport(ours, packed, dist.group.WORLD, op)
+        staged = torch.empty_like(ours)
+        BF16TransportReduceScatter()(staged, grads.clone(), dist.group.WORLD, op)
+        assert torch.equal(bits(ours), bits(staged))
         if world_size == 2:  # NCCL's ring adds the peer's chunk, then its own, as the transport does
             assert torch.equal(bits(ours), bits(nccl)), op
         else:  # NCCL may pick another algorithm and order
