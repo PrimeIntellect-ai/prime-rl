@@ -842,22 +842,18 @@ class Muon(Optimizer):
                 self.state[param][key] = value if value.device == _local(param).device else value.to(param.device)
 
     def _momentum(self, param: Tensor, h: dict) -> tuple[Tensor, ...]:
-        """The local momentum: ``(M,)`` in FP32 or BF16, or ``(values, scales)`` in FP8. A momentum loaded in the
-        other format (a checkpoint from before switching fp8_momentum) is converted."""
+        """The local momentum: ``(M,)`` in FP32 or BF16, or ``(values, scales)`` in FP8."""
         state = self.state[param]
-        if h["fp8_momentum"]:
+        if self._fp8(param, h):
             if "momentum_fp8" not in state:
                 dim = fp8_momentum.block_dim(param)
                 state["momentum_fp8"], state["momentum_scale"] = fp8_momentum.empty_state(param, dim)
-                if "momentum" in state:
-                    loaded = _local(state.pop("momentum"))
-                    fp8_momentum.quantize_(_local(state["momentum_fp8"]), _local(state["momentum_scale"]), loaded, dim)
             return _local(state["momentum_fp8"]), _local(state["momentum_scale"])
-        if "momentum_fp8" in state:
-            values, scales = _local(state.pop("momentum_fp8")), _local(state.pop("momentum_scale"))
-            state["momentum"] = torch.zeros_like(param, dtype=self._momentum_dtype(h))
-            _local(state["momentum"]).copy_(fp8_momentum.dequantize(values, scales, fp8_momentum.block_dim(param)))
         return tuple(self._state(param, "momentum", dtype=self._momentum_dtype(h)))
+
+    def _fp8(self, param: Tensor, h: dict) -> bool:
+        """Whether ``param``'s momentum is stored in FP8."""
+        return h["fp8_momentum"]
 
     def _momentum_fp32(self, param: Tensor, momentum: tuple[Tensor, ...]) -> Tensor:
         if len(momentum) == 2:
@@ -898,7 +894,7 @@ class Muon(Optimizer):
             else:
                 # Also for an empty shard: every rank needs the entry for the checkpoint's state dict
                 momentum = self._momentum(matrix.param, h)
-                if U.numel() and h["fp8_momentum"]:
+                if U.numel() and len(momentum) == 2:
                     dim = fp8_momentum.block_dim(matrix.param)
                     G = grads[matrix.param]
                     fp8_momentum.momentum_(*momentum, dim, G, U, float(h["mu"]), h["nesterov"])

@@ -700,38 +700,28 @@ def test_fp8_momentum_kernel_matches_the_cpu_update_bitwise(shape, nesterov):
     assert torch.equal(gpu_scales.cpu(), scales)
 
 
-def test_fp8_momentum_resumes_exactly_and_converts_checkpoints():
+def test_fp8_momentum_resumes_exactly():
     torch.manual_seed(0)
-    template = torch.randn(40, 300)
 
-    def optimizer(fp8: bool, momentum: torch.Tensor | None = None) -> tuple[nn.Parameter, Muon]:
-        param = nn.Parameter(template.clone() if momentum is None else momentum)
-        return param, Muon([dict(params=[param], algorithm="muon")], lr=0.02, fp8_momentum=fp8)
+    def optimizer(param: torch.Tensor) -> tuple[nn.Parameter, Muon]:
+        param = nn.Parameter(param)
+        return param, Muon([dict(params=[param], algorithm="muon")], lr=0.02, fp8_momentum=True)
 
     def step(param, opt, seed):
         torch.manual_seed(seed)
         param.grad = torch.randn_like(param)
         opt.step()
 
-    param, fp8 = optimizer(True)
+    param, fp8 = optimizer(torch.randn(40, 300))
     step(param, fp8, 1)
     # Optimizer.load_state_dict casts state tensors to the parameter's dtype: Muon restores the FP8 ones
     saved = copy.deepcopy(fp8.state_dict())
-    resumed_param, resumed = optimizer(True, param.detach().clone())
+    resumed_param, resumed = optimizer(param.detach().clone())
     resumed.load_state_dict(saved)
+    assert resumed.state[resumed_param]["momentum_fp8"].dtype == torch.float8_e4m3fn
     step(param, fp8, 2)
     step(resumed_param, resumed, 2)
     assert torch.equal(param.detach(), resumed_param.detach())
-
-    # An fp8 checkpoint resumed without fp8_momentum, and an fp32 one with it
-    fp32_param, fp32 = optimizer(False, param.detach().clone())
-    fp32.load_state_dict(copy.deepcopy(fp8.state_dict()))
-    step(fp32_param, fp32, 3)
-    assert set(fp32.state[fp32_param]) == {"momentum"} and fp32.state[fp32_param]["momentum"].dtype == torch.float32
-    back_param, back = optimizer(True, fp32_param.detach().clone())
-    back.load_state_dict(copy.deepcopy(fp32.state_dict()))
-    step(back_param, back, 4)
-    assert set(back.state[back_param]) == {"momentum_fp8", "momentum_scale"}
 
 
 @pytest.mark.parametrize("matrix_algorithm", ["muon", "dimuon"])

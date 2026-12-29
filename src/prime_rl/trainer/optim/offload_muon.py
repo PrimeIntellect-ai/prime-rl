@@ -9,8 +9,9 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
+from prime_rl.trainer.optim import fp8_momentum
 from prime_rl.trainer.optim.cpu_adam import adamw_step as native_cpu_adamw_step
-from prime_rl.trainer.optim.cpu_adam import muon_apply_, muon_update_input_
+from prime_rl.trainer.optim.cpu_adam import muon_apply_, muon_update_input_, muon_update_input_fp8_
 from prime_rl.trainer.optim.cpu_adam import set_num_threads as set_cpu_kernel_threads
 from prime_rl.trainer.optim.muon import Muon, _Bucket, _local, _Matrix, _offsets, _shape_class, orthogonalize
 from prime_rl.trainer.utils import empty_pinned
@@ -51,10 +52,17 @@ class Streams:
 
 class CPUMasterMuon(Muon):
     """Muon's param groups, hyperparameters and state over the CPU masters of a full offload. The masters are local
-    shards, so they get no matrices: ``OffloadedMuon`` plans and orthogonalizes the model parameters instead."""
+    shards, so they get no matrices: ``OffloadedMuon`` plans and orthogonalizes the model parameters instead. With
+    ``fp8_momentum``, the masters in ``fp32_momentum`` (by id: those whose model parameter is sharded along its last
+    dim, which the CPU kernels do not block along) keep an FP32 momentum."""
+
+    fp32_momentum: frozenset[int] = frozenset()
 
     def _matrix(self, param: Tensor, partitions: tuple[int, ...]) -> None:
         return None
+
+    def _fp8(self, param: Tensor, h: dict) -> bool:
+        return h["fp8_momentum"] and id(param) not in self.fp32_momentum
 
 
 @dataclass(eq=False)
@@ -137,8 +145,12 @@ def _prepare(
             continue
         master, group = masters[param_id], groups[param_id]
         momentum_decay, momentum_correction, gradient_scale = scales_of(group)
-        momentum = optimizer.state[master]["momentum"].view(-1)
         gradient_sum = gradients[id(master)].view(-1)
+        state = optimizer.state[master]
+        if "momentum_fp8" in state:
+            _prepare_fp8(state, master, gradient_sum, view, group, scales_of(group), staging, streams)
+            continue
+        momentum = state["momentum"].view(-1)
         for start in range(0, master.numel(), staging.numel):
             end = min(start + staging.numel, master.numel())
             chunk, event = staging.acquire()
@@ -161,6 +173,36 @@ def _prepare(
     copied = torch.cuda.Event()
     copied.record(streams.h2d)
     return buffer, copied
+
+
+def _prepare_fp8(state, master, gradient_sum, view, group, scales, staging, streams) -> None:
+    """`_prepare`'s inputs of a master with an FP8 momentum, in chunks of whole rows (its blocks run along them)."""
+    momentum_decay, momentum_correction, gradient_scale = scales
+    cols = master.shape[-1]
+    values, scales_flat = state["momentum_fp8"].view(-1), state["momentum_scale"].view(-1)
+    blocks = math.ceil(cols / fp8_momentum.BLOCK)
+    rows_per_chunk = max(1, staging.numel // cols)
+    for row in range(0, master.numel() // cols, rows_per_chunk):
+        start, end = row * cols, min(master.numel(), (row + rows_per_chunk) * cols)
+        chunk, event = staging.acquire()
+        chunk = chunk[: end - start]
+        prepare_start = time.perf_counter()
+        muon_update_input_fp8_(
+            values[start:end],
+            scales_flat[row * blocks : end // cols * blocks],
+            gradient_sum[start:end],
+            chunk,
+            cols=cols,
+            mu=group["mu"],
+            momentum_decay=momentum_decay,
+            momentum_correction=momentum_correction,
+            gradient_scale=gradient_scale,
+            nesterov=group["nesterov"],
+        )
+        timings["muon_prepare"] += time.perf_counter() - prepare_start
+        with torch.cuda.stream(streams.h2d):
+            view.view(-1)[start:end].copy_(chunk, non_blocking=True)
+            event.record()
 
 
 def _launch(

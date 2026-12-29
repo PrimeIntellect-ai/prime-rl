@@ -590,7 +590,7 @@ double muon_accumulate_span(
   using Vec = at::vec::Vectorized<float>;
   using BVec = at::vec::Vectorized<at::BFloat16>;
 
-  float* momentum = span.momentum + begin;
+  float* momentum = span.momentum == nullptr ? nullptr : span.momentum + begin;
   at::BFloat16* gradient_sum = span.gradient_sum + begin;
   const float* float_grad = span.grad_bfloat16 ? nullptr : static_cast<const float*>(span.grad) + begin;
   const at::BFloat16* bfloat16_grad =
@@ -629,7 +629,7 @@ double muon_accumulate_span(
     // correct it with the sum for any clip factor.
     Vec momentum0;
     Vec momentum1;
-    if (update_momentum) {
+    if (update_momentum && span.momentum != nullptr) {
       momentum0 = Vec::loadu(momentum + i, count0) * decay_vec + (rounded0 - old0) * gradient_scale_vec;
       momentum1 = Vec::loadu(momentum + i + Vec::size(), count1) * decay_vec + (rounded1 - old1) * gradient_scale_vec;
       momentum0.store(momentum + i, count0);
@@ -674,7 +674,7 @@ double muon_accumulate_span(
 }
 
 void muon_accumulate_multi_(
-    const std::vector<torch::Tensor>& momentums,
+    const std::vector<c10::optional<torch::Tensor>>& momentums,
     const std::vector<torch::Tensor>& gradient_sums,
     const std::vector<torch::Tensor>& grads,
     const std::vector<bool>& first,
@@ -705,19 +705,24 @@ void muon_accumulate_multi_(
   spans.reserve(count);
   int64_t total_numel = 0;
   for (size_t i = 0; i < count; ++i) {
-    check_tensor(momentums[i], "momentum");
+    // No momentum: an FP8 momentum, which muon_update_input_fp8_ updates once the step's sum is complete
+    const bool has_momentum = momentums[i].has_value() && momentums[i]->defined();
+    if (has_momentum) {
+      check_tensor(*momentums[i], "momentum");
+      TORCH_CHECK(momentums[i]->numel() == grads[i].numel(), "grad shape must match momentum shape");
+    }
+    TORCH_CHECK(has_momentum || write_updates.empty() || !write_updates[i], "writing an update needs a momentum");
     check_grad(grads[i]);
     TORCH_CHECK(gradient_sums[i].device().is_cpu(), "gradient_sum must be on CPU");
     TORCH_CHECK(gradient_sums[i].scalar_type() == torch::kBFloat16, "gradient_sum must be bfloat16");
     TORCH_CHECK(gradient_sums[i].is_contiguous(), "gradient_sum must be contiguous");
-    TORCH_CHECK(momentums[i].numel() == grads[i].numel(), "grad shape must match momentum shape");
     TORCH_CHECK(
         write_updates.empty() || !write_updates[i] || grads[i].scalar_type() == torch::kBFloat16,
         "updates are written over BF16 gradients");
-    TORCH_CHECK(momentums[i].numel() == gradient_sums[i].numel(), "gradient_sum shape must match momentum shape");
-    const int64_t numel = momentums[i].numel();
+    TORCH_CHECK(grads[i].numel() == gradient_sums[i].numel(), "gradient_sum shape must match grad shape");
+    const int64_t numel = grads[i].numel();
     spans.push_back(MuonAccumulateSpan{
-        momentums[i].data_ptr<float>(),
+        has_momentum ? momentums[i]->data_ptr<float>() : nullptr,
         gradient_sums[i].data_ptr<at::BFloat16>(),
         grads[i].const_data_ptr(),
         grads[i].scalar_type() == torch::kBFloat16,
@@ -811,6 +816,87 @@ void muon_update_input_(
     for (int64_t block_index = begin; block_index < end; ++block_index) {
       const int64_t i = block_index * block_size;
       block(i, std::min(block_size, numel - i));
+    }
+  });
+}
+
+// FP8 Muon momentum (fp8_momentum): E4M3 values and one FP32 scale per kFp8Block values along a row, with the
+// arithmetic of prime_rl.trainer.optim.fp8_momentum.quantize_: scale = max(amax, kFp8AmaxFloor) / 448, values times
+// the scale's reciprocal, clamped and rounded to nearest even.
+constexpr int64_t kFp8Block = 128;
+constexpr float kFp8Max = 448.0f;
+constexpr float kFp8AmaxFloor = 1e-30f;
+
+// muon_update_input_ on an FP8 momentum of rows of ``cols`` values: ``momentum = decay * momentum + correction *
+// sum`` (requantized), then the optional BF16 ``update`` is ``mu * momentum + gradient_scale * sum`` with Nesterov and
+// ``momentum`` without.
+void muon_update_input_fp8_(
+    torch::Tensor& values,
+    torch::Tensor& scales,
+    const torch::Tensor& gradient_sum,
+    const c10::optional<torch::Tensor>& update,
+    int64_t cols,
+    double mu,
+    double momentum_decay,
+    double momentum_correction,
+    double gradient_scale,
+    bool nesterov) {
+  TORCH_CHECK(values.device().is_cpu() && values.is_contiguous(), "values must be contiguous on CPU");
+  TORCH_CHECK(values.scalar_type() == torch::kFloat8_e4m3fn, "values must be float8_e4m3fn");
+  check_tensor(scales, "scales");
+  TORCH_CHECK(gradient_sum.device().is_cpu() && gradient_sum.is_contiguous(), "gradient_sum must be contiguous on CPU");
+  TORCH_CHECK(gradient_sum.scalar_type() == torch::kBFloat16, "gradient_sum must be bfloat16");
+  TORCH_CHECK(cols > 0 && values.numel() % cols == 0, "values must hold whole rows");
+  TORCH_CHECK(values.numel() == gradient_sum.numel(), "gradient_sum shape must match values shape");
+  const int64_t rows = values.numel() / cols;
+  const int64_t blocks = (cols + kFp8Block - 1) / kFp8Block;
+  TORCH_CHECK(scales.numel() == rows * blocks, "scales must hold one value per block");
+  at::BFloat16* update_data = nullptr;
+  if (update.has_value() && update->defined()) {
+    TORCH_CHECK(update->device().is_cpu() && update->is_contiguous(), "update must be contiguous on CPU");
+    TORCH_CHECK(update->scalar_type() == torch::kBFloat16, "update must be bfloat16");
+    TORCH_CHECK(update->numel() == values.numel(), "update shape must match values shape");
+    update_data = update->data_ptr<at::BFloat16>();
+  }
+  auto* value_data = values.data_ptr<c10::Float8_e4m3fn>();
+  float* scale_data = scales.data_ptr<float>();
+  const at::BFloat16* sum_data = gradient_sum.const_data_ptr<at::BFloat16>();
+  const bool correct = momentum_decay != 1.0 || momentum_correction != 0.0;
+  const float mu_value = static_cast<float>(mu);
+  const float decay = static_cast<float>(momentum_decay);
+  const float correction = static_cast<float>(momentum_correction);
+  const float scale_value = static_cast<float>(gradient_scale);
+
+  at::parallel_for(0, rows * blocks, 256, [&](int64_t begin, int64_t end) {
+    float momentum[kFp8Block];
+    for (int64_t block = begin; block < end; ++block) {
+      const int64_t row = block / blocks;
+      const int64_t column = (block % blocks) * kFp8Block;
+      const int64_t count = std::min(kFp8Block, cols - column);
+      const int64_t offset = row * cols + column;
+      const float scale = scale_data[block];
+      float amax = 0.0f;
+      for (int64_t k = 0; k < count; ++k) {
+        const float sum = static_cast<float>(sum_data[offset + k]);
+        float m = static_cast<float>(value_data[offset + k]) * scale;
+        if (correct) {
+          m = m * decay + sum * correction;
+        }
+        momentum[k] = m;
+        amax = std::max(amax, std::abs(m));
+        if (update_data != nullptr) {
+          update_data[offset + k] = static_cast<at::BFloat16>(nesterov ? m * mu_value + sum * scale_value : m);
+        }
+      }
+      if (!correct) {
+        continue;
+      }
+      const float new_scale = std::max(amax, kFp8AmaxFloor) / kFp8Max;
+      const float inverse = 1.0f / new_scale;
+      for (int64_t k = 0; k < count; ++k) {
+        value_data[offset + k] = static_cast<c10::Float8_e4m3fn>(std::clamp(momentum[k] * inverse, -kFp8Max, kFp8Max));
+      }
+      scale_data[block] = new_scale;
     }
   });
 }
@@ -912,6 +998,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
       "muon_update_input_",
       &muon_update_input_,
       "Write the BF16 Newton-Schulz input of a Muon update",
+      pybind11::call_guard<pybind11::gil_scoped_release>());
+  module.def(
+      "muon_update_input_fp8_",
+      &muon_update_input_fp8_,
+      "Update an FP8 Muon momentum and write the BF16 Newton-Schulz input",
       pybind11::call_guard<pybind11::gil_scoped_release>());
   module.def(
       "muon_apply_",

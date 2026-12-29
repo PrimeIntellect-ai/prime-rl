@@ -7,6 +7,7 @@ the momentum, updates it in FP32 and requantizes it.
 """
 
 import math
+from typing import NamedTuple
 
 import torch
 import triton
@@ -28,6 +29,14 @@ FP8_MAX = 448.0
 _ROWS = 32
 # Scales stay exact down to here, so zero blocks dequantize to zero and tiny momenta keep their precision
 _AMAX_FLOOR = tl.constexpr(GRAD_AMAX_FLOOR)
+
+
+class CPUMomentum(NamedTuple):
+    """An FP8 momentum in CPU memory (full offload), blocks along its rows of ``cols`` values."""
+
+    values: Tensor
+    scales: Tensor
+    cols: int
 
 
 def block_dim(param: Tensor) -> int:

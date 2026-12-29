@@ -192,7 +192,7 @@ class MuonConfig(BaseOptimizerConfig):
     """Store matrix (and Sinkhorn) momentum buffers in FP8 between steps (arXiv 2509.23106 with E4M3 in place of int8):
     blocks of 128 values along a matrix dim, each with one FP32 scale (its absmax / 448), dequantized for the fp32
     update and requantized after it. About 1.03 bytes per value instead of 4 (fp32) or 2 (bf16). AdamW states are
-    unaffected. A checkpoint resumes with either setting."""
+    unaffected. A checkpoint resumes with the setting it was saved with."""
 
     @model_validator(mode="after")
     def validate_momentum_dtype(self):
