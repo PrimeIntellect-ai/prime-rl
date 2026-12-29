@@ -267,6 +267,7 @@ def _create_muon_optimizer(
         update_rms=config.update_rms,
         newton_schulz=schedule,
         bf16_momentum=config.bf16_momentum,
+        fp8_momentum=config.fp8_momentum,
         matrix_partitions=partitions,
     )
 

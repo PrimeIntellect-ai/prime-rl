@@ -13,9 +13,9 @@ AdamW. Orthogonalization needs whole matrices:
   the matrices move in buckets: bucket k+1 gathers while bucket k is orthogonalized.
 
 Matrices packed into one parameter (runtime fusions, per-head partitions, grouped linears) are orthogonalized
-each on its own, and every Newton-Schulz runs batched over all matrices of one shape. The state ("momentum", plus
-"variance" for AdamW) and the param group keys are those Muon checkpoints have used so far, so older checkpoints
-resume.
+each on its own, and every Newton-Schulz runs batched over all matrices of one shape. The state ("momentum", or
+"momentum_fp8" and "momentum_scale" with ``fp8_momentum``, plus "variance" for AdamW) and the param group keys are
+those Muon checkpoints have used so far, so older checkpoints resume.
 """
 
 import functools
@@ -37,8 +37,11 @@ from torch.optim import Optimizer
 from torch.optim.adamw import adamw
 
 from prime_rl.trainer.models.layers.quantized_weights import master_tensor
+from prime_rl.trainer.optim import fp8_momentum
 from prime_rl.utils.logger import get_logger
 
+# The state of an FP8 momentum (fp8_momentum)
+_FP8_STATE = ("momentum_fp8", "momentum_scale")
 # Whole matrices each rank receives per bucket. Bounds the step's transient memory to a few buckets.
 BUCKET_BYTES = 256 * 2**20
 # CTAs per NCCL collective on Muon's communicators
@@ -626,6 +629,7 @@ class Muon(Optimizer):
         newton_schulz: NewtonSchulz | None = None,
         damping: float = 1e-4,
         bf16_momentum: bool = False,
+        fp8_momentum: bool = False,
         matrix_partitions: Mapping[Tensor, Sequence[int]] | None = None,
         bucket_bytes: int = BUCKET_BYTES,
     ):
@@ -647,7 +651,10 @@ class Muon(Optimizer):
         self.update_rms = update_rms
         self.schedule = newton_schulz if newton_schulz is not None else build_newton_schulz()
         self.damping = damping
+        if bf16_momentum and fp8_momentum:
+            raise ValueError("bf16_momentum and fp8_momentum are exclusive")
         self.bf16_momentum = bf16_momentum
+        self.fp8_momentum = fp8_momentum
         self.bucket_bytes = bucket_bytes
         self._plans: dict[tuple[int, ...], _Plan] = {}
         self._adamw_steps: dict[tuple[int, ...], tuple[Tensor, list[Tensor]]] = {}
@@ -694,20 +701,23 @@ class Muon(Optimizer):
         algorithm = group["algorithm"]
         if algorithm == "adamw":
             return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
-        bf16_momentum = group.get("bf16_momentum", self.bf16_momentum)
+        momentum = {
+            "bf16_momentum": group.get("bf16_momentum", self.bf16_momentum),
+            "fp8_momentum": group.get("fp8_momentum", self.fp8_momentum),
+        }
         if algorithm == "sinkhorn":
             return {key: group[key] for key in ("lr", "mu", "nesterov", "tau", "iters")} | {
                 "lr_scale": group.get("lr_scale", 1.0),
-                "bf16_momentum": bf16_momentum,
+                **momentum,
             }
         if algorithm == "dimuon":
             return {key: group[key] for key in ("lr", "mu", "weight_decay", "nesterov")} | {
                 "damping": group.get("damping", self.damping),
-                "bf16_momentum": bf16_momentum,
+                **momentum,
             }
         # 0-d CPU tensors, so the compiled updates do not recompile when the scheduler changes the lr.
         tensors = {key: torch.tensor(group[key]) for key in ("lr", "mu", "weight_decay")}
-        return tensors | {"nesterov": group["nesterov"], "bf16_momentum": bf16_momentum}
+        return tensors | {"nesterov": group["nesterov"], **momentum}
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -817,6 +827,49 @@ class Muon(Optimizer):
     def _momentum_dtype(self, h: dict) -> torch.dtype | None:
         return torch.bfloat16 if h["bf16_momentum"] else None
 
+    def load_state_dict(self, state_dict: dict) -> None:
+        # Optimizer.load_state_dict casts every state tensor to its parameter's dtype: the FP8 momentum and its scales
+        # go back as they were saved.
+        saved = {
+            index: {key: value for key, value in state.items() if key in _FP8_STATE}
+            for index, state in state_dict["state"].items()
+        }
+        super().load_state_dict(state_dict)
+        saved_ids = [index for group in state_dict["param_groups"] for index in group["params"]]
+        params = [param for group in self.param_groups for param in group["params"]]
+        for index, param in zip(saved_ids, params):
+            for key, value in saved.get(index, {}).items():
+                self.state[param][key] = value if value.device == _local(param).device else value.to(param.device)
+
+    def _momentum(self, param: Tensor, h: dict) -> tuple[Tensor, ...]:
+        """The local momentum: ``(M,)`` in FP32 or BF16, or ``(values, scales)`` in FP8. A momentum loaded in the
+        other format (a checkpoint from before switching fp8_momentum) is converted."""
+        state = self.state[param]
+        if h["fp8_momentum"]:
+            if "momentum_fp8" not in state:
+                dim = fp8_momentum.block_dim(param)
+                state["momentum_fp8"], state["momentum_scale"] = fp8_momentum.empty_state(param, dim)
+                if "momentum" in state:
+                    loaded = _local(state.pop("momentum"))
+                    fp8_momentum.quantize_(_local(state["momentum_fp8"]), _local(state["momentum_scale"]), loaded, dim)
+            return _local(state["momentum_fp8"]), _local(state["momentum_scale"])
+        if "momentum_fp8" in state:
+            values, scales = _local(state.pop("momentum_fp8")), _local(state.pop("momentum_scale"))
+            state["momentum"] = torch.zeros_like(param, dtype=self._momentum_dtype(h))
+            _local(state["momentum"]).copy_(fp8_momentum.dequantize(values, scales, fp8_momentum.block_dim(param)))
+        return tuple(self._state(param, "momentum", dtype=self._momentum_dtype(h)))
+
+    def _momentum_fp32(self, param: Tensor, momentum: tuple[Tensor, ...]) -> Tensor:
+        if len(momentum) == 2:
+            return fp8_momentum.dequantize(*momentum, fp8_momentum.block_dim(param))
+        return momentum[0].float()
+
+    def _store_momentum(self, param: Tensor, momentum: tuple[Tensor, ...], M: Tensor) -> None:
+        if len(momentum) == 2:
+            fp8_momentum.quantize_(*momentum, M.reshape(momentum[0].shape), fp8_momentum.block_dim(param))
+        else:
+            momentum[0].copy_(M.reshape(momentum[0].shape))
+
     def _prepare_updates(
         self,
         matrices: list[_Matrix],
@@ -831,20 +884,26 @@ class Muon(Optimizer):
             h = hyperparameters[matrix.param]
             shard = self._dimuon.get(matrix.param)
             if shard is not None:
-                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(h))
-                G = grads[matrix.param].reshape(math.prod(M.shape[:-2]), *M.shape[-2:]).float()
-                M_old = M.reshape(G.shape).float()
+                momentum = self._momentum(matrix.param, h)
+                shape = momentum[0].shape
+                G = grads[matrix.param].reshape(math.prod(shape[:-2]), *shape[-2:]).float()
+                M_old = self._momentum_fp32(matrix.param, momentum).reshape(G.shape)
                 L, col_cond = shard.conditioners(M_old, h["damping"])
                 if U.numel():
                     M_new = M_old.lerp(G, 1 - h["mu"])
-                    M.copy_(M_new.reshape(M.shape))
+                    self._store_momentum(matrix.param, momentum, M_new)
                     step_input = G.lerp(M_new, h["mu"]) if h["nesterov"] else M_new
                     U.copy_(shard.scale(step_input, L, col_cond).reshape_as(U))
                 conditioners.append((L, col_cond))
             else:
                 # Also for an empty shard: every rank needs the entry for the checkpoint's state dict
-                (M,) = self._state(matrix.param, "momentum", dtype=self._momentum_dtype(h))
-                if U.numel():
+                momentum = self._momentum(matrix.param, h)
+                if U.numel() and h["fp8_momentum"]:
+                    dim = fp8_momentum.block_dim(matrix.param)
+                    G = grads[matrix.param]
+                    fp8_momentum.momentum_(*momentum, dim, G, U, float(h["mu"]), h["nesterov"])
+                elif U.numel():
+                    (M,) = momentum
                     _momentum_(M.view(-1), grads[matrix.param].reshape(-1), U.view(-1), h["mu"], h["nesterov"])
                 conditioners.append(None)
         return conditioners
@@ -882,7 +941,7 @@ class Muon(Optimizer):
         share one buffer in which matrices of one shape lie back to back, so each batch is a view of it."""
         for matrix in chunk:
             # Empty shards are left out below, but every rank needs their state for the checkpoint's state dict
-            self._state(matrix.param, "momentum", dtype=self._momentum_dtype(hyperparameters[matrix.param]))
+            self._momentum(matrix.param, hyperparameters[matrix.param])
         matrices = sorted((m for m in chunk if _local(m.param).numel()), key=_shape_class)
         if not matrices:
             return
@@ -986,10 +1045,10 @@ class Muon(Optimizer):
         """Sinkhorn on the local shard: row norms all-reduce over the shards of the columns, column norms and the
         mean row norm over the shards of the rows."""
         param, rows, columns = sinkhorn.param, sinkhorn.row_shards, sinkhorn.column_shards
-        X, (M,) = _local(param), self._state(param, "momentum", dtype=self._momentum_dtype(h))
+        X, momentum = _local(param), self._momentum(param, h)
         G = grads[param].float()
-        M_new = M.float().lerp(G, 1 - h["mu"])
-        M.copy_(M_new)
+        M_new = self._momentum_fp32(param, momentum).lerp(G, 1 - h["mu"])
+        self._store_momentum(param, momentum, M_new)
         U = G.lerp(M_new, h["mu"]) if h["nesterov"] else M_new
         row_norms = _norms(U, 1, columns)
         mean_row_norm = _all_reduce(row_norms.sum(), rows) / param.shape[0]

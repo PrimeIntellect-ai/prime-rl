@@ -188,6 +188,18 @@ class MuonConfig(BaseOptimizerConfig):
     bf16_momentum: bool = False
     """Store matrix (and Sinkhorn) momentum buffers in bf16 between steps while keeping fp32 accumulation during the step."""
 
+    fp8_momentum: bool = False
+    """Store matrix (and Sinkhorn) momentum buffers in FP8 between steps (arXiv 2509.23106 with E4M3 in place of int8):
+    blocks of 128 values along a matrix dim, each with one FP32 scale (its absmax / 448), dequantized for the fp32
+    update and requantized after it. About 1.03 bytes per value instead of 4 (fp32) or 2 (bf16). AdamW states are
+    unaffected. A checkpoint resumes with either setting."""
+
+    @model_validator(mode="after")
+    def validate_momentum_dtype(self):
+        if self.bf16_momentum and self.fp8_momentum:
+            raise ValueError("optim.bf16_momentum and optim.fp8_momentum are exclusive")
+        return self
+
 
 class DimuonConfig(MuonConfig):
     """Dimuon (github.com/anpaure/dimuon, Tinker's optimizer): EMA momentum (no Nesterov), diagonal row/column
