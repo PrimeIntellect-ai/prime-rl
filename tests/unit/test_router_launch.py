@@ -146,13 +146,15 @@ def test_elastic_router_has_one_address_per_rank(monkeypatch, gpus):
         {
             "trainer": {},
             "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
-            "deployment": {"type": "single_node", "num_train_gpus": 1, "num_infer_gpus": gpus, "gpus_per_node": 8},
+            "deployment": {"type": "single_node", "num_train_gpus": gpus, "num_infer_gpus": gpus, "gpus_per_node": 8},
             "inference": {},
             "weight_broadcast": {"type": "modelexpress", "elastic": True},
         }
     )
     components = config.components()
     router = components["router"]
+    assert components["trainer"].weight_broadcast.staging_mode == "IN_PLACE"
+    assert components["trainer"].model.fusions.shard_fused_on_dim1 is (gpus > 1)
     assert components["engine"].vllm.data_parallel_size_local == gpus
     assert router.admin_token_use().sends == "PRIME_RL_ADMIN_TOKEN"
     command = router_command(router, Wiring({"engine": ["pool"], "router": ["router"]}, "router", 0))

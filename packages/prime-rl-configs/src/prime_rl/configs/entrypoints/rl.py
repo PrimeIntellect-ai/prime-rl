@@ -807,9 +807,8 @@ class RLConfig(EntrypointConfig):
         self.weight_broadcast = resolve_weight_broadcast(
             self.weight_broadcast, sends_adapter, has_inference=self.inference is not None
         )
-        if self.elastic_inference:
-            if self.inference is None or self.weight_broadcast.staging_mode != "COPY_TO_HOST":
-                raise ValueError("Elastic MX requires managed inference and COPY_TO_HOST staging")
+        if self.elastic_inference and self.inference is None:
+            raise ValueError("Elastic MX requires managed inference")
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -824,6 +823,29 @@ class RLConfig(EntrypointConfig):
                 "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
                 "the HF model that its run started from.",
             )
+        return self
+
+    @model_validator(mode="after")
+    def resolve_elastic_fused_shards(self):
+        broadcast = self.weight_broadcast
+        if broadcast.type != "modelexpress" or not broadcast.elastic or broadcast.staging_mode != "IN_PLACE":
+            return self
+        deployment = self.deployment
+        ranks = (
+            deployment.num_train_gpus
+            if deployment.type == "single_node"
+            else deployment.num_train_nodes * deployment.gpus_per_node
+        )
+        fusions = self.trainer.model.fusions
+        if ranks <= self.trainer.model.dp_replicate or not fusions.enabled or fusions.shard_fused_on_dim1:
+            return self
+        # Splitting a fused parameter along the FSDP shard dimension creates new storage every step.
+        if "shard_fused_on_dim1" in fusions.model_fields_set:
+            raise ValueError(
+                "Elastic IN_PLACE requires stable fused shards. Set trainer.model.fusions.shard_fused_on_dim1 "
+                "to true, disable fusions, or use COPY_TO_HOST."
+            )
+        self.trainer.model.fusions = copy_validated(fusions, shard_fused_on_dim1=True)
         return self
 
     @model_validator(mode="after")

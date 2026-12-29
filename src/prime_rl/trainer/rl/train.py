@@ -1032,9 +1032,6 @@ def train(config: TrainerConfig):
         prof.export_chrome_trace(trace_file)
         logger.info(f"Saved trace to {trace_file}")
 
-    if weight_sender is not None:
-        weight_sender.finish()
-
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
         controller.progress.report("saving_checkpoint", step=progress.step)

@@ -49,7 +49,6 @@ class ModelExpressWeightSender(WeightSender):
         self._trainer: ModelExpressTrainerClient | None = None
         self._control: ModelExpressControlClient | None = None
         self._mesh_id: str | None = None
-        self._retained: WeightVersionRef | None = None
         self._tensors: dict[str, torch.Tensor] = {}
 
     def _initialize(self, model: nn.Module) -> None:
@@ -57,6 +56,9 @@ class ModelExpressWeightSender(WeightSender):
         tensors.update(transfer_state_dict(model))
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+        if self.config.elastic and self.config.staging_mode == "IN_PLACE":
+            # Direct reads cannot cast the source. MX converts to the engine dtype on install.
+            overrides = {name: tensor.dtype for name, tensor in tensors.items() if tensor.is_floating_point()}
         host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
@@ -71,6 +73,8 @@ class ModelExpressWeightSender(WeightSender):
                 device_id=self.world.local_rank,
                 server_url=server_url,
                 staging_mode=TrainerStagingMode[self.config.staging_mode],
+                # Shard retirement must outlast a lost inference worker's 60-second lease.
+                rpc_timeout_seconds=120 if self.config.elastic else 30,
                 payload_format=WeightPayloadFormat.FULL_TENSOR,
             )
         )
@@ -108,8 +112,6 @@ class ModelExpressWeightSender(WeightSender):
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
         if self._trainer is None:
             self._initialize(model)
-            if self.config.elastic:
-                atexit.register(self._release_retained)
         else:
             # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
             # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
@@ -117,8 +119,6 @@ class ModelExpressWeightSender(WeightSender):
             # broadcast.
             self._tensors.update(transfer_state_dict(model))
         assert self._trainer is not None
-        if self._retained is not None:
-            self.finish()
         offered = None
         if self.world.is_master:
             assert self._control is not None and self._mesh_id is not None
@@ -161,31 +161,8 @@ class ModelExpressWeightSender(WeightSender):
             if installation_error is not None:
                 raise installation_error
             raise RuntimeError("Inference weight installation failed on trainer rank zero")
-        if self.config.elastic:
-            self._retained = version
-        else:
-            self._trainer.release_version(version=version)
+        self._trainer.release_version(version=version)
         # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
         # splits) would otherwise stay allocated through every training step.
         self._tensors.clear()
         dist.barrier()
-
-    def finish(self) -> None:
-        if self._retained is None:
-            return
-        self._release_retained(synchronize=True)
-        # Rank zero may delete the mesh on exit only after every shard is gone.
-        dist.barrier()
-
-    def _release_retained(self, *, synchronize: bool = False) -> None:
-        if self._retained is None:
-            return
-        assert self._trainer is not None
-        if self._control is not None:
-            self._control.delete_weight_version(self._retained.version_id)
-        if synchronize:
-            # Stop new leases before any rank frees its publication.
-            dist.barrier()
-        # MX waits for active pulls to release their leases before freeing the staging buffers.
-        self._trainer.release_version(version=self._retained)
-        self._retained = None

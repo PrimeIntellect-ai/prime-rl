@@ -348,6 +348,7 @@ def test_pd_servers_take_their_own_gpus_and_nixl_ports():
     wiring = Wiring({"engine-prefill": ["node-0", "node-1"]}, "engine-prefill", 0)
     servers = rank_servers(config, wiring, [0, 1, 2, 3])
     assert [server.env["CUDA_VISIBLE_DEVICES"] for server in servers] == ["0,1", "2,3"]
+    assert [server.env["PRL_MX_PORT_OFFSET"] for server in servers] == ["0", "2"]
     assert [server.env["VLLM_NIXL_SIDE_CHANNEL_PORT"] for server in servers] == ["5600", "5601"]
     assert [server.config.vllm.data_parallel_rank for server in servers] == [0, 1]
     # The group's first node reaches itself by its own address.

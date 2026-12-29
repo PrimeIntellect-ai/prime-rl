@@ -199,17 +199,18 @@ Enable router-managed membership in an RL run with a compatible operator and rou
 [weight_broadcast]
 type = "modelexpress"
 elastic = true
-staging_mode = "COPY_TO_HOST"
-
-[rollout_transport]
-retain = true
+staging_mode = "IN_PLACE"
 ```
 
-The router resolves each inference Service through DNS. The orchestrator sends the desired weight version to the router and reasserts it after a router restart. The router pauses prefill before decode and waits for installation before resuming workers. A joining pod must load the current version on all its rank servers before admission. A failed group stays out of rotation. Disaggregated inference needs at least one complete group in each role.
+For independent trainer and orchestrator recovery, set `rollout_transport.retain = true` and configure regular checkpoints on a shared run volume. A single-node trainer can replay retained batches after restoring a checkpoint. A replacement orchestrator can recover its last offered batch and ask the router to reconcile the policy with live donors.
 
-The trainer keeps one immutable host snapshot available between publications. Budget for the staged weights on each trainer host. With no capacity, new admissions stop and the next broadcast can wait up to `weight_broadcast.timeout`. Restore capacity within that window. Requests interrupted by a failure can still fail. Retaining batches on the shared run volume lets a single-node trainer replay from its checkpoint and the orchestrator recover the last batch it offered.
+The orchestrator sends the desired policy to the router and reasserts it after a router restart. The router discovers engines via DNS. On each policy change it pauses prefill before decode, installs the trainer publication, and resumes complete groups. The trainer releases its publication after acknowledgment.
 
-Elastic mode requires one pod per inference group and excludes live draft updates. Leave `elastic` unset for static launchers including SLURM.
+Between updates, each joining rank pulls the exact serving version from an inference GPU in the same role over MX. Donors drain active reads before updating. A new policy supersedes unfinished joins. The router admits a group only after every rank has installed the desired version.
+
+Keep at least one synchronized group per role throughout scaling. For disaggregated inference that means one prefill and one decode group. Set the HPA minimum accordingly. Losing the last donor in a role requires a run restart. In-flight requests can fail during replacement.
+
+Elastic mode requires one pod per group, identical parallelism and weight layouts within a role, contiguous GPU weights and MX peer metadata. It excludes live draft updates. The default elastic staging mode, `IN_PLACE`, reads stable trainer shards in their source dtype, which can increase wire traffic for FP32 weights. With FSDP and parameter fusions, elastic `IN_PLACE` defaults `trainer.model.fusions.shard_fused_on_dim1` to true so the split weights share stable storage. This requires the hidden size to be divisible by the shard count. Use `COPY_TO_HOST` for changing storage addresses, incompatible sharding or merged LoRA. This allocates reusable pinned buffers on the trainer. Leave `elastic` unset for static launchers including SLURM.
 
 ### Routing
 
