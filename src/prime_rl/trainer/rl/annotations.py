@@ -33,7 +33,17 @@ class AnnotationWriter:
         self.is_duplicate_rank = parallel_dims.cp_enabled and parallel_dims.world_mesh["cp"].get_local_rank() != 0
         # With pipeline stages the dp group spans one stage only, so gather over the world.
         self.group = None if parallel_dims.pp_enabled else parallel_dims.get_mesh("dp").get_group()
+        self.participates = not self.is_duplicate_rank or self.group is None
         self._pending: list[tuple[str, int, np.ndarray, np.ndarray]] = []
+
+    def warmup(self) -> None:
+        """Connect the same ranks as flush while the trainer has free device memory."""
+        if not self.participates or not dist.is_initialized() or self.world.world_size <= 1:
+            return
+        # A nonempty span exercises both the metadata all-gathers and the payload gather.
+        # Bypass the pending queue and monitors so the probe never enters a trace.
+        probe = np.zeros(1, dtype=np.float32)
+        gather_streams([("", 0, probe, probe)], self.group)
 
     def export(self, micro_batch: Mapping[str, Any], model_output: Mapping[str, Tensor]) -> None:
         if self.is_duplicate_rank:
@@ -70,7 +80,7 @@ class AnnotationWriter:
         leaders (every rank with pipeline stages), so each of them must call it once per
         step; the other CP ranks return at once."""
         streams, self._pending = self._pending, []
-        if self.is_duplicate_rank and self.group is not None:
+        if not self.participates:
             return
         if dist.is_initialized() and self.world.world_size > 1:
             gathered = gather_streams(streams, self.group)
