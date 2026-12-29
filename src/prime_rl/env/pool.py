@@ -223,11 +223,15 @@ class EnvWorkerPool:
             f"workers={len(self.workers)} in_flight={in_flight}"
         )
 
-    def _reap_retired(self, now: float) -> None:
+    def _reap_retired(self, now: float, in_flight: int) -> None:
         for started, process in self._retiring.copy():
             if not process.is_alive():
                 process.join()
                 self._retiring.remove((started, process))
+                # A burst during teardown may have hit max_workers. Recheck each
+                # freed slot against current demand even if no more requests arrive.
+                if self.max_workers is not None:
+                    self._maybe_scale_up(in_flight)
             elif now - started >= WORKER_STOP_TIMEOUT_S:
                 get_logger().warning(f"Idle env worker pid={process.pid} did not exit in time, killing it")
                 process.kill()
@@ -399,7 +403,7 @@ class EnvWorkerPool:
                     if now - replied_at < LATE_CANCEL_SECONDS:
                         break
                     del replied[old]
-                self._reap_retired(now)
+                self._reap_retired(now, in_flight)
                 exited = [w for w in self.workers if not w["process"].is_alive()]
                 if not exited:
                     # Save and release parts are tracked outside the workers' active counts.

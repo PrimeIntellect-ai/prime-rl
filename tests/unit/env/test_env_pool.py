@@ -7,7 +7,7 @@ import pytest
 from verifiers.v1.utils.loaders import resolve_env_config
 
 from prime_rl.configs.components.env_worker_pool import ElasticPoolConfig, StaticPoolConfig
-from prime_rl.env.pool import _idle_worker, merge_replies
+from prime_rl.env.pool import EnvWorkerPool, _idle_worker, merge_replies
 from prime_rl.env.worker import LATE_CANCEL_SECONDS
 
 
@@ -29,6 +29,28 @@ def test_elastic_pool_retires_only_surplus_idle_workers() -> None:
     short = ElasticPoolConfig(idle_timeout_s=1)
     assert _idle_worker(short, [busy, idle], 1, now=20 + LATE_CANCEL_SECONDS - 0.1) is None
     assert _idle_worker(short, [busy, idle], 1, now=20 + LATE_CANCEL_SECONDS) is idle
+
+
+@pytest.mark.parametrize(("remaining", "expected_workers"), [(8, 1), (9, 2), (18, 3)])
+def test_capped_pool_rechecks_demand_as_retiring_workers_exit(monkeypatch, remaining, expected_workers):
+    from unittest.mock import Mock
+
+    pool = EnvWorkerPool.__new__(EnvWorkerPool)
+    pool.pool = ElasticPoolConfig(multiplex=10, max_workers=3)
+    pool.max_workers = pool.pool.max_workers
+    pool.workers = [{}]
+    retiring = [Mock(), Mock()]
+    pool._retiring = [(0, process) for process in retiring]
+    monkeypatch.setattr(pool, "_spawn_worker", lambda: pool.workers.append({}))
+
+    pool._maybe_scale_up(in_flight=18)
+    assert len(pool.workers) == 1
+    # No further dispatch. Some or all of the burst may still be running.
+    for process in retiring:
+        process.is_alive.return_value = False
+    pool._reap_retired(now=1, in_flight=remaining)
+    assert not pool._retiring
+    assert len(pool.workers) == expected_workers
 
 
 @pytest.mark.parametrize(
@@ -77,8 +99,6 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
     from unittest.mock import MagicMock
 
     import zmq
-
-    from prime_rl.env.pool import EnvWorkerPool
 
     pool = EnvWorkerPool(StaticPoolConfig(num_workers=2), "tcp://127.0.0.1:0", {}, None, None)
     sockets = []
@@ -145,7 +165,6 @@ async def test_a_client_refuses_the_pool_of_another_run_on_its_port() -> None:
     import asyncio
 
     from prime_rl.env.client import EnvClient
-    from prime_rl.env.pool import EnvWorkerPool
 
     pool = EnvWorkerPool(StaticPoolConfig(num_workers=1), "tcp://127.0.0.1:0", {}, None, None, owner="runs/first")
     pool._spawn_worker = lambda: None  # type: ignore[method-assign]
