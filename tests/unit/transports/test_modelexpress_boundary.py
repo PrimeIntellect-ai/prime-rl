@@ -312,8 +312,9 @@ def test_an_inference_gpu_stages_through_the_buffers_that_fit(free_gib, buffers)
     assert fitting_staging_buffers(2, 4 * 1024**3, int(free_gib * 1024**3)) == buffers
 
 
+@pytest.mark.parametrize("elastic", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
-def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome):
+def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, outcome, elastic):
     from prime_rl.utils.pathing import marker_exists
 
     source = ast.parse((ROOT / "src/prime_rl/transports/weights/sender/modelexpress.py").read_text())
@@ -362,20 +363,26 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     for rank in (0, 1):
         sender = SimpleNamespace(
             world=SimpleNamespace(is_master=rank == 0),
+            config=SimpleNamespace(elastic=elastic),
+            _retained=None,
             timeout=0,
             _trainer=SimpleNamespace(release_version=lambda **kwargs: calls.append((rank, "release"))),
             _tensors={},
         )
         step_dir = tmp_path if rank == 0 else tmp_path / "non_master_local_fs"
+        version = SimpleNamespace(version_id="version-a")
         if outcome == "success":
-            namespace["acknowledge"](sender, step_dir, SimpleNamespace(version_id="version-a"))
+            namespace["acknowledge"](sender, step_dir, version)
+            assert sender._retained is (version if elastic else None)
         else:
             expected_error = error_type[outcome] if rank == 0 else RuntimeError
             with pytest.raises(expected_error) as exc:
-                namespace["acknowledge"](sender, step_dir, SimpleNamespace(version_id="version-a"))
+                namespace["acknowledge"](sender, step_dir, version)
+            assert sender._retained is None
             errors.append(str(exc.value))
     assert len(messages) == 1
-    assert calls == ([(0, "release"), (0, "barrier"), (1, "release"), (1, "barrier")] if outcome == "success" else [])
+    expected_actions = ["barrier"] if elastic else ["release", "barrier"]
+    assert calls == ([(rank, action) for rank in (0, 1) for action in expected_actions] if outcome == "success" else [])
     if errors:
         assert errors[1] == "Inference weight installation failed on trainer rank zero"
 
