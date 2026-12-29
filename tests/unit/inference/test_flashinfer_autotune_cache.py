@@ -52,9 +52,26 @@ def test_autotune_files_are_kept_per_environment(tmp_path, monkeypatch):
     assert tuner._file_configs["op"] == ("RunnerA", 1)
 
 
-def _fake_runner(*, model_path: str, cudagraph_mode: str, capture_sizes: list[int], max_batched_tokens: int = 4096):
+def _fake_runner(
+    *,
+    model_path: str,
+    cudagraph_mode: str,
+    capture_sizes: list[int],
+    max_batched_tokens: int = 4096,
+    hidden_size: int = 4096,
+):
+    import json
+
+    hf_cfg = json.dumps({"_name_or_path": model_path, "architectures": ["DeepseekV4ForCausalLM"], "hidden_size": hidden_size})
     factors = {
-        "model": {"model": model_path, "quantization": "mxfp8", "dtype": "bfloat16"},
+        "model": {
+            "model": model_path,
+            "model_weights": model_path,
+            "quantization": "mxfp8",
+            "dtype": "bfloat16",
+            "hf_config": hf_cfg,
+            "hf_text_config": hf_cfg,
+        },
         "speculative": {"model": "PrimeIntellect/dspark-v3", "num_speculative_tokens": 3},
         "compilation": {
             "cudagraph_mode": cudagraph_mode,
@@ -106,4 +123,13 @@ def test_autotune_hash_stable_across_checkpoints_and_cudagraph_schedules(monkeyp
     )
     assert flashinfer_autotune_cache.flashinfer_autotune_cache_hash(r1) != (
         flashinfer_autotune_cache.flashinfer_autotune_cache_hash(r_diff_tokens)
+    )
+    r_diff_arch = _fake_runner(
+        model_path="/exports/step_2000",
+        cudagraph_mode="FULL_DECODE_ONLY",
+        capture_sizes=[1, 4, 16],
+        hidden_size=8192,
+    )
+    assert flashinfer_autotune_cache.flashinfer_autotune_cache_hash(r1) != (
+        flashinfer_autotune_cache.flashinfer_autotune_cache_hash(r_diff_arch)
     )

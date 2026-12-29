@@ -848,7 +848,7 @@ def monkey_patch_flashinfer_autotune_cache_hash_stable():
     if getattr(original, "_prime_rl_stable_hash", False):
         return
 
-    _MODEL_IGNORED = frozenset({"model", "revision", "code_revision", "original_arch"})
+    _MODEL_IGNORED = frozenset({"model", "model_weights", "revision", "code_revision", "original_arch"})
     _COMPILATION_IGNORED = frozenset(
         {
             "cudagraph_mode",
@@ -863,6 +863,32 @@ def monkey_patch_flashinfer_autotune_cache_hash_stable():
         }
     )
 
+    def _strip_name_or_path(val):
+        import json
+
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except Exception:
+                return val
+            if isinstance(parsed, dict) and "_name_or_path" in parsed:
+                parsed.pop("_name_or_path", None)
+                return json.dumps(parsed, sort_keys=True)
+            return val
+        if isinstance(val, dict) and "_name_or_path" in val:
+            return {k: v for k, v in val.items() if k != "_name_or_path"}
+        return val
+
+    def _sanitize_model_factors(d: dict) -> dict:
+        out = {}
+        for k, v in d.items():
+            if k in _MODEL_IGNORED:
+                continue
+            if k in ("hf_config", "hf_text_config"):
+                v = _strip_name_or_path(v)
+            out[k] = v
+        return out
+
     @wraps(original)
     def flashinfer_autotune_cache_hash(runner):
         vllm_config = runner.vllm_config
@@ -872,10 +898,10 @@ def monkey_patch_flashinfer_autotune_cache_hash_stable():
         factors = dict(vllm_config.compile_factors(include_version=False))
         model_factors = factors.get("model")
         if isinstance(model_factors, dict):
-            factors["model"] = {k: v for k, v in model_factors.items() if k not in _MODEL_IGNORED}
+            factors["model"] = _sanitize_model_factors(model_factors)
         spec_factors = factors.get("speculative")
         if isinstance(spec_factors, dict):
-            factors["speculative"] = {k: v for k, v in spec_factors.items() if k not in _MODEL_IGNORED}
+            factors["speculative"] = _sanitize_model_factors(spec_factors)
         comp_factors = factors.get("compilation")
         if isinstance(comp_factors, dict):
             factors["compilation"] = {k: v for k, v in comp_factors.items() if k not in _COMPILATION_IGNORED}
