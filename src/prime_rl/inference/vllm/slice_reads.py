@@ -17,7 +17,7 @@ def slice_first(op_chain: tuple, shape: tuple) -> tuple:
                 a, b = args
                 order[a], order[b] = order[b], order[a]
             else:
-                order = args[0] if isinstance(args[0], tuple) else args
+                order = args[0] if isinstance(args[0], (tuple, list)) else args
             dims = [dims[dim] for dim in order]
             reordered = True
         elif name == "unsqueeze":
@@ -25,7 +25,9 @@ def slice_first(op_chain: tuple, shape: tuple) -> tuple:
             reordered = True
         elif name in ("narrow", "select", "__getitem__"):
             slices = _slices(name, args, [1 if dim is None else ranges[dim][1] for dim in dims])
-            if slices is None:
+            if slices is None or any(
+                dim is None and keep and length != 1 for dim, (_, length, keep) in zip(dims, slices)
+            ):
                 break
             kept = []
             for dim, (start, length, keep) in zip(dims, slices):
