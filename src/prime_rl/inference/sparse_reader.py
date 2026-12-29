@@ -275,9 +275,8 @@ class SparseReader:
             numbers = tensors[layout.page_pieces[pages]]
             starts = layout.page_starts[pages]
             changes.append(PageChanges(itemsize, counts, offsets, values, starts, numbers, index.checksums[pages]))
-        self.num_bytes = num_bytes
         self._changes_buffer = self.memory.larger(self._changes_buffer, max(num_bytes, 1))
-        memory = self._changes_buffer.memory
+        self.changes = memory = self._changes_buffer.memory[:num_bytes]
         self.memory.read(
             [(part.agent, part.device, address, memory[at : at + size]) for part, address, at, size in reads]
         )

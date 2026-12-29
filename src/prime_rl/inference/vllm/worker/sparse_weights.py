@@ -498,6 +498,8 @@ class SparseWeights:
         if wide := self.writes.wide:
             logger.info("%d weights are in a narrower dtype than the trainer's, such as %s", len(wide), min(wide))
         self.every_offset = torch.arange(PAGE, dtype=torch.int32, device=device).to(torch.int16)
+        self._changes: torch.Tensor | None = None
+        """The memory of the pulled changes, if they are on the GPU."""
         self._thread = ThreadPoolExecutor(1)
         self._pull: Future
 
@@ -546,7 +548,7 @@ class SparseWeights:
         changes, states = self.reader.read(version_uid, version, self.held_version)
         read_s = time.perf_counter() - start
         with torch.cuda.stream(self.stream):
-            pages = None if changes is None else [self._pages_on_gpu(part) for part in changes]
+            pages = None if changes is None else [self._pages_on_gpu(part) for part in self._to_gpu(changes)]
             if pages is not None and not all([self._is_intact(*x) for x in zip(changes, pages)]):
                 logger.warning("The changes of v%d do not match their checksums", version)
                 pages = None
@@ -560,9 +562,18 @@ class SparseWeights:
         self.stream.synchronize()
         self._pulled = version_uid, version, pages, sums, expected
         if pages is not None:
-            num_gb, check_s = self.reader.num_bytes / 1e9, time.perf_counter() - start - read_s
+            num_gb, check_s = self.reader.changes.numel() / 1e9, time.perf_counter() - start - read_s
             message = "Pulled the changes of v%d: %.4f GB in %.3fs, checked in %.3fs"
             logger.info(message, version, num_gb, read_s, check_s)
+
+    def _to_gpu(self, changes: list[PageChanges]) -> list[PageChanges]:
+        """The changes in GPU memory, which shortens the pause, or where they are if there is little room."""
+        data = self.reader.changes
+        if torch.cuda.mem_get_info(self.device)[0] < 2 * data.numel():
+            return changes
+        self._changes = data.to(self.device)
+        moved = self._changes.data_ptr() - data.data_ptr()
+        return [part._replace(offsets=part.offsets + moved, values=part.values + moved) for part in changes]
 
     def _pages_on_gpu(self, changes: PageChanges) -> tuple[torch.Tensor, list[tuple]]:
         """The kernels' table of the pages, and the programs of every kernel variant that applies them."""
@@ -617,7 +628,7 @@ class SparseWeights:
         """Bring the live parameters to the pulled version: write its changes, or all weights if they do not lead on
         from what is here. Returns only if the checksums are then the trainer's."""
         version_uid, version, pages, sums, expected = self._pulled
-        self.held_version = self.sums = None
+        self._pulled = self.held_version = self.sums = None
         mismatch = "its changes do not lead on from the weights here"
         if not anywhere(pages is None, self.device):
             start = time.perf_counter()
@@ -647,4 +658,4 @@ class SparseWeights:
             mismatch = self._mismatch(sums, expected)
         if mismatch is not None:
             raise RuntimeError(f"After reading all weights of v{version} {MAX_FULL_READS} times, {mismatch}")
-        self.held_version, self.sums = version, sums
+        self.held_version, self.sums, self._changes = version, sums, None
