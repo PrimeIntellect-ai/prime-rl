@@ -1,6 +1,6 @@
 """Online evals: evaluate the trainer's weight broadcasts as they appear.
 
-Spawned by the ``sft`` launcher (``python -m prime_rl.eval.online @ online-eval.json``)
+Started as the ``online-eval`` component of an ``sft`` run (``prime_rl.components.online_eval``)
 next to the trainer. The process watches a broadcasts directory for offered weight broadcasts through a
 ``WeightReceiver`` (announced by their ``.sender_ready`` marker), moves the inference
 server onto each of them, and runs the due eval sources against the updated weights,
@@ -14,20 +14,19 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 
 from prime_rl import monitors
-from prime_rl.configs.base import dump_resolved_config
+from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
+from prime_rl.orchestrator.clients import wire_inference_client
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights.receiver import WeightReceiver, setup_weight_receiver
-from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, prepare_attempt_dirs
-from prime_rl.utils.process import set_proc_title
+from prime_rl.utils.pathing import get_all_ckpt_steps, pinned_attempt_dirs
 from prime_rl.utils.utils import clean_exit
+from prime_rl.utils.wiring import Wiring
 
 # Budget for the trainer's startup broadcast: it is always coming, but only
 # after the trainer has finished loading the model.
@@ -38,7 +37,7 @@ class OnlineEval:
     def __init__(self, config: SFTOnlineEvalConfig) -> None:
         assert config.model is not None, "the sft launcher fills eval.model"
         self.config = config
-        self.runner = EvalRunner(config, run_dir=config.output_dir)
+        self.runner = EvalRunner(config, run_dir=config.output_dir, run_name=config.run_name)
         # The last weight-broadcast step already handled (evaluated or skipped).
         self.last_step = config.resume_step or 0
         self.receiver: WeightReceiver | None = None
@@ -211,17 +210,19 @@ async def run_online_eval(config: SFTOnlineEvalConfig) -> None:
         await evaluation.runner.stop()
 
 
-def main():
-    set_proc_title("OnlineEvals")
-    config = cli(SFTOnlineEvalConfig)
+def wire_online_eval(config: SFTOnlineEvalConfig, wiring: Wiring) -> SFTOnlineEvalConfig:
+    """``config`` with its client pointed at the run's inference on the hosts of ``wiring``."""
+    client = wire_inference_client(config.client, config.inference, wiring)
+    return copy_validated(config, client=dump_resolved_config(client))
+
+
+def run(config: SFTOnlineEvalConfig) -> None:
+    """Run the online evals of ``config`` in a process that ``start_component`` has set up."""
+    config = wire_online_eval(config, Wiring.from_env())
     config.resume_step = resolve_online_eval_resume_step(config)
-    config_dir, log_dir = prepare_attempt_dirs(config.output_dir)
-    os.environ["PRL_ATTEMPT_CONFIG_DIR"] = str(config_dir)
-    os.environ["PRL_ATTEMPT_LOG_DIR"] = str(log_dir)
-    (config_dir / "online-eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
+    # A launcher that mounts the configs elsewhere, read-only, pins no attempt: the evals then write no config.
+    if (attempt := pinned_attempt_dirs()) is not None:
+        config_dir, _ = attempt
+        (config_dir / "online-eval.json").write_text(json.dumps(dump_resolved_config(config), indent=2))
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     asyncio.run(run_online_eval(config))
-
-
-if __name__ == "__main__":
-    main()

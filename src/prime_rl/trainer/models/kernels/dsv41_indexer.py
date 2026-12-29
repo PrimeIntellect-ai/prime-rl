@@ -254,7 +254,10 @@ def _index_topk_deep_gemm(
     q_fp8, q_scales = per_token_group_quant_fp8(
         q.reshape(S_q * H, D).contiguous(), group_size=D, use_ue8m0=True, eps=amax_floor
     )
-    k = torch.nn.functional.pad(k, (0, 0, 0, -S_k % KEY_ALIGNMENT))
+    # At least one tile, as `fp8_indexer` pads it: a row whose documents are all shorter than the compress
+    # ratio has no entries, and DeepGEMM rejects zero keys. The padded rows lie outside every `[ks, ke)`.
+    S_k_aligned = triton.cdiv(max(S_k, 1), KEY_ALIGNMENT) * KEY_ALIGNMENT
+    k = torch.nn.functional.pad(k, (0, 0, 0, S_k_aligned - S_k))
     k_fp8, k_scales = per_token_group_quant_fp8(k.contiguous(), group_size=D, use_ue8m0=True, eps=amax_floor)
     k_scales = (k_scales.reshape(-1).view(torch.int32) >> 23).to(torch.uint8)[:, None].expand(-1, 4)
     k_scales = k_scales.contiguous().view(torch.int32).squeeze(-1)
@@ -338,8 +341,10 @@ def dsv41_index_topk(
         candidates: `(S_q, topk_blocks)` int32 doc-local block indices (-1 unused) restricting the
             scores, or None.
         emit_candidates: also return this layer's own candidate blocks.
-        max_entries_per_doc: unused; blocks are ranked over the whole (aligned) row, outside the
-            row's document they score `-inf`.
+        max_entries_per_doc: at least every query's `ke - ks`. On SM100 it is the width of
+            DeepGEMM's doc-local logits, which DeepGEMM writes without checking it, so a smaller
+            value corrupts memory. The Triton path ranks blocks over the whole (aligned) row and
+            ignores it.
         amax_floor: lower bound on each query head's and key's absolute maximum before its UE8M0 scale is taken.
 
     Returns `(S_q, topk)` int64 entry indices, -1 where a query has fewer readable entries, and
@@ -375,7 +380,9 @@ def dsv41_index_topk(
         # A spare block, so a row whose document starts at the very end still has a block to keep.
         k = torch.nn.functional.pad(k, (0, 0, 0, block_size))
     S_k_scored = k.shape[0]
-    k = torch.nn.functional.pad(k, (0, 0, 0, -S_k_scored % KEY_ALIGNMENT))
+    # At least one tile, so a row with no entries still has a score column to gather from (all `-inf`).
+    S_k_padded = triton.cdiv(max(S_k_scored, 1), KEY_ALIGNMENT) * KEY_ALIGNMENT
+    k = torch.nn.functional.pad(k, (0, 0, 0, S_k_padded - S_k_scored))
     k_fp8, k_scales = per_token_group_quant_fp8(k.contiguous(), group_size=D, use_ue8m0=True, eps=amax_floor)
     q_fp8 = q_fp8.view(S_q, H, D).permute(1, 0, 2).contiguous()
     w = (w.float() * q_scales.view(S_q, H)).contiguous()
@@ -407,7 +414,7 @@ def dsv41_index_topk(
             valid = (blocks[:, :, None] >= 0).expand(-1, -1, block_size).flatten(1)
             pos = rows_ks[:, None] + local_pos
             valid &= pos < rows_ke[:, None]
-            scores = logits.gather(1, pos.clamp(0, S_k_scored - 1)).masked_fill(~valid, NEG_INF)
+            scores = logits.gather(1, pos.clamp(0, S_k_padded - 1)).masked_fill(~valid, NEG_INF)
             k_eff = min(topk, scores.shape[-1])
             values, picks = scores.topk(k_eff, dim=-1, sorted=False)
             picked = pos.gather(1, picks)

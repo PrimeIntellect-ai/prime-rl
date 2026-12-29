@@ -33,7 +33,7 @@ pytestmark = pytest.mark.skipif(
 class _FakeOpenAI:
     """Minimal AsyncOpenAI stand-in that captures POST bodies.
 
-    ``renderers.client.generate`` calls ``client.post(absolute_url,
+    verifiers' ``generate`` calls ``client.post(absolute_url,
     body=...)``; we capture the body for assertions and return a canned
     generate response so the parse-side of the flow runs.
     """
@@ -75,8 +75,8 @@ class _FakeOpenAI:
 def test_generate_qwen3_vl_sends_raw_content_and_uses_expanded_prompt_ids():
     from PIL import Image
     from renderers.base import load_tokenizer
-    from renderers.client import generate
     from renderers.qwen3_vl import Qwen3VLRenderer
+    from verifiers.v1.clients.generate import generate
 
     tokenizer = load_tokenizer(_MODEL)
     renderer = Qwen3VLRenderer(tokenizer)
@@ -109,7 +109,6 @@ def test_generate_qwen3_vl_sends_raw_content_and_uses_expanded_prompt_ids():
             sampling_params={"max_tokens": 16},
             # Explicit cap so generate() skips the /v1/models discovery round-trip.
             max_prompt_len=1_000_000,
-            process_multimodal=False,
         )
     )
 

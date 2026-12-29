@@ -26,7 +26,7 @@ uv run eval gsm8k -n 32 -r 4 -c 8                                   # Prime Infe
 uv run eval @ dev/eval/single-turn.toml                   # the same shape as a TOML
 ```
 
-The default endpoint comes from `PRIME_INFERENCE_URL`, then the Prime CLI's `inference_url`, then the standard Prime Inference URL. An explicit `client.base_url` wins. API keys and environment-backed headers are resolved when clients are built; Prime CLI credential and team fallbacks apply only to Prime Inference hosts, including for a separate admin URL.
+The default endpoint comes from `PRIME_INFERENCE_URL`, then the Prime CLI's `inference_url`, then the standard Prime Inference URL. An explicit `client.base_url` wins. API keys and environment-backed headers are resolved when clients are built; Prime CLI credential and team fallbacks apply only to Prime Inference hosts.
 
 To evaluate a model you serve yourself, start a `uv run inference` vLLM server (or any OpenAI-compatible API) and point the client at it:
 
@@ -39,7 +39,7 @@ Single-source shorthands: `<taskset-id>` names the run's only source, `--env.<fi
 
 Against a local vLLM deployment, set `min_inflight < max_inflight` in `[concurrency]` to dynamically adjust the number of concurrent episodes for maximum throughput. An external API exposes no vLLM `/metrics` to adapt to, so pin the concurrency there (`-c N`, i.e. `min_inflight = max_inflight`).
 
-Against a disaggregated prefill/decode deployment, list the engines in `client.admin_base_url` and give each one's role in `inference_metrics_roles` (same order, `"prefill"` or `"decode"`), so the controller reads prefill and decode engines apart.
+Against a `uv run inference` deployment, the controller reads each engine's metrics and role through the [router](inference.md#router) at `client.base_url`, so it reads prefill and decode engines apart on its own.
 
 ## Configuration
 
@@ -79,9 +79,9 @@ select.include.idx = ["0:30"]
 
 Per-source `group_size` and `sampling` override the top-level defaults. The top-level `[env]` block holds the env knobs that every source inherits (see [Environments](configuration.md#environments)); a source's own `env` values win.
 
-Each field a source sets in its `select` overrides the same field of the top-level `[select]`. `select` picks which tasks of the taskset run: `include`/`exclude` by task `idx`/`ids`/`keys`/`names`, then `shuffle`, `skip` and `limit`. For long lists, `include.files` and `exclude.files` read the entries from newline-delimited text files (`select.exclude.files.keys = "broken_keys.txt"`) (see verifiers' [Selecting tasks](../deps/verifiers/docs/v1/tasksets.md#selecting-tasks)). Train sources take the same `select`.
+Each field a source sets in its `select` overrides the same field of the top-level `[select]`. `select` picks which tasks of the taskset run: `include`/`exclude` by task `idx`/`ids`/`keys`/`names`, then `shuffle`, `skip` and `limit`. For long lists, `include.files` and `exclude.files` read the entries from newline-delimited text files (`select.exclude.files.keys = "broken_keys.txt"`) (see verifiers' [Selecting tasks](https://github.com/PrimeIntellect-ai/verifiers/blob/main/docs/tasksets.md#selecting-tasks)). Train sources take the same `select`.
 
-Every source's env worker pool is spawned by the eval process unless the source sets `serve.address`, in which case the pool is externally managed. A pool's broker binds an OS-assigned loopback port and publishes it to `configs/attempt_N/resolved/envs/eval/<name>.address`, which the eval process reads, so concurrent runs on one host never collide on a port.
+Every source's env worker pool is spawned by the eval process unless the source sets `serve.address`, in which case the pool is externally managed. Each pool binds a fixed port: `env_worker_pool_port` (7400) for the first source, then the next ports. To run two evals on one host, give the second one another range, e.g. `--env-worker-pool-port 7500`.
 
 ## Live Concurrency
 

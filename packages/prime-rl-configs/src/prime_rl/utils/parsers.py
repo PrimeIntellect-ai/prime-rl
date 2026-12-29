@@ -16,6 +16,7 @@ TOOL_CALL_PARSER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^openai/gpt-oss"), "openai"),
     (re.compile(r"^poolside/Laguna"), "poolside_v1"),
     (re.compile(r"^PrimeIntellect/INTELLECT-3"), "qwen3_coder"),
+    (re.compile(r"^PrimeIntellect/INTELLECT-4(-bf16)?$"), "intellect4"),
     (re.compile(r"^nvidia/NVIDIA-Nemotron-3"), "qwen3_coder"),
     (re.compile(r"^stepfun-ai/Step-3\.5"), "step3p5"),
     (re.compile(r"^Qwen/Qwen4-"), "qwen4"),

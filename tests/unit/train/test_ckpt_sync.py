@@ -1,6 +1,7 @@
 import asyncio
 import pickle
 import queue
+import signal
 import subprocess
 import sys
 from datetime import timedelta
@@ -39,8 +40,8 @@ METADATA = pickle.dumps(
         storage_data={MetadataIndex(f"w{rank}"): _StorageInfo(f"__{rank}_0.distcp", 0, 1) for rank in range(2)},
     )
 )
-# The ModelFiles next to the trainer checkpoint
-MODEL_FILES = {"config.json": b"{}"}
+# The ModelFiles and a LoRA run's adapter manifest next to the trainer checkpoint
+MODEL_FILES = {"config.json": b"{}", "adapter/manifest.json": b"{}"}
 
 
 @pytest.fixture
@@ -392,3 +393,30 @@ def test_process_answers_commands_and_exits(
     assert (result.stdout, result.returncode) == (expected_stdout, expected_exit_code), result.stderr
     if expected_steps is not None:
         assert get_remote_steps(remote)[1] == expected_steps
+
+
+def test_a_stop_of_the_trainer_leaves_the_pending_uploads_to_finish(tmp_path: Path, remote: LocalStore) -> None:
+    # The stop's SIGTERM reaches the trainer's process group; the trainer then drains its uploads before it exits.
+    write_step(tmp_path / "run", 3)
+    args = [sys.executable, "-m", "prime_rl.trainer.ckpt_sync", f"file://{tmp_path}/remote", str(tmp_path / "run")]
+    sync = subprocess.Popen(
+        [*args, "--node-rank=0", "--num-nodes=1", "--ranks-per-node=2"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert sync.stdin is not None and sync.stdout is not None
+        sync.stdin.write("flush\n")
+        sync.stdin.flush()
+        assert sync.stdout.readline() == "flushed\n"
+        sync.send_signal(signal.SIGTERM)
+        sync.stdin.write("upload 3\nflush\n")
+        sync.stdin.flush()
+        assert sync.stdout.readline() == "flushed\n"
+        sync.stdin.write("exit\n")
+        sync.stdin.close()
+        assert sync.wait(timeout=30) == 0
+    finally:
+        sync.kill()
+    assert get_remote_steps(remote)[1] == {3}

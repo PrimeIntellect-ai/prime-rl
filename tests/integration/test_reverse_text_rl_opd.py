@@ -5,7 +5,7 @@ import pytest
 
 from tests.conftest import ProcessResult
 from tests.integration.dashboard_smoke import make_dashboard_test
-from tests.utils import check_final_eval_reward_above, check_no_error, strip_escape_codes
+from tests.utils import REF_PORT, check_final_eval_reward_above, check_no_error, shared_gpu_args, strip_escape_codes
 
 pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 
@@ -51,6 +51,9 @@ def rl_opd_process(
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
+        "--orchestrator.train.algo.teacher.base-url",
+        f"http://localhost:{REF_PORT}/v1",
     ]
     return run_process(cmd, timeout=TIMEOUT)
 

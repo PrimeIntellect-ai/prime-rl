@@ -75,7 +75,7 @@ from prime_rl.trainer.model import (
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
-from prime_rl.trainer.vlm import setup_processor
+from prime_rl.trainer.vlm import materialize_images, setup_processor
 from prime_rl.trainer.perf import get_perf_counter
 from prime_rl.trainer.utils import (
     GarbageCollection,
@@ -96,7 +96,7 @@ from prime_rl.trainer.utils import (
     setup_torch_distributed,
 )
 from prime_rl.trainer.world import get_world
-from prime_rl.trainer.lora import get_lora_state
+from prime_rl.trainer.lora import get_lora_state, setup_checkpoint_adapter
 from prime_rl.utils.heartbeat import Heartbeat
 from prime_rl import monitors
 from prime_rl.utils.config import cli
@@ -231,9 +231,11 @@ def train(config: TrainerConfig):
     if config.model.vlm is not None and processor is None:
         raise ValueError("Multimodal training requires a model image processor")
     model_files = setup_model_files(config.model, tokenizer, processor)
+    adapter = setup_checkpoint_adapter(config.model.lora, config.ckpt, source_model_name)
     ckpt_manager = setup_ckpt_manager(
-        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps
+        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
     )
+    ckpt_manager.finish_on_sigterm()
 
     # Start the control API before prefetch so /v1/checkpoints reports remote download progress on resume.
     controller = Controller(
@@ -264,22 +266,24 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing model ({config.model})")
     t0 = time.perf_counter()
     from_checkpoint = init_ckpt is not None
-    loading_from_ckpt_later = checkpoint_step is not None or from_checkpoint
+    # A LoRA run on an HF model loads its base before a resume too, so it can resume from adapter-only checkpoints
+    base_from_model_name = adapter is not None and adapter.base_from_model_name
+    loading_from_ckpt_later = (checkpoint_step is not None and not base_from_model_name) or from_checkpoint
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
-    materialize_images = None
+    materialize = None
     if config.model.vlm is not None:
         if not getattr(model, "supports_packed_multimodal_training", False):
             raise ValueError("Packed multimodal training requires model support")
-        materialize_images = partial(model.materialize_images, processor=processor)
+        materialize = partial(materialize_images, process_images=partial(model.process_images, processor=processor))
     # A custom loss may put gradient on any token, so only the built-in losses take the sparse head backward
     sparse_backward_allowed = config.loss.type != "custom"
 
     prep_cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0
 
     def prepare(micro_batch: TensorMicroBatch) -> TensorMicroBatch:
-        micro_batch = prepare_micro_batch(micro_batch, materialize_images)
+        micro_batch = prepare_micro_batch(micro_batch, materialize)
         micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(
             micro_batch, prep_cp_rank, parallel_dims.cp
         )
@@ -341,6 +345,8 @@ def train(config: TrainerConfig):
             f"Resuming from step {checkpoint_step} "
             f"(total_tokens={progress.total_tokens}, total_samples={progress.total_samples})"
         )
+    elif config.model.lora is not None and config.model.lora.init_from is not None:
+        ckpt_manager.init_adapter(config.model.lora.init_from, model, [optimizer])
     elif from_checkpoint:
         ckpt_manager.load_weights(init_ckpt, model, [optimizer])
     else:
@@ -366,7 +372,17 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing data loader ({config.data})")
     t0 = time.perf_counter()
     if config.data.fake:
-        dataloader = FakeDataLoader(config.data.fake, config.model.seq_len, parallel_dims.get_mesh("dp").size())
+        vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
+        score_centering_topk = (
+            config.loss.score_centering_topk if config.loss.type == "icepop" and config.loss.score_centering else None
+        )
+        dataloader = FakeDataLoader(
+            config.data.fake,
+            config.model.seq_len,
+            parallel_dims.get_mesh("dp").size(),
+            score_centering_topk=score_centering_topk,
+            vocab_size=vocab_size,
+        )
     else:
         dataloader = DataLoader(
             config.output_dir,

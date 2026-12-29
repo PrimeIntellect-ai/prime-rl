@@ -51,7 +51,8 @@ MODEL = dict(
     kv_source_layer_ids=[1, 3],
     index_source_layer_ids=[1, 3, 5],
     candidate_source_layer_id=3,
-    candidate_topk_blocks=2,
+    # More blocks than `index_topk`, so the candidate source ranks inside its own candidates.
+    candidate_topk_blocks=5,
     candidate_block_size=4,
     # `index_head_dim` must be a power of two for the fp8 scoring kernel.
     index_n_heads=16,

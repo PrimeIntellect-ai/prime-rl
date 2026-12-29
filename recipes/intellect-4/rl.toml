@@ -1,0 +1,38 @@
+# INTELLECT-4 RL at 256k context. Uses the DeepSeek V4 Flash GPU overlays.
+#
+#   uv run rl @ recipes/intellect-4/rl.toml @ recipes/intellect-4/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/intellect-4/rl.toml @ recipes/intellect-4/gpu/rl/b200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/intellect-4/rl.toml @ recipes/intellect-4/gpu/rl/b300.toml @ recipes/data/rl/swe.toml
+
+seq_len = 262144
+
+[slurm]
+
+[model]
+name = "PrimeIntellect/INTELLECT-4-bf16"
+
+[trainer]
+matmul_precision = "highest"
+
+[trainer.optim]
+type = "muon"
+lr = 2e-6
+
+[orchestrator.renderer]
+name = "intellect-4"
+
+[inference.env_vars]
+VLLM_FLOAT32_MATMUL_PRECISION = "highest"
+
+[inference.vllm]
+max_model_len = 262144
+kv_cache_dtype = "fp8"
+block_size = 256
+
+# Online eval stops on EOS or the end of an agent turn (<｜return｜>).
+[inference.vllm.override_generation_config]
+eos_token_id = [1, 128016]
+
+[ckpt]
+interval = 10
+keep_last = 3
