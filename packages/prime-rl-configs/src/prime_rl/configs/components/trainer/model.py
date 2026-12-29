@@ -286,6 +286,14 @@ class TrainerModelConfig(BaseModelConfig):
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
 
+    cp_layout: Literal["contiguous", "zigzag"] = "contiguous"
+    """How CP splits a row. `contiguous`: rank `r` holds chunk `r` of `cp`. `zigzag`: chunks `r` and `2 * cp - 1 - r`
+    of `2 * cp` (`cp_chunks`), evening out single-document rows. SFT and pretraining, for models that support it."""
+
+    @property
+    def cp_chunks(self) -> int:
+        return self.cp * (2 if self.cp_layout == "zigzag" and self.cp > 1 else 1)
+
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""
 
