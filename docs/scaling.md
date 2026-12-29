@@ -227,6 +227,7 @@ Options (no model-named presets — set the knobs directly):
 - **`optim.decay_norms`**: apply weight decay to normalization weights (default `true`, matching DeepSeek-V4.1; set `false` for no weight decay on norms).
 - **`optim.sinkhorn_embeddings`**: use Sinkhorn-balanced momentum (DeepSeek-V4.1, Algorithm 1: 11 iterations, `tau = 1e-3`, `5x` LR on n-gram tables) instead of AdamW for embeddings, LM head, and n-gram tables.
 - **`optim.bf16_momentum`**: store matrix (and Sinkhorn) momentum buffers in BF16 between steps while accumulating in FP32 during the step.
+- **`optim.fp8_momentum`**: store them in FP8 instead (E4M3, one FP32 scale per 128 values, about 1.03 bytes per value), updated in FP32 during the step. It works with FSDP, expert parallelism and both optimizer offloads; AdamW states are unaffected.
 
 ```toml
 # DeepSeek-V4.1 Muon recipe
