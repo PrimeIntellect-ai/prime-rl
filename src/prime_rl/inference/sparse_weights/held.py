@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from prime_rl.inference.sparse_weights.reader import PageChanges
+from prime_rl.utils.device_address import device_address
 
 _TL_BITS = {2: tl.int16, 4: tl.int32, 8: tl.int64}
 
@@ -176,10 +177,15 @@ class HeldWeights:
         an engine may replace them. ``finish``: brings what the engine derives from its weights up to date."""
         self.names, self.writes, self._params, self._finish = list(tensors), writes, params, finish
         live = params()
-        self.device = next(live[write.param].device for blocks in writes.values() for write in blocks)
         self.param_names = sorted({write.param for blocks in writes.values() for write in blocks})
+        # Large tables may be in page-locked host memory
+        self.device = next(live[name].device for name in self.param_names if live[name].is_cuda)
         sent = {(write.param, tensors[name][1]) for name, blocks in writes.items() for write in blocks}
-        self.wide = {param: live[param].to(dtype) for param, dtype in sent if NARROWED.get(dtype) == live[param].dtype}
+        self.wide = {
+            param: live[param].to(self.device, dtype)
+            for param, dtype in sent
+            if NARROWED.get(dtype) == live[param].dtype
+        }
         """Copies, in the dtype that the trainer sends, of the parameters that the engine keeps in a narrower one.
         Updates write these, and the checksums are of their values."""
         targets = {**live, **self.wide}
@@ -292,7 +298,7 @@ class HeldWeights:
     def _addresses(self) -> torch.Tensor:
         """Where the parameters, or their ``wide`` copies, are."""
         targets = {**self._params(), **self.wide}
-        return torch.tensor([targets[name].data_ptr() for name in self.param_names]).to(self.device)
+        return torch.tensor([device_address(targets[name]) for name in self.param_names]).to(self.device)
 
     def _types(self, wire: int, kept: int) -> dict:
         """The kernel variant for values of ``wire`` bytes in parameters of ``kept``: bf16 is the upper half of fp32."""

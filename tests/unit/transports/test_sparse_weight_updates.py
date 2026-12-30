@@ -282,6 +282,30 @@ def test_a_loader_that_does_more_than_copy_runs_after_every_update(connect, does
     assert not sparse.reader.memory.full_reads
 
 
+def test_a_table_in_host_memory_takes_updates(connect):
+    """Its loader may first copy the checkpoint's tensor to host memory, as with the n-gram tables of Qwen3.8."""
+    trainer, engine = Trainer().cuda(), Engine().cuda()
+    engine.packed.data = engine.packed.data.cpu().pin_memory()
+    load = engine.load_weights
+
+    def staged(weights):
+        for name, tensor in weights:
+            yield name, torch.empty_like(tensor, device="cpu").copy_(tensor) if name == "other" else tensor
+
+    engine.load_weights = lambda weights: load(staged(weights))
+    encoder, sparse = connect(trainer, engine)
+    for version in range(3):
+        if version:
+            train(trainer)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        engine.packed.data, table = engine.packed.data.cuda(), engine.packed.data
+        assert_same(trainer, engine)
+        engine.packed.data = table
+    assert not any(name.startswith("checkpoint.") for name in sparse.weights.param_names)
+
+
 def test_a_loader_that_computes_large_weights_is_refused(connect, monkeypatch):
     monkeypatch.setattr("prime_rl.inference.vllm.worker.sparse_weights.MAX_COMPUTED_BYTES", 100)
     engine = Engine().cuda()

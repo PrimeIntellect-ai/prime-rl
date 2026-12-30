@@ -204,6 +204,10 @@ class RecordedLoader(TorchDispatchMode):
         copied = {name for _, _, name in self._copied.get(tensor.untyped_storage()._cdata, ())}
         return copied | self._derived.get(StorageWeakRef(tensor.untyped_storage()), set())
 
+    @staticmethod
+    def _is_whole(tensor: torch.Tensor) -> bool:
+        return tensor.is_contiguous() and tensor.numel() * tensor.itemsize == tensor.untyped_storage().nbytes()
+
     def _is_uncopied(self, tensor: torch.Tensor) -> bool:
         start, end = extent(tensor)
         copied = self._copied[tensor.untyped_storage()._cdata]
@@ -215,7 +219,14 @@ class RecordedLoader(TorchDispatchMode):
             return
         storage, names = target.untyped_storage()._cdata, self._sources(source)
         if storage not in self.owners:
-            self._derived[StorageWeakRef(target.untyped_storage())] = names | self._sources(target)
+            reference, name = StorageWeakRef(target.untyped_storage()), self._placeholder(source)
+            is_same = (target.shape, target.dtype) == (source.shape, source.dtype)
+            if name is not None and is_same and self._is_whole(source) and self._is_whole(target):
+                # Such a copy, for example in host memory, is as good as the placeholder
+                self._placeholders[reference] = name
+            else:
+                self._derived[reference] = names | self._sources(target)
+                self._placeholders.pop(reference, None)
             return
         self.filled.add(self.owners[storage])
         if not names and self._is_uncopied(target):

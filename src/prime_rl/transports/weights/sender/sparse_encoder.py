@@ -1,7 +1,6 @@
 """Finds what changed in this rank's weight shards since the last published version, on the GPU, and writes it into
 the buffers that engines pull (``prime_rl.utils.sparse_weights``)."""
 
-import ctypes
 import math
 from collections import defaultdict
 from collections.abc import Iterator
@@ -19,6 +18,7 @@ from prime_rl.trainer.models.fusions import get_model_packed_parameters, join_mo
 from prime_rl.trainer.models.layers.quantized_weights import master_tensor
 from prime_rl.trainer.utils import empty_pinned
 from prime_rl.transports.weights.sender.checkpoint_places import KEY_SHIFT, RecordedJoins, Scattered, scattered_piece
+from prime_rl.utils.device_address import device_address
 from prime_rl.utils.sparse_weights import ITEMSIZES, PAGE, Layout, PartBuffer, Piece
 from prime_rl.utils.weights import convert_state_dict_to_hf, drop_frozen_ngram_tables, resolve_fqn, resolve_wire_dtype
 
@@ -197,17 +197,6 @@ def local_shard(key: str, value: torch.Tensor, is_master: bool) -> tuple[torch.T
     if tuple(shape[dim + 1 :]) != tuple(value.shape[dim + 1 :]):
         raise NotImplementedError(f"Sparse weight updates need dim-0 shards ({key}: {value.placements})")
     return master_tensor(value).detach().narrow(dim, 0, shape[dim]), offset[dim] * math.prod(value.shape[dim + 1 :])
-
-
-def device_address(tensor: torch.Tensor) -> int:
-    """Where kernels find a tensor in host memory that was page-locked after its allocation."""
-    # PyTorch has loaded this library but does not expose the call
-    cudart = ctypes.CDLL(f"libcudart.so.{torch.version.cuda.partition('.')[0]}")
-    address = ctypes.c_void_p()
-    torch.cuda.check_error(
-        cudart.cudaHostGetDevicePointer(ctypes.byref(address), ctypes.c_void_p(tensor.data_ptr()), 0)
-    )
-    return address.value
 
 
 class Source(NamedTuple):
