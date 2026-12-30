@@ -85,7 +85,7 @@ class GRPOAlgorithm(Algorithm):
         env = episodes[0].env
         passed = shaping_passed(traces, env.name or env.id) if length_penalty is not None else []
         if length_penalty is None or not self.charges_length(traces, passed):
-            shaped_rewards = rewards
+            penalty = 0.0
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
             # Subagent tokens count like the main agent's.
@@ -102,8 +102,7 @@ class GRPOAlgorithm(Algorithm):
             exempt = torch.tensor(
                 [trace.stop_condition in length_penalty.skip_stop_conditions for trace in traces], dtype=torch.bool
             )
-            penalty = penalty.masked_fill(exempt, 0.0)
-            shaped_rewards = rewards - penalty.to(rewards.dtype)
+            penalty = penalty.masked_fill(exempt, 0.0).to(rewards.dtype)
         else:
             subagent_weight = (
                 length_penalty.subagent_token_weight
@@ -124,14 +123,18 @@ class GRPOAlgorithm(Algorithm):
                 + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
             )
             pass_rate = sum(passed) / len(passed)
-            penalty = pass_rate * penalty_frac
-            shaped_rewards = rewards - penalty
-        baseline = shaped_rewards.mean()
+            penalty = pass_rate * penalty_frac.double()
+
+        # Widen before subtracting the penalty: rounding here can break ties, and a
+        # float32 mean can even exceed the best reward. The sink prunes only exact zeros.
+        shaped_rewards = rewards.double() - penalty
         if self.length_weighted_baseline:
-            lengths = torch.tensor([trace.trainable_tokens for trace in traces], dtype=rewards.dtype)
-            baseline = (lengths * shaped_rewards).sum() / lengths.sum()
+            weights = torch.tensor([trace.trainable_tokens for trace in traces], dtype=shaped_rewards.dtype)
+            baseline = ((weights * shaped_rewards).sum() / weights.sum()).item()
+        else:
+            baseline = shaped_rewards.mean().item()
         for trace, shaped_reward in zip(traces, shaped_rewards.tolist(), strict=True):
-            assign_reward_advantage(trace, shaped_reward, baseline.item())
+            assign_reward_advantage(trace, shaped_reward, baseline)
         num_tokens = sum(trace.trainable_tokens for trace in traces)
         if self.loss_aggregation == "prompt" and num_tokens:
             # rl weight 1/T_q per token: each group's weights sum to 1, and the trainer divides the
