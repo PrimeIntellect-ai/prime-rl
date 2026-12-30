@@ -24,7 +24,7 @@ from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 
-    from prime_rl.inference.vllm.worker.sparse_weights import SparseWeights
+    from prime_rl.inference.sparse_weights.updater import SparseUpdater
 else:
     Worker = object
 
@@ -40,7 +40,7 @@ def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> i
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
-    _sparse: "SparseWeights | None" = None
+    _sparse: "SparseUpdater | None" = None
 
     def liveness_probe(self) -> None:
         return None
@@ -118,8 +118,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         if not version_uid:
             raise ValueError("modelexpress requires version_uid")
         if self._sparse is not None:
-            # A sparse update has to compare all weights again after this one
-            self._sparse.held_version = self._sparse.sums = None
+            self._sparse.forget_version()
         version = WeightVersionRef(version_uid)
         staged = self._generator.stage_weight(version=version)
         try:
@@ -129,17 +128,20 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
 
     def start_sparse_pull(self, server_url: str, version_uid: str, policy_version: int) -> None:
         """Start to read what a version changed, next to the engine."""
-        from prime_rl.inference.vllm.worker.sparse_weights import SparseWeights, anywhere, together
+        from prime_rl.inference.sparse_weights.reader import SparseReader, TrainerMemory
+        from prime_rl.inference.vllm.worker.sparse_weights import shard_workers, sparse_updater
 
-        with together(self.device):
+        workers = shard_workers(self.device)
+        with workers.together():
             is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(version_uid)
-        if anywhere(not is_current, self.device):
-            with together(self.device):
+        if workers.anywhere(not is_current):
+            with workers.together():
                 if self._sparse is not None:
                     self._sparse.close()
                     self._sparse = None
                 model = cast(nn.Module, self.model_runner.get_model())
-            self._sparse = SparseWeights(model, server_url, self.device, version_uid)
+                reader = SparseReader(TrainerMemory(server_url, self.device.index, version_uid), version_uid)
+            self._sparse = sparse_updater(model, reader, self.device)
         self._sparse.start_pull(version_uid, policy_version)
 
     def sparse_pull_done(self) -> bool:

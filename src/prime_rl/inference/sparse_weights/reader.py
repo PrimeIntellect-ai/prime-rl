@@ -33,6 +33,8 @@ from prime_rl.utils.sparse_weights import (
     runs,
 )
 
+DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I64": torch.int64, "I32": torch.int32}
+
 READ_TIMEOUT_S = 60
 LEASE_S = 20
 """How long the trainer waits for a reader that died."""
@@ -184,7 +186,11 @@ class SparseReader:
             if checksum(view.numpy().view("<u8")) != header.layout_checksum:
                 raise RuntimeError("A layout does not match its checksum")
         self.layouts = [Layout.decode(view.numpy().tobytes()) for view in views]
-        self.tensors = {piece.name: (piece.shape, layout.dtype) for layout in self.layouts for piece in layout.pieces}
+        if unknown := {layout.dtype for layout in self.layouts} - DTYPES.keys():
+            raise NotImplementedError(f"This reader does not support {sorted(unknown)} weights")
+        self.tensors = {
+            piece.name: (piece.shape, DTYPES[layout.dtype]) for layout in self.layouts for piece in layout.pieces
+        }
         """Shape and dtype of every checkpoint tensor, in the same order for every reader."""
 
         numbers = {name: number for number, name in enumerate(self.tensors)}

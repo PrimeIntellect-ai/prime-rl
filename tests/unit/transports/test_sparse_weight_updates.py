@@ -14,7 +14,7 @@ from torch import nn
 pytestmark = pytest.mark.gpu
 pytest.importorskip("modelexpress_rl")
 
-from prime_rl.inference.sparse_reader import RemotePart  # noqa: E402
+from prime_rl.inference.sparse_weights.reader import RemotePart  # noqa: E402
 
 ROWS, COLS = 300, 512
 # More fp32 values than any buffer has room for at least
@@ -143,19 +143,31 @@ def send(encoder, version, base_version):
     encoder.write(version, base_version if fits else version)
 
 
+def set_workers(monkeypatch, count):
+    import prime_rl.inference.vllm.worker.sparse_weights as engine_side
+
+    group = SimpleNamespace(size=lambda: count)
+    for name in ("get_tp_group", "get_world_group"):
+        monkeypatch.setattr(engine_side, name, lambda: SimpleNamespace(device_group=group, cpu_group=group))
+
+
+def join(encoder, engine):
+    from prime_rl.inference.sparse_weights.reader import SparseReader
+    from prime_rl.inference.vllm.worker.sparse_weights import sparse_updater
+
+    return sparse_updater(engine, SparseReader(LocalMemory(encoder), ""), torch.device("cuda", 0))
+
+
 @pytest.fixture
 def connect(monkeypatch):
     def connect(trainer, engine):
-        import prime_rl.inference.vllm.worker.sparse_weights as engine_side
         from prime_rl.transports.weights.sender.sparse_encoder import SparseEncoder
 
         encoder = SparseEncoder(trainer, is_master=True, buffer_fraction=0.1)
         send(encoder, 0, 0)
-        monkeypatch.setattr(engine_side, "TrainerMemory", lambda *args: LocalMemory(encoder))
-        for group in ("get_tp_group", "get_world_group"):
-            monkeypatch.setattr(engine_side, group, lambda: SimpleNamespace(world_size=1))
-        return encoder, engine_side.SparseWeights(engine, "", torch.device("cuda", 0), "")
+        return encoder, join(encoder, engine)
 
+    set_workers(monkeypatch, 1)
     torch.manual_seed(0)
     return connect
 
@@ -260,14 +272,13 @@ def test_a_loader_that_computes_a_weight_is_refused(connect):
 @pytest.mark.parametrize("fails", ["request", "write", "post-load hook"])
 def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, fails):
     """No worker of a tensor-parallel group may wait for one that raised."""
-    import prime_rl.inference.vllm.worker.sparse_weights as engine_side
     from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
 
     trainer, engines = Trainer().cuda(), [Engine(ROWS, (0, COLS)).cuda() for _ in range(2)]
     group = [connect(trainer, engine)[1] for engine in engines]
     owner, name = {
         "request": (group[0].reader.memory, "is_from_trainer_of"),
-        "write": (group[0], "_write"),
+        "write": (group[0].weights, "write"),
         "post-load hook": (engines[0], "process_weights_after_loading"),
     }[fails]
     setattr(owner, name, Mock(side_effect=ConnectionError("no answer")))
@@ -279,8 +290,9 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
         values.copy_(sum(sent[-2:]))
         barrier.wait()
 
-    for name in ("get_tp_group", "get_world_group"):
-        monkeypatch.setattr(engine_side, name, lambda: SimpleNamespace(world_size=2, device_group=None, cpu_group=None))
+    set_workers(monkeypatch, 2)
+    for sparse in group:
+        sparse.shards.group.size = sparse.engine.group.size = lambda: 2
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
     def update(sparse):
@@ -297,7 +309,7 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
 
 
 def test_updates_that_grow_reuse_gpu_memory():
-    from prime_rl.inference.vllm.worker.sparse_weights import gpu_memory
+    from prime_rl.inference.sparse_weights.updater import gpu_memory
 
     torch.cuda.empty_cache()
     before = torch.cuda.memory_reserved()
@@ -345,7 +357,7 @@ def test_a_copy_of_an_engine_that_was_updated_meanwhile_catches_up_from_the_log(
                 send(encoder, version, version - 1)
                 sparse.pull("", version)
                 sparse.apply()
-    joined = type(sparse)(copy, "", sparse.device, "")
+    joined = join(encoder, copy)
     joined.pull("", 3)
     joined.apply()
     assert_same(trainer, copy)
@@ -426,7 +438,8 @@ def test_changes_find_the_experts_that_vllm_rearranged(backend):
         convert_to_unquantized_kernel_format,
     )
 
-    from prime_rl.inference.vllm.worker.sparse_weights import Write, expert_arrangements
+    from prime_rl.inference.sparse_weights.held import Write
+    from prime_rl.inference.vllm.worker.sparse_weights import expert_arrangements
 
     config = SimpleNamespace(is_act_and_mul=True, activation=None)
     config.intermediate_size_per_partition = config.intermediate_size_per_partition_unpadded = 256

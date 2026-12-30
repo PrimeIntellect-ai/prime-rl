@@ -15,7 +15,28 @@ sparse_buffer_fraction = 0.05
 
 Turn it on for full fine-tuning at a small learning rate, where most bf16 values round to what they were before the step, and engines that keep the weights in bf16. The trainer log says after every update which share of the weights changed, and what the fullest bf16 log on any rank needed of its `sparse_buffer_fraction`. If a step needs more, every engine reads all weights.
 
-The rest of this page is the contract between the trainer and an engine, which can be written in any language. `prime_rl/utils/sparse_weights.py` holds the format and `prime_rl/inference/sparse_reader.py` a reader that depends on no engine.
+The rest of this page is the contract between the trainer and an engine, which can be written in any language.
+
+## Adding an engine
+
+The orchestrator knows two routes, which every engine serves, and nothing else about it:
+
+| Route | Body | Does |
+|---|---|---|
+| `/pull_sparse_weights` | `server_url`, `version_uid`, `weight_version` | reads and checks what the version changed, while the engine serves |
+| `/apply_sparse_weights` | the same, and `is_paused` | pauses, writes and resumes, or only writes if `is_paused`. Answers the seconds of each: `pause`, `transfer`, `resume` |
+
+Behind them, an engine in Python shares all but the last row with the others:
+
+| Module | Job |
+|---|---|
+| `prime_rl/utils/sparse_weights.py` | the format |
+| `prime_rl/inference/sparse_weights/reader.py` | reads a version's changes, or all weights, from the trainer |
+| `prime_rl/inference/sparse_weights/updater.py` | decides which changes to use, compares checksums, falls back to reading all weights |
+| `prime_rl/inference/sparse_weights/held.py` | writes and sums the weights where the engine keeps them, on the GPU |
+| `prime_rl/inference/vllm/worker/sparse_weights.py` | finds these places in vLLM. Another engine has its own |
+
+An engine lists for every checkpoint tensor the blocks that a worker keeps, and in which parameter (`Write`), and passes a function that brings what it derives from its weights up to date (`HeldWeights`). It also names two groups of workers: those that share a tensor among them, and those that pause together. An engine in another language does all of this itself, from the rest of this page.
 
 ## The buffer
 
