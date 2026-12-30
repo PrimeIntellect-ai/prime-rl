@@ -133,9 +133,10 @@ class RecordedLoader(TorchDispatchMode):
         """``params``: the names of the contiguous parameters by the id of their storage."""
         super().__init__()
         self.params = params
+        # A buffer may be a view of a parameter, which then owns the memory
         self.owners = {
             tensor.untyped_storage()._cdata: name
-            for name, tensor in (*model.named_parameters(), *model.named_buffers())
+            for name, tensor in (*model.named_buffers(), *model.named_parameters())
         }
         self.writes: dict[str, list[Write]] = defaultdict(list)
         self.computed: dict[str, str] = {}

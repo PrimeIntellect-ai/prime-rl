@@ -263,6 +263,8 @@ def test_a_loader_that_does_more_than_copy_runs_after_every_update(connect, does
     trainer, engine, expected = Trainer().cuda(), Engine().cuda(), Engine().cuda()
     for model in (engine, expected):
         model.load_weights = partial(does_more, model, model.load_weights)
+        # As with the convolutions of Nemotron-H: a buffer that shares a parameter's memory
+        model.register_buffer("packed_view", model.packed.view(1, ROWS, COLS))
     encoder, sparse = connect(trainer, engine)
     for version in range(3):
         if version:
