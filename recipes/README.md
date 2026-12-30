@@ -118,7 +118,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
+| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  | [✓](glm-5.3/gpu/infer/b300.toml) |
 | `glm-5.3-flash` | [✓](glm-5.3-flash/gpu/sft/h100.toml) | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  | [✓](glm-5.3-flash/gpu/rl/h100.toml) | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `gpt-oss-20b` |  |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -187,7 +187,8 @@ uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.t
 
 - [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one DEP8 node with online FP8 on
   H200, and P/D inference on 4 DEP8 nodes with online MXFP8 on B200 and B300.
-- [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes.
+- [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes, and one DEP8 node with online
+  NVFP4 experts on B300.
 
 ## ScaleSWE RL
 
@@ -262,6 +263,18 @@ GLM-5.3 (online FP8 from the BF16 weights, 128k window, synthetic multi-turn age
 In DEP16 every prefill stalls the decode of all 16 ranks. P/D decodes about as much per node with 2-4x lower
 inter-token latency. Both collapse once the KV cache or the prefill prefix cache overflows: DEP16 fell to 173 tok/s at
 128 sessions, and P/D degrades above ~80 sessions, so `gpu/rl/h200_10nodes.toml` caps episodes in flight at 64.
+
+GLM-5.3 on B300 (online quantization from the BF16 weights, 128k window, recorded multi-turn agentic sessions with
+about 65k prompt tokens per turn), output tok/s per GPU in a first run and a repeat on fresh engines:
+
+| Layout | Nodes | Experts | 10 sessions per GPU | 20 sessions per GPU |
+|---|---|---|---|---|
+| P/D: prefill DEP8 + decode DEP8 | 1 + 1 | MXFP8 | 304 / 321 | 46 / 48 |
+| DEP8 | 1 | MXFP8 | 337 / 338 | 85 / 65 |
+| **DEP8** (`gpu/infer/b300.toml`) | 1 | NVFP4 | 396 / 397 | 634 / 636 |
+
+NVFP4 experts leave 2.2M tokens of KV cache per GPU instead of 1.4M, so 20 sessions per GPU still fit; at 30 the
+cache overflows and throughput collapses.
 
 GLM-5.3 Flash (BF16, ScaleSWE-like multi-turn load: ~40 turns, contexts of 38k tokens on average,
 tool waits), per GPU with prefill GPUs included:

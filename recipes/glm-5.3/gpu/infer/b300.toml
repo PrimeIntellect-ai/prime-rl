@@ -1,0 +1,32 @@
+# B300 overlay for infer.toml: one node (DP8 + EP) that prefills and decodes, with NVFP4 routed experts
+# and MXFP8 for the other linears, both quantized online from the BF16 weights.
+#
+#   uv run inference @ recipes/glm-5.3/infer.toml @ recipes/glm-5.3/gpu/infer/b300.toml
+#
+# NVFP4 experts leave 2.2M tokens of KV cache per GPU, against 1.4M with MXFP8 experts. On agentic sessions
+# with 65k-token prompts, 160 sessions per node fit and 240 overflow the cache.
+#
+# For RL the trainer has to compute the experts in NVFP4 too (`trainer.model.moe.compute.type = "nvfp4"`);
+# not tested with a trainer.
+
+[deployment]
+type = "multi_node"
+num_nodes = 1
+
+[vllm]
+# Online quantization starts from the BF16 weights, not from the FP8 checkpoint of infer.toml.
+model = "zai-org/GLM-5.3-BF16"
+dtype = "bfloat16"
+data_parallel_size = 8
+data_parallel_coordinator_startup_timeout_seconds = 3600
+enable_expert_parallel = true
+enable_eplb = false
+quantization = "online"
+moe_backend = "flashinfer_trtllm"
+all2all_backend = "flashinfer_nvlink_one_sided"
+# BF16 q_a + kv_a (fused) and kv_b, as the trainer computes them.
+quantization_config = { linear = "mxfp8", moe = "nvfp4_per_token", ignore = ["re:.*fused_qkv_a_proj$", "re:.*kv_b_proj$"] }
+safetensors_load_strategy = "prefetch"
+gpu_memory_utilization = 0.74
+max_num_seqs = 64
+max_num_batched_tokens = 8192
