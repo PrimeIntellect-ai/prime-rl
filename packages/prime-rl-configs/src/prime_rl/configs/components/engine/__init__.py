@@ -54,6 +54,9 @@ class EngineSection(BaseConfig):
     sampling_support_capacity: int = Field(16 * 2**20, ge=1)
     """Entries (8 bytes each) in the per-step device buffer that holds captured sampling supports: the kept ids of every replayed request in one sampling step, plus sampler rows. Requests whose supports do not fit fail with an explicit error instead of being truncated; the server logs the maximum per-step total every minute."""
 
+    enforce_prefix_routing: bool = False
+    """Force vLLM to replay each multi-turn trajectory's first-producer MoE expert routes on re-prefilled prefix tokens (dangling uncached tail blocks, evicted blocks, or cross-worker continuations), keeping E2 == E1 for shared-prefix R3 without splitting training samples."""
+
     routed_experts_in_kv_cache: bool = False
     """When routed experts are returned (``vllm.enable_return_routed_experts``, which ``trainer.enable_router_replay`` turns on), keep them in a GPU table indexed by KV-cache slot, written by the MoE layers inside the CUDA graphs, and gather each request's rows once when it finishes, instead of vLLM's per-step capture, host copy and block store. This removes most of the per-step host cost of returning routed experts. Requests with stop strings stream their rows, one step behind their tokens. The table takes ``num_moe_layers * experts_per_token`` bytes per KV-cache token (258 B for DeepSeek-V4-Flash, about 6% of its KV cache). With vLLM's extensible KV cache it comes out of ``gpu_memory_utilization`` (raise it by as much to keep the KV cache size); otherwise it is allocated on top of it. The engine logs the table's size at startup. Under P/D, prefill and decode each return the rows of the tokens they compute; with a KV connector, prefix-cache and loaded hits stop at the request's ``routed_experts_prompt_start``. Requires at most 256 experts and no pipeline or context parallelism or micro-batching, and refuses models whose prefix-cache hits can end inside a KV-cache block (Mamba 'align' hybrids)."""
     engine_dp_sync_shared_memory: bool = False
@@ -85,6 +88,18 @@ class EngineSection(BaseConfig):
             if self.vllm.enable_prefix_caching is None:
                 self.vllm.enable_prefix_caching = True
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_prefix_routing_forcing(self):
+        if not self.enforce_prefix_routing:
+            return self
+        if self.routed_experts_in_kv_cache:
+            raise ValueError(
+                "inference.enforce_prefix_routing cannot be combined with inference.routed_experts_in_kv_cache."
+            )
+        if self.vllm.enable_return_routed_experts is False:
+            raise ValueError("inference.enforce_prefix_routing requires inference.vllm.enable_return_routed_experts.")
         return self
 
     @model_validator(mode="after")
