@@ -28,8 +28,18 @@ class MaxRLAlgorithm(Algorithm):
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
-        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
+        if not traces:
+            return
+
+        # The mean can overflow or underflow in float32 even when its normalized rewards are representable.
+        rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float64)
         mean = rewards.mean()
-        advantages = torch.zeros_like(rewards) if mean <= 0 else (rewards - mean) / mean
+        advantages = (torch.zeros_like(rewards) if mean <= 0 else (rewards - mean) / mean).float()
+
+        if not torch.isfinite(advantages).all():
+            for trace in traces:
+                trace.dropped = "max_rl_advantage_overflow"
+            return
+
         for trace, advantage in zip(traces, advantages.tolist(), strict=True):
             assign_advantage(trace, advantage)

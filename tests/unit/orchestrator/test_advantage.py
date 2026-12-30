@@ -313,6 +313,27 @@ def test_max_rl_mean_normalized():
     assert _max_rl(_make_group(rewards=[1.0, 1.0])) == pytest.approx([0.0, 0.0])
 
 
+@pytest.mark.parametrize(
+    ("rewards", "expected"),
+    [
+        ([0.0, float(np.finfo(np.float32).max), float(np.finfo(np.float32).max)], [-1.0, 0.5, 0.5]),
+        ([0.0, 0.0, float(np.finfo(np.float32).smallest_subnormal)], [-1.0, -1.0, 2.0]),
+    ],
+)
+def test_max_rl_mean_normalized_at_float32_extremes(rewards, expected):
+    assert _max_rl(_make_group(rewards=rewards)) == pytest.approx(expected)
+
+
+def test_max_rl_drops_group_when_advantages_overflow():
+    max_reward = float(np.finfo(np.float32).max)
+    min_reward = float(np.finfo(np.float32).smallest_subnormal)
+    group = _make_group(rewards=[max_reward, -max_reward, min_reward])
+    heads = _score(MaxRLAlgorithm(MaxRLAlgoConfig(), clients=None), group)
+    traces = [head.traces[0] for head in heads]
+    assert all(trace.is_dropped for trace in traces)
+    assert all(trace_advantage(trace) is None for trace in traces)
+
+
 def test_grpo_prompt_loss_aggregation_weights_sum_to_one_per_group():
     """Each group's rl weights total 1, spread as 1/T_q over its trainable tokens, whatever its length."""
     algo = GRPOAlgorithm(GRPOAlgoConfig(loss_aggregation="prompt"), clients=None)
