@@ -36,7 +36,7 @@ from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_to
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
 from prime_rl.transports import payload
-from prime_rl.transports.batch.types import MicroBatchPlan, TrainingSample
+from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, MicroBatchPlan, TrainingSample
 from prime_rl.transports.payload import build_sample, sample_url, wait_for_deletes
 from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.logger import setup_logger
@@ -472,26 +472,107 @@ def test_open_group_closes_at_the_size_it_was_drawn_with():
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("support", ["missing", "head", "replayed"])
-def test_truncated_sampling_requires_replayed_support(support):
+@pytest.mark.parametrize(
+    ("support", "legacy"),
+    [
+        ("missing", False),
+        ("head", False),
+        ("empty_row", False),
+        ("missing_label", False),
+        ("replayed", False),
+        ("mask_only", False),
+        ("missing", True),
+        ("head", True),
+        ("replayed", True),
+    ],
+)
+def test_truncated_sampling_requires_replayed_support(support, legacy):
     async def run():
         t = trace()
         if support != "missing":
+            ids = [3] if support == "empty_row" else [3, 7 if support == "missing_label" else 4]
             t.nodes[-1].sampler_support = vf.SamplerSupport(
-                ids=np.array([3, 4], dtype=np.int32),
-                counts=np.array([1, 1], dtype=np.int32),
-                replayed=np.full(2, support == "replayed", dtype=np.bool_),
-                logprobs=np.array([-0.1, -0.2], dtype=np.float32),
+                ids=np.array(ids, dtype=np.int32),
+                counts=np.array([1, 0] if support == "empty_row" else [1, 1], dtype=np.int32),
+                replayed=np.full(2, support != "head", dtype=np.bool_),
+                logprobs=None if support == "mask_only" else np.zeros(len(ids), dtype=np.float32),
             )
         ep = episode([t])
+        if legacy:
+            for summary in ep.traces[0].info[PAYLOAD_INFO_KEY]["branches"].values():
+                summary.pop("sampling_replay_prefix")
         s = sink()
         s.train_envs.get("test").requires_sampling_masks = True
         try:
-            if support == "replayed":
+            if support in {"replayed", "mask_only"}:
                 await s.add(ep)
                 assert s.pending_batch
             else:
-                with pytest.raises(RuntimeError, match="carry no sampling masks"):
+                with pytest.raises(RuntimeError, match="sampling masks"):
+                    await s.add(ep)
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("requires_masks", "seq_len", "second_turn_replayed", "accepted"),
+    [
+        (True, 7, False, False),
+        (True, 5, False, True),
+        (False, 7, False, True),
+        (True, 7, True, True),
+    ],
+)
+def test_sampling_replay_covers_every_retained_trainable_token(requires_masks, seq_len, second_turn_replayed, accepted):
+    async def run():
+        t = trace()
+        t.nodes[-1].sampler_support = vf.SamplerSupport(
+            ids=np.array([3, 4], dtype=np.int32),
+            counts=np.array([1, 1], dtype=np.int32),
+            replayed=np.ones(2, dtype=np.bool_),
+            logprobs=np.zeros(2, dtype=np.float32),
+        )
+        t.nodes.extend(
+            [
+                MessageNode(parent=2, message=UserMessage(content="followup"), token_ids=[5], mask=[False]),
+                MessageNode(
+                    parent=3,
+                    message=AssistantMessage(content="second reply"),
+                    sampled=True,
+                    token_ids=[6, 7],
+                    mask=[True, True],
+                    is_content=[True, True],
+                    logprobs=[0.0, 0.0],
+                    routed_experts=np.ones((2, 2, 2), dtype=np.uint8),
+                    sampler_support=vf.SamplerSupport(
+                        ids=np.array([6, 7], dtype=np.int32),
+                        counts=np.array([1, 1], dtype=np.int32),
+                        replayed=np.ones(2, dtype=np.bool_),
+                        logprobs=np.zeros(2, dtype=np.float32),
+                    )
+                    if second_turn_replayed
+                    else None,
+                ),
+            ]
+        )
+        ep = episode([t])
+        s = sink(batch_size=1)
+        s.config.seq_len = seq_len
+        s.train_envs.get("test").requires_sampling_masks = requires_masks
+        try:
+            if accepted:
+                batch = await s.add(ep)
+                assert batch is not None
+                (sample,) = trained(batch, step=1)
+                assert len(sample.token_ids) == seq_len
+                if requires_masks:
+                    replayed = np.frombuffer(sample.sampler_support.replayed, dtype=np.bool_)
+                    assert replayed[sample.mask].all()
+            else:
+                with pytest.raises(RuntimeError, match="sampling masks"):
                     await s.add(ep)
         finally:
             HOOK.discard(ep)
