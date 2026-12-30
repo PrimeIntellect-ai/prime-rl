@@ -285,11 +285,14 @@ def get_activation_checkpoint_wrapper(
         if matched_module_targets is None:
             matched_module_targets = set()
 
-        # A closure, not a partial: compile deep-copies context_fn, and a copied partial would fill a copied set.
-        def policy(
+        # Keep the mutable match set in the closure so copying context_fn preserves it.
+        # Dynamo guards partial arguments, but may reuse graphs across different closure values.
+        def select(
             context: SelectiveCheckpointContext,
             operation: torch._ops.OpOverload | torch._ops.HigherOrderOperator,
             *args,
+            targets: frozenset[str],
+            module_targets: tuple[tuple[str, str], ...],
             **kwargs,
         ) -> CheckpointPolicy:
             return _selective_checkpoint_policy(
@@ -301,6 +304,8 @@ def get_activation_checkpoint_wrapper(
                 matched_module_targets=matched_module_targets,
                 **kwargs,
             )
+
+        policy = partial(select, targets=targets, module_targets=module_targets)
 
     checkpoint_kwargs = {
         "checkpoint_impl": CheckpointImpl.NO_REENTRANT,

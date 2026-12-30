@@ -119,6 +119,30 @@ def test_module_qualified_targets_save_only_matching_call_sites(targets, saved_m
     assert matched_module_targets == {target for target in targets if "@" in target}
 
 
+def test_compiled_blocks_respect_different_selective_targets():
+    # All blocks share the same forward and compiler. Only their checkpoint targets differ.
+    saved_counts = []
+
+    def partition(joint_module, joint_inputs, *, num_fwd_outputs, **kwargs):
+        forward, backward = min_cut_rematerialization_partition(
+            joint_module, joint_inputs, num_fwd_outputs=num_fwd_outputs, **kwargs
+        )
+        saved = forward.graph.find_nodes(op="output")[0].args[0][num_fwd_outputs:]
+        saved_counts.append(sum(node.target is torch.ops.aten.mm.default for node in saved))
+        return forward, backward
+
+    backend = aot_autograd(fw_compiler=nop, partition_fn=partition)
+    for targets in (["aten::mm@first"], ["aten::mm"], ["aten::mm@second"]):
+        config = ActivationCheckpointConfig(mode="selective", targets=targets)
+        matched = set()
+        checkpointed = get_activation_checkpoint_wrapper(config, matched)(TwoProjections())
+        compiled = torch.compile(checkpointed, backend=backend, fullgraph=True)
+        compiled(torch.randn(1, 8, 8, requires_grad=True)).sum().backward()
+        assert matched == {target for target in targets if "@" in target}
+
+    assert saved_counts == [1, 2, 1]
+
+
 def test_module_qualified_targets_raise_without_compile():
     config = ActivationCheckpointConfig(mode="selective", targets=["aten::mm@first"])
     checkpointed = get_activation_checkpoint_wrapper(config)(TwoProjections())
