@@ -33,3 +33,52 @@ def test_attention_reload_preserves_storage(monkeypatch):
             weights = torch.arange(4.0) + step
             scale.weight_loader(param=scale, loaded_weight=weights)
             torch.testing.assert_close(scale, weights[2:])
+
+
+def test_plugin_registration_does_not_probe_cuda(monkeypatch):
+    from prime_rl.inference.vllm.models.inkling2 import plugin
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: pytest.fail("CUDA probe before worker setup"))
+    plugin.register()
+
+
+def test_hopper_far_prefix_parity(monkeypatch):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("Requires Hopper")
+    from vllm.models.inkling2.nvidia import attention
+    from vllm.models.inkling2.nvidia.ops import attention_sm90 as sm90
+
+    from prime_rl.inference.vllm.models.inkling2.ops import attention_sm90_opt as opt
+
+    native = sm90.rel_attention
+    monkeypatch.setattr(attention, "rel_attention", attention.rel_attention)
+    monkeypatch.setattr(sm90, "rel_attention", native)
+    opt.install_hopper_attention_opt()
+    assert sm90.rel_attention is not native
+    assert opt._get_fa3_varlen() is not None
+    extent = 128
+    q = torch.randn(10, 4, 128, device="cuda", dtype=torch.bfloat16)
+    k, v = torch.randn(2, 8, 128, 1, 128, device="cuda", dtype=q.dtype)
+    rel = torch.randn(138, 4, extent + 256, device="cuda", dtype=q.dtype)
+    kwargs = dict(
+        block_table=torch.arange(8, device="cuda", dtype=torch.int32).view(4, 2),
+        cache_seqlens=torch.tensor([extent - 1, extent, extent + 1, 256], device="cuda", dtype=torch.int32),
+        cu_seqlens_q=torch.tensor([0, 1, 3, 6, 10], device="cuda", dtype=torch.int32),
+        max_query_len=4,
+        softmax_scale=128**-0.5,
+        window=0,
+        num_splits=1,
+        mode=sm90.MODE_OUT_LSE,
+    )
+
+    def run(fn):
+        out = torch.empty_like(q, dtype=torch.float32)
+        lse = torch.empty(4, 10, device="cuda")
+        fn(q, k, v, out, lse, rel, **kwargs)
+        return out, lse
+
+    reference, ref_lse = run(native)
+    actual, lse = run(sm90.rel_attention)
+    torch.testing.assert_close(actual, reference, atol=0.005, rtol=0.01)
+    torch.testing.assert_close(lse, ref_lse, atol=0.001, rtol=0.001)

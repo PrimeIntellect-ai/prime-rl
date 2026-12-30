@@ -562,6 +562,9 @@ class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
+        from .ops.attention_sm90_opt import install_hopper_attention_opt
+
+        install_hopper_attention_opt()
         config: Inkling2MMConfig = vllm_config.model_config.hf_config
         quant_config = vllm_config.quant_config
         assert vllm_config.parallel_config.pipeline_parallel_size == 1
