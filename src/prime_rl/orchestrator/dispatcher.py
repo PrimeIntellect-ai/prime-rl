@@ -752,7 +752,11 @@ class Dispatcher:
             cache_salt = None
 
         # A group samples with the settings of the step it was opened at, also across a live update.
-        sampling = env.sampling_at(group.step)
+        sampling = group.sampling
+        if sampling is None:
+            sampling = env.sampling_at(group.step)
+            if group.kind == "train":
+                group.sampling = sampling
         run = self._run_info(group)
         record = monitors.record_request(group.kind, str(group_id))
         live_traces = monitors.wants_live(group.kind, str(group_id))
@@ -815,6 +819,8 @@ class Dispatcher:
                     restore=restore.path if restore is not None else None,
                     request_id=meta.dispatch_id,
                 )
+                if group.kind == "train":
+                    episode.sampling_temperature = sampling.temperature
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
             finally:

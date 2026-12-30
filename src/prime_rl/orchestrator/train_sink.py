@@ -482,11 +482,13 @@ class TrainSink(Reconfigurable):
             get_logger().warning(f"Dropped {len(lost)} traces whose env workers no longer keep their samples")
             self._release(url for trace in survivors if trace.id in lost for url in trace_payload_urls(trace))
         samples_by_trace: dict[str, list[QueuedSample]] = {}
-        # The temperature the group sampled with, which a live update may have changed since.
-        temperature = env.sampling_at(train_work(group[0]).step).temperature
         for episode, trace in iter_trainable_traces(group):
             if trace.id in lost:
                 continue
+            temperature = episode.sampling_temperature
+            # TODO(0.16.0): remove the step lookup fallback for pre-sampling-provenance checkpoints.
+            if temperature is None:
+                temperature = env.sampling_at(train_work(episode).step).temperature
             policy = train_work(episode).policy
             samples = queued_samples(
                 trace,
