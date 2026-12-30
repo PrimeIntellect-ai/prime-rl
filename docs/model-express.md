@@ -55,6 +55,8 @@ The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run ever
 
 ## LoRA adapters
 
+<img src="assets/lora-adapter-updates.svg" width="830" alt="Before: the trainer writes the adapter to a shared filesystem, and every engine loads the files. Now: the trainer copies the adapter to its page-locked memory, and every engine reads it from there over RDMA while it serves." />
+
 A LoRA run sends only its adapter, unless `model.lora.merge_for_inference` is set. The first trainer rank gathers the adapter in page-locked host memory and offers it as a ModelExpress version. The engines read it over RDMA while they serve, compare its checksum, and give it to vLLM from memory, so the engines need no filesystem that the trainer writes to. The trainer does not wait for them: the adapter stays readable until the next one, and only then does the trainer wait for engines that still read.
 
 The `staging_*` and `sparse*` settings of `[weight_broadcast]` do not apply, and a run that sets them is rejected. The [admin route](inference.md#admin-routes) is `/load_lora_adapter`.

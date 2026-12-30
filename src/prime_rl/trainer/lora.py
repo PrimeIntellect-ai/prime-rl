@@ -254,15 +254,15 @@ ADAPTER_FORMAT_VERSION = 1
 
 
 def gather_adapter_state_dict() -> dict[str, torch.Tensor] | None:
-    """The PEFT adapter, whole and on the CPU, on the master; None on the other ranks. Every rank must call it, since
-    it gathers sharded adapter tensors."""
+    """The PEFT adapter, whole, on the master; None on the other ranks. Every rank must call it, since it gathers
+    sharded adapter tensors."""
     is_master = get_world().is_master
     state_dict = {}
     for key, value in get_lora_state().adapter_state_dict().items():
         if isinstance(value, DTensor):
             value = value.full_tensor()
         if is_master:
-            state_dict[key] = value.to("cpu")
+            state_dict[key] = value
     return state_dict if is_master else None
 
 

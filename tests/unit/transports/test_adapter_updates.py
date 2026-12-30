@@ -58,7 +58,7 @@ def test_vllm_loads_an_adapter_from_memory_as_from_files(tmp_path, monkeypatch):
         _validate_classification_head_lora=lambda lora: None,
         warn_disabled_embedding_modules=lambda lora: None,
     )
-    reader = SimpleNamespace(file=None)
+    reader = SimpleNamespace(adapter=None)
     load_adapters_from_memory(manager, reader)
 
     memory = None
@@ -69,7 +69,7 @@ def test_vllm_loads_an_adapter_from_memory_as_from_files(tmp_path, monkeypatch):
         save_file({name: tensor.contiguous() for name, tensor in tensors.items()}, path / "adapter_model.safetensors")
         (path / "adapter_config.json").write_text(json.dumps(CONFIG))
         memory = pack_adapter(tensors, CONFIG, memory)
-        reader.file = unpack_adapter(memory)
+        reader.adapter = unpack_adapter(memory)
         from_files = manager._load_adapter(LoRARequest("policy", 1, str(path))).loras
         for _ in range(2):
             from_memory = manager._load_adapter(LoRARequest("policy", 1, f"{ADAPTER_PATH}{version}")).loras
