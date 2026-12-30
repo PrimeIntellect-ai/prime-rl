@@ -89,6 +89,8 @@ class TaskRequest:
     """Rollouts of the task this request asks for; None is the env's group size."""
     group_id: str | None = None
     """The group these rollouts join (a resume completing a task's landed group); None mints one."""
+    regime: str | None = None
+    """The training regime sampled for this group; None when the env has no regimes."""
 
 
 @dataclass
@@ -155,6 +157,12 @@ class GroupState:
     emitted: int = 0
     policy_version_at_start: int = 0
     group_id: uuid.UUID | None = None
+    regime: str | None = None
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Rollout checkpoints written before `regime` existed lack it in `__dict__`.
+        self.__dict__.update(state)
+        self.__dict__.setdefault("regime", None)
 
 
 @dataclass
