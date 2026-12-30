@@ -1086,3 +1086,18 @@ def test_cudnn_compressor_pool_matches_fp64_reference(compress_rate, n_series, h
     for name, eager_leaf, reference_leaf in zip(("kv", "gate", "position_bias"), eager_inputs, reference_inputs):
         assert eager_leaf.grad.dtype == torch.bfloat16
         assert_relative(eager_leaf.grad, reference_leaf.grad, bf16_eps, f"grad {name}")
+
+
+@pytest.mark.parametrize("n_slots", [1, 128, 129, 640, 2176, 4096])
+@pytest.mark.parametrize("batch", [1, 3])
+def test_flashmla_index_packing(batch, n_slots):
+    from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_sparse_attn import flat_cudnn_flashmla_indices
+
+    indices = torch.randint(-128, 35000, (batch, 17, 1, n_slots), dtype=torch.int32)
+    indices[:, 0] = -1
+    indices[:, 1, :, ::2] = -1
+    indices[:, 1, :, -1] = 17
+    expected = flat_cudnn_flashmla_indices(indices, 35000)
+    actual = flat_cudnn_flashmla_indices(indices.cuda(), 35000)
+    for got, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(got.cpu(), ref, atol=0, rtol=0)

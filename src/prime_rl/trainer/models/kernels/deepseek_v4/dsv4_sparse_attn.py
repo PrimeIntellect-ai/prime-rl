@@ -22,6 +22,8 @@ except Exception:
 import tilelang
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 
 from prime_rl.trainer.models.kernels import cudnn_flashmla_error
 from prime_rl.trainer.models.kernels.deepseek_v4 import IGNORE_SLOT
@@ -145,6 +147,21 @@ def cudnn_flashmla_slot_width(n_slots: int) -> int:
     return -(-n_slots // CUDNN_FLASHMLA_SLOT_TILE) * CUDNN_FLASHMLA_SLOT_TILE
 
 
+@triton.jit
+def _pack_flashmla_indices(
+    indices, flat, lengths, seq_len, n_positions, n_slots, width, MULTI_BATCH: tl.constexpr, BLOCK: tl.constexpr
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, BLOCK)
+    slot = tl.load(indices + row * n_slots + col, mask=col < n_slots, other=-1)
+    valid = slot >= 0
+    if MULTI_BATCH:
+        slot += (row // seq_len) * n_positions
+    tl.store(flat + row * width + col, tl.where(valid, slot, -1), mask=col < width)
+    # Missing slots can be interleaved with real ones. Use the final valid position, not a count.
+    tl.store(lengths + row, tl.max(tl.where(valid, col + 1, 0), axis=0))
+
+
 def flat_cudnn_flashmla_indices(indices: torch.Tensor, n_positions: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Tile-padded global indices into the batch-flattened KV, and each query's valid prefix length.
 
@@ -153,6 +170,22 @@ def flat_cudnn_flashmla_indices(indices: torch.Tensor, n_positions: int) -> tupl
     """
     batch, seq_len, _, n_slots = indices.shape
     width = cudnn_flashmla_slot_width(n_slots)
+    rows = batch * seq_len
+    if (
+        indices.is_cuda
+        and indices.dtype == torch.int32
+        and indices.is_contiguous()
+        and indices.shape[2] == 1
+        and 0 < width <= 4096
+        and 0 < rows * width < 2**31
+    ):
+        flat = indices.new_empty((rows, width))
+        lengths = indices.new_empty((rows,))
+        _pack_flashmla_indices[(rows,)](
+            indices, flat, lengths, seq_len, n_positions, n_slots, width, batch > 1, triton.next_power_of_2(width)
+        )
+        return flat, lengths
+
     padded = F.pad(indices, (0, width - n_slots), value=IGNORE_SLOT)
     batch_offset = torch.arange(batch, device=indices.device, dtype=indices.dtype).view(batch, 1, 1, 1) * n_positions
     is_valid_slot = padded >= 0
