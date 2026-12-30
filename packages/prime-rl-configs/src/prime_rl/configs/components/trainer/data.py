@@ -194,10 +194,16 @@ class SFTColumnsConfig(BaseConfig):
 
 
 class HFDatasetSourceConfig(BaseSourceConfig):
-    """One ``(dataset, subset, split)`` of a Hugging Face dataset."""
+    """One ``(dataset, subset, split)`` of a Hugging Face dataset, or a local ``mvcc_jsonl`` file."""
 
     dataset: str
     """HF dataset name or local path."""
+
+    format: Literal["hf", "mvcc_jsonl"] = "hf"
+    """Source format: standard Hugging Face dataset (``hf``) or pre-tokenized MVCC JSONL (``mvcc_jsonl``)."""
+
+    mvcc_program_field: str = "kv_mutation_program"
+    """JSONL field name containing the serialized MutationProgram when ``format = 'mvcc_jsonl'``."""
 
     revision: str | None = None
     """HF dataset revision to load. Ignored for a local path."""
@@ -228,6 +234,9 @@ class FakeDataConfig(BaseConfig):
 
 class SFTDataConfig(BaseDataConfig):
     """Samples drawn from one or more sources into packed rows of ``seq_len`` tokens."""
+
+    num_workers: int = Field(1, ge=0)
+    """Number of dataloader worker processes. 0 loads on the main process; >=1 prepares and pins batches in the background."""
 
     source: list[HFDatasetSourceConfig] = Field(
         default_factory=lambda: [HFDatasetSourceConfig(name="reverse-text", dataset="PrimeIntellect/Reverse-Text-SFT")],

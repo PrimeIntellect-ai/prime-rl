@@ -20,10 +20,25 @@ class SFTTrainerSection(SupervisedTrainerSection):
     val: SFTValConfig | None = None
     """Validation configuration. If None, no validation runs."""
 
+    kv_programming: bool = False
+    """Enable Inkling-2 MVCC KV-mutation replay during SFT forward passes.
+    Auto-enabled when any training or validation source sets ``format = 'mvcc_jsonl'``."""
+
+    @model_validator(mode="after")
+    def auto_setup_kv_programming(self):
+        """Auto-enable ``kv_programming`` when any SFT source uses ``format = 'mvcc_jsonl'``."""
+        has_mvcc_train = self.data.fake is None and any(s.format == "mvcc_jsonl" for s in self.data.source)
+        has_mvcc_val = self.val is not None and any(s.format == "mvcc_jsonl" for s in self.val.data.source)
+        if has_mvcc_train or has_mvcc_val:
+            self.kv_programming = True
+        return self
+
     @model_validator(mode="after")
     def validate_typed_renderer(self):
         """Require a renderer for the model whenever SFT renders real samples."""
-        if self.data.fake is not None and self.val is None:
+        train_needs_renderer = self.data.fake is None and any(s.format != "mvcc_jsonl" for s in self.data.source)
+        val_needs_renderer = self.val is not None and any(s.format != "mvcc_jsonl" for s in self.val.data.source)
+        if not train_needs_renderer and not val_needs_renderer:
             return self
 
         model_id = self.tokenizer.name or self.model.name

@@ -358,7 +358,7 @@ class SFTDataset(StatefulIterableDataset):
 
     def __init__(
         self,
-        sources: list[HFSource | FakeSource],
+        sources: list["HFSource | FakeSource | MVCCJsonlSource"],
         weights: list[float] | None = None,
         max_epochs: int | None = None,
         dp_rank: int = 0,
@@ -456,7 +456,12 @@ class SFTDataset(StatefulIterableDataset):
                 if not path.exists():
                     break
                 loaded_state = load_dataloader_state(path)
-            for key, worker in loaded_state["_snapshot"]["_worker_snapshots"].items():
+            worker_snapshots = (
+                loaded_state["_snapshot"]["_worker_snapshots"]
+                if "_snapshot" in loaded_state
+                else {"worker_0": {"dataset_state": loaded_state.get("dataset_state", {})}}
+            )
+            for key, worker in worker_snapshots.items():
                 state = worker["dataset_state"]
                 # TODO(0.14.0): require "layout", with the old_state cases of test_dataloader.py and the
                 # `data_world is None` branch of `start_together`. States saved before it have none.
@@ -465,7 +470,7 @@ class SFTDataset(StatefulIterableDataset):
                 if furthest is None or state["dataset"]["step"] > furthest["step"]:
                     furthest = state["dataset"]
         loaded = list(get_dataset_state(dataloader).values())
-        workers = dataloader.num_workers
+        workers = max(dataloader.num_workers, 1)
         layouts = [[self.dp_rank * workers + worker, self.dp_size * workers] for worker in range(workers)]
         moved = [state.get("layout") for state in loaded] != layouts
         changed = moved or mixture_changed(loaded[0].get("sources", self.mixture), self.mixture, log=False)
@@ -546,10 +551,182 @@ class SFTDataset(StatefulIterableDataset):
             yield sample
 
 
+class MVCCJsonlSource:
+    """Pre-tokenized MVCC MutationProgram JSONL source for assistant-only KV-mutation SFT.
+
+    Supports both single-agent (``segments``) and multi-agent shared-DAG (``agents``) programs.
+    Each row's token stream matches ``segment_computed_length`` exactly so ``compile_inkling2_mvcc_plan``
+    replays every live KV mutation (``evict_blocks``, ``evict_and_compact_tokens``, ``scale_kv``,
+    ``affine_kv``, ``copy_span_kv``, ``import_span_kv``, ``fork``) in a single differentiable
+    FlexAttention pass while supervising only assistant-generated tokens.
+    """
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        name: str,
+        program_field: str = "kv_mutation_program",
+        shuffle: bool = True,
+        seed: int = 0,
+        seq_len: int = 65536,
+        max_examples: int | None = None,
+    ):
+        self.logger = get_logger()
+        self.name = name
+        self.path = Path(path)
+        self.program_field = program_field
+        self.shuffle = shuffle
+        self.seed = seed
+        self.seq_len = seq_len
+
+        raw_rows: list[dict[str, Any]] = []
+        with self.path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                prog_raw = rec.get(program_field) or rec.get("mutation_program")
+                if prog_raw is None:
+                    continue
+                raw_rows.append(
+                    {
+                        "rollout_id": str(rec.get("rollout_id") or rec.get("id") or len(raw_rows)),
+                        "program_json": prog_raw if isinstance(prog_raw, str) else json.dumps(prog_raw),
+                        "kv_unit_block_size": rec.get("kv_unit_block_size"),
+                    }
+                )
+        if max_examples is not None:
+            raw_rows = raw_rows[:max_examples]
+        if not raw_rows:
+            raise ValueError(f"MVCCJsonlSource {name!r} found 0 valid rows in {self.path}")
+        self.rows = raw_rows
+        self.size = len(raw_rows)
+        self._order_pass: int | None = None
+        self._order: list[int] = list(range(self.size))
+
+    def _index_for(self, k: int) -> int:
+        pass_idx, pos = divmod(k, self.size)
+        if self.shuffle and pass_idx != self._order_pass:
+            rng = np.random.default_rng([self.seed, pass_idx])
+            self._order = rng.permutation(self.size).tolist()
+            self._order_pass = pass_idx
+        return self._order[pos]
+
+    def sample(self, k: int) -> Sample | None:
+        from prime_rl.inference.vllm.kv_mutations.mutation_program import (
+            MutationProgram,
+            program_agents,
+            program_computed_length,
+        )
+
+        row = self.rows[self._index_for(k)]
+        prog = MutationProgram.from_json(row["program_json"])
+
+        # Normalize duplicate trailing turn_idx (e.g. [0..13, 0] -> [0..14]) and resolve
+        # split-segment agent IDs (`<aid>__seg0`) in cross-agent import_span_kv references.
+        agents = program_agents(prog)
+        for ag in agents:
+            seen_t: set[int] = set()
+            for s_i, seg in enumerate(ag.segments):
+                if int(seg.turn_idx) in seen_t:
+                    seg.turn_idx = s_i
+                seen_t.add(int(seg.turn_idx))
+        if prog.is_multi_agent():
+            segs_by_key = {(ag.agent_id, int(seg.turn_idx)): seg for ag in prog.agents for seg in ag.segments}
+            for ag in prog.agents:
+                for seg in ag.segments:
+                    for op in seg.edits_after_turn:
+                        if op.op == "import_span_kv" and op.src_agent_id and op.src_turn_idx is not None:
+                            key = (op.src_agent_id, int(op.src_turn_idx))
+                            if key not in segs_by_key:
+                                prefix = f"{op.src_agent_id}__seg"
+                                matches = [
+                                    (cand_aid, cand_seg)
+                                    for (cand_aid, cand_t), cand_seg in segs_by_key.items()
+                                    if cand_aid.startswith(prefix) and cand_t == int(op.src_turn_idx)
+                                ]
+                                if matches:
+                                    op.src_agent_id = matches[0][0]
+
+        in_parts: list[int] = []
+        tgt_parts: list[int] = []
+        mask_parts: list[bool] = []
+
+        for ag in agents:
+            for seg in ag.segments:
+                in_ids = [int(t) for t in seg.input_token_ids]
+                gen_ids = [int(t) for t in seg.generated_token_ids]
+                n_in = len(in_ids)
+                n_gen = len(gen_ids)
+                if n_in == 0 and n_gen == 0:
+                    continue
+                if seg.dropped_trailing_token and n_gen > 0:
+                    seg_in = in_ids + gen_ids[:-1]
+                    if n_in > 0:
+                        seg_tgt = [0] * (n_in - 1) + gen_ids
+                        seg_mask = [False] * (n_in - 1) + [True] * n_gen
+                    else:
+                        seg_tgt = gen_ids[1:]
+                        seg_mask = [True] * (n_gen - 1)
+                else:
+                    seg_in = in_ids + gen_ids
+                    if n_in > 0 and n_gen > 0:
+                        seg_tgt = [0] * (n_in - 1) + gen_ids + [0]
+                        seg_mask = [False] * (n_in - 1) + [True] * n_gen + [False]
+                    elif n_gen > 1:
+                        seg_tgt = gen_ids[1:] + [0]
+                        seg_mask = [True] * (n_gen - 1) + [False]
+                    else:
+                        seg_tgt = [0] * len(seg_in)
+                        seg_mask = [False] * len(seg_in)
+                assert len(seg_in) == len(seg_tgt) == len(seg_mask)
+                in_parts.extend(seg_in)
+                tgt_parts.extend(seg_tgt)
+                mask_parts.extend(seg_mask)
+
+        if not in_parts:
+            return None
+
+        if len(in_parts) > self.seq_len:
+            prog = prog.truncate(self.seq_len)
+            cut = program_computed_length(prog)
+            in_parts = in_parts[:cut]
+            tgt_parts = tgt_parts[:cut]
+            mask_parts = mask_parts[:cut]
+
+        if not in_parts or not any(mask_parts):
+            self.logger.warning(
+                f"Skipping MVCC example {row['rollout_id']}: no trainable tokens within seq_len={self.seq_len}"
+            )
+            return None
+
+        total_comp = program_computed_length(prog)
+        assert len(in_parts) == total_comp, (
+            f"MVCC token mismatch on {row['rollout_id']}: len(input_ids)={len(in_parts)} != program={total_comp}"
+        )
+        unit_bs = int((prog.metadata or {}).get("unit_block_size") or row.get("kv_unit_block_size") or 64)
+        n_tok = len(in_parts)
+        return {
+            "input_ids": np.asarray(in_parts, dtype=np.int64),
+            "target_ids": np.asarray(tgt_parts, dtype=np.int64),
+            "position_ids": np.arange(n_tok, dtype=np.int64),
+            "loss_mask": np.asarray(mask_parts, dtype=bool),
+            "seq_lens": [n_tok],
+            "mm_kwargs": None,
+            "mm_token_type_ids": None,
+            "mutation_programs": [prog.to_json()],
+            "kv_unit_block_size": unit_bs,
+        }
+
+
 def load_sft_dataset(config: SFTDataConfig) -> dict[str, Dataset]:
     """Load the rows of every HF source, by source name. This is the expensive I/O step."""
     datasets = {}
     for source in config.source:
+        if source.format == "mvcc_jsonl":
+            continue
         get_logger().debug(f"Loading source {source.name}: {source.dataset} {source.subset=} {source.split=}")
         dataset = cast(
             Dataset, load_dataset(source.dataset, source.subset, split=source.split, revision=source.revision)
@@ -578,12 +755,26 @@ def setup_sft_dataset(
             seed=config.seed,
         )
         return SFTDataset([fake], dp_rank=dp_rank, dp_size=dp_size)
-    if renderer_config is None:
+    has_hf = any(source.format != "mvcc_jsonl" for source in config.source)
+    if has_hf and renderer_config is None:
         raise ValueError("SFT data requires a renderer config.")
-    if raw_datasets is None:
+    if has_hf and raw_datasets is None:
         raw_datasets = load_sft_dataset(config)
     sources = []
     for source in config.source:
+        if source.format == "mvcc_jsonl":
+            sources.append(
+                MVCCJsonlSource(
+                    source.dataset,
+                    name=source.name,
+                    program_field=source.mvcc_program_field,
+                    shuffle=config.shuffle,
+                    seed=config.seed,
+                    seq_len=config.seq_len,
+                )
+            )
+            continue
+        assert renderer_config is not None and raw_datasets is not None
         source_renderer_config = renderer_config
         if source.renderer:
             if isinstance(renderer_config, AutoRendererConfig):

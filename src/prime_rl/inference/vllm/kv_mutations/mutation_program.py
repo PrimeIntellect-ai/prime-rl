@@ -405,6 +405,11 @@ def program_agents(prog: MutationProgram) -> list[AgentTraceProgram]:
     return [AgentTraceProgram(agent_id=agent_id, segments=list(prog.segments))]
 
 
+def program_computed_length(prog: MutationProgram) -> int:
+    """Return total computed tokens across all segments of a single- or multi-agent `MutationProgram`."""
+    return sum(segment_computed_length(seg) for agent in program_agents(prog) for seg in agent.segments)
+
+
 def build_event_schedule(
     prog: MutationProgram,
     base: int,
