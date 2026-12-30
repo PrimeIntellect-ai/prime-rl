@@ -98,7 +98,7 @@ The JSON has the NIXL agent's metadata, `agent_meta_b64`, to load with NIXL, and
 
 ### Leases
 
-The copy of all weights is that of the newest version until the trainer has the next one. The trainer then waits until the orchestrator has reported the old version as installed, and for all leases on it, before it writes to its memory. A lease ends when the reader deletes it or after its `ttl_seconds`. The vLLM worker takes 20 seconds and renews the lease between its reads, by sending `RegisterWorker` and `RegisterVersionLease` again, so an engine that dies in a read delays the trainer by at most that long, and one that goes on reading is waited for. After `weight_broadcast.timeout` the trainer goes on, whatever the leases say.
+The copy of all weights is that of the newest version until the trainer has the next one. The trainer then waits until the orchestrator has reported the old version as installed, and for all leases on it, before it writes to its memory. A lease ends when the reader deletes it or after its `ttl_seconds`. The vLLM worker takes 20 seconds and renews the lease every 5 while it reads, by sending `RegisterWorker` and `RegisterVersionLease` again, so an engine that dies in a read delays the trainer by at most that long, and one that goes on reading is waited for. After `weight_broadcast.timeout` the trainer goes on, whatever the leases say.
 
 A reader that loses its lease can therefore read a mix of two versions. The piece checksums find that. The vLLM worker then reads everything again, and stops the run with an error if the weights are still wrong after three times. It never serves weights that did not pass.
 

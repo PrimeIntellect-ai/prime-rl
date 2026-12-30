@@ -1,12 +1,14 @@
 """Sparse weight updates between a trainer model and an engine model on one GPU, without ModelExpress in between."""
 
 import ctypes
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import grpc
 import pytest
 import torch
 from torch import nn
@@ -14,7 +16,8 @@ from torch import nn
 pytestmark = pytest.mark.gpu
 pytest.importorskip("modelexpress_rl")
 
-from prime_rl.inference.sparse_weights.reader import RemotePart  # noqa: E402
+from prime_rl.inference.sparse_weights import reader as sparse_reader  # noqa: E402
+from prime_rl.inference.sparse_weights.reader import RemotePart, TrainerMemory  # noqa: E402
 
 ROWS, COLS = 300, 512
 # More fp32 values than any buffer has room for at least
@@ -71,7 +74,7 @@ class Engine(nn.Module):
                 self.frozen.data[4:].fill_(0)
             else:
                 param = getattr(self, name)
-                param.data.copy_(tensor.view_as(param))
+                param.data.copy_(tensor.to(param.device).view_as(param))
 
 
 class LocalMemory:
@@ -85,9 +88,6 @@ class LocalMemory:
     @contextmanager
     def open(self, version_uid):
         yield [RemotePart("", part.memory.data_ptr(), part.previous.data_ptr(), 0) for part in self.encoder.parts]
-
-    def renew(self):
-        pass
 
     def is_from_trainer_of(self, version_uid):
         return True
@@ -306,6 +306,26 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
     assert isinstance(failed.exception(), ConnectionError)
     with pytest.raises(RuntimeError, match="Another worker of the engine failed"):
         other.result()
+
+
+def test_a_slow_read_keeps_its_lease_and_its_error(monkeypatch):
+    monkeypatch.setattr(sparse_reader, "LEASE_S", 1)
+    service = Mock()
+    service.GetWeightVersion.return_value.version.model_name = "model"
+    service.RegisterVersionLease.return_value.lease.lease_id = "lease"
+    service.DeleteVersionLease.side_effect = grpc.RpcError("the server is gone")
+    shards = [SimpleNamespace(logical_shard_id=name) for name in ("b", "a")]
+    service.ListWeightVersionShards.return_value.shards = shards
+    memory = object.__new__(TrainerMemory)
+    memory._service, memory._worker_id = service, "engine"
+    memory._parts = lambda shard: [shard.logical_shard_id]
+
+    with pytest.raises(ValueError, match="the read failed"), memory.open("version") as parts:
+        assert parts == ["a", "b"]
+        time.sleep(0.7)
+        assert service.RegisterVersionLease.call_count >= 3
+        raise ValueError("the read failed")
+    service.DeleteVersionLease.assert_called_once()
 
 
 def test_updates_that_grow_reuse_gpu_memory():

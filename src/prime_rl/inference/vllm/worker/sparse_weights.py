@@ -97,6 +97,10 @@ class InPlaceWrites(TorchDispatchMode):
         if func is torch.ops.aten.copy_.default:
             self.on_copy(*args[:2])
             return args[0]
+        if func is torch.ops.aten._to_copy.default and args[0].is_meta:
+            if kwargs.get("dtype") in (None, args[0].dtype):
+                # A loader moves a placeholder to the GPU
+                return args[0]
         for index, argument in enumerate(func._schema.arguments):
             if argument.alias_info is not None and argument.alias_info.is_write:
                 value = args[index] if index < len(args) else kwargs.get(argument.name)
@@ -142,13 +146,13 @@ def arranged_experts(model: Module, device) -> Iterator[tuple[torch.Tensor, Arra
 
 
 def recorded_writes(
-    model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]], params: dict[int, str], device
+    model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]], params: dict[int, str]
 ) -> dict[str, list[Write]]:
     """Where the model's own loader puts each of the checkpoint's tensors.
 
-    It runs on placeholder tensors, with every copy recorded instead of done, so this covers its name mapping, packing
-    (qkv, gate and up, experts) and slicing. Every copy must be of a block of rows and columns, and the loader may not
-    change weights in another way than to fill padding. ``params``: names by the id of their storage."""
+    It runs on placeholders without memory, with every copy recorded instead of done, so this covers its name mapping,
+    packing (qkv, gate and up, experts) and slicing. Every copy must be of a block of rows and columns, and the loader
+    may not change weights in another way than to fill padding. ``params``: names by the id of their storage."""
     # Weak references, so that nothing that the loader computes gets the address of a placeholder that is gone
     sources: dict[StorageWeakRef, str] = {}
     records: dict[str, list[Write]] = defaultdict(list)
@@ -194,7 +198,7 @@ def recorded_writes(
 
     def placeholders() -> Iterator[tuple[str, torch.Tensor]]:
         for name, (shape, dtype) in tensors.items():
-            tensor = torch.empty(shape, dtype=dtype, device=device)
+            tensor = torch.empty(shape, dtype=dtype, device="meta")
             sources[StorageWeakRef(tensor.untyped_storage())] = name
             yield name, tensor
 
@@ -213,7 +217,7 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
     for name, param in model.named_parameters():
         if param.storage_offset() == 0 and param.is_contiguous():
             params.setdefault(param.untyped_storage()._cdata, name)
-    writes = recorded_writes(model, tensors, params, device)
+    writes = recorded_writes(model, tensors, params)
     if kept := never_written(model, {write.param for blocks in writes.values() for write in blocks}):
         raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")
     arrangements = {

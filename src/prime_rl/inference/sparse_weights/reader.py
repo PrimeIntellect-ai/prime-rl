@@ -7,9 +7,10 @@ modelexpress 0.10.0.dev20261222, and NIXL for the reads."""
 import base64
 import hashlib
 import json
+import threading
 import uuid
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from typing import Iterator, NamedTuple
 
 import grpc
@@ -37,7 +38,7 @@ DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I64": torch.int64, "I32
 
 READ_TIMEOUT_S = 60
 LEASE_S = 20
-"""How long the trainer waits for a reader that died."""
+"""How long the trainer waits for a reader that died. One that lives renews its lease four times as often."""
 
 BATCH_BYTES = 512 * 1024**2
 """How much a worker reads at once when it reads all weights. It pins two buffers of this size then."""
@@ -78,24 +79,38 @@ class TrainerMemory:
 
     @contextmanager
     def open(self, version_uid: str) -> Iterator[list[RemotePart]]:
-        """The parts of a version. The trainer leaves them as they are until the block ends, if ``renew`` is called
-        within ``LEASE_S`` seconds."""
+        """The parts of a version. The trainer leaves them as they are until the block ends."""
         model = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version.model_name
         worker = pb.WorkerRegistration(worker_id=self._worker_id, role=pb.WORKER_ROLE_GENERATOR, model_name=model)
-        self._registration = pb.RegisterWorkerRequest(worker=worker, ttl_seconds=LEASE_S)
         lease = {"version_id": version_uid, "worker_id": self._worker_id}
-        self._lease = pb.RegisterVersionLeaseRequest(**lease, ttl_seconds=LEASE_S)
-        lease["lease_id"] = self.renew()
+
+        def hold() -> str:
+            self._service.RegisterWorker(pb.RegisterWorkerRequest(worker=worker, ttl_seconds=LEASE_S), timeout=LEASE_S)
+            request = pb.RegisterVersionLeaseRequest(**lease, ttl_seconds=LEASE_S)
+            return self._service.RegisterVersionLease(request, timeout=LEASE_S).lease.lease_id
+
+        def keep_holding() -> None:
+            while not is_done.wait(LEASE_S / 4):
+                # If this keeps failing, the checksums find what the trainer changes during a read
+                with suppress(grpc.RpcError):
+                    hold()
+
+        lease_id = hold()
+        is_done = threading.Event()
+        holder = threading.Thread(target=keep_holding, daemon=True)
+        holder.start()
         try:
             listed = self._service.ListWeightVersionShards(pb.ListWeightVersionShardsRequest(version_id=version_uid))
-            yield [part for shard in listed.shards for part in self._parts(shard)]
+            # Layouts are read once and then found by the place of their part, so that must not change
+            shards = sorted(listed.shards, key=lambda shard: shard.logical_shard_id)
+            yield [part for shard in shards for part in self._parts(shard)]
         finally:
-            self._service.DeleteVersionLease(pb.DeleteVersionLeaseRequest(**lease))
-
-    def renew(self) -> str:
-        """Hold the open version for another ``LEASE_S`` seconds."""
-        self._service.RegisterWorker(self._registration)
-        return self._service.RegisterVersionLease(self._lease).lease.lease_id
+            is_done.set()
+            holder.join()
+            # It ends by itself too, so a failure here must not hide one of the read, or fail a good one
+            with suppress(grpc.RpcError):
+                request = pb.DeleteVersionLeaseRequest(**lease, lease_id=lease_id)
+                self._service.DeleteVersionLease(request, timeout=LEASE_S)
 
     def _parts(self, shard: pb.WeightVersionShard) -> list[RemotePart]:
         """The parts of one trainer rank, from the manifest that it serves itself. Stays the same between versions."""
@@ -305,7 +320,6 @@ class SparseReader:
                 following = next(batches, None)
                 posted, changes = batch
                 self.memory.wait(posted)
-                self.memory.renew()
                 yield changes
                 batch = following
 
