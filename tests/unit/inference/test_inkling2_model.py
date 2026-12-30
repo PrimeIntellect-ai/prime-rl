@@ -1,6 +1,5 @@
 import pytest
 import torch
-from vllm.triton_utils import HAS_TRITON
 
 from prime_rl.inference.vllm.models.inkling2.configs import Inkling2ModelConfig
 
@@ -11,7 +10,7 @@ def test_loop_share_cache_roundtrip():
     assert Inkling2ModelConfig.from_dict(config.to_dict()).loop_share_cache
 
 
-@pytest.mark.skipif(not HAS_TRITON, reason="Native Inkling2 imports Triton Gluon")
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.cuda is None, reason="Requires NVIDIA CUDA")
 def test_attention_reload_preserves_storage(monkeypatch):
     from prime_rl.inference.vllm.models.inkling2 import model
 
