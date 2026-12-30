@@ -14,8 +14,9 @@ COLUMNS = {
     "Weights (GB)": lambda r: f"{r['model_gb']:.0f}",
     "Read by all GPUs (GB)": lambda r: f"{r['read_gb']:.0f}",
     "Reads per GPU": lambda r: f"{r['reads_per_worker']:,}",
-    "First update (s)": lambda r: f"{r['first_update_s']:.1f}",
-    "Update, median / max (s)": lambda r: f"{r['update_s']:.2f} / {r['update_max_s']:.2f}",
+    "First transfer (s)": lambda r: f"{r['first_update_s']:.1f}",
+    "Transfer, median / max (s)": lambda r: f"{r['update_s']:.2f} / {r['update_max_s']:.2f}",
+    "Inference paused, median (s)": lambda r: f"{r['paused_s']:.2f}",
     "Trainer blocked (s)": lambda r: f"{r['trainer_blocked_s']:.2f}",
     "GB/s": lambda r: f"{r['gb_per_s']:.0f}",
 }
