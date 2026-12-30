@@ -89,6 +89,10 @@ class TraceHead(BaseModel):
     """The orchestrator's advantages of a trace credited per token, by branch index, one
     float32 per trainable token (`assign_advantages`). Never serialized."""
     length_tokens: LengthTokens = Field(default_factory=LengthTokens)
+    turn_output_tokens: list[int] = Field(default_factory=list)
+    """Completion tokens for each model call on a trainable branch, counted once."""
+    scoring_skipped: str | None = None
+    """Why the environment skipped grading, when recorded by the verifier."""
     versions: dict[int, int] = Field(default_factory=dict)
     """Sampled tokens per policy version that sampled them (``UNLABELED``: the engine reported none)."""
 
@@ -192,7 +196,7 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
 
 def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     """Training credit and token layouts require several passes over the graph."""
-    from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
+    from prime_rl.orchestrator.algo.grpo import length_penalty_tokens, turn_output_tokens
     from prime_rl.orchestrator.algo.routing import trainable_nodes
     from prime_rl.orchestrator.trajectories import trainable_token_layout
 
@@ -208,6 +212,7 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
         length_tokens=LengthTokens(
             output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
         ),
+        turn_output_tokens=turn_output_tokens(trace),
         versions=_versions(trace),
     )
 
@@ -237,6 +242,7 @@ def trace_head(trace: vf.Trace, *, training: bool = True) -> TraceHead:
         num_output_tokens=trace.num_output_tokens,
         num_total_tokens=trace.num_total_tokens,
         is_truncated=trace.is_truncated,
+        scoring_skipped=trace.info.get("scoring_skipped"),
         **(_training_fields(trace) if training else {}),
     )
 

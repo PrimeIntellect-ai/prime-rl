@@ -20,6 +20,7 @@ from prime_rl.configs.blocks.algorithm import (
     RAEAlgoConfig,
     SFTAlgoConfig,
 )
+from prime_rl.configs.blocks.length_penalty import BudgetLengthPenaltyConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
 from prime_rl.control.types import ConfigUpdate
@@ -31,7 +32,7 @@ from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
-from prime_rl.orchestrator.credit import trace_advantage
+from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
@@ -325,6 +326,74 @@ def test_failures_and_cancellations_accumulate_until_reporting():
         assert window.errored == 8
         assert window.metrics.to_dict()["train/agg/all/dispatch_failure/mean"] == 1
         assert not s.pending_group_cancellations
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("missing", [None, "failure", "cancellation"])
+def test_budget_failure_length_requires_all_dispatched_episodes(missing):
+    async def run():
+        group_size = 3 if missing is None else 4
+        cfg = BudgetLengthPenaltyConfig(budget=100, alpha=1, failure_length="mean")
+        algo = GRPOAlgorithm(GRPOAlgoConfig(length_penalty=cfg), None)
+        s = sink(group_size=lambda _: group_size, algorithm=algo)
+        heads = []
+        for reward, tokens in [(1.0, 10), (0.0, 20), (0.0, 60)]:
+            head = episode([trace(reward=reward)])
+            head.traces[0].num_total_tokens = tokens
+            heads.append(head)
+            await s.add(head)
+        if missing == "failure":
+            await s.fail(
+                DispatchFailure(
+                    kind="train",
+                    env_name="test",
+                    group_id="g",
+                    step=1,
+                    policy_version=0,
+                    task_type="Task",
+                    task_key="key",
+                    task_hash="hash",
+                    error=vf.Error(type="TransportError", message="failed"),
+                )
+            )
+        elif missing == "cancellation":
+            await s.cancel(GroupCancellation("train", "test", "g", 1, 1, "overload"))
+        expected = [0.9, -0.4, -0.4] if missing is None else [0.9, -0.2, -0.6]
+        assert [trace_shaped_reward(head.traces[0]) for head in heads] == pytest.approx(expected)
+        s.discard_queued()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "reward,charge_failed_groups,window,expected",
+    [
+        (1.0, False, (0.0, 1.0), [0.9, 0.4]),
+        (1.0, False, (0.0, 0.9), None),
+        (0.0, False, (0.0, 1.0), None),
+        (0.0, True, (0.0, 1.0), [-0.1, -0.6]),
+    ],
+)
+def test_budget_shaping_applies_to_uniform_groups_within_pass_rate_window(
+    reward, charge_failed_groups, window, expected
+):
+    async def run():
+        cfg = BudgetLengthPenaltyConfig(budget=100, alpha=1, charge_failed_groups=charge_failed_groups)
+        algo = GRPOAlgorithm(GRPOAlgoConfig(length_penalty=cfg), None)
+        s = sink(group_size=lambda _: 2, algorithm=algo, pass_rate_window=window)
+        heads = [episode([trace(reward=reward)]) for _ in range(2)]
+        for head, tokens in zip(heads, [10, 60], strict=True):
+            head.traces[0].num_total_tokens = tokens
+            await s.add(head)
+        shaped = [trace_shaped_reward(head.traces[0]) for head in heads]
+        if expected is None:
+            assert shaped == [None, None]
+            assert not s.pending_batch
+        else:
+            assert shaped == pytest.approx(expected)
+            assert len(s.pending_batch) == 2
+        s.discard_queued()
 
     asyncio.run(run())
 

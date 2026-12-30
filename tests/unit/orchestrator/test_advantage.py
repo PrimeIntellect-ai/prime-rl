@@ -13,6 +13,7 @@ from prime_rl.configs.blocks.algorithm import (
     RAEAlgoConfig,
 )
 from prime_rl.configs.blocks.length_penalty import (
+    BudgetLengthPenaltyConfig,
     CostLengthPenaltyConfig,
     LinearLengthPenaltyConfig,
     LinearSubagentLengthPenaltyConfig,
@@ -24,6 +25,7 @@ from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.routing import assign_advantage
 from prime_rl.orchestrator.credit import trace_advantage, trace_shaped_reward
+from prime_rl.utils.logger import get_logger
 from tests.unit.orchestrator.test_train_sink import received, train_trace
 
 
@@ -302,6 +304,282 @@ def test_cost_penalty_skips_listed_stop_conditions(stop, skip_stop_conditions, e
     heads = _grpo_heads(group, length_penalty=cfg)
     assert [_scalar(head) for head in heads] == pytest.approx(expected, abs=1e-6)
     assert _shaped(heads) == pytest.approx(shaped)
+
+
+def test_budget_penalty_charges_budget_share_and_rule_breaks():
+    def group():
+        return [
+            _make_episode(1.0, 99),
+            _make_episode(1.0, 399, metrics={"breaks": 3.0}),
+            _make_episode(0.0, 99, metrics={"breaks": 30.0}),
+            _make_episode(0.0, 399),
+        ]
+
+    tokens = [episode.traces[0].num_total_tokens for episode in group()]
+    budget = 1000
+
+    def centered(shaped):
+        return [s - sum(shaped) / len(shaped) for s in shaped]
+
+    length = [0.5 * (t / budget) ** 1.5 for t in tokens]
+    cfg = BudgetLengthPenaltyConfig(budget=budget, alpha=1.5, weight=0.5)
+    # every rollout of a group with a success pays its own share of the budget: a long failure ranks below a short one
+    shaped = [r - min(1.0, c) for r, c in zip([1.0, 1.0, 0.0, 0.0], length)]
+    assert _grpo(group(), length_penalty=cfg) == pytest.approx(centered(shaped), abs=1e-6)
+
+    # charges: gamma per break and per turn of >= 300 tokens, capped together, inside the same clip
+    charged = BudgetLengthPenaltyConfig(
+        budget=budget,
+        alpha=1.5,
+        weight=0.5,
+        penalty_metrics=["breaks"],
+        penalty_weight=0.04,
+        long_turn_tokens=300,
+        long_turn_weight=0.1,
+        max_charge=0.4,
+    )
+    charges = [0.0, 0.04 * 3 + 0.1, 0.4, 0.1]
+    shaped = [r - min(1.0, c + q) for r, c, q in zip([1.0, 1.0, 0.0, 0.0], length, charges)]
+    assert _grpo(group(), length_penalty=charged) == pytest.approx(centered(shaped), abs=1e-6)
+
+    # apply_to = "solved": failures pay their charges, not their length
+    solved = charged.model_copy(update={"apply_to": "solved"})
+    shaped = [1.0 - length[0], 1.0 - length[1] - charges[1], -0.4, -0.1]
+    assert _grpo(group(), length_penalty=solved) == pytest.approx(centered(shaped), abs=1e-6)
+
+    # an ungraded rollout takes the fixed reward; a listed stop condition keeps its reward as is
+    episodes = group()
+    episodes[3].traces[0].info["scoring_skipped"] = "truncated"
+    episodes[2].traces[0].stop("max_total_tokens")
+    fixed = solved.model_copy(update={"ungraded_reward": -0.6, "skip_stop_conditions": ["max_total_tokens"]})
+    shaped = [1.0 - length[0], 1.0 - length[1] - charges[1], 0.0, -0.6]
+    assert _grpo(episodes, length_penalty=fixed) == pytest.approx(centered(shaped), abs=1e-6)
+
+    # a group where every rollout failed is charged only with charge_failed_groups
+    def failed():
+        return [_make_episode(0.0, 99), _make_episode(0.0, 399, metrics={"breaks": 2.0})]
+
+    assert _grpo(failed(), length_penalty=solved) == pytest.approx([0.0, 0.0], abs=1e-6)
+    every_group = solved.model_copy(update={"charge_failed_groups": True})
+    assert _grpo(failed(), length_penalty=every_group) == pytest.approx(centered([0.0, -0.08 - 0.1]), abs=1e-6)
+
+
+def _failure_length_group(rewards=(1.0, 0.0, 0.0)):
+    episodes = _make_group(rewards, completion_lengths=[9, 19, 59])
+    for episode in episodes:
+        episode.traces[0].stop("completed")
+    return episodes
+
+
+@pytest.mark.parametrize(
+    "mode,failed_length",
+    [("individual", [0.04, 0.36]), ("mean", [0.2, 0.2]), ("zero", [0.0, 0.0])],
+)
+@pytest.mark.parametrize("static_grade", [False, True])
+def test_budget_failure_length_shapes_only_length(mode, failed_length, static_grade):
+    episodes = _failure_length_group()
+    if static_grade:
+        for episode in episodes:
+            trace = episode.traces[0]
+            trace.rewards = {
+                "solved": vf.Reward(score=0.0, weight=0.0),
+                "static": vf.Reward(score=trace.reward, weight=1.0),
+            }
+    episodes[0].traces[0].metrics["breaks"] = 1.0
+    episodes[1].traces[0].metrics["breaks"] = 2.0
+    cfg = BudgetLengthPenaltyConfig(
+        budget=100,
+        alpha=2,
+        failure_length=mode,
+        penalty_metrics=["breaks"],
+        penalty_weight=0.1,
+        long_turn_tokens=50,
+        long_turn_weight=0.05,
+        max_charge=0.15,
+    )
+    heads = _grpo_heads(episodes, length_penalty=cfg)
+    shaped = [0.89, -0.15 - failed_length[0], -0.05 - failed_length[1]]
+    assert _shaped(heads) == pytest.approx(shaped)
+    assert [_scalar(head) for head in heads] == pytest.approx([r - sum(shaped) / 3 for r in shaped])
+
+
+@pytest.mark.parametrize("mode", ["mean", "zero"])
+@pytest.mark.parametrize(
+    "ineligible",
+    [
+        "all_failed",
+        "all_solved",
+        "one_failure",
+        "nonbinary",
+        "near_binary",
+        "conflicting_verdict",
+        "partial_group",
+        "incomplete",
+        "truncated",
+        "exempt",
+        "ungraded",
+        "absent_reward",
+        "null_reward",
+        "null_auxiliary_grade",
+        "nan_auxiliary_grade",
+        "infinite_auxiliary_grade",
+        "all_zero_weight",
+        "non_unit_grade_weight",
+        "nonfinite_grade_weight",
+        "ambiguous_reward",
+        "timeout",
+        "trace_error",
+        "episode_error",
+        "dropped",
+        "no_trainable_tokens",
+        "multiple_traces",
+        "individual_clip",
+        "mean_clip",
+        "negative_charge_metric",
+        "infinite_charge_metric",
+        "nan_charge_metric",
+        "overflowed_charge",
+    ],
+)
+def test_budget_failure_length_ineligible_groups_use_individual_costs(mode, ineligible):
+    rewards = {
+        "all_failed": (0.0, 0.0, 0.0),
+        "all_solved": (1.0, 1.0, 1.0),
+        "one_failure": (1.0, 0.0, 1.0),
+        "nonbinary": (1.0, 0.0, 0.5),
+        "near_binary": (1.0 - 1e-9, 0.0, 0.0),
+    }.get(ineligible, (1.0, 0.0, 0.0))
+    episodes = _failure_length_group(rewards)
+    trace = episodes[1].traces[0]
+    if ineligible == "incomplete":
+        trace.is_completed = False
+    elif ineligible == "conflicting_verdict":
+        trace.passed = True
+    elif ineligible == "truncated":
+        trace.stop("max_total_tokens", override=True)
+    elif ineligible == "exempt":
+        trace.stop("exempt", override=True)
+    elif ineligible == "ungraded":
+        trace.info["scoring_skipped"] = "not graded"
+    elif ineligible == "absent_reward":
+        trace.rewards.clear()
+    elif ineligible == "null_reward":
+        trace.rewards["reward"] = None
+    elif ineligible == "null_auxiliary_grade":
+        trace.rewards["solved"] = None
+    elif ineligible == "nan_auxiliary_grade":
+        trace.rewards["solved"] = vf.Reward(score=float("nan"), weight=0.0)
+    elif ineligible == "infinite_auxiliary_grade":
+        trace.rewards["solved"] = vf.Reward(score=float("inf"), weight=0.0)
+    elif ineligible == "all_zero_weight":
+        trace.rewards["reward"].weight = 0.0
+    elif ineligible == "non_unit_grade_weight":
+        trace.rewards["reward"].weight = 0.5
+    elif ineligible == "nonfinite_grade_weight":
+        trace.rewards["reward"].weight = float("nan")
+    elif ineligible == "ambiguous_reward":
+        trace.rewards.update({"format": vf.Reward(score=1.0), "reward": vf.Reward(score=-1.0)})
+    elif ineligible == "timeout":
+        trace.is_timeout = True
+    elif ineligible == "trace_error":
+        trace.ok = False
+    elif ineligible == "episode_error":
+        episodes[1].ok = False
+    elif ineligible == "dropped":
+        trace.drop("filtered")
+    elif ineligible == "multiple_traces":
+        episodes[1].traces.append(_make_episode(0.0).traces[0])
+        episodes[1].traces[-1].drop("filtered")
+    elif ineligible == "individual_clip":
+        episodes[2].traces[0].metrics["breaks"] = 0.5
+    elif ineligible == "mean_clip":
+        trace.metrics["breaks"] = 0.7
+    elif ineligible == "negative_charge_metric":
+        trace.metrics.update({"breaks": -0.05, "other_breaks": 0.15})
+    elif ineligible == "infinite_charge_metric":
+        episodes[0].traces[0].metrics["breaks"] = float("inf")
+    elif ineligible == "nan_charge_metric":
+        trace.metrics["breaks"] = float("nan")
+    elif ineligible == "overflowed_charge":
+        episodes[0].traces[0].metrics.update({"breaks": 1e308, "other_breaks": 1e308})
+
+    def score(failure_length):
+        cfg = BudgetLengthPenaltyConfig(
+            budget=100,
+            alpha=1,
+            failure_length=failure_length,
+            max_charge=0.8,
+            penalty_metrics=["breaks", "other_breaks"],
+            penalty_weight=1.0,
+            skip_stop_conditions=["exempt"],
+            ungraded_reward=-0.5,
+        )
+        heads = [episode_head(episode) for episode in episodes]
+        if ineligible == "no_trainable_tokens":
+            heads[1].traces[0].trainable_tokens = 0
+        algo = GRPOAlgorithm(GRPOAlgoConfig(length_penalty=cfg), clients=None)
+        asyncio.run(algo.score_group(heads, group_complete=ineligible != "partial_group"))
+        return _shaped(heads), [trace_advantage(head.traces[0]) for head in heads]
+
+    if ineligible in ("nan_auxiliary_grade", "infinite_auxiliary_grade", "nonfinite_grade_weight", "nan_charge_metric"):
+        for variant in (mode, "individual"):
+            with pytest.raises(ValueError, match="non-finite reward"):
+                score(variant)
+        return
+    for observed, individual in zip(score(mode), score("individual"), strict=True):
+        assert observed == pytest.approx(individual, rel=0, abs=0)
+
+
+@pytest.mark.parametrize("mode", ["mean", "zero"])
+def test_budget_failure_length_config_validation(mode):
+    with pytest.raises(ValueError, match="apply_to"):
+        BudgetLengthPenaltyConfig(budget=100, failure_length=mode, apply_to="solved")
+    with pytest.raises(ValueError, match="charge_failed_groups"):
+        BudgetLengthPenaltyConfig(budget=100, failure_length=mode, charge_failed_groups=True)
+    with pytest.raises(ValueError, match="length_weighted_baseline"):
+        GRPOAlgoConfig(
+            length_penalty=BudgetLengthPenaltyConfig(budget=100, failure_length=mode),
+            length_weighted_baseline=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "mode,effective_range,positive_failures",
+    [("individual", (0.02, 0.9), 1), ("mean", (1.72 / 3, 1.72 / 3), 0), ("zero", (0.0, 0.0), 0)],
+)
+def test_budget_group_log_reports_original_and_effective_failure_costs(mode, effective_range, positive_failures):
+    group = _make_group([1.0, 0.0, 0.0, 0.0], completion_lengths=[9, 1, 79, 89])
+    for episode in group:
+        episode.traces[0].stop("completed")
+    cfg = BudgetLengthPenaltyConfig(budget=100, alpha=1, failure_length=mode, log_group_stats=True)
+    messages = []
+    logger = get_logger()
+    sink_id = logger.add(lambda message: messages.append(message.record["message"]), level="INFO")
+    try:
+        heads = _grpo_heads(group, length_penalty=cfg)
+    finally:
+        logger.remove(sink_id)
+
+    metrics = [head.traces[0].metrics for head in heads]
+    assert all(m["grpo_budget/eligible"] == 1 for m in metrics)
+    assert "grpo_budget/positive_failure" not in metrics[0]
+    assert sum(m["grpo_budget/positive_failure"] for m in metrics[1:]) == positive_failures
+    deviation = sum(m["grpo_budget/failure_cost_deviation"] for m in metrics[1:])
+    assert deviation > 0
+    changed = sum(m["grpo_budget/failure_cost_change"] for m in metrics[1:])
+    assert changed == pytest.approx({"individual": 0, "mean": deviation, "zero": 1.72}[mode])
+
+    (message,) = [message for message in messages if message.startswith("grpo_budget_group ")]
+    fields = dict(field.split("=") for field in message.split()[1:])
+    assert fields["n"] == "4"
+    assert fields["solved"] == "1"
+    assert fields["failed"] == "3"
+    assert fields["eligible"] == "1"
+    assert fields["configured"] == fields["applied"] == mode
+    assert float(fields["original_failure_length_min"]) == pytest.approx(0.02)
+    assert float(fields["original_failure_length_max"]) == pytest.approx(0.9)
+    assert (float(fields["failure_length_min"]), float(fields["failure_length_max"])) == pytest.approx(effective_range)
+    assert int(fields["zero_grade_positive"]) == positive_failures
 
 
 def test_max_rl_mean_normalized():

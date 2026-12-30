@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import has_uniform_reward, iter_trainable_traces, pass_rate, pass_rate_skip_reason
+from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -440,10 +441,12 @@ class TrainSink(Reconfigurable):
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         skipped_outcome: str | None = None
+        algorithm = env.algorithm
         if survivors:
+            charges_uniform = isinstance(algorithm, GRPOAlgorithm) and algorithm.charges_uniform_rewards(survivors)
             skipped_outcome = skip_reason(
                 survivors,
-                skip_uniform_reward=env.algorithm.skip_uniform_reward,
+                skip_uniform_reward=algorithm.skip_uniform_reward and not charges_uniform,
                 min_pass_rate=env.config.curriculum.min_pass_rate,
                 max_pass_rate=env.config.curriculum.max_pass_rate,
                 env_name=env_name,
@@ -456,7 +459,10 @@ class TrainSink(Reconfigurable):
                     self.rollout_window.metrics.count(key, float(reason == skipped_outcome))
                 self.rollout_window.metrics.count(f"{prefix}/all/groups_without_verdict", float(no_verdict))
         if survivors and skipped_outcome is None:
-            await env.algorithm.score_group(group)
+            if isinstance(algorithm, GRPOAlgorithm) and (failures or cancellation is not None):
+                await algorithm.score_group(group, group_complete=False)
+            else:
+                await algorithm.score_group(group)
         admitted = self._admit(group) if group else False
         if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])

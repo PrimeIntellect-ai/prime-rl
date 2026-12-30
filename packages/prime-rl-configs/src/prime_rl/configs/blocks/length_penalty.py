@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, TypeAlias
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from prime_rl.configs.base import BaseConfig
 
@@ -63,7 +63,91 @@ class CostLengthPenaltyConfig(BaseConfig):
     default, since they bound every rollout alike."""
 
 
+class BudgetLengthPenaltyConfig(BaseConfig):
+    """Penalty against a token budget plus per-rollout charges, subtracted from each charged rollout's reward before
+    the GRPO baseline: ``r - clip(length + charges, 0, 1)`` with ``length = weight * (num_total_tokens / budget) **
+    alpha`` and ``charges = min(max_charge, penalty_weight * breaks + long_turn_weight * long_turns)``, where
+    ``breaks`` sums the ``penalty_metrics`` of the trace. It neither scales with the group's pass rate nor depends on
+    the rest of the group under the default individual length cost. With ``apply_to = "all"`` the length cost
+    reaches failed rollouts too. A group where every rollout failed (no positive reward) is charged only with
+    ``charge_failed_groups``. A rollout whose stop condition is in ``skip_stop_conditions`` is not charged."""
+
+    type: Literal["budget"] = "budget"
+
+    budget: int = Field(gt=0)
+    """Token budget the length cost is measured against, normally the env's ``agent.max_total_tokens``: the
+    rollout's ``num_total_tokens`` (new input counted once, plus all output) is the count that limit applies to."""
+
+    alpha: float = Field(1.5, gt=0, allow_inf_nan=False)
+    """Exponent on the budget fraction. Above 1 the cost stays small for short rollouts and rises steeply toward
+    the budget; 1 makes it linear."""
+
+    weight: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """The length cost at the budget (lambda), before the clip to 1. 0 disables the length term. Each source sets
+    its own, so sources sampled at different reasoning efforts can weigh length differently."""
+
+    apply_to: Literal["all", "solved"] = "all"
+    """Which rollouts of a charged group pay the length cost: every rollout (``"all"``), or only rollouts with
+    reward >= 1 (``"solved"``), so a failed rollout pays its charges whatever its length."""
+
+    failure_length: Literal["individual", "mean", "zero"] = "individual"
+    """In a complete binary GRPO group with a solve and at least two comparable failures, replace each
+    failure's length cost with the failures' mean or zero. Each trace needs one unit-weight binary grade
+    and may have finite zero-weight auxiliary scores. Per-rollout charges still apply. Both variants retain
+    individual costs if charge inputs are invalid or the combined penalty would clip under individual or mean costs."""
+
+    log_group_stats: bool = False
+    """Log aggregate costs per scored group. The effective cohort also reports eligibility across traces and
+    the original length-cost spread, absolute cost change and positive credit rate among eligible failures."""
+
+    penalty_metrics: list[str] = Field(default_factory=list)
+    """Trace metrics that count a rollout's rule breaks, such as a task metric counting its malformed tool calls.
+    Their sum, scaled by ``penalty_weight``, adds to the charges: the rollout keeps running and scoring, and pays
+    per break. A metric the trace lacks counts 0."""
+
+    penalty_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Charge per unit of the summed ``penalty_metrics`` (gamma). 0 disables the term."""
+
+    long_turn_tokens: int | None = Field(None, gt=0)
+    """A model call on a trainable branch that generates at least this many tokens counts as a long turn, an early
+    warning before the env's per-turn cap (e.g. 75% of it). None counts none."""
+
+    long_turn_weight: float = Field(0.0, ge=0, allow_inf_nan=False)
+    """Charge per long turn. 0 disables the term."""
+
+    max_charge: float | None = Field(None, gt=0, allow_inf_nan=False)
+    """Cap on the charges (rule breaks and long turns together). None leaves them uncapped (the clip to 1 still
+    bounds the whole penalty)."""
+
+    charge_failed_groups: bool = False
+    """Charge groups where every rollout failed too, so their rollouts differ by their charges and train. Off, such
+    a group keeps its rewards."""
+
+    ungraded_reward: float | None = Field(None, allow_inf_nan=False)
+    """Shaped reward of a charged rollout its env did not grade (verifiers ``scoring.skip``: a truncated turn, the
+    token budget, a format violation), in place of its reward minus costs. Set it below ``-max_charge`` to rank
+    such a rollout below every failure. None charges it like any other rollout."""
+
+    skip_stop_conditions: list[str] = Field(default_factory=list)
+    """Stop conditions (``Trace.stop_condition``) that exempt a rollout from the penalty, so it keeps its reward as
+    is, for example a stop the env gives a fixed reward (``scoring.skip``). Empty by default: a rollout that hits a
+    limit is scored as usual and then pays its length cost."""
+
+    @model_validator(mode="after")
+    def weights_need_their_counts(self):
+        if self.penalty_weight > 0 and not self.penalty_metrics:
+            raise ValueError("length_penalty.penalty_weight is set but penalty_metrics is empty")
+        if self.long_turn_weight > 0 and self.long_turn_tokens is None:
+            raise ValueError("length_penalty.long_turn_weight is set but long_turn_tokens is None")
+        if self.failure_length != "individual":
+            if self.apply_to != "all":
+                raise ValueError('length_penalty.failure_length requires apply_to="all"')
+            if self.charge_failed_groups:
+                raise ValueError("length_penalty.failure_length requires charge_failed_groups=False")
+        return self
+
+
 LengthPenaltyConfig: TypeAlias = Annotated[
-    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig,
+    LinearLengthPenaltyConfig | LinearSubagentLengthPenaltyConfig | CostLengthPenaltyConfig | BudgetLengthPenaltyConfig,
     Field(discriminator="type"),
 ]

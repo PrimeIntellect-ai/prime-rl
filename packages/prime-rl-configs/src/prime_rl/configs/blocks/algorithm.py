@@ -41,7 +41,7 @@ from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.client import VLLMClientConfig
-from prime_rl.configs.blocks.length_penalty import LengthPenaltyConfig
+from prime_rl.configs.blocks.length_penalty import BudgetLengthPenaltyConfig, LengthPenaltyConfig
 from prime_rl.utils.diff import Live
 
 
@@ -166,7 +166,11 @@ class GRPOAlgoConfig(BaseAlgoConfig):
     action_loss_type: ClassVar[ActionLossType] = "rl"
 
     length_penalty: Annotated[LengthPenaltyConfig | None, Live()] = None
-    """Length penalty subtracted from each reward before the GRPO baseline: a ``pass_rate``-scaled sum of output-token, input-token, and turns terms, each normalized by the group's own max. ``linear`` uses trace token counts; opt-in ``linear-subagent`` discounts semantic subagent tokens; ``cost`` instead charges each rollout ``weight`` per weighted token, with no group normalization or pass-rate scaling. Solved-all and solved-none groups, and groups outside the curriculum's pass-rate window, are never trained on or charged. None disables it. The only live field of an algorithm: a config update may change it, or turn it on or off, while the run is going."""
+    """Length penalty subtracted from each reward before the GRPO baseline. ``linear`` scales normalized output,
+    input and turn counts by the group's pass rate. ``linear-subagent`` discounts semantic subagent tokens.
+    ``cost`` charges each rollout per weighted token. ``budget`` charges a power of each rollout's token budget share
+    and optional per-rollout charges, including in solved-all groups. All options respect the curriculum's
+    pass-rate window. None disables the penalty. This field can be changed while a run is going."""
 
     @field_validator("length_penalty", mode="before")
     @classmethod
@@ -180,6 +184,16 @@ class GRPOAlgoConfig(BaseAlgoConfig):
 
     loss_aggregation: Literal["token", "prompt"] = "token"
     """How the rl loss weights tokens across prompt groups. ``token``: every loss token in the batch weighs the same, so groups with more total tokens dominate the gradient. ``prompt``: prompt-mean (MiMo-V2.6 Eq. 1) — each trainable token of group ``q`` gets rl weight ``1 / T_q`` (``T_q`` = the group's trainable tokens), and the trainer divides the rl loss by the summed weights, i.e. the number of groups. All rl envs of a run must use the same value."""
+
+    @model_validator(mode="after")
+    def validate_failure_length(self):
+        penalty = self.length_penalty
+        if isinstance(penalty, BudgetLengthPenaltyConfig) and penalty.failure_length != "individual":
+            if self.type != "grpo":
+                raise ValueError("length_penalty.failure_length requires GRPO")
+            if self.length_weighted_baseline:
+                raise ValueError("length_penalty.failure_length requires length_weighted_baseline=False")
+        return self
 
 
 class EchoAlgoConfig(GRPOAlgoConfig):
