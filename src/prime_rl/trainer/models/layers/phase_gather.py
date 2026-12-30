@@ -1,64 +1,50 @@
-"""Gather only the forward operands of resharded Mega MoE MXFP8 experts."""
+"""Forward-only MXFP8 operands through FSDP2's per-weight gather extensions."""
+
+from dataclasses import dataclass
 
 import torch
 from torch.distributed.fsdp import FSDPModule
-from torch.distributed.fsdp._fully_shard._fsdp_collectives import DefaultAllGather
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
-from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
-
-from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master
+from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
 
 
-class ForwardRowGather(DefaultAllGather):
-    def __init__(self, params: FSDPParamGroup):
-        self.params = params
-        # FSDP packs each weight as [rows, row scales, columns, column scales].
-        # Each layout has one E4M3 byte per element and one scale byte per 32.
-        self.sizes = []
-        for param in params.fsdp_params:
-            weight = param._sharded_local_tensor
-            if (
-                weight.ndim != 3
-                or weight.numel() % 128
-                or param.fsdp_placement.dim != 0
-                or param._orig_size[0] % param.mesh_info.shard_mesh_size
-            ):
-                raise ValueError(
-                    "MXFP8 forward row gathering requires evenly sharded whole experts and whole scale packs"
-                )
-            self.sizes.append(weight.numel() + weight.numel() // 32)
+@dataclass
+class ForwardRows:
+    """Keep the four persistent views while FSDP packs and copies out only two."""
 
-    def __call__(self, output_tensor, input_tensor, group, async_op=False):
-        g = self.params
-        stride = 2 * sum(self.sizes)
+    param: FSDPParam
+    outputs: list[torch.Tensor]
+
+    @classmethod
+    def select(cls, module: torch.nn.Module, weight: torch.Tensor) -> "ForwardRows | None":
+        group = getattr(module, "_mxfp8_row_group", None)
         if (
-            async_op
-            or g._training_state != TrainingState.FORWARD
-            or not g._reshard_after_forward
-            or g._use_post_forward_mesh
-            or not g.unshard_in_backward
-            or input_tensor.dtype != torch.uint8
-            or input_tensor.shape != (stride,)
-            or output_tensor.shape != (group.size() * stride,)
+            group is None
+            or group._training_state != TrainingState.FORWARD
+            or not group._reshard_after_forward
+            or group._use_post_forward_mesh
+            or not group.unshard_in_backward
         ):
-            return super().__call__(output_tensor, input_tensor, group, async_op=async_op)
+            return None
+        for param in group.fsdp_params:
+            if param._sharded_local_tensor is weight:
+                outputs = param.all_gather_outputs
+                # The first gather establishes all four views on the unsharded weight.
+                if len(outputs) != 4:
+                    return None
+                param.all_gather_outputs = outputs[:2]
+                return cls(param, outputs)
+        return None
 
-        # The input can alias the local rank's slice of output. Pack before writing any rows.
-        chunks = input_tensor.split([2 * n for n in self.sizes])
-        payload = torch.cat([chunk[:n] for chunk, n in zip(chunks, self.sizes, strict=True)])
-        rows = payload.new_empty((group.size(), payload.numel()))
-        super().__call__(rows.flatten(), payload, group, async_op=False)
-
-        # Keep FSDP's layout and views. Forward only reads rows. The backward
-        # unshard fills both orientations before recomputation and input gradients.
-        target = output_tensor.view(group.size(), stride)
-        offset = 0
-        for part in rows.split(self.sizes, dim=1):
-            target.narrow(1, offset, part.size(1)).copy_(part)
-            offset += 2 * part.size(1)
+    def restore(self) -> None:
+        self.param.all_gather_outputs = self.outputs
+        # Compiled forwards can still receive both views as arguments. Keep their storage valid.
+        self.param.alloc_all_gather_outputs()
 
 
 def use_forward_row_gather(model: torch.nn.Module) -> int:
+    from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master
+
     states = dict.fromkeys(m._get_fsdp_state() for m in model.modules() if isinstance(m, FSDPModule))
     groups = [
         group
@@ -70,7 +56,14 @@ def use_forward_row_gather(model: torch.nn.Module) -> int:
     if not groups:
         raise ValueError("Forward row gathering requires sharded Mega MoE MXFP8 expert weights")
     for group in groups:
-        if type(group._all_gather_comm) is not DefaultAllGather:
-            raise ValueError("Forward row gathering requires the default FSDP all-gather")
-        group._all_gather_comm = ForwardRowGather(group)
+        for param in group.fsdp_params:
+            weight = param._sharded_local_tensor
+            if (
+                weight.ndim != 3
+                or param.fsdp_placement.dim != 0
+                or param._orig_size[0] % group.mesh_info.shard_mesh_size
+            ):
+                raise ValueError("MXFP8 forward row gathering requires evenly sharded whole experts")
+            # Full offload can replace the local master during setup. The owning module survives that cast.
+            param._module_info.module._mxfp8_row_group = group
     return len(groups)
