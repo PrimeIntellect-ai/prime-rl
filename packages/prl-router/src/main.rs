@@ -466,16 +466,20 @@ impl Router {
                     "routed experts under P/D need a non-streaming request: the router joins prefill's and decode's rows",
                 );
             }
-            let decode_body =
-                match pd::decode_body(&fields, prefill.kv_transfer_params, routed_experts_start) {
-                    Ok(body) => body,
-                    Err(e) => {
-                        return text(
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("building the decode request: {e}"),
-                        )
-                    }
-                };
+            let decode_body = match pd::decode_body(
+                &fields,
+                &path,
+                prefill.kv_transfer_params,
+                routed_experts_start,
+            ) {
+                Ok(body) => body,
+                Err(e) => {
+                    return text(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("building the decode request: {e}"),
+                    )
+                }
+            };
             let decode_lease = decode_pool.acquire(session.as_deref());
             let decode = match self.upstream_request(
                 &decode_lease,

@@ -18,6 +18,7 @@ from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
 from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
+from prime_rl.configs.components.trainer.optim import RLAdamWConfig, RLOptimizerConfig
 
 
 class TrainerSection(BaseTrainerConfig):
@@ -25,14 +26,22 @@ class TrainerSection(BaseTrainerConfig):
 
     # RL keeps the pretrained router.
     auto_freeze_moe_router = True
-    # RL optimizes the reward objective, not a fixed dataset; L2 decay toward zero fights it.
-    auto_weight_decay = 0.0
+
+    optim: RLOptimizerConfig = RLAdamWConfig()
+    """Optimizer: the RL trainer's own optimizer variants, whose defaults override the base ones where RL differs."""
 
     data: DataLoaderConfig = DataLoaderConfig()
     """How the trainer loads the micro batches of each step."""
 
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
+
+    @model_validator(mode="after")
+    def refuse_zigzag_cp(self):
+        # The RL step shards label supports and routed-expert replays as contiguous CP slices.
+        if self.model.cp_layout != "contiguous":
+            raise ValueError(f"model.cp_layout = {self.model.cp_layout!r} is supported by SFT and pretraining, not RL")
+        return self
 
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,

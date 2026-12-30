@@ -8,31 +8,31 @@ from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, t
 from prime_rl.configs.components.trainer.data import PretrainDataConfig, ValConfig
 from prime_rl.configs.components.trainer.model import InitConfig, ScratchInit, TrainerModelConfig
 from prime_rl.configs.components.trainer.optim import (
-    AdamWConfig,
     ConstantSchedulerConfig,
     CosineSchedulerConfig,
-    DimuonConfig,
     LinearSchedulerConfig,
-    MuonConfig,
-    SignSGDConfig,
+    SFTAdamWConfig,
+    SFTDimuonConfig,
+    SFTMuonConfig,
+    SFTSignSGDConfig,
 )
 
 
-class PretrainAdamWConfig(AdamWConfig):
+class PretrainAdamWConfig(SFTAdamWConfig):
     """AdamW optimizer, with a peak learning rate for pretraining."""
 
     lr: float = Field(1e-3, ge=0)
     """Peak learning rate."""
 
 
-class PretrainMuonConfig(MuonConfig):
+class PretrainMuonConfig(SFTMuonConfig):
     """Muon optimizer, with a peak learning rate for pretraining."""
 
     lr: float = Field(1e-3, ge=0)
     """Peak learning rate."""
 
 
-class PretrainDimuonConfig(DimuonConfig):
+class PretrainDimuonConfig(SFTDimuonConfig):
     """Dimuon optimizer, with a peak learning rate for pretraining."""
 
     lr: float = Field(1e-3, ge=0)
@@ -40,7 +40,7 @@ class PretrainDimuonConfig(DimuonConfig):
 
 
 PretrainOptimizerConfig: TypeAlias = Annotated[
-    PretrainAdamWConfig | PretrainMuonConfig | PretrainDimuonConfig | SignSGDConfig, Field(discriminator="type")
+    PretrainAdamWConfig | PretrainMuonConfig | PretrainDimuonConfig | SFTSignSGDConfig, Field(discriminator="type")
 ]
 
 

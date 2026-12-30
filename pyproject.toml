@@ -147,12 +147,11 @@ dev = [
 ]
 
 [tool.uv]
-# Enforce a uv version that supports the friendly-duration form
-# (`"7 days"`) in the static pyproject parser. Older uvs silently parse
-# the value as an RFC 3339 date, emit a TOML parse warning, and proceed
-# *without* the cooldown — bypassing this security policy.
-required-version = ">=0.11.1"
+# Require support for scoped dependency overrides and the rolling
+# release cooldown so older uv versions cannot skip either policy.
+required-version = ">=0.11.25"
 exclude-newer = "7 days"
+exclude-dependencies = ["orjson"]
 no-build-isolation-package = ["flash-attn"]
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
@@ -160,6 +159,11 @@ environments = [
     "sys_platform == 'darwin' and platform_machine == 'arm64'",
 ]
 override-dependencies = [
+    # Keep the orjson import working for these packages, including standalone
+    # environment installs. Revisit before meteorjson support ends on 2027-05-31.
+    { package = { name = "vllm", version = "0.35.0" }, dependencies = ["meteorjson[orjson]>=3.13.0,<4"] },
+    { package = { name = "i3-code" }, dependencies = ["meteorjson[orjson]>=3.13.0,<4"] },
+    { package = { name = "trace-cheating-recall-500" }, dependencies = ["meteorjson[orjson]>=3.13.0,<4"] },
     # Keep vLLM's TileLang version; Nemotron uses Mamba-2's Triton kernels.
     "tilelang==0.1.12",
     # Shared by vLLM, TileLang, and the pinned FlashAttention 4 runtime.
@@ -271,6 +275,8 @@ prl-router = false
 deep-select = false
 
 [tool.uv.sources]
+# Use the msgspec-based SDK until prime-runs 0.1.8 is published.
+prime-runs = { git = "https://github.com/PrimeIntellect-ai/prime", subdirectory = "packages/prime-runs", rev = "2c3a7cb" }
 prime-rl-configs = { path = "packages/prime-rl-configs", editable = true }
 # prime-rl consumes `verifiers.v1` (incl. the built-in harnesses/tasksets); env tasksets
 # live under deps/{verifiers,prime-envs}/environments.
