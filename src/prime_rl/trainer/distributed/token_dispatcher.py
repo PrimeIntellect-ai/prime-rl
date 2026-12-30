@@ -18,6 +18,8 @@ class ExpertFunction(Protocol):
 
 
 class TokenDispatcher(Protocol):
+    def plan(self, selected_experts_indices: torch.Tensor) -> object | None: ...
+
     def run(
         self,
         x: torch.Tensor,
@@ -26,12 +28,16 @@ class TokenDispatcher(Protocol):
         experts: ExpertFunction,
         *,
         score_before_experts: bool,
+        plan: object | None = None,
     ) -> torch.Tensor: ...
 
 
 class FusedTokenDispatcher:
     """Passes undispatched tokens and their routing to an expert compute that dispatches and combines them itself."""
 
+    def plan(self, selected_experts_indices: torch.Tensor) -> None:
+        return None
+
     def run(
         self,
         x: torch.Tensor,
@@ -40,6 +46,7 @@ class FusedTokenDispatcher:
         experts: ExpertFunction,
         *,
         score_before_experts: bool,
+        plan: None = None,
     ) -> torch.Tensor:
         if score_before_experts:
             raise ValueError(
@@ -72,6 +79,16 @@ class TokenDispatcherBase(ABC, Generic[DispatchState]):
     @abstractmethod
     def combine(self, routed_output: torch.Tensor, state: DispatchState) -> torch.Tensor: ...
 
+    def plan(self, selected_experts_indices: torch.Tensor) -> object | None:
+        """What the dispatch starts from the routing alone, before the experts' input exists, for `run` to finish
+        (`dispatch_planned`); None for a dispatch that starts with its input."""
+        return None
+
+    def dispatch_planned(
+        self, plan: object, x: torch.Tensor, top_scores: torch.Tensor, *, score_before_experts: bool
+    ) -> tuple[torch.Tensor, torch.Tensor, DispatchState]:
+        raise NotImplementedError(f"{type(self).__name__} plans no dispatch")
+
     def run(
         self,
         x: torch.Tensor,
@@ -80,15 +97,30 @@ class TokenDispatcherBase(ABC, Generic[DispatchState]):
         experts: ExpertFunction,
         *,
         score_before_experts: bool,
+        plan: object | None = None,
     ) -> torch.Tensor:
-        routed_input, num_tokens_per_expert, state = self.dispatch(
-            x,
-            top_scores,
-            selected_experts_indices,
-            score_before_experts=score_before_experts,
-        )
-        routed_output = experts(routed_input, num_tokens_per_expert)
+        if plan is None:
+            routed_input, num_tokens_per_expert, state = self.dispatch(
+                x,
+                top_scores,
+                selected_experts_indices,
+                score_before_experts=score_before_experts,
+            )
+        else:
+            routed_input, num_tokens_per_expert, state = self.dispatch_planned(
+                plan, x, top_scores, score_before_experts=score_before_experts
+            )
+        host_aligned_rows_per_expert = self.host_aligned_rows_per_expert(state)
+        if host_aligned_rows_per_expert is None:
+            routed_output = experts(routed_input, num_tokens_per_expert)
+        else:
+            routed_output = experts(routed_input, num_tokens_per_expert, host_aligned_rows_per_expert)
         return self.combine(routed_output, state)
+
+    def host_aligned_rows_per_expert(self, state: DispatchState) -> torch.Tensor | None:
+        """The per-expert row counts after alignment padding (``diff(offs)``) as a CPU tensor, if the dispatch copies
+        them to the host anyway; the experts then get it as a second routing tensor."""
+        return None
 
 
 @dataclass(frozen=True)
@@ -110,6 +142,12 @@ class TorchDispatchState(LocalDispatchState):
     input_splits: torch.Tensor
     output_splits: torch.Tensor
     num_routed_tokens: int
+    host_aligned_rows_per_expert: torch.Tensor
+
+
+def aligned_rows_per_expert(counts: torch.Tensor, alignment: int) -> torch.Tensor:
+    """The rows per expert ``permute_for_grouped_gemm`` lays out for ``counts`` routes per expert."""
+    return (counts.clamp(min=alignment) + alignment - 1) // alignment * alignment
 
 
 def permute_for_grouped_gemm(
@@ -345,12 +383,20 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
         ep_degree = self.group.size()
         with torch.no_grad():
             num_tokens_per_expert_group = all_to_all_counts(num_tokens_per_expert, self.group)
-            input_splits, output_splits = torch.stack(
+            # Transfer to CPU now once, so a2a can read this without sync: the split sizes, then the aligned rows per
+            # local expert, which the expert compute may need on the host.
+            host = torch.cat(
                 (
                     num_tokens_per_expert.view(ep_degree, -1).sum(dim=1),
                     num_tokens_per_expert_group.view(ep_degree, -1).sum(dim=1),
+                    aligned_rows_per_expert(
+                        num_tokens_per_expert_group.view(ep_degree, -1).sum(dim=0), self.token_group_alignment
+                    ),
                 )
-            ).cpu()  # Transfer to CPU now once, so a2a can read this without sync
+            ).cpu()
+        input_splits = host[:ep_degree]
+        output_splits = host[ep_degree : 2 * ep_degree]
+        host_aligned_rows_per_expert = host[2 * ep_degree :]
 
         num_routed_tokens = routed_input.shape[0]
         num_received_tokens = int(output_splits.sum())
@@ -371,8 +417,12 @@ class TorchTokenDispatcher(TokenDispatcherBase[TorchDispatchState]):
             input_splits=input_splits,
             output_splits=output_splits,
             num_routed_tokens=num_routed_tokens,
+            host_aligned_rows_per_expert=host_aligned_rows_per_expert,
         )
         return routed_input, num_tokens_per_expert, state
+
+    def host_aligned_rows_per_expert(self, state: TorchDispatchState) -> torch.Tensor:
+        return state.host_aligned_rows_per_expert
 
     def combine(self, routed_output: torch.Tensor, state: TorchDispatchState) -> torch.Tensor:
         routed_output = unpermute_from_grouped_gemm(routed_output, state.permutation)

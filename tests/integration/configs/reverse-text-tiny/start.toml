@@ -1,0 +1,45 @@
+# A short reverse-text RL run for the tiny GPU CI job: 5 steps of 32 samples, no checkpoint.
+max_steps = 5
+seq_len = 2048
+
+[model]
+name = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-SFT"
+
+[trainer.model]
+# The tiny SFT test covers the compiled trainer
+compile = "None"
+
+[trainer.optim]
+lr = 3e-6
+
+[orchestrator]
+batch_size = 32
+
+[orchestrator.train]
+group_size = 8
+
+[orchestrator.concurrency]
+max_inflight = 32
+
+[orchestrator.train.sampling]
+max_completion_tokens = 128
+
+[[orchestrator.train.source]]
+name = "reverse-text"
+env.taskset.id = "reverse-text"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+# A second worker starts so slowly on a busy CI machine that its rollouts train many steps late
+serve.pool = { type = "elastic", max_workers = 1 }
+
+[inference]
+
+[inference.vllm]
+# CUDA graph capture, torch.compile and FlashInfer autotuning take longer at startup than they save in five steps
+enforce_eager = true
+enable_flashinfer_autotune = false
+
+# PrimeIntellect Qwen3 fine-tune - select its renderer explicitly (the -SFT
+# suffix misses the MODEL_RENDERER_MAP exact match).
+[orchestrator.renderer]
+name = "prime-qwen3"

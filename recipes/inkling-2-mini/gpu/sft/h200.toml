@@ -1,0 +1,20 @@
+# H200 overlay for sft.toml: 1 trainer node, cp 8, ep 8. Same trainer setup as gpu/rl/h200.toml;
+# not tested as SFT.
+#
+#   uv run sft @ recipes/inkling-2-mini/sft.toml @ recipes/inkling-2-mini/gpu/sft/h200.toml @ recipes/data/sft/math.toml
+
+# The first step compiles for about 15 minutes.
+dist_timeout_seconds = 1800
+
+[model]
+cp = 8
+ep = 8
+
+[data]
+# Two packed rows per data-parallel rank per step (1 rank at cp 8).
+batch_size = 2
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 1

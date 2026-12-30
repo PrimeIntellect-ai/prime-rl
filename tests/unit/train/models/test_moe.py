@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from prime_rl.configs.trainer import ModelConfig
+from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.trainer.distributed.token_dispatcher import LocalTokenDispatcher
 from prime_rl.trainer.model import compute_expert_load_stats, is_tt_moe_model
 from prime_rl.trainer.models.fusions import fuse_gate_up_projections
@@ -87,7 +87,7 @@ def test_unselected_moe_uses_bf16_without_loading_compute_backend(selection, com
     model = torch.nn.Module()
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([torch.nn.Identity(), moe])
-    config = ModelConfig.model_validate({"moe": {"compute": {**compute, "apply_to": selection}}})
+    config = TrainerModelConfig.model_validate({"moe": {"compute": {**compute, "apply_to": selection}}})
     dims = ParallelDims(dp_replicate=1, dp_shard=1, cp=1, pp=1, ep=1, world_size=1)
 
     configure_moe_runtime(model, config, dims)
@@ -103,7 +103,7 @@ def test_mega_moe_dispatch_requires_expert_parallelism():
     model = torch.nn.Module()
     model.model = torch.nn.Module()
     model.model.layers = torch.nn.ModuleList([moe])
-    config = ModelConfig.model_validate({"moe": {"dispatch": {"type": "mega_moe"}}})
+    config = TrainerModelConfig.model_validate({"moe": {"dispatch": {"type": "mega_moe"}}})
     dims = ParallelDims(dp_replicate=1, dp_shard=1, cp=1, pp=1, ep=1, world_size=1)
 
     with pytest.raises(ValueError, match="expert-parallel group"):

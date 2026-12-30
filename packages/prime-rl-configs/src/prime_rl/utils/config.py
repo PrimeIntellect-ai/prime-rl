@@ -1,49 +1,9 @@
 import json
-import os
 import sys
 import tomllib
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
-from pydantic_config import BaseConfig as BaseConfig  # noqa: F401
 from pydantic_config import cli  # noqa: F401
-
-if TYPE_CHECKING:
-    from prime_rl.configs.rl import RLConfig
-
-
-def default_output_dir() -> Path:
-    """Default output directory: ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
-    return Path(os.environ.get("PRL_OUTPUT_DIR", "outputs"))
-
-
-def dump_resolved_config(config: BaseModel, exclude: set[str] | dict[str, Any] | None = None) -> dict:
-    """Dump a resolved config for a machine-written JSON artifact.
-
-    Resolved configs are written as JSON, not TOML: JSON keeps nulls, so explicit None
-    overrides (e.g. ``--trainer.optim.max-norm None``) round-trip exactly on re-parse.
-    Hand-written configs stay TOML (sparse, commented); the format split is the marker.
-    """
-    return config.model_dump(exclude=exclude, mode="json")
-
-
-def dump_rl_components(config: "RLConfig") -> dict[str, dict]:
-    """Serialize a validated RL config without importing launchers or writing files.
-
-    Keep arbitrary schema fields and explicit nulls. Hosted compilers can use
-    this from the CPU-only configs distribution, alongside the local launcher.
-    """
-    components = {
-        "trainer": dump_resolved_config(config.trainer),
-        "orchestrator": dump_resolved_config(config.orchestrator),
-    }
-    if config.inference is not None:
-        inference = dump_resolved_config(config.inference, exclude={"deployment", "slurm", "output_dir", "dry_run"})
-        if config.deployment.type == "multi_node":
-            inference["router"] = None
-        components["inference"] = inference
-    return components
 
 
 def find_package_resource(subdir: str) -> Path | None:
@@ -60,24 +20,6 @@ def find_package_resource(subdir: str) -> Path | None:
         if candidate.is_dir():
             return candidate
     return None
-
-
-def rgetattr(obj: Any, attr_path: str) -> Any:
-    """Recursive getattr for dotted paths: rgetattr(cfg, "trainer.model.name")."""
-    current = obj
-    for attr in attr_path.split("."):
-        if not hasattr(current, attr):
-            raise AttributeError(f"'{type(current).__name__}' object has no attribute '{attr}'")
-        current = getattr(current, attr)
-    return current
-
-
-def rsetattr(obj: Any, attr_path: str, value: Any) -> None:
-    """Recursive setattr for dotted paths: rsetattr(cfg, "trainer.model.name", "foo")."""
-    if "." not in attr_path:
-        return setattr(obj, attr_path, value)
-    parent_path, attr = attr_path.rsplit(".", 1)
-    setattr(rgetattr(obj, parent_path), attr, value)
 
 
 MODES = ("rl", "sft", "pretrain", "eval")

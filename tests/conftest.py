@@ -11,6 +11,30 @@ from prime_rl.utils.logger import reset_logger, setup_logger
 from prime_rl.utils.process import cleanup_process
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--shard",
+        metavar="I/N",
+        help="Run only shard I of N (1-based) of the selected tests, e.g. to split CI across runners.",
+    )
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    shard = config.getoption("--shard")
+    if shard is None:
+        return
+    index, count = (int(part) for part in shard.split("/"))
+    if not 1 <= index <= count:
+        raise pytest.UsageError(f"--shard {shard}: I must be between 1 and N")
+    # Deal tests out round-robin: the slow ones are parametrized, so their cases spread
+    # across shards instead of piling into the shard that holds their file.
+    kept = items[index - 1 :: count]
+    kept_ids = {id(item) for item in kept}
+    config.hook.pytest_deselected(items=[item for item in items if id(item) not in kept_ids])
+    items[:] = kept
+
+
 @pytest.fixture(autouse=True)
 def setup_logging():
     """Auto-fixture to setup logger between tests"""

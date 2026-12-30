@@ -5,10 +5,10 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
 
-from prime_rl.configs.diff import ConfigChange
+from prime_rl.utils.diff import ConfigChange
 
 if TYPE_CHECKING:
-    from prime_rl.configs.orchestrator import OrchestratorConfig
+    from prime_rl.configs.components.orchestrator import OrchestratorConfig
 
 ActionState = Literal["pending", "accepted", "committed", "applied"]
 """A pause or checkpoint goes pending -> accepted -> committed, a config update pending -> applied."""
@@ -50,10 +50,25 @@ class ConfigSnapshot(BaseModel):
     config: dict[str, Any]
 
 
+TransferDirection = Literal["upload", "download"]
+CheckpointPhase = Literal["saving", "on_disk", "uploading", "downloading", "ready", "failed"]
+
+
+class TransferProgress(BaseModel):
+    direction: TransferDirection
+    bytes_transferred: int
+    bytes_total: int = 0
+    rate_bytes_per_sec: int = 0
+    eta_seconds: int | None = None
+
+
 class CheckpointStatus(BaseModel):
     step: int
     complete: bool
     """Whether the trainer finished saving the step, which DCP marks by writing ``trainer/.metadata`` last."""
+    phase: CheckpointPhase | None = None
+    storage_url: str | None = None
+    transfer: TransferProgress | None = None
 
 
 class CheckpointList(BaseModel):

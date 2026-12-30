@@ -3,6 +3,7 @@ from collections.abc import Iterable
 from functools import wraps
 
 import torch
+from torch import nn
 
 
 def patch_qwen38_weight_loading() -> None:
@@ -63,7 +64,7 @@ def patch_qwen38_weight_loading() -> None:
                         if overlap is None:
                             skipped.add("ngram_embedding.weight")
                             continue
-                        # Preserve symbolic tensor subclasses used to trace NIXL transfers.
+                        # Preserve symbolic tensor subclasses used to trace ModelExpress transfers.
                         if live_weight is not None and type(weight) is torch.Tensor:
                             rows = weight.narrow(0, overlap.source_start, overlap.row_count)
                             live_weight.narrow(0, overlap.destination_start, overlap.row_count).copy_(rows)
@@ -84,3 +85,41 @@ def patch_qwen38_weight_loading() -> None:
 
     load_weights._prime_rl_filters_ple_shards = True
     Qwen4ExpNGramEmbedding.load_weights = load_weights
+
+
+def patch_shared_ple_capture() -> None:
+    """Let ModelExpress trace the loader of an n-gram table that data-parallel replicas share.
+
+    vLLM maps a CPU-offloaded table once per node, lets only the first replica load it, and makes the replicas wait for
+    each other on every shard. ModelExpress traces the loader on each replica separately, so a wait would never end. The
+    other replicas record no write, and ``patch_untrained_weight_capture`` lets their updates leave the table out.
+    """
+    from vllm.models.qwen4_exp.common.ngram_embedding import (
+        Qwen4ExpPLEPinnedHostEmbedding,
+        Qwen4ExpPLESharedHostEmbedding,
+    )
+
+    original_weight_loader = Qwen4ExpPLESharedHostEmbedding.weight_loader
+    if getattr(original_weight_loader, "_prime_rl_traces_without_waiting", False):
+        return
+
+    @wraps(original_weight_loader)
+    def weight_loader(self, param, loaded_weight, checkpoint_start=None):
+        # ModelExpress traces with a tensor subclass
+        if type(loaded_weight) is torch.Tensor:
+            return original_weight_loader(self, param, loaded_weight, checkpoint_start)
+        if not hasattr(param, "shared_host_file") or self._shared_group.rank_in_group == 0:
+            Qwen4ExpPLEPinnedHostEmbedding.weight_loader(self, param, loaded_weight, checkpoint_start)
+
+    weight_loader._prime_rl_traces_without_waiting = True
+    Qwen4ExpPLESharedHostEmbedding.weight_loader = weight_loader
+
+
+def install_host_tables_in_place(model: nn.Module) -> None:
+    """Let ModelExpress updates write an unquantized CPU n-gram table directly. vLLM's reload would otherwise allocate a
+    second table on every replica for each update, and copy it over the live one."""
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEPinnedHostEmbedding
+
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpPLEPinnedHostEmbedding) and [*dict(module.named_parameters())] == ["weight"]:
+            module._skip_layerwise_reload = True

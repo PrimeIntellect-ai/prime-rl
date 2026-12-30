@@ -1,0 +1,30 @@
+# B300 overlay for sft.toml: one 8-node FSDP island, cp 8, MXFP8, no CPU offload: the trainer of
+# gpu/rl/b200.toml. Not tested as SFT or on B300.
+#
+#   uv run sft @ recipes/deepseek-v4-flash-0731/sft.toml @ recipes/deepseek-v4-flash-0731/gpu/sft/b300.toml @ recipes/data/sft/math.toml
+
+dist_timeout_seconds = 14400
+
+[model]
+# Ring CP. 262144 / 8 = 32k tokens per rank.
+cp = 8
+offload = "none"
+ac_offloading = "None"
+
+# What vLLM keeps bf16 (wo_a, compressors, indexer, router, lm_head) stays bf16 here too.
+[model.quantization]
+type = "mxfp8"
+recipe = "mxfp8_rceil_wgrad_with_hp"
+extra_ignore_patterns = ["o_a_proj", 'compressor\.', 'indexer\.']
+
+[model.moe.compute]
+type = "mxfp8"
+
+[data]
+# batch_size * cp must divide by world_size * micro_batch_size (64 GPUs).
+batch_size = 32
+micro_batch_size = 1
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 8

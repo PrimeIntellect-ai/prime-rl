@@ -1,11 +1,7 @@
 import pytest
 import torch
 
-from prime_rl.configs.trainer import (
-    CustomLossConfig,
-    IcePopLossConfig,
-    IPOLossConfig,
-)
+from prime_rl.configs.components.trainer.loss import CustomLossConfig, IcePopLossConfig, IPOLossConfig
 from prime_rl.trainer.models.layers.lm_head import TokenSupport
 from prime_rl.trainer.rl.loss import (
     IcePopLoss,

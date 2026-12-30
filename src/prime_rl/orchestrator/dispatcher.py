@@ -2,9 +2,8 @@
 
 - Capacity (``max_inflight``) is shared across train + eval. One permit is
   one episode: one ``run`` request against an env worker pool. The cap is dynamic —
-  the concurrency controller moves it via ``set_limit``; refills are
-  burst-capped so a raised (or drained) cap never lands all its prefills at
-  once.
+  the concurrency controller moves it via ``set_limit``. Training smooths
+  refills across several windows. A dedicated eval fills its cap immediately.
 - Optional rate limiting via ``AsyncLimiter(dispatch_per_minute, 60)``, one token per episode.
 - A finished train rollout of a complete group keeps its permit until the
   trainer takes it, past a buffer of ``BUFFERED_BATCHES`` batches
@@ -14,16 +13,18 @@
   keeps it fed (``trainer_target``). Both only block opening train groups; eval
   and open groups schedule as before, and the concurrency controller sees only
   the episodes in flight.
-- Every dispatched attempt reaches ``out_q`` exactly once: as the native
-  episode returned by the environment, as a ``DispatchFailure`` when no
-  episode was produced, or under the group's ``GroupCancellation`` when the
-  orchestrator abandons it.
+- Every dispatched attempt reaches ``out_q`` exactly once: as the head of the
+  episode the environment returned (its env worker keeps the episode), as a
+  ``DispatchFailure`` when no episode was produced, or under the group's
+  ``GroupCancellation`` when the orchestrator abandons it.
 - ``DispatcherMode.PREFER_TRAIN`` / ``PREFER_EVAL`` controls which kind to
   schedule next. Transitions are level-triggered (driven by the eval
   source's emptiness), so in-flight episodes of the opposite kind drain
   naturally on either side of an eval boundary.
-- Staleness never cancels a rollout: tokens past ``max_staleness`` are
-  masked by the sink's queue sweep. Eval episodes are measurements for the
+- Without ``strict_staleness``, staleness never cancels a rollout: tokens past
+  ``max_staleness`` are masked by the sink's queue sweep. With ``strict_staleness`` (the default),
+  ``on_version_pending`` drops the train groups whose dispatch version can no
+  longer train (``min_version``). Eval episodes are measurements for the
   policy version they started with. Online evals may explicitly cancel them
   when a newer checkpoint is ready.
 """
@@ -31,10 +32,11 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import time
 import traceback
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from enum import Enum, auto
@@ -45,6 +47,8 @@ from aiolimiter import AsyncLimiter
 from verifiers.v1.semantic import routing_session_id
 
 from prime_rl import monitors
+from prime_rl.env.heads import EpisodeHead
+from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import live
 from prime_rl.orchestrator.clients import InferenceClient
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
@@ -57,6 +61,7 @@ from prime_rl.orchestrator.types import (
     GroupCancellation,
     GroupState,
     InflightEpisode,
+    OpenEpisode,
     Policy,
     Progress,
     WorkKind,
@@ -67,7 +72,10 @@ from prime_rl.utils.logger import get_logger
 
 LIVE_INTERVAL_S = 0.5
 LIVE_EVENT_CAP = 20_000
-"""Buffered live events (deltas and bookkeeping) before the oldest deltas are dropped."""
+"""Buffered live deltas before the oldest updates are dropped, excluding lifecycle events."""
+
+REFILL_INTERVAL_S = 0.005
+"""Give dedicated evals a chance to refill during a burst of completions."""
 
 BUFFERED_BATCHES = 1
 """Batches of finished train rollouts that free their permits while they wait for the trainer: enough that the
@@ -76,6 +84,10 @@ trainer finds its next batch ready."""
 TRAINER_MARGIN = 0.1
 """Train episodes in flight beyond what a bottlenecked trainer consumes over a generation lifetime: rollouts made
 faster than it takes them only wait, while the held permits drain any surplus."""
+
+EVAL_QUEUE_BYTES = 64 << 20
+"""Backpressure a slow eval writer after this much queued record data. A single
+record can cross the threshold, including a record larger than the budget."""
 
 GENERATION_EWMA = 0.05
 """Weight of each finished train episode in the generation lifetime average."""
@@ -86,6 +98,39 @@ class DispatcherMode(Enum):
 
     PREFER_TRAIN = auto()
     PREFER_EVAL = auto()
+
+
+class _EvalQueue(asyncio.Queue):
+    """The same FIFO and waiter handling as asyncio.Queue, also bounded by bytes."""
+
+    def __init__(self, maxsize: int) -> None:
+        super().__init__(maxsize=maxsize)
+        self.record_bytes = 0
+        self.put_wait_s = 0.0
+
+    def full(self) -> bool:
+        return self.record_bytes >= EVAL_QUEUE_BYTES or super().full()
+
+    async def put(self, item: DispatchResult) -> None:
+        if not self.full():
+            self.put_nowait(item)
+            return
+        start = time.monotonic()
+        try:
+            await super().put(item)
+        finally:
+            self.put_wait_s += time.monotonic() - start
+
+    def _put(self, item: DispatchResult) -> None:
+        super()._put(item)
+        if isinstance(item, EpisodeHead):
+            self.record_bytes += item.record_bytes
+
+    def _get(self) -> DispatchResult:
+        item = super()._get()
+        if isinstance(item, EpisodeHead):
+            self.record_bytes -= item.record_bytes
+        return item
 
 
 @dataclass
@@ -130,7 +175,7 @@ class DispatcherMetrics:
         return out
 
 
-def _validate_episode_task(episode: vf.WireEpisode, task: vf.Task) -> None:
+def _validate_episode_task(episode: EpisodeHead, task: vf.Task) -> None:
     expected = (task.key, task.hash)
     actual = (episode.task.key, episode.task.hash)
     if actual != expected:
@@ -167,6 +212,7 @@ class Dispatcher:
         unconsumed_train_rollouts: Callable[[], int] | None = None,
         batch_size: Callable[[], int] | None = None,
         trainer_rate: Callable[[], float | None] | None = None,
+        min_version: Callable[[], int | None] | None = None,
     ) -> None:
         self.policy = policy
         self.policy_weights_change = policy_weights_change
@@ -194,6 +240,9 @@ class Dispatcher:
         self.unconsumed_train_rollouts = unconsumed_train_rollouts
         self.batch_size = batch_size
         self.trainer_rate = trainer_rate
+        # The oldest dispatch version a train group may have and still train, or None when staleness never
+        # cancels a rollout
+        self.min_version = min_version
         # Rollouts of the train episodes waiting in ``out_q``, and of every train episode finished so far
         self.queued_train_rollouts = 0
         self.finished_train_rollouts = 0
@@ -208,7 +257,7 @@ class Dispatcher:
         self.rate_limiter: AsyncLimiter | None = (
             AsyncLimiter(dispatch_per_minute, time_period=60) if dispatch_per_minute else None
         )
-        # Admission smoothing: the pool may only GROW by ``burst_cap`` per
+        # Training admission smoothing: the pool may only GROW by ``burst_cap`` per
         # window. Replacing a completed episode is always free (each natural
         # completion refunds one admission); only net expansion is metered.
         # This keeps a raised cap or post-drain refill from landing a wall of
@@ -219,21 +268,34 @@ class Dispatcher:
         self.admissions_in_window = 0
 
         self.inflight: dict[asyncio.Task, InflightEpisode] = {}
+        self._completed: deque[asyncio.Task] = deque()
+        self._wakeup = asyncio.Event()
         self.live_events: list[dict[str, Any]] = []
         self.live_dropped = False
+        self._live_deltas = 0
         self.live_task: asyncio.Task | None = None
+        self._live_write: asyncio.Task[None] | None = None
         self.groups: dict[uuid.UUID, GroupState] = {}
+        self.resumed: deque[OpenEpisode] = deque()
+        self.foreign: set[str] = set()
+        """Ids of the snapshots another run owns that dispatched restore points hold. A
+        later restore point of the episode can carry them over: this run never deletes
+        them."""
+        """Episodes that were in flight in the checkpoint this run resumed from. They
+        dispatch before any other train work (``resume_open_work``)."""
+        self.emitting: list[DispatchResult] = []
+        """Results on their way into a full ``out_q``: no longer in flight, not yet
+        queued (``queued_results``)."""
         # Policy versions repeat after a resume, with weights that can differ from the
         # previous attempt's, and engines or a KV offload pool may outlive that attempt.
         self.cache_salt_prefix = uuid.uuid4().hex[:8]
 
-        # Bounded so the dispatcher backpressures on a slow sink (unbounded
-        # when no hard ceiling is configured — the dynamic cap still bounds
-        # in-flight work). One entry per episode — the sinks count episodes,
-        # never loose traces — plus terminal dispatcher events for attempts
-        # that produced no episode.
+        # Standalone and SFT evals also bound the bytes waiting on a slow writer.
+        # A count limit keeps results without records bounded as well.
         maxsize = max(8, max_inflight_ceiling) if max_inflight_ceiling is not None else 0
-        self.out_q: asyncio.Queue[DispatchResult] = asyncio.Queue(maxsize=maxsize)
+        self.out_q: asyncio.Queue[DispatchResult] = (
+            _EvalQueue(maxsize=maxsize or 4096) if train_envs is None else asyncio.Queue(maxsize=maxsize)
+        )
 
         self.mode: DispatcherMode = DispatcherMode.PREFER_TRAIN
         # Set by the orchestrator after the final train step; pipeline then
@@ -304,6 +366,7 @@ class Dispatcher:
         the current in-flight count sheds nothing — admissions just stay
         blocked until enough episodes finish."""
         self.max_inflight = max_inflight
+        self._wakeup.set()
 
     def cancel_inflight(self, n: int) -> None:
         """Cancel roughly ``n`` in-flight train episodes, youngest groups
@@ -336,6 +399,9 @@ class Dispatcher:
 
     def admission_budget(self) -> int:
         """Admissions still allowed in the current burst window."""
+        if self.train_envs is None:
+            # A finite eval can finish before a training ramp reaches its cap.
+            return self.available_permits
         now = time.monotonic()
         if now - self.admission_window_start >= self.admission_window_s:
             self.admission_window_start = now
@@ -378,29 +444,35 @@ class Dispatcher:
 
     # ── lifecycle ──────────────────────────────────────────────────────────
 
+    def _completed_request(self, task: asyncio.Task) -> None:
+        if task in self.inflight:
+            self._completed.append(task)
+        # A dropped group has already claimed its tasks and freed their permits.
+        # Wake the refill loop even when no result needs to be delivered.
+        self._wakeup.set()
+
     async def start(self) -> None:
-        """Single dispatch loop: schedule, wait, collect, repeat."""
+        """Drain completion callbacks and refill without polling every in-flight task."""
         self.task = asyncio.current_task()
         self.live_task = asyncio.create_task(self.publish_live())
         try:
             while not self.stopped.is_set():
+                self._wakeup.clear()
+                refill_at = time.monotonic() + REFILL_INTERVAL_S
+                while self._completed:
+                    await self.handle_completed_request(self._completed.popleft())
+                    if self.train_envs is None and time.monotonic() >= refill_at:
+                        break
                 await self.fill_inflight()
-                if not self.inflight:
-                    # No work — sleep briefly. Eval triggers from the
-                    # orchestrator wake the next iteration via a mode flip
-                    try:
-                        await asyncio.wait_for(self.stopped.wait(), timeout=0.1)
-                    except asyncio.TimeoutError:
-                        pass
+                if self._completed:
+                    await asyncio.sleep(0)
                     continue
-
-                done, _pending = await asyncio.wait(
-                    list(self.inflight.keys()),
-                    return_when=asyncio.FIRST_COMPLETED,
-                    timeout=0.5,  # wake periodically to re-check fill (mode flips)
-                )
-                for task in done:
-                    await self.handle_completed_request(task)
+                # The trainer gate and time-based admission budgets can change without a callback.
+                try:
+                    async with asyncio.timeout(0.1 if self.rate_limiter is not None or not self.inflight else 0.5):
+                        await self._wakeup.wait()
+                except TimeoutError:
+                    pass
         except asyncio.CancelledError:
             return
 
@@ -418,6 +490,8 @@ class Dispatcher:
     def retire(self, meta: InflightEpisode) -> None:
         """An episode left the in-flight set (finished, cancelled, dropped): its live
         traces are over, and so is its pending placeholder if no trace ever streamed."""
+        if not meta.stream_live:
+            return
         if not meta.live:
             self.live_events.append(live.dispatched_event(meta))
         self.live_events.extend({"done": trace_id} for trace_id in meta.live)
@@ -427,36 +501,75 @@ class Dispatcher:
         oldest deltas go (the live view of those traces misses a turn), never the
         bookkeeping events that create or remove files."""
         self.live_events.append(event)
-        if len(self.live_events) > LIVE_EVENT_CAP:
-            kept = [e for e in self.live_events if "delta" not in e]
-            deltas = [e for e in self.live_events if "delta" in e]
-            dropped = len(deltas) - LIVE_EVENT_CAP // 2
-            self.live_events = kept + deltas[dropped:]
-            if not self.live_dropped:
-                self.live_dropped = True
-                get_logger().warning(f"Live trace buffer over {LIVE_EVENT_CAP} events - dropping the oldest deltas")
+        if event["delta"].get("discard"):
+            return
+        self._live_deltas += 1
+        if self._live_deltas <= LIVE_EVENT_CAP:
+            return
+
+        # Moving a retained delta past its done event recreates a finished file.
+        drop = self._live_deltas - LIVE_EVENT_CAP // 2
+        kept = []
+        for entry in self.live_events:
+            if drop and "delta" in entry and not entry["delta"].get("discard"):
+                drop -= 1
+            else:
+                kept.append(entry)
+        self.live_events = kept
+        self._live_deltas = LIVE_EVENT_CAP // 2
+        if not self.live_dropped:
+            self.live_dropped = True
+            get_logger().warning(f"Live trace buffer over {LIVE_EVENT_CAP} deltas - dropping the oldest deltas")
 
     async def flush_live(self) -> None:
+        while (active := self._live_write) is not None:
+            try:
+                await asyncio.shield(active)
+            except Exception:
+                pass
+            if self._live_write is active and active.done():
+                self._live_write = None
         if not self.live_events:
             return
         events, self.live_events = self.live_events, []
+        self._live_deltas = 0
+        # Cancelling the publisher cannot stop an active file writer thread.
+        # Keep the task on the dispatcher so stop()'s final flush always joins it.
+        write = asyncio.create_task(monitors.log_live(events))
+        self._live_write = write
         try:
-            await monitors.log_live(events)
+            await asyncio.shield(write)
         except asyncio.CancelledError:
-            # stop() cancels the publisher mid-write and flushes once more: nothing is lost
-            self.live_events = events + self.live_events
+            try:
+                await asyncio.shield(write)
+            except Exception:
+                pass
             raise
+        finally:
+            if self._live_write is write and write.done():
+                self._live_write = None
 
     async def publish_live(self) -> None:
-        """Hand the streamed deltas to the monitors in batches, at most twice a second."""
+        """Publish queued trace updates in batches."""
+        # Clear stale files even when no group is sampled. Once stop() returns,
+        # a new run may already be using this directory.
+        clear = asyncio.create_task(monitors.log_live([]))
+        try:
+            await asyncio.shield(clear)
+        except asyncio.CancelledError:
+            await clear
+            raise
         while True:
             await asyncio.sleep(LIVE_INTERVAL_S)
             await self.flush_live()
 
     async def on_version_pending(self, step: int) -> None:
-        """Block train scheduling across the weight update. Staleness never
-        cancels a rollout: it keeps sampling fresh tokens, and the sink masks
-        the ones that age past ``max_staleness``."""
+        """Block train scheduling across the weight update, and drop the
+        train groups that can no longer train (``drop_stale_groups``).
+
+        Runs *before* the inference engines pause for the weight update, so
+        the aborts settle while the engines still step (see
+        ``WeightWatcher``)."""
         self.policy_update_pending = True
         if self.on_pause is not None:
             self.on_pause()
@@ -464,10 +577,36 @@ class Dispatcher:
         # No rollout can cross the inference weight swap after this barrier.
         async with self.scheduling_lock:
             pass
+        await self.drop_stale_groups()
+
+    async def drop_stale_groups(self) -> None:
+        """Drop the live-policy train groups dispatched before ``min_version``.
+        Every KV of a group's episodes is at most as old as its dispatch
+        version, so the group ships at earliest in the batch being collected,
+        already past ``max_staleness``. The sink's queue sweep guarantees the
+        bound; this cut saves the inference the group would still spend."""
+        min_version = self.min_version() if self.min_version is not None else None
+        if min_version is None or self.train_envs is None:
+            return
+        stale = [
+            group_id
+            for group_id, group in self.groups.items()
+            if group.kind == "train"
+            and self.train_envs.get(group.env_name).uses_live_policy
+            and group.policy_version_at_start < min_version
+        ]
+        cancelled = 0
+        for group_id in stale:
+            cancelled += await self.drop_group(group_id, reason="stale")
+        if cancelled:
+            get_logger().warning(
+                f"Cancelled {cancelled} train episodes dispatched before policy v{min_version} (strict_staleness)"
+            )
 
     async def on_new_version(self, step: int) -> None:
         """Resume rollout scheduling after inference applies the new policy."""
         self.policy_update_pending = False
+        self._wakeup.set()
         if self.on_resume is not None:
             self.on_resume()
 
@@ -477,10 +616,14 @@ class Dispatcher:
         gate (evals are version-pinned measurements); only train scheduling
         respects it. When ``PREFER_EVAL``'s source exhausts we flip back to
         ``PREFER_TRAIN`` so the eval tail drains alongside fresh train."""
-        while True:
+        admitted = 0
+        while not self.stopped.is_set():
             if self.policy_update_pending:
                 return
             if self.available_permits <= 0 or self.admission_budget() <= 0:
+                return
+            # Leave the scheduling lock available for checkpoint changes while throttled.
+            if self.train_envs is None and self.rate_limiter is not None and not self.rate_limiter.has_capacity():
                 return
 
             async with self.scheduling_lock:
@@ -505,6 +648,10 @@ class Dispatcher:
                     scheduled = await self.try_schedule("train")
                     if not scheduled:
                         return
+            admitted += 1
+            if self.train_envs is None and admitted % 32 == 0:
+                # Start the pending requests and give control updates a chance to run.
+                await asyncio.sleep(0)
 
     def switch_mode(self, new_mode: DispatcherMode, *, reason: str) -> None:
         if new_mode == self.mode:
@@ -512,6 +659,7 @@ class Dispatcher:
         prefer = "eval" if new_mode == DispatcherMode.PREFER_EVAL else "train"
         get_logger().info(f"Switching dispatcher mode to prefer {prefer} episodes because {reason}")
         self.mode = new_mode
+        self._wakeup.set()
 
     async def try_schedule(self, kind: WorkKind) -> bool:
         """Schedule one rollout of ``kind``: prefer continuing an existing
@@ -523,6 +671,12 @@ class Dispatcher:
         envs = self.train_envs if kind == "train" else self.eval_envs
         if envs is None:
             return False
+
+        while kind == "train" and self.resumed:
+            group_id = self.resumed[0].group_id
+            if group_id in self.groups:
+                return await self.schedule_group_episode(group_id, self.groups[group_id], resumed=True)
+            self.resumed.popleft()  # its group was dropped
 
         for gid, group in list(self.groups.items()):
             if group.kind != kind or group.episodes_to_schedule <= 0:
@@ -566,8 +720,10 @@ class Dispatcher:
             group_id=uuid.UUID(request.group_id) if request.group_id else None,
         )
 
-    async def schedule_group_episode(self, group_id: uuid.UUID, group: GroupState) -> bool:
-        """Dispatch one ``run`` task for this group.
+    async def schedule_group_episode(self, group_id: uuid.UUID, group: GroupState, resumed: bool = False) -> bool:
+        """Dispatch one ``run`` task for this group. With ``resumed`` it is the group's
+        episode at the head of ``self.resumed``, which continues from its restore point
+        if it has one.
 
         Returns False only if we couldn't even schedule one rollout (no clients
         ready, no permits). Returns True after issuing one task — the caller
@@ -597,9 +753,19 @@ class Dispatcher:
 
         # A group samples with the settings of the step it was opened at, also across a live update.
         sampling = env.sampling_at(group.step)
+        run = self._run_info(group)
+        record = monitors.record_request(group.kind, str(group_id))
+        live_traces = monitors.wants_live(group.kind, str(group_id))
         group.episodes_to_schedule -= 1
         await self.acquire()
         self.admissions_in_window += 1
+        # Taken only now that the permit is held: until then a checkpoint still saves it.
+        resumed_episode = self.resumed.popleft() if resumed else None
+        restore = resumed_episode.restore if resumed_episode is not None else None
+        if resumed_episode is not None and restore is not None:
+            self.foreign.update(resumed_episode.foreign)
+            if not resumed_episode.owned:
+                self.foreign.update(s["id"] for s in restore.snapshots)
         meta = InflightEpisode(
             kind=group.kind,
             env_name=group.env_name,
@@ -608,6 +774,7 @@ class Dispatcher:
             policy_version=group.policy_version_at_start,
             step=group.step,
             client_config=client,
+            stream_live=live_traces,
             started_at=time.monotonic(),
         )
 
@@ -623,13 +790,15 @@ class Dispatcher:
             for context, call in live.apply(meta, delta):
                 if context and self.on_call is not None:
                     self.on_call(context, call)
+            if not live_traces:
+                return
             self.queue_live({"delta": delta, "dispatch": live.dispatch_info(meta)})
             # after the delta, and only once a trace streams: a reader never sees the
             # episode in neither place (a discard as the first delta streams nothing)
             if first and meta.live:
                 self.live_events.append(live.dispatched_event(meta))
 
-        async def run_episode() -> vf.WireEpisode:
+        async def run_episode() -> EpisodeHead:
             episode = None
             try:
                 episode = await env.run(
@@ -639,6 +808,12 @@ class Dispatcher:
                     cache_salt=cache_salt,
                     task_data=group.task.data.model_dump(mode="json"),
                     on_delta=on_delta,
+                    run=run,
+                    record=record,
+                    live=live_traces,
+                    group_id=str(group_id),
+                    restore=restore.path if restore is not None else None,
+                    request_id=meta.dispatch_id,
                 )
                 session_ids.update(trace.id for trace in episode.traces)
                 return episode
@@ -654,22 +829,98 @@ class Dispatcher:
                     raise
 
         task = asyncio.create_task(run_episode())
+        task.add_done_callback(self._completed_request)
         self.inflight[task] = meta
-        self.live_events.append(live.pending_event(meta))
+        if live_traces:
+            self.live_events.append(live.pending_event(meta))
         return True
 
-    def _release_episodes(self, episodes: Iterable[vf.WireEpisode]) -> None:
+    def _live_policy(self, kind: WorkKind, env_name: str) -> bool:
+        """Whether the episodes of this kind of work sample from the live policy."""
+        if kind == "eval":
+            return True
+        assert self.train_envs is not None
+        return self.train_envs.get(env_name).uses_live_policy
+
+    def _run_info(self, group: GroupState) -> vf.TrainRunInfo:
+        """The run identity of a group's episodes at dispatch; ``emit_episode`` closes the
+        policy span on the version current when the episode lands."""
+        start = group.policy_version_at_start
+        policy = vf.PolicySpan(start=start, end=start) if self._live_policy(group.kind, group.env_name) else None
+        work: vf.WorkInfo = (
+            vf.EvalWorkInfo(step=group.step, policy=policy)
+            if group.kind == "eval"
+            else vf.TrainWorkInfo(step=group.step, policy=policy)
+        )
+        return vf.TrainRunInfo(id=self.run_id, name=self.run_name, work=work)
+
+    def open_work(self, restores: dict[str, RestoreRef]) -> tuple[list[GroupState], list[OpenEpisode]]:
+        """The train work still owed, for a rollout checkpoint: copies of the open
+        groups, counting only their never-dispatched episodes, and the episodes in
+        flight. ``restores`` holds the restore points a ``save`` just took, by the
+        ``request_id`` of their run; each one that continues an in-flight episode is
+        taken out and goes with that episode. An episode without one starts over."""
+        groups = {
+            group_id: dataclasses.replace(group, group_id=group_id)
+            for group_id, group in self.groups.items()
+            if group.kind == "train"
+        }
+        episodes: list[OpenEpisode] = []
+        for episode in self.resumed:
+            if episode.group_id in groups:
+                # Counted as still to schedule since ``resume_open_work``.
+                groups[episode.group_id].episodes_to_schedule -= 1
+                # A copy: writing the checkpoint moves or drops its restore point,
+                # which must not change the episode still waiting here.
+                restore = episode.restore.model_copy() if episode.restore is not None else None
+                episodes.append(dataclasses.replace(episode, restore=restore))
+        for meta in self.inflight.values():
+            if meta.kind == "train" and meta.group_id in groups:
+                restore = restores.pop(meta.dispatch_id, None)
+                ids = {s["id"] for s in restore.snapshots} if restore is not None else set()
+                episodes.append(
+                    OpenEpisode(group_id=meta.group_id, restore=restore, foreign=frozenset(ids & self.foreign))
+                )
+        return list(groups.values()), episodes
+
+    def resume_open_work(self, groups: list[GroupState], episodes: list[OpenEpisode]) -> None:
+        """Take over a checkpoint's ``open_work``, before the dispatch loop starts: its
+        groups stay open, and the episodes that were in flight dispatch first."""
+        for group in groups:
+            assert group.group_id is not None
+            self.groups[group.group_id] = group
+        for episode in episodes:
+            if episode.group_id in self.groups:
+                self.groups[episode.group_id].episodes_to_schedule += 1
+                self.resumed.append(episode)
+
+    async def emit(self, result: DispatchResult) -> None:
+        """Queue ``result`` for the orchestrator; a full ``out_q`` waits."""
+        self.emitting.append(result)
+        try:
+            await self.out_q.put(result)
+        finally:
+            self.emitting.remove(result)
+
+    def queued_results(self) -> list[DispatchResult]:
+        """The results waiting for the orchestrator, oldest first, without taking them:
+        those in ``out_q`` and those on their way in."""
+        return [*self.out_q._queue, *self.emitting]
+
+    def _release_episodes(self, episodes: Iterable[EpisodeHead]) -> None:
         """Delete the training arrays env workers kept for episodes no sink will see."""
         delete_payloads(url for episode in episodes for trace in episode.traces for url in trace_payload_urls(trace))
 
     async def _cancel_claimed(self, tasks: list[asyncio.Task]) -> None:
         """Cancel claimed episode tasks. A task that had already returned its episode
         before the claim is never emitted, so its arrays are deleted here."""
-        await safe_cancel_all(tasks)
-        # A task can still be pending here: `safe_cancel` also swallows a cancel aimed at us.
-        self._release_episodes(
-            task.result() for task in tasks if task.done() and not task.cancelled() and task.exception() is None
-        )
+        try:
+            await safe_cancel_all(tasks)
+        finally:
+            # A second cancellation can interrupt this wait after ownership has transferred.
+            self._release_episodes(
+                task.result() for task in tasks if task.done() and not task.cancelled() and task.exception() is None
+            )
 
     async def acquire(self) -> None:
         """Reserve one permit + rate-limit it. Caller must precheck
@@ -713,7 +964,7 @@ class Dispatcher:
             get_logger().warning(f"Environment request failed in group {meta.group_id} ({meta.env_name}): {exc!r}")
             self.metrics.record_error(kind=meta.kind, env_name=meta.env_name)
             policy_version = self.complete_group_member(meta, group)
-            await self.out_q.put(
+            await self.emit(
                 DispatchFailure(
                     kind=meta.kind,
                     env_name=meta.env_name,
@@ -731,15 +982,10 @@ class Dispatcher:
                 )
             )
             return
-        episode: vf.WireEpisode = task.result()
+        episode: EpisodeHead = task.result()
 
+        # The env worker failed timed-out train traces before building the head and the record.
         for trace in episode.traces:
-            if trace.is_timeout and not trace.has_error and meta.kind == "train":
-                # Training keeps a timed-out rollout out of the batch: an error,
-                # like any other failure. Eval keeps it as a scored outcome.
-                trace.errors.append(vf.Error(type="Timeout", message=f"Trace stopped by {trace.stop_condition}"))
-                trace.ok = False
-                episode.ok = False
             if trace.is_dropped:
                 get_logger().info(f"Trace dropped in group {meta.group_id} ({meta.env_name}) — {trace.dropped}")
             if trace.has_error:
@@ -775,7 +1021,7 @@ class Dispatcher:
         self,
         meta: InflightEpisode,
         group: GroupState | None,
-        episode: vf.WireEpisode,
+        episode: EpisodeHead,
     ) -> None:
         """Stamp one completed episode with its dispatch provenance and emit it."""
         _validate_episode_task(episode, meta.task)
@@ -783,10 +1029,7 @@ class Dispatcher:
 
         episode.env.name = meta.env_name
         episode.group = vf.GroupInfo(id=str(meta.group_id))
-        live_policy = meta.kind == "eval"
-        if meta.kind == "train":
-            assert self.train_envs is not None
-            live_policy = self.train_envs.get(meta.env_name).uses_live_policy
+        live_policy = self._live_policy(meta.kind, meta.env_name)
         policy = vf.PolicySpan(start=policy_version, end=self.policy.version) if live_policy else None
         work: vf.WorkInfo = (
             vf.EvalWorkInfo(step=meta.step, policy=policy)
@@ -798,7 +1041,7 @@ class Dispatcher:
         if meta.kind == "train":
             self.queued_train_rollouts += len(episode.traces)
             self.finished_train_rollouts += len(episode.traces)
-        await self.out_q.put(episode)
+        await self.emit(episode)
 
     async def get(self) -> DispatchResult:
         """Take the next terminal result off ``out_q``."""
@@ -842,7 +1085,7 @@ class Dispatcher:
                 f"Dropped {kind} group | group={str(group_id)[:8]} env={env_name} reason={reason} | "
                 f"cancelled={cancelled} (inflight={inflight_cancelled} unscheduled={unscheduled_cancelled})"
             )
-            await self.out_q.put(
+            await self.emit(
                 GroupCancellation(
                     kind=kind,
                     env_name=env_name,
@@ -867,6 +1110,7 @@ class Dispatcher:
         tasks = list(self.inflight.keys())
         self.inflight.clear()
         self.groups.clear()
+        self._completed.clear()
         if tasks:
             await self._cancel_claimed(tasks)
 
@@ -943,7 +1187,7 @@ class Dispatcher:
             )
             cancelled += count
             self.metrics.record_cancellation(kind="eval", env_name=request.env_name, n=count)
-            await self.out_q.put(
+            await self.emit(
                 GroupCancellation(
                     kind="eval",
                     env_name=request.env_name,
@@ -959,7 +1203,7 @@ class Dispatcher:
 
     def gauges(self) -> dict[str, float]:
         """Instantaneous, read-only gauges sampled by the periodic logger."""
-        return {
+        gauges = {
             "dispatcher/inflight/train": float(self.inflight_train_count),
             "dispatcher/inflight/eval": float(self.inflight_eval_count),
             "dispatcher/held_permits": float(self.held_permits),
@@ -967,3 +1211,12 @@ class Dispatcher:
             "dispatcher/queued/eval": float(self.queued_eval_examples),
             "dispatcher/mode": float(self.mode == DispatcherMode.PREFER_EVAL),
         }
+        if isinstance(self.out_q, _EvalQueue):
+            gauges.update(
+                {
+                    "dispatcher/results/queued": float(self.out_q.qsize()),
+                    "dispatcher/results/record_bytes": float(self.out_q.record_bytes),
+                    "dispatcher/results/put_wait_s": self.out_q.put_wait_s,
+                }
+            )
+        return gauges

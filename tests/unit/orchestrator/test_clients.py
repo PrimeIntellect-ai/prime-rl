@@ -1,18 +1,19 @@
 import asyncio
+import inspect
+import json
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 from verifiers.v1.configs.client import EvalClientConfig
 
-from prime_rl.configs.shared import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
+from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLLMClientConfig
 from prime_rl.orchestrator.clients import (
     AdminPlane,
+    InferenceClient,
     _is_retryable_lora_error,
-    _pause_engines,
     check_health,
-    load_lora_adapter,
     setup_client,
 )
 
@@ -31,6 +32,14 @@ def test_is_retryable_lora_error_returns_true_for_500():
     assert _is_retryable_lora_error(error) is True
 
 
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_is_retryable_lora_error_retries_engines_the_router_did_not_reach(status):
+    response = MagicMock()
+    response.status_code = status
+    error = httpx.HTTPStatusError("Router error", request=MagicMock(), response=response)
+    assert _is_retryable_lora_error(error) is True
+
+
 def test_is_retryable_lora_error_returns_false_for_400():
     response = MagicMock()
     response.status_code = 400
@@ -42,98 +51,249 @@ def test_is_retryable_lora_error_returns_false_for_non_http_error():
     assert _is_retryable_lora_error(ValueError("some error")) is False
 
 
-def test_load_lora_adapter_succeeds_on_first_attempt():
-    mock_client = AsyncMock()
-    admin_plane = MagicMock(clients=[mock_client])
-    mock_response = MagicMock()
-    mock_response.raise_for_status = MagicMock()
-    mock_client.post.return_value = mock_response
-
-    asyncio.run(load_lora_adapter(admin_plane, "test-lora", Path("/test/path"), 3))
-
-    mock_client.post.assert_called_once_with(
-        "/load_lora_adapter",
-        json={"lora_name": "test-lora", "lora_path": "/test/path"},
-        params={"weight_version": 3},
-        timeout=httpx.Timeout(connect=10.0, read=30.0, write=60.0, pool=10.0),
-    )
+ENGINES = [{"url": "http://p0:8100", "role": "prefill"}, {"url": "http://d0:8200", "role": "decode"}]
 
 
-def test_admin_plane_initializes_nccl():
+def fake_router(admin_plane: AdminPlane, status: int = 200, body=None, statuses=None) -> list[httpx.Request]:
+    """Answer the admin plane's requests like a prl-router fronting ``ENGINES``; return the requests it got.
+    ``statuses`` gives each fan-out's per-engine statuses in turn, else every engine answers ``status``."""
+    requests: list[httpx.Request] = []
+    statuses = list(statuses or [])
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/engines":
+            return httpx.Response(200, json={"engines": ENGINES})
+        requests.append(request)
+        engine_status = statuses.pop(0) if statuses else [status] * len(ENGINES)
+        selected = request.headers.get("X-Prl-Engines")
+        indices = [int(i) for i in selected.split(",")] if selected else range(len(ENGINES))
+        results = [
+            {"index": i, **ENGINES[i], "status": engine_status[i], "elapsed_s": 0.5, "body": body} for i in indices
+        ]
+        failures = [result["status"] for result in results if result["status"] != 200]
+        return httpx.Response(failures[0] if failures else 200, json={"results": results})
+
+    admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=httpx.MockTransport(handle))
+    return requests
+
+
+def test_fanout_retries_only_the_engines_that_failed():
     admin_plane = AdminPlane(ClientConfig())
-    client = AsyncMock()
-    response = MagicMock()
-    response.raise_for_status.return_value = None
-    client.post.return_value = response
-    admin_plane.clients = [client]
+    requests = fake_router(admin_plane, statuses=[[200, 503], [None, 200]])
+
+    results = asyncio.run(admin_plane.fanout("POST", "/update_weights", json={}))
+
+    assert [result["status"] for result in results] == [200, 200]
+    assert "X-Prl-Engines" not in requests[0].headers
+    assert requests[1].headers["X-Prl-Engines"] == "1"
+    assert requests[0].headers["X-Prl-Timeout-S"] == str(float(requests[0].extensions["timeout"]["read"] - 30.0))
+
+
+def test_a_pause_waits_for_prefill_and_then_decode_engines():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+
+    asyncio.run(admin_plane.fanout("POST", "/pause", timeout_s=300.0))
+
+    assert requests[0].headers["X-Prl-Timeout-S"] == "300.0"
+    assert requests[0].extensions["timeout"]["read"] > 2 * 300.0
+
+
+def test_fanout_raises_on_a_failed_engine_unless_failures_are_allowed():
+    admin_plane = AdminPlane(ClientConfig())
+    fake_router(admin_plane, statuses=[[200, 400], [200, 502]])
+
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(admin_plane.fanout("POST", "/pause"))
+    results = asyncio.run(admin_plane.fanout("GET", "/metrics", allow_failures=True))
+    assert [result["status"] for result in results] == [200, 502]
+
+
+def test_load_lora_adapter_goes_through_the_router():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+
+    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
+
+    [request] = requests
+    assert (request.method, request.url.path, request.url.params["weight_version"]) == (
+        "POST",
+        "/admin/load_lora_adapter",
+        "3",
+    )
+    assert json.loads(request.content) == {"lora_name": "test-lora", "lora_path": "/test/path"}
+
+
+def test_load_lora_adapter_retries_only_the_engines_without_the_adapter():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 404], [None, 200]])
+
+    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
+
+    assert [request.headers.get("X-Prl-Engines") for request in requests] == [None, "1"]
+
+
+@pytest.mark.parametrize(
+    ("transport", "statuses", "attempts"),
+    [
+        ("modelexpress", [[200, 200], [200, 503], [200, 200]], 1),
+        ("filesystem", [[200, 200], [200, 503], [None, 200], [200, 200]], 2),
+    ],
+)
+def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attempts):
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=statuses)
+
+    if transport == "modelexpress":
+        with pytest.raises(httpx.HTTPStatusError) as error:
+            asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+        assert error.value.response.status_code == 503
+        assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
+    else:
+        asyncio.run(admin_plane.update_weights(Path("/w"), step=1))
+        assert [request.url.path for request in requests] == [
+            "/admin/pause",
+            *["/admin/update_weights"] * attempts,
+            "/admin/resume",
+        ]
+
+
+def test_failed_transfer_reports_every_failed_engine_without_resuming():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 200], [400, 504]])
+    with patch("prime_rl.orchestrator.clients.get_logger") as logger, pytest.raises(httpx.HTTPStatusError) as error:
+        asyncio.run(admin_plane.update_weights(Path("/w")))
+
+    assert error.value.response.status_code == 400
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+    errors = [call.args[0] for call in logger.return_value.error.call_args_list]
+    assert len(errors) == 2
+    assert ENGINES[0]["url"] in errors[0] and "400" in errors[0]
+    assert ENGINES[1]["url"] in errors[1] and "504" in errors[1]
+
+
+def test_update_weights_does_not_resume_when_draft_swap_fails():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+    admin_plane.after_transfer = AsyncMock(side_effect=RuntimeError("draft swap failed"))
+    with pytest.raises(RuntimeError, match="draft swap failed"):
+        asyncio.run(admin_plane.update_weights(Path("/w")))
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+
+
+def test_wait_for_ready_checks_the_model_on_every_engine():
+    admin_plane = AdminPlane(ClientConfig())
+    fake_router(admin_plane, body={"data": [{"id": "m"}]})
+    asyncio.run(admin_plane.wait_for_ready("m"))
+    with pytest.raises(ValueError, match="not found"):
+        asyncio.run(admin_plane.wait_for_ready("other"))
+
+
+def test_an_endpoint_without_a_router_is_one_engine():
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text="vllm:num_requests_running 3\n")
+        return httpx.Response(404, json={"detail": "Not Found"})
+
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.client = httpx.AsyncClient(base_url="http://vllm:8000", transport=httpx.MockTransport(handle))
+
+    [result] = asyncio.run(admin_plane.fanout("GET", "/metrics", allow_failures=True))
+
+    assert (result["status"], result["role"], result["body"]) == (200, "server", "vllm:num_requests_running 3\n")
+    assert [request.url.path for request in requests] == ["/engines", "/metrics"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_admin_plane_does_not_take_a_refusal_for_an_endpoint_without_a_router(status):
+    answers = [httpx.Response(status), httpx.Response(200, json={"engines": ENGINES})]
+    admin_plane = AdminPlane(ClientConfig())
+    transport = httpx.MockTransport(lambda request: answers.pop(0))
+    admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=transport)
+
+    with pytest.raises(httpx.HTTPStatusError, match=f"{status}.*/engines"):
+        asyncio.run(admin_plane.engines())
+    assert asyncio.run(admin_plane.engines()) == ENGINES
+
+
+def test_admin_plane_initializes_modelexpress_without_the_inference_layout():
+    from prime_rl.inference.vllm.worker.modelexpress import ModelExpressWeightUpdateWorker
+
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
 
     asyncio.run(
-        admin_plane.initialize_nccl(
-            host="trainer",
-            port=29501,
-            timeout=1200,
-            inference_world_size=1,
-        )
+        admin_plane.initialize_modelexpress("trainer", 8001, 1200, staging_buffer_bytes=None, staging_buffers_count=2)
     )
 
-    client.post.assert_awaited_once_with(
-        "/init_broadcaster",
-        json={
-            "host": "trainer",
-            "port": 29501,
-            "rank_offset": 0,
-            "inference_world_size": 1,
-            "timeout": 1200,
-        },
-    )
-    asyncio.run(admin_plane.aclose())
+    # One body for every engine: each worker derives its own MX id.
+    [request] = requests
+    payload = json.loads(request.content)
+    assert payload == {
+        "host": "trainer",
+        "port": 8001,
+        "timeout": 1200,
+        "session_id": payload["session_id"],
+        "staging_buffer_bytes": None,
+        "staging_buffers_count": 2,
+    }
+    # /init_broadcaster passes the body to the worker extension as keyword arguments.
+    inspect.signature(ModelExpressWeightUpdateWorker.init_broadcaster).bind(None, **payload)
 
 
-def test_admin_plane_sends_the_admin_token_to_engines_only(monkeypatch):
+def test_only_the_admin_plane_sends_the_admin_token(monkeypatch):
     monkeypatch.setenv("PRIME_RL_ADMIN_TOKEN", "secret")
-    config = VLLMClientConfig(base_url="http://router:8000/v1", admin_base_url=["http://engine:8100/v1"])
+    config = VLLMClientConfig(base_url="http://router:8000/v1")
     admin_plane = AdminPlane(config)
+    clients = InferenceClient(config, model_name="m", release_sessions=True)
 
-    assert [client.headers.get(ADMIN_TOKEN_HEADER) for client in admin_plane.clients] == ["secret"]
-    assert [client.headers.get(ADMIN_TOKEN_HEADER) for client in admin_plane._router_clients] == [None]
+    assert admin_plane.client.headers.get(ADMIN_TOKEN_HEADER) == "secret"
+    assert str(admin_plane.client.base_url) == "http://router:8000"
+    assert clients._session_client.headers.get(ADMIN_TOKEN_HEADER) is None
     asyncio.run(admin_plane.aclose())
+    asyncio.run(clients.aclose())
 
 
 def test_update_draft_weights_fails_fast_on_a_failed_load():
     admin_plane = AdminPlane(ClientConfig())
-    request = httpx.Request("POST", "http://engine/update_draft_weights")
-    failed = MagicMock()
-    failed.raise_for_status.side_effect = httpx.HTTPStatusError(
-        "load failed", request=request, response=httpx.Response(500, request=request)
-    )
-    client = create_autospec(httpx.AsyncClient, instance=True)
-    client.post.return_value = failed
-    admin_plane.clients = [client]
+    requests = fake_router(admin_plane, status=500)
 
     with pytest.raises(httpx.HTTPStatusError):
         asyncio.run(admin_plane.update_draft_weights(Path("/drafts/v2")))
 
-    client.post.assert_awaited_once()
-    assert client.post.await_args.args == ("/update_draft_weights",)
-    assert client.post.await_args.kwargs["json"] == {"weight_dir": "/drafts/v2"}
-    asyncio.run(admin_plane.aclose())
+    [request] = requests
+    assert request.url.path == "/admin/update_draft_weights"
+    assert json.loads(request.content) == {"weight_dir": "/drafts/v2"}
 
 
-def test_pause_engines_pauses_prefill_before_decode():
-    events = []
+def test_weight_update_pauses_transfers_and_resumes_every_engine():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane)
+    events: list[str] = []
 
-    def engine(name):
-        async def post(path, **kwargs):
-            events.append(f"{name} start")
-            await asyncio.sleep(0.01 if name == "prefill" else 0)
-            events.append(f"{name} done")
-            return MagicMock()
+    async def swap_draft():
+        events.append("swap draft")
 
-        return MagicMock(post=post)
+    admin_plane.after_transfer = swap_draft
+    asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
 
-    asyncio.run(_pause_engines([engine("decode"), engine("prefill")], step=1, roles=["decode", "prefill"]))
+    events = [request.url.path for request in requests[:2]] + events + [requests[2].url.path]
+    assert events == ["/admin/pause", "/admin/update_weights_from_modelexpress", "swap draft", "/admin/resume"]
+    assert requests[0].url.params["mode"] == "keep"
+    assert admin_plane.update_times == {"pause": [0.5, 0.5], "transfer": [0.5, 0.5], "resume": [0.5, 0.5]}
 
-    assert events == ["prefill start", "prefill done", "decode start", "decode done"]
+
+def test_draft_digests_hash_every_worker_of_every_engine():
+    admin_plane = AdminPlane(ClientConfig())
+    workers = [{"draft.w": {"sha256": "a"}}, {"draft.w": {"sha256": "a"}}]
+    fake_router(admin_plane, body={"results": workers})
+
+    digests = asyncio.run(admin_plane.draft_digests())
+
+    assert len(digests) == 4 and len(set(digests)) == 1
 
 
 def test_setup_client_creates_renderer_client():
@@ -172,7 +332,7 @@ def test_check_health_retries_non_success_status():
     client.base_url = httpx.URL("http://worker")
 
     with patch("prime_rl.orchestrator.clients.asyncio.sleep", new=AsyncMock()):
-        asyncio.run(check_health([client], interval=1, timeout=2))
+        asyncio.run(check_health(client, interval=1, timeout=2))
 
     assert client.get.await_count == 2
 
@@ -207,4 +367,40 @@ def test_setup_client_preserves_chat_client_defaults():
         api_key_var="PRIME_API_KEY",
         base_url="http://worker-a:8000/v1",
         headers={},
+        cache_retention="long",
     )
+
+
+@pytest.mark.parametrize(
+    ("train_client_type", "renderer_model_name", "expected_renderer_model_name"),
+    [
+        ("renderer", "/tmp/cache/step_5", "/tmp/cache/step_5"),
+        ("renderer", None, "s3://bucket/run/step_5"),
+        ("openai_chat_completions", "/tmp/cache/step_5", None),
+    ],
+)
+def test_inference_client_keeps_model_name_and_passes_renderer_model_name(
+    monkeypatch,
+    train_client_type: str,
+    renderer_model_name: str | None,
+    expected_renderer_model_name: str | None,
+):
+    calls: list[dict] = []
+
+    def fake_setup_client(client_config, **kwargs):
+        calls.append(kwargs)
+        return MagicMock()
+
+    monkeypatch.setattr("prime_rl.orchestrator.clients.setup_client", fake_setup_client)
+    client_config = ClientConfig(base_url="http://localhost:8000/v1")
+
+    client = InferenceClient(
+        client_config,
+        model_name="s3://bucket/run/step_5",
+        train_client_type=train_client_type,
+        renderer_model_name=renderer_model_name,
+    )
+
+    assert client.model_name == "s3://bucket/run/step_5"
+    assert calls[0]["client_type"] == train_client_type
+    assert calls[0]["renderer_model_name"] == expected_renderer_model_name

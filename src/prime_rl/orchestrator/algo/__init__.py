@@ -1,6 +1,6 @@
 """Orchestrator-side algorithm runtime.
 
-The config side (``prime_rl.configs.algorithm``) defines *what* an algorithm
+The config side (``prime_rl.configs.blocks.algorithm``) defines *what* an algorithm
 is — a bundle of sampling and the per-token training signal. This package
 turns the signal half into runtime objects (the sampling half is interpreted by
 :class:`~prime_rl.orchestrator.envs.TrainEnv`):
@@ -31,11 +31,17 @@ from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.opsd import OPSDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
-from prime_rl.orchestrator.algo.routing import assign_advantages, stamp_loss_routing
+from prime_rl.orchestrator.algo.routing import (
+    assign_advantage,
+    assign_advantages,
+    assign_reward_advantage,
+    stamp_loss_routing,
+    token_layout,
+)
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
 
 if TYPE_CHECKING:
-    from prime_rl.configs.algorithm import AlgoConfig
+    from prime_rl.configs.blocks.algorithm import AlgoConfig
     from prime_rl.orchestrator.clients import InferenceClient
 
 # Runtime dispatch is keyed on ``algo.type`` — it names the algorithm, and
@@ -75,6 +81,9 @@ __all__ = [
     "RAEAlgorithm",
     "SFTDistillAlgorithm",
     "build_algorithm",
+    "assign_advantage",
     "assign_advantages",
+    "assign_reward_advantage",
     "stamp_loss_routing",
+    "token_layout",
 ]

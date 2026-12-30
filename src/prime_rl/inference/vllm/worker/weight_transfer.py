@@ -1,4 +1,5 @@
 import hashlib
+import re
 from dataclasses import replace
 from typing import Iterable, Iterator, Literal
 
@@ -44,6 +45,21 @@ def checkpoint_weights(model: Module, path: str, load_config) -> Iterator[tuple[
     return model_loader._get_weights_iterator(source)
 
 
+def require_ngram_tables(model: Module, weights: Iterable[tuple[str, torch.Tensor]], load_config):
+    """Fail an update without the model's n-gram tables if this server started from dummy weights: the trainer leaves
+    frozen tables out of every update, so they would stay random."""
+    received = False
+    for name, tensor in weights:
+        received = received or re.search(r"\bengram\.embed\.|\bngram_embedding\.", name) is not None
+        yield name, tensor
+    has_tables = any(re.search(r"\b(engram|ngram_embedding)$", name) for name, _ in model.named_modules())
+    if load_config.load_format == "dummy" and has_tables and not received:
+        raise ValueError(
+            "The inference server started from placeholder weights, and the trainer's update has no n-gram tables because "
+            "they are frozen: start inference from the HF model that holds them"
+        )
+
+
 def target_owned_storage(model_runner) -> set[int]:
     """Storage of target parameters; the draft aliases some of them (e.g. embed_tokens, lm_head)."""
     return {
@@ -61,8 +77,10 @@ class WeightRPCMixin:
         weights = list(checkpoint_weights(draft, weight_dir, get_draft_load_config(self.vllm_config)))
         load_draft_weights(self.model_runner, weights, self.vllm_config)
 
-    def get_weight_fingerprint(self, target: WeightTarget = "model") -> dict:
-        """Exact per-worker tensor digests for validating distributed reloads.
+    def get_weight_fingerprint(self, target: WeightTarget = "model", buffers: bool = False) -> dict:
+        """Exact per-worker tensor digests for validating distributed reloads: parameters, and bare CUDA tensor
+        attributes of modules named like weights or biases (fused or post-processed copies), as ``@module.name``.
+        With ``buffers``, also every materialized buffer and bare tensor attribute, except views of the KV cache.
 
         Draft fingerprints skip target-owned shared weights, so they change only with the draft."""
         model = get_weight_model(self.model_runner, target)
@@ -73,29 +91,62 @@ class WeightRPCMixin:
             else set()
         )
         tensors = {
-            name: parameter
-            for name, parameter in model.named_parameters()
-            if parameter.untyped_storage().data_ptr() not in shared_storage
+            name: ("parameter", parameter)
+            for name, parameter in model.named_parameters(remove_duplicate=not buffers)
+            if not parameter.is_meta and parameter.untyped_storage().data_ptr() not in shared_storage
         }
         tensors.update(
-            (f"@{module_name}.{name}", value)
-            for module_name, module in model.named_modules()
+            (f"@{module_name}.{name}", ("attribute", value))
+            for module_name, module in model.named_modules(remove_duplicate=not buffers)
             if id(module) not in target_modules
             for name, value in vars(module).items()
-            if isinstance(value, torch.Tensor) and value.is_cuda and ("weight" in name or "bias" in name)
+            if isinstance(value, torch.Tensor)
+            and (not value.is_meta if buffers else value.is_cuda and ("weight" in name or "bias" in name))
         )
-        return {
-            name: {
-                "shape": list(parameter.shape),
-                "dtype": str(parameter.dtype),
-                "data_ptr": parameter.data_ptr(),
-                "sha256": hashlib.sha256(
-                    parameter.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
-                ).hexdigest(),
-                "nonzero": parameter.count_nonzero().item(),
+        if buffers:
+            tensors.update(
+                (name, ("buffer", buffer))
+                for name, buffer in model.named_buffers(remove_duplicate=False)
+                if not buffer.is_meta and buffer.untyped_storage().data_ptr() not in shared_storage
+            )
+            kv_cache_storage = {
+                (cache.device, cache.untyped_storage().data_ptr())
+                for cache in getattr(self.model_runner, "kv_caches", [])
             }
-            for name, parameter in tensors.items()
-        }
+            tensors = {
+                name: (kind, tensor)
+                for name, (kind, tensor) in tensors.items()
+                if kind == "parameter" or (tensor.device, tensor.untyped_storage().data_ptr()) not in kv_cache_storage
+            }
+        entries = {}
+        for name, (kind, tensor) in tensors.items():
+            logical = tensor.detach()
+            if buffers and name.endswith(".input_mix_weight_down_block_inject.weight"):
+                parent = model.get_submodule(name.rsplit(".", 2)[0])
+                # The Qwen HC loader only writes the two logical projections, leaving trailing GEMM padding.
+                if padding := parent.pad_size:
+                    logical = logical[:-padding]
+            entries[name] = {
+                "kind": kind,
+                "shape": list(tensor.shape),
+                "dtype": str(tensor.dtype),
+                "data_ptr": tensor.data_ptr(),
+                "sha256": hashlib.sha256(
+                    logical.contiguous().reshape(-1).view(torch.uint8).cpu().numpy().tobytes()
+                ).hexdigest(),
+                **(
+                    {
+                        "stride": list(tensor.stride()),
+                        "storage_offset": tensor.storage_offset(),
+                        "storage_ptr": tensor.untyped_storage().data_ptr() if tensor.numel() else None,
+                        "hashed_shape": list(logical.shape),
+                        "device": str(tensor.device),
+                    }
+                    if buffers
+                    else {"nonzero": tensor.count_nonzero().item()}
+                ),
+            }
+        return entries
 
 
 def load_draft_weights(model_runner, state_iter, vllm_config) -> None:
@@ -134,7 +185,8 @@ def load_weights_checkpoint_layerwise(
     preserve_tensor_attributes: bool = False,
 ) -> None:
     logger.info("Reloading checkpoint-format weights with vLLM layerwise processing")
-    device = next(model.parameters()).device
+    # Online quantization keeps its high-precision weights on the meta device until loading materializes them
+    device = next(param.device for param in model.parameters() if not param.is_meta)
     # Compiled draft forwards can retain tensor attributes such as fused KV projections.
     tensor_attributes = [
         (module, name, value)

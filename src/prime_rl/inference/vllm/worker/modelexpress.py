@@ -1,6 +1,8 @@
 """vLLM extension using the public ModelExpress generator client."""
 
 import atexit
+import os
+import uuid
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -12,14 +14,30 @@ from modelexpress_rl import (
     WeightVersionRef,
 )
 from torch import nn
+from vllm.logger import init_logger
+
+from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
+from prime_rl.inference.vllm.slice_reads import patch_slice_reads
+from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
+from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 else:
     Worker = object
 
+logger = init_logger("vllm.prime_rl.modelexpress")
 
-class ModelExpressWeightUpdateWorker(Worker):
+STAGING_HEADROOM_BYTES = 1024**3
+"""GPU memory to leave free next to the staging buffers, for the tensors that an install creates."""
+
+
+def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> int:
+    """How many of ``count`` staging buffers to use. An update needs one, and more only make it faster."""
+    return max(1, min(count, (free_bytes - STAGING_HEADROOM_BYTES) // buffer_bytes))
+
+
+class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
     def liveness_probe(self) -> None:
         return None
 
@@ -27,32 +45,61 @@ class ModelExpressWeightUpdateWorker(Worker):
         self,
         host,
         port,
-        rank_offset,
-        inference_world_size,
         timeout,
-        session_id="default",
+        session_id,
         staging_buffer_bytes=None,
         staging_buffers_count=1,
     ):
+        # The id names this worker's MX registration, version leases and NIXL agent, so it must be unique per worker.
+        # vLLM's ranks and device indices are not: they restart in every data-parallel engine, every external-LB server
+        # and every P/D role. Nor are process ids, across containers that share a GPU. The GPU's UUID, the process id
+        # and a nonce the worker draws once together are, without any knowledge of the inference layout.
+        if getattr(self, "_mx_nonce", None) is None:
+            self._mx_nonce = uuid.uuid4().hex[:8]
+        gpu_uuid = getattr(torch, self.device.type).get_device_properties(self.device).uuid
+        worker_id = f"{session_id}:{gpu_uuid}:{os.getpid()}:{self._mx_nonce}"
+        # Admin planes that discover engines call this before every update; the client the engine runs stays.
+        previous = getattr(self, "_generator", None)
+        if previous is not None and previous.worker_id == worker_id:
+            return
+        if previous is not None:
+            previous.close()
+
         from transformers import AutoConfig
 
         from prime_rl.trainer.models import get_custom_causal_lm_cls
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
+        patch_untrained_weight_capture()
+        patch_slice_reads()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
         # PrimeRL config class registered on import above, not vLLM's own config class.
         model_config = self.model_runner.model_config
         hf_config = AutoConfig.from_pretrained(model_config.model, trust_remote_code=model_config.trust_remote_code)
         chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
-        worker_id = f"{session_id}:{rank_offset + self.rank}"
+        model = cast(nn.Module, self.model_runner.get_model())
+        drop_unbuilt_parameters(model)
+        install_host_tables_in_place(model)
+        if staging_buffer_bytes is not None:
+            # vLLM has allocated its KV cache by now, so this is the memory outside its budget.
+            free_bytes, _ = getattr(torch, self.device.type).mem_get_info(self.device)
+            requested_buffers = staging_buffers_count
+            staging_buffers_count = fitting_staging_buffers(requested_buffers, staging_buffer_bytes, free_bytes)
+            if staging_buffers_count < requested_buffers:
+                logger.info(
+                    "Staging weight updates in %d buffer(s) instead of %d: %.1f GiB of GPU memory are free",
+                    staging_buffers_count,
+                    requested_buffers,
+                    free_bytes / 1024**3,
+                )
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(
-                    model=cast(nn.Module, self.model_runner.get_model()),
+                    model=model,
                     vllm_config=self.vllm_config,
                     convert_native_to_hf=(lambda tensors: apply_prime_to_hf(tensors, chain)) if chain else None,
                 ),
-                model_name=self.model_runner.model_config.model,
+                model_name=model_config.served_model_name,
                 server_url=f"{host}:{port}",
                 source_order=(WeightSource.TRAINER,),
                 worker_id=worker_id,

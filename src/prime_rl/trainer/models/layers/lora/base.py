@@ -4,12 +4,38 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.distributed.tensor import DTensor
+from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 
 _LORA_PREFIX = "base_layer."
 
 
 def lora_parameter(*shape: int, like: torch.Tensor) -> nn.Parameter:
     return nn.Parameter(torch.empty(*shape, device=like.device, dtype=like.dtype))
+
+
+@torch.no_grad()
+def merge_lora_weight(weight: torch.Tensor, lora_A: torch.Tensor, lora_B: torch.Tensor, scaling: float) -> torch.Tensor:
+    """``weight + scaling * lora_B @ lora_A``, summed in fp32 and returned in ``weight``'s dtype and layout.
+
+    ``weight`` is ``[..., out, in]``, ``lora_A`` ``[..., rank, in]`` and ``lora_B`` ``[..., out, rank]``, with the same
+    leading (expert) dims. The adapter is gathered in full, and a sharded ``weight`` gets back a DTensor on its mesh and
+    placements of which this rank computes only its own block, so the adapter does not need to be sharded like it.
+    """
+    lora_A, lora_B = (tensor.full_tensor() if isinstance(tensor, DTensor) else tensor for tensor in (lora_A, lora_B))
+    if isinstance(weight, DTensor):
+        local = weight.to_local()
+        shape, offset = compute_local_shape_and_global_offset(weight.shape, weight.device_mesh, weight.placements)
+    else:
+        local, shape, offset = weight, weight.shape, (0,) * weight.ndim
+    *experts, rows, cols = (slice(start, start + size) for start, size in zip(offset, shape))
+    delta = lora_B[(*experts, rows)].float() @ lora_A[(*experts, slice(None), cols)].float()
+    merged = delta.mul_(scaling).add_(local).to(weight.dtype)
+    if not isinstance(weight, DTensor):
+        return merged
+    return DTensor.from_local(
+        merged, weight.device_mesh, weight.placements, run_check=False, shape=weight.shape, stride=weight.stride()
+    )
 
 
 class LoRAModule(nn.Module):
@@ -48,6 +74,12 @@ class LoRAModule(nn.Module):
     @abstractmethod
     def adapter_state_dict(self) -> dict[str, torch.Tensor]:
         """Adapter tensors in the vLLM/PEFT layout, keyed relative to this module."""
+        ...
+
+    @abstractmethod
+    def merged_weights(self) -> dict[str, torch.Tensor]:
+        """The adapted base weights with the adapter merged in, keyed like ``base_layer``'s parameters. Every rank
+        must call it, since it gathers the adapter."""
         ...
 
     def extra_repr(self) -> str:

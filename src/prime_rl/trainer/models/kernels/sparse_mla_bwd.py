@@ -19,7 +19,7 @@ import tilelang
 import torch
 from tilelang import language as T
 
-from prime_rl.configs.trainer import DSABackend
+from prime_rl.configs.components.trainer.model import DSABackend
 
 
 @tilelang.jit(out_idx=[-1])
@@ -95,8 +95,6 @@ def postprocess(
     pass_configs={
         tilelang.PassConfigKey.TL_DISABLE_TMA_LOWER: True,
         tilelang.PassConfigKey.TL_DISABLE_WARP_SPECIALIZED: True,
-        # Avoid TileLang MLA backward NaNs: https://github.com/tile-ai/tilelang/issues/2199
-        tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: False,
     },
 )
 def bwd(

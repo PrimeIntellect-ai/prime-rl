@@ -13,17 +13,21 @@ from typing import TYPE_CHECKING
 import torch
 from torch.distributed import ProcessGroup
 
-from prime_rl.configs.trainer import LLEPConfig
+from prime_rl.configs.components.trainer.moe import MegaMoeLLEPConfig
 from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import mx_cast, pack_ue8m0_k_major
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.mega_moe import (
     MegaMoeMXFP8ExpertWeights,
     _activation_clamp,
     _dw_dtype,
+    _nvfp4_weights,
     check_mega_moe_dims,
     mega_moe_available,
     mxfp8_decoded_weights,
+    split_weight_inputs,
+    weight_inputs,
 )
+from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master, MegaMoeMXFP8Weight
 
 if TYPE_CHECKING:
     from deep_gemm.llep import LLEPMegaMoE
@@ -32,6 +36,7 @@ if TYPE_CHECKING:
 
 _STATES: dict[int, "LLEPMegaMoE"] = {}
 _PRECISIONS: dict[int, str] = {}
+_FOUR_OVER_SIX: dict[int, bool] = {}
 
 
 @torch.library.custom_op("prime_rl::llep_plan", mutates_args=())
@@ -57,14 +62,20 @@ def llep_mega_moe_forward_op(
     foreign: torch.Tensor,
     plan_id: torch.Tensor,
     topk_weights: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
+    weights: list[torch.Tensor],
     state_key: int,
     activation_clamp: float | None = None,
 ) -> torch.Tensor:
     state = _STATES[state_key]
+    gate_up_proj, down_proj = split_weight_inputs(weights)
     if state.precision == "bf16":
         return state.forward(x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, activation_clamp)
+    if state.precision == "nvfp4":
+        # Each rank quantizes its own experts; the kernel hands the quantized copies to the helpers
+        l1, l2, weight_scales = _nvfp4_weights(gate_up_proj, down_proj)
+        return state.forward_nvfp4(
+            x, vids, foreign, plan_id, topk_weights, l1, l2, weight_scales, activation_clamp, _FOUR_OVER_SIX[state_key]
+        )
     # MXFP8: each rank quantizes its own experts; the kernel hands the quantized copies to the helpers
     weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
     x_fp8, x_sf = mx_cast(x.to(torch.bfloat16).contiguous(), along_rows=False)
@@ -75,9 +86,7 @@ def llep_mega_moe_forward_op(
 
 
 @llep_mega_moe_forward_op.register_fake
-def _llep_mega_moe_forward_fake(
-    x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp=None
-):
+def _llep_mega_moe_forward_fake(x, vids, foreign, plan_id, topk_weights, weights, state_key, activation_clamp=None):
     return torch.empty_like(x)
 
 
@@ -89,14 +98,33 @@ def llep_mega_moe_backward_op(
     foreign: torch.Tensor,
     plan_id: torch.Tensor,
     topk_weights: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
+    weights: list[torch.Tensor],
+    weight_dtype: torch.dtype,
     state_key: int,
     activation_clamp: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     state, precision = _STATES[state_key], _PRECISIONS[state_key]
+    gate_up_proj, down_proj = split_weight_inputs(weights)
     if precision == "bf16":
         return state.backward(dy, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, activation_clamp)
+    if precision == "nvfp4":
+        # Every GEMM in MXFP8 on the forward's NVFP4 operands, from the stash the forward left (or recomputes)
+        l1, l2, weight_scales = _nvfp4_weights(gate_up_proj, down_proj)
+        dx, dtopk, dw1, dw2 = state.backward_nvfp4(
+            dy,
+            x,
+            vids,
+            foreign,
+            plan_id,
+            topk_weights,
+            l1,
+            l2,
+            weight_scales,
+            activation_clamp,
+            _FOUR_OVER_SIX[state_key],
+            _dw_dtype(weight_dtype),
+        )
+        return dx.to(x.dtype), dtopk, dw1, dw2
     if precision == "mxfp8":
         # Every GEMM in MXFP8: the kernel quantizes x, dy and dz itself; the owners push the three weight operands
         weights = MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
@@ -111,44 +139,61 @@ def llep_mega_moe_backward_op(
             weights.l1_t,
             weights.l2_t,
             activation_clamp,
-            _dw_dtype(gate_up_proj),
+            _dw_dtype(weight_dtype),
         )
         return dx.to(x.dtype), dtopk, dw1, dw2
     # MXFP8 QAT: a bf16 backward on the weights the forward computed with (re-quantized, so bitwise the same)
     gate_up, down = mxfp8_decoded_weights(MegaMoeMXFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False))
     return state.backward(
-        dy, x, vids, foreign, plan_id, topk_weights, gate_up, down, activation_clamp, _dw_dtype(gate_up_proj)
+        dy, x, vids, foreign, plan_id, topk_weights, gate_up, down, activation_clamp, _dw_dtype(weight_dtype)
     )
 
 
 @llep_mega_moe_backward_op.register_fake
 def _llep_mega_moe_backward_fake(
-    dy, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp=None
+    dy, x, vids, foreign, plan_id, topk_weights, weights, weight_dtype, state_key, activation_clamp=None
 ):
     return (
         torch.empty_like(x),
         torch.empty_like(topk_weights, dtype=torch.float32),
-        torch.empty_like(gate_up_proj),
-        torch.empty_like(down_proj),
+        x.new_empty(weights[0].shape, dtype=weight_dtype),
+        x.new_empty(weights[len(weights) // 2].shape, dtype=weight_dtype),
     )
 
 
-def _setup_context(ctx, inputs, output) -> None:
-    x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp = inputs
-    ctx.save_for_backward(x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj)
-    ctx.state_key = state_key
-    ctx.activation_clamp = activation_clamp
+class LLEPMegaMoE(torch.autograd.Function):
+    """LLEP Mega MoE on the bf16 expert weights, or on MXFP8 all-gathered ones (`MegaMoeMXFP8Weight`), whose operands
+    the kernels read instead of casting the weights."""
 
+    @staticmethod
+    def forward(ctx, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, state_key, activation_clamp):
+        y = torch.ops.prime_rl.llep_mega_moe_forward(
+            x, vids, foreign, plan_id, topk_weights, weight_inputs(gate_up_proj, down_proj), state_key, activation_clamp
+        )
+        # All-gathered weights stay on ctx, since FSDP gathers them again for the backward
+        ctx.gathered = (gate_up_proj, down_proj) if isinstance(gate_up_proj, MegaMoeMXFP8Weight) else None
+        saved_weights = () if ctx.gathered is not None else (gate_up_proj, down_proj)
+        ctx.save_for_backward(x, vids, foreign, plan_id, topk_weights, *saved_weights)
+        ctx.weight_dtype, ctx.state_key, ctx.activation_clamp = gate_up_proj.dtype, state_key, activation_clamp
+        return y
 
-def _backward(ctx, grad_y):
-    x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj = ctx.saved_tensors
-    dx, dtopk, dw1, dw2 = torch.ops.prime_rl.llep_mega_moe_backward(
-        grad_y, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, ctx.state_key, ctx.activation_clamp
-    )
-    return dx, None, None, None, dtopk.to(topk_weights.dtype), dw1, dw2, None, None
-
-
-llep_mega_moe_forward_op.register_autograd(_backward, setup_context=_setup_context)
+    @staticmethod
+    def backward(ctx, grad_y):
+        x, vids, foreign, plan_id, topk_weights, *saved_weights = ctx.saved_tensors
+        gate_up_proj, down_proj = ctx.gathered if ctx.gathered is not None else saved_weights
+        dx, dtopk, dw1, dw2 = torch.ops.prime_rl.llep_mega_moe_backward(
+            grad_y,
+            x,
+            vids,
+            foreign,
+            plan_id,
+            topk_weights,
+            weight_inputs(gate_up_proj, down_proj),
+            ctx.weight_dtype,
+            ctx.state_key,
+            ctx.activation_clamp,
+        )
+        return dx, None, None, None, dtopk.to(topk_weights.dtype), dw1, dw2, None, None
 
 
 class LLEPMegaMoEExpertCompute:
@@ -163,12 +208,15 @@ class LLEPMegaMoEExpertCompute:
         group: ProcessGroup,
         max_tokens_per_rank: int,
         num_sms: int,
-        options: LLEPConfig,
+        options: MegaMoeLLEPConfig,
         precision: str = "bf16",
+        four_over_six: bool = False,
     ) -> None:
         major = 9 if precision == "bf16" else 10
-        if precision not in ("bf16", "mxfp8", "mxfp8_qat"):
-            raise ValueError(f"LLEP Mega MoE supports precision 'bf16', 'mxfp8' and 'mxfp8_qat', got {precision!r}.")
+        if precision not in ("bf16", "mxfp8", "mxfp8_qat", "nvfp4"):
+            raise ValueError(
+                f"LLEP Mega MoE supports precision 'bf16', 'mxfp8', 'mxfp8_qat' and 'nvfp4', got {precision!r}."
+            )
         if not mega_moe_available(precision) or torch.cuda.get_device_capability()[0] != major:
             raise RuntimeError(
                 f"LLEP Mega MoE `{precision}` needs an SM{major}0 GPU and the prime-mega-moe `deep_gemm` build with LLEP "
@@ -181,7 +229,7 @@ class LLEPMegaMoEExpertCompute:
                 "LLEP needs a prime-mega-moe `deep_gemm` build with LLEP support (`deep_gemm.llep`)."
             ) from error
 
-        check_mega_moe_dims(hidden, intermediate_hidden)
+        check_mega_moe_dims(hidden, intermediate_hidden, precision)
         self.num_experts = num_experts
         self.top_k = top_k
         self.hidden = hidden
@@ -196,12 +244,15 @@ class LLEPMegaMoEExpertCompute:
             max_tokens_per_rank,
             num_sms,
             LLEPOptions(**options.model_dump()),
-            precision="bf16" if precision == "bf16" else "mxfp8",
+            precision={"bf16": "bf16", "nvfp4": "nvfp4"}.get(precision, "mxfp8"),
             mxfp8_backward=precision == "mxfp8",
         )
         self.state_key = id(state)
         _STATES[self.state_key] = state
         _PRECISIONS[self.state_key] = precision
+        _FOUR_OVER_SIX[self.state_key] = four_over_six
+        # The master of each weight under model.moe.dispatch.quantized_all_gather
+        self.quantized_master_cls = MegaMoeMXFP8Master if precision == "mxfp8" else None
 
     def validate(self, experts: "GroupedExperts") -> None:
         if experts.gate_proj is None and experts.gate_up_proj is None:
@@ -222,6 +273,7 @@ class LLEPMegaMoEExpertCompute:
 
     def destroy(self) -> None:
         _PRECISIONS.pop(self.state_key)
+        _FOUR_OVER_SIX.pop(self.state_key)
         _STATES.pop(self.state_key).destroy()
 
     def __call__(
@@ -238,7 +290,7 @@ class LLEPMegaMoEExpertCompute:
         else:
             gate_up_proj = torch.cat([to_local(experts.gate_proj), to_local(experts.up_proj)], dim=1)
         vids, foreign, plan_id = torch.ops.prime_rl.llep_plan(selected_experts_indices.to(torch.int64), self.state_key)
-        return torch.ops.prime_rl.llep_mega_moe_forward(
+        return LLEPMegaMoE.apply(
             x,
             vids,
             foreign,

@@ -17,12 +17,13 @@ from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import (
 )
 from prime_rl.trainer.models.layers.activations import Activation, ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
+from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master, MegaMoeMXFP8Weight
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
 
 
-MegaMoePrecision = Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd"]
+MegaMoePrecision = Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd", "nvfp4"]
 # `deep_gemm` symbols each precision needs, named `<precision>_mega_moe[_backward]`; only the prime-mega-moe
 # build has the training kernels
 _REQUIRED_KERNELS: dict[str, tuple[str, ...]] = {
@@ -36,6 +37,13 @@ _REQUIRED_KERNELS: dict[str, tuple[str, ...]] = {
         "quantize_l1_weight_for_fp8_mega_moe",
     ),
     "fp8_bwd": ("bf16_mega_moe", "fp8_mega_moe_backward", "quantize_weight_blockwise_fp8"),
+    "nvfp4": (
+        "nvfp4_mega_moe",
+        "nvfp4_mega_moe_backward",
+        "nvfp4_quantize_tokens",
+        "quantize_weights_for_nvfp4_mega_moe",
+        "nvfp4_weights_to_mxfp8_rows",
+    ),
 }
 _MIN_CAPABILITY: dict[str, tuple[int, int]] = {
     "bf16": (9, 0),
@@ -43,6 +51,7 @@ _MIN_CAPABILITY: dict[str, tuple[int, int]] = {
     "mxfp8_qat": (10, 0),
     "fp8": (9, 0),
     "fp8_bwd": (9, 0),
+    "nvfp4": (10, 0),
 }
 
 
@@ -61,11 +70,12 @@ def mega_moe_available(precision: MegaMoePrecision = "bf16") -> bool:
     return precision != "mxfp8_qat" or hasattr(deep_gemm.SymmBuffer, "num_bytes")
 
 
-def check_mega_moe_dims(hidden: int, intermediate_hidden: int) -> None:
-    if hidden % 256 or intermediate_hidden % 128:
+def check_mega_moe_dims(hidden: int, intermediate_hidden: int, precision: MegaMoePrecision = "bf16") -> None:
+    multiple = 256 if precision == "nvfp4" else 128
+    if hidden % 256 or intermediate_hidden % multiple:
         raise ValueError(
-            f"Mega MoE requires hidden ({hidden}) to be a multiple of 256 and intermediate_hidden "
-            f"({intermediate_hidden}) a multiple of 128."
+            f"Mega MoE `{precision}` requires hidden ({hidden}) to be a multiple of 256 and intermediate_hidden "
+            f"({intermediate_hidden}) a multiple of {multiple}."
         )
 
 
@@ -129,6 +139,7 @@ _STAGING_MMA_TYPES: dict[str, tuple[str, str]] = {  # (forward, backward)
     "mxfp8_qat": ("fp8xfp8", "bf16xbf16"),
     "fp8": ("fp8xfp8", "bf16xbf16"),
     "fp8_bwd": ("bf16xbf16", "bf16xbf16"),
+    "nvfp4": ("nvfp4", "nvfp4"),
 }
 
 
@@ -143,7 +154,7 @@ def build_mega_moe_buffers(
 ) -> MegaMoeBuffers:
     import deep_gemm
 
-    check_mega_moe_dims(hidden, intermediate_hidden)
+    check_mega_moe_dims(hidden, intermediate_hidden, precision)
     args = (group, num_experts, num_max_tokens_per_rank, top_k, hidden, intermediate_hidden)
     forward_mma_type, backward_mma_type = _STAGING_MMA_TYPES[precision]
     if forward_mma_type == backward_mma_type:
@@ -164,12 +175,13 @@ def build_mega_moe_buffers(
 
 
 # Custom ops take an int key: the buffers are not tensors
-_BUFFER_REGISTRY: dict[int, tuple[MegaMoePrecision, MegaMoeBuffers, int]] = {}
+_BUFFER_REGISTRY: dict[int, tuple[MegaMoePrecision, MegaMoeBuffers, int, dict]] = {}
 
 
-def register_mega_moe_buffers(buffers: MegaMoeBuffers, precision: MegaMoePrecision, num_sms: int) -> int:
+def register_mega_moe_buffers(buffers: MegaMoeBuffers, precision: MegaMoePrecision, num_sms: int, **options) -> int:
+    """``options``: keyword arguments of the precision's forward and backward (``four_over_six`` for NVFP4)."""
     key = id(buffers)
-    _BUFFER_REGISTRY[key] = (precision, buffers, num_sms)
+    _BUFFER_REGISTRY[key] = (precision, buffers, num_sms, options)
     return key
 
 
@@ -245,32 +257,48 @@ class MegaMoeMXFP8ExpertWeights:
     """``[E, H, I]`` scaled along H (backward dz = dy @ W2)."""
 
     @classmethod
-    def build(
-        cls, gate_up_proj: torch.Tensor, down_proj: torch.Tensor, for_backward: bool
-    ) -> MegaMoeMXFP8ExpertWeights:
-        from deep_gemm.mega import _interleave_weights
-
-        num_experts, two_i, hidden = gate_up_proj.shape
-        inter = two_i // 2
-        l1_bf16 = _interleave_weights(gate_up_proj.contiguous())
-        l1_fp8, l1_sf = mx_cast(l1_bf16.view(num_experts * two_i, hidden), along_rows=False)
-        l1 = (
-            l1_fp8.view(num_experts, two_i, hidden),
-            mx_weight_sf(l1_sf.view(num_experts, two_i, -1), two_i, hidden),
-        )
-        if not for_backward:
-            down = down_proj.contiguous()
-            l2_fp8, l2_sf = mx_cast(down.view(num_experts * hidden, inter), along_rows=False)
-            l2 = (
-                l2_fp8.view(num_experts, hidden, inter),
-                mx_weight_sf(l2_sf.view(num_experts, hidden, -1), hidden, inter),
-            )
+    def build(cls, gate_up_proj, down_proj, for_backward: bool) -> MegaMoeMXFP8ExpertWeights:
+        """The operands the forward (or the backward) reads, cast from the bf16 weights, or the all-gathered operands
+        (`MegaMoeMXFP8Weight`) given as ``(l1, l1_sf, l1_t, l1_t_sf)`` and ``(l2, l2_sf, l2_t, l2_t_sf)``."""
+        if isinstance(gate_up_proj, tuple):
+            # The MN-major scales arrive as their contiguous `[E, K / 128, MN]` storage
+            (l1, l1_sf, l1_t, l1_t_sf), (l2, l2_sf, l2_t, l2_t_sf) = gate_up_proj, down_proj
+            l1, l1_t, l2, l2_t = (l1, l1_sf.mT), (l1_t, l1_t_sf.mT), (l2, l2_sf.mT), (l2_t, l2_t_sf.mT)
+            if for_backward:
+                return cls(l1=l1, l2=None, l1_t=l1_t, l2_t=l2_t)
             return cls(l1=l1, l2=l2, l1_t=None, l2_t=None)
-        l1_t_fp8, l1_t_sf = cast_weight_along_rows(l1_bf16)
-        l1_t = (l1_t_fp8, mx_weight_sf(l1_t_sf, hidden, two_i))
-        l2_t_fp8, l2_t_sf = cast_weight_along_rows(down_proj.contiguous())
+        l1, l1_t = mxfp8_gate_up_operands(gate_up_proj, transposed=for_backward)
+        l2, l2_t = mxfp8_down_operands(down_proj, forward=not for_backward, transposed=for_backward)
+        return cls(l1=l1, l2=l2, l1_t=l1_t, l2_t=l2_t)
+
+
+def mxfp8_gate_up_operands(gate_up_proj: torch.Tensor, transposed: bool):
+    """`MegaMoeMXFP8ExpertWeights.l1` and, if ``transposed``, ``l1_t`` (else None) of ``gate_up_proj``: per expert."""
+    from deep_gemm.mega import _interleave_weights
+
+    num_experts, two_i, hidden = gate_up_proj.shape
+    l1_bf16 = _interleave_weights(gate_up_proj.contiguous())
+    l1_fp8, l1_sf = mx_cast(l1_bf16.view(num_experts * two_i, hidden), along_rows=False)
+    l1 = (l1_fp8.view(num_experts, two_i, hidden), mx_weight_sf(l1_sf.view(num_experts, two_i, -1), two_i, hidden))
+    if not transposed:
+        return l1, None
+    l1_t_fp8, l1_t_sf = cast_weight_along_rows(l1_bf16)
+    return l1, (l1_t_fp8, mx_weight_sf(l1_t_sf, hidden, two_i))
+
+
+def mxfp8_down_operands(down_proj: torch.Tensor, forward: bool, transposed: bool):
+    """`MegaMoeMXFP8ExpertWeights.l2` if ``forward`` and ``l2_t`` if ``transposed`` (else None) of ``down_proj``: per
+    expert."""
+    num_experts, hidden, inter = down_proj.shape
+    down = down_proj.contiguous()
+    l2 = l2_t = None
+    if forward:
+        l2_fp8, l2_sf = mx_cast(down.view(num_experts * hidden, inter), along_rows=False)
+        l2 = (l2_fp8.view(num_experts, hidden, inter), mx_weight_sf(l2_sf.view(num_experts, hidden, -1), hidden, inter))
+    if transposed:
+        l2_t_fp8, l2_t_sf = cast_weight_along_rows(down)
         l2_t = (l2_t_fp8, mx_weight_sf(l2_t_sf, inter, hidden))
-        return cls(l1=l1, l2=None, l1_t=l1_t, l2_t=l2_t)
+    return l2, l2_t
 
 
 def mega_moe_forward_mxfp8(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
@@ -408,17 +436,102 @@ def mega_moe_backward_fp8(dy, x, topk_idx, topk_weights, gate_up_proj, down_proj
     return dx, dw1, dw2, dtopk
 
 
+# NVFP4 (SM100): vLLM's online `nvfp4_per_token` MoE numerics forward, MXFP8 backward on the forward's NVFP4 operands
+
+
+# The tag of the forward call whose stash each buffer holds (`nvfp4_mega_moe(stash_tag=...)`): the count of forward calls
+# on the buffer, the same on every rank. The backward of that call reads the stash; any other backward first runs its
+# forward again (bitwise the same), which every rank then does.
+_NVFP4_STASH_TAGS: dict[int, int] = {}
+
+
+def _nvfp4_weights(gate_up_proj: torch.Tensor, down_proj: torch.Tensor):
+    import deep_gemm
+
+    return deep_gemm.quantize_weights_for_nvfp4_mega_moe(
+        gate_up_proj.to(torch.bfloat16).contiguous(), down_proj.to(torch.bfloat16).contiguous()
+    )
+
+
+def mega_moe_forward_nvfp4(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp, four_over_six):
+    import deep_gemm
+
+    l1, l2, weight_scales = _nvfp4_weights(gate_up_proj, down_proj)
+    deep_gemm.nvfp4_quantize_tokens(x, buffer, four_over_six)
+    _stage_routing(buffer, x.shape[0], topk_idx, topk_weights)
+    stash_tag = _NVFP4_STASH_TAGS.get(id(buffer), 0) + 1
+    _NVFP4_STASH_TAGS[id(buffer)] = stash_tag
+    y = torch.empty_like(x)
+    deep_gemm.nvfp4_mega_moe(
+        y,
+        l1,
+        l2,
+        weight_scales,
+        buffer,
+        activation_clamp=activation_clamp,
+        four_over_six=four_over_six,
+        stash_tag=stash_tag,
+    )
+    return y
+
+
+def mega_moe_backward_nvfp4(
+    dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp, four_over_six, stash_tag
+):
+    import deep_gemm
+
+    if _NVFP4_STASH_TAGS.get(id(buffer)) != stash_tag:
+        mega_moe_forward_nvfp4(
+            x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp, four_over_six
+        )
+    l1_t, l2_t = deep_gemm.nvfp4_weights_to_mxfp8_rows(*_nvfp4_weights(gate_up_proj, down_proj))
+    # The kernel writes dW1 in the natural [gate | up] row order
+    dx, dw1, dw2, dtopk = _grad_buffers(x, buffer, gate_up_proj.shape, down_proj.shape, dw_dtype)
+    deep_gemm.nvfp4_mega_moe_backward(
+        dx,
+        dw1,
+        dw2,
+        dtopk,
+        dy,
+        x,
+        l1_t,
+        l2_t,
+        buffer,
+        _NVFP4_STASH_TAGS[id(buffer)],
+        activation_clamp=activation_clamp,
+        four_over_six=four_over_six,
+    )
+    return dx, dw1, dw2, dtopk
+
+
 MEGA_MOE_IMPLS: dict[str, tuple[Callable, Callable]] = {
     "bf16": (mega_moe_forward_bf16, mega_moe_backward_bf16),
     "mxfp8": (mega_moe_forward_mxfp8, mega_moe_backward_mxfp8),
     "mxfp8_qat": (mega_moe_forward_mxfp8, mega_moe_backward_mxfp8_qat),
     "fp8": (mega_moe_forward_fp8, mega_moe_backward_fp8),
     "fp8_bwd": (mega_moe_forward_bf16, mega_moe_backward_fp8),
+    "nvfp4": (mega_moe_forward_nvfp4, mega_moe_backward_nvfp4),
 }
 
 
-def _dw_dtype(weight: torch.Tensor) -> torch.dtype:
-    return weight.dtype if weight.dtype in (torch.bfloat16, torch.float32) else torch.float32
+def _dw_dtype(weight_dtype: torch.dtype) -> torch.dtype:
+    return weight_dtype if weight_dtype in (torch.bfloat16, torch.float32) else torch.float32
+
+
+def weight_inputs(gate_up_proj: torch.Tensor, down_proj: torch.Tensor) -> list[torch.Tensor]:
+    """The ops' weight inputs: the bf16 weights, or the four operands of each MXFP8 all-gathered weight
+    (`MegaMoeMXFP8Weight`)."""
+    if isinstance(gate_up_proj, MegaMoeMXFP8Weight):
+        return [getattr(w, name) for w in (gate_up_proj, down_proj) for name in MegaMoeMXFP8Weight.INNER]
+    return [gate_up_proj, down_proj]
+
+
+def split_weight_inputs(weights: list[torch.Tensor]):
+    """``(gate_up_proj, down_proj)`` from `weight_inputs`: tensors, or each weight's operands as a tuple."""
+    if len(weights) == 2:
+        return weights[0], weights[1]
+    half = len(weights) // 2
+    return tuple(weights[:half]), tuple(weights[half:])
 
 
 @torch.library.custom_op("prime_rl::mega_moe_forward", mutates_args=())
@@ -426,24 +539,25 @@ def mega_moe_forward_op(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
+    weights: list[torch.Tensor],
     buffer_key: int,
     activation_clamp: float | None = None,
-) -> torch.Tensor:
-    precision, buffers, num_sms = _BUFFER_REGISTRY[buffer_key]
+) -> tuple[torch.Tensor, torch.Tensor]:
+    precision, buffers, num_sms, options = _BUFFER_REGISTRY[buffer_key]
     forward, _ = MEGA_MOE_IMPLS[precision]
     with _deep_gemm_num_sms(num_sms):
         y = forward(
             x.to(torch.bfloat16).contiguous(),
             topk_idx,
             topk_weights,
-            gate_up_proj,
-            down_proj,
+            *split_weight_inputs(weights),
             buffers.forward,
             activation_clamp,
+            **options,
         )
-    return y.to(x.dtype)
+    # The call's NVFP4 stash tag (0 otherwise), for its backward
+    stash_tag = _NVFP4_STASH_TAGS[id(buffers.forward)] if precision == "nvfp4" else 0
+    return y.to(x.dtype), torch.tensor(stash_tag, dtype=torch.int64)
 
 
 @mega_moe_forward_op.register_fake
@@ -451,12 +565,11 @@ def _mega_moe_forward_fake(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
+    weights: list[torch.Tensor],
     buffer_key: int,
     activation_clamp: float | None = None,
-) -> torch.Tensor:
-    return torch.empty_like(x)
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return torch.empty_like(x), torch.empty((), dtype=torch.int64)
 
 
 @torch.library.custom_op("prime_rl::mega_moe_backward", mutates_args=())
@@ -465,26 +578,29 @@ def mega_moe_backward_op(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
+    weights: list[torch.Tensor],
+    weight_dtype: torch.dtype,
+    stash_tag: torch.Tensor,
     buffer_key: int,
     activation_clamp: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    precision, buffers, num_sms = _BUFFER_REGISTRY[buffer_key]
+    precision, buffers, num_sms, options = _BUFFER_REGISTRY[buffer_key]
     _, backward = MEGA_MOE_IMPLS[precision]
+    if precision == "nvfp4":
+        options = {**options, "stash_tag": int(stash_tag)}
     with _deep_gemm_num_sms(num_sms):
         dx, dw1, dw2, dtopk = backward(
             dy.to(torch.bfloat16).contiguous(),
             x.to(torch.bfloat16).contiguous(),
             topk_idx,
             topk_weights,
-            gate_up_proj,
-            down_proj,
+            *split_weight_inputs(weights),
             buffers.backward,
-            _dw_dtype(gate_up_proj),
+            _dw_dtype(weight_dtype),
             activation_clamp,
+            **options,
         )
-    return dx.to(x.dtype), dw1.to(gate_up_proj.dtype), dw2.to(down_proj.dtype), dtopk
+    return dx.to(x.dtype), dw1.to(weight_dtype), dw2.to(weight_dtype), dtopk
 
 
 @mega_moe_backward_op.register_fake
@@ -493,35 +609,53 @@ def _mega_moe_backward_fake(
     x: torch.Tensor,
     topk_idx: torch.Tensor,
     topk_weights: torch.Tensor,
-    gate_up_proj: torch.Tensor,
-    down_proj: torch.Tensor,
+    weights: list[torch.Tensor],
+    weight_dtype: torch.dtype,
+    stash_tag: torch.Tensor,
     buffer_key: int,
     activation_clamp: float | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    gate_up_shape, down_shape = weights[0].shape, weights[len(weights) // 2].shape
     return (
         torch.empty_like(x),
-        torch.empty_like(gate_up_proj),
-        torch.empty_like(down_proj),
+        x.new_empty(gate_up_shape, dtype=weight_dtype),
+        x.new_empty(down_shape, dtype=weight_dtype),
         torch.empty_like(topk_weights, dtype=torch.float32),
     )
 
 
-def _mega_moe_setup_context(ctx, inputs, output) -> None:
-    x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer_key, activation_clamp = inputs
-    ctx.save_for_backward(x, topk_idx, topk_weights, gate_up_proj, down_proj)
-    ctx.buffer_key = buffer_key
-    ctx.activation_clamp = activation_clamp
+class MegaMoE(torch.autograd.Function):
+    """Mega MoE on the bf16 expert weights, or on MXFP8 all-gathered ones (`MegaMoeMXFP8Weight`), whose operands the
+    kernels read instead of casting the weights."""
 
+    @staticmethod
+    def forward(ctx, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer_key: int, activation_clamp):
+        y, stash_tag = torch.ops.prime_rl.mega_moe_forward(
+            x, topk_idx, topk_weights, weight_inputs(gate_up_proj, down_proj), buffer_key, activation_clamp
+        )
+        # All-gathered weights stay on ctx, since FSDP gathers them again for the backward
+        ctx.gathered = (gate_up_proj, down_proj) if isinstance(gate_up_proj, MegaMoeMXFP8Weight) else None
+        saved_weights = () if ctx.gathered is not None else (gate_up_proj, down_proj)
+        ctx.save_for_backward(x, topk_idx, topk_weights, stash_tag, *saved_weights)
+        ctx.weight_dtype, ctx.buffer_key, ctx.activation_clamp = gate_up_proj.dtype, buffer_key, activation_clamp
+        return y
 
-def _mega_moe_backward(ctx, grad_y: torch.Tensor):
-    x, topk_idx, topk_weights, gate_up_proj, down_proj = ctx.saved_tensors
-    dx, dw1, dw2, dtopk = torch.ops.prime_rl.mega_moe_backward(
-        grad_y, x, topk_idx, topk_weights, gate_up_proj, down_proj, ctx.buffer_key, ctx.activation_clamp
-    )
-    return dx, None, dtopk, dw1, dw2, None, None
-
-
-mega_moe_forward_op.register_autograd(_mega_moe_backward, setup_context=_mega_moe_setup_context)
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        x, topk_idx, topk_weights, stash_tag, *saved_weights = ctx.saved_tensors
+        gate_up_proj, down_proj = ctx.gathered if ctx.gathered is not None else saved_weights
+        dx, dw1, dw2, dtopk = torch.ops.prime_rl.mega_moe_backward(
+            grad_y,
+            x,
+            topk_idx,
+            topk_weights,
+            weight_inputs(gate_up_proj, down_proj),
+            ctx.weight_dtype,
+            stash_tag,
+            ctx.buffer_key,
+            ctx.activation_clamp,
+        )
+        return dx, None, dtopk, dw1, dw2, None, None
 
 
 def _activation_clamp(activation: type[Activation] | Activation) -> float | None:
@@ -547,6 +681,7 @@ class MegaMoEExpertCompute:
         max_tokens_per_rank: int,
         num_sms: int,
         precision: MegaMoePrecision = "bf16",
+        four_over_six: bool = False,
     ) -> None:
         if not mega_moe_available(precision):
             names = [*_REQUIRED_KERNELS[precision], *(["SymmBuffer.num_bytes"] if precision == "mxfp8_qat" else [])]
@@ -565,7 +700,10 @@ class MegaMoEExpertCompute:
             group, num_experts, max_tokens_per_rank, top_k, hidden, intermediate_hidden, precision
         )
         # Registered once here: a registry write inside the compiled, checkpointed block is a side effect dynamo rejects.
-        self.buffer_key = register_mega_moe_buffers(buffers, precision, num_sms)
+        options = {"four_over_six": four_over_six} if precision == "nvfp4" else {}
+        self.buffer_key = register_mega_moe_buffers(buffers, precision, num_sms, **options)
+        # The master of each weight under model.moe.dispatch.quantized_all_gather
+        self.quantized_master_cls = MegaMoeMXFP8Master if precision == "mxfp8" else None
 
     def validate(self, experts: "GroupedExperts") -> None:
         if experts.gate_proj is None and experts.gate_up_proj is None:
@@ -582,7 +720,7 @@ class MegaMoEExpertCompute:
             )
 
     def destroy(self) -> None:
-        _, buffers, _ = _BUFFER_REGISTRY.pop(self.buffer_key)
+        _, buffers, _, _ = _BUFFER_REGISTRY.pop(self.buffer_key)
         if buffers.forward is not buffers.backward:
             buffers.forward.destroy()
         buffers.backward.destroy()
@@ -610,7 +748,7 @@ class MegaMoEExpertCompute:
             gate_up_proj = to_local(experts.gate_up_proj)
         else:
             gate_up_proj = torch.cat([to_local(experts.gate_proj), to_local(experts.up_proj)], dim=1)
-        return torch.ops.prime_rl.mega_moe_forward(
+        return MegaMoE.apply(
             x,
             selected_experts_indices.to(torch.int64),
             top_scores.to(torch.float32),

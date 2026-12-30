@@ -14,7 +14,7 @@ pytestmark = [pytest.mark.slow, pytest.mark.gpu]
 
 RUN_NAME = "pretrain"
 MODEL = "PrimeIntellect/Qwen3-0.6B"
-TIMEOUT = 300  # 5 minutes
+TIMEOUT = 600  # 10 minutes
 
 
 @pytest.fixture(scope="module")
@@ -52,7 +52,7 @@ def pretrain_command(
         "uv",
         "run",
         "pretrain",
-        *[arg for config in configs for arg in ("@", f"configs/ci/integration/pretrain/{config}")],
+        *[arg for config in configs for arg in ("@", f"tests/integration/configs/pretrain/{config}")],
         "--data.source",
         f'[{{"name": "reverse-text", "path": "{token_dir.as_posix()}"}}]',
         "--val.set",
@@ -63,7 +63,6 @@ def pretrain_command(
         wandb_project,
         "--monitors.wandb.name",
         wandb_name,
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",

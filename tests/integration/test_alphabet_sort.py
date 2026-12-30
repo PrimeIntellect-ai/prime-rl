@@ -10,6 +10,8 @@ from tests.utils import (
     check_no_error,
     check_reward_goes_up,
     check_reward_in_range,
+    modelexpress_args,
+    shared_gpu_args,
     strip_escape_codes,
 )
 
@@ -45,17 +47,18 @@ def rl_process(
         "run",
         "rl",
         "@",
-        "configs/ci/integration/alphabet_sort.toml",
+        "tests/integration/configs/alphabet_sort.toml",
         "--clean",
         "--monitors.wandb.project",
         wandb_project,
         "--monitors.wandb.name",
         wandb_name,
-        "--no-monitors.prime",
         "--output-dir",
         output_dir.as_posix(),
         "--run.name",
         RUN_NAME,
+        *shared_gpu_args(),
+        *modelexpress_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 

@@ -75,10 +75,12 @@ def test_dir_with_checkpoints_cleaned_when_flag_set(tmp_path):
     (run_dir / "checkpoints").mkdir()
     (run_dir / "checkpoints" / "step_0").mkdir()
     (run_dir / "logs").mkdir()
+    (run_dir / "launcher").mkdir()
 
     validate_run_dir(run_dir, output_dir=tmp_path, resuming=False, clean=True)
 
-    assert not run_dir.exists()
+    # The launch that cleans keeps its own files in launcher/.
+    assert [entry.name for entry in run_dir.iterdir()] == ["launcher"]
 
 
 def test_clean_on_nonexistent_dir_is_noop(tmp_path):
@@ -122,6 +124,27 @@ def test_clean_future_steps_rebuilds_resume_broadcast(tmp_path):
     assert not get_step_path(broadcast_dir, 3).exists()
 
 
+def test_an_rl_run_resumes_from_the_latest_step_both_halves_wrote(tmp_path):
+    trainer_dir, orchestrator_dir = tmp_path / "trainer_ckpts", tmp_path / "checkpoints"
+
+    def write(step: int, *, trainer: bool, orchestrator: bool) -> None:
+        if trainer:
+            (trainer_dir / f"step_{step}" / "trainer").mkdir(parents=True)
+            (trainer_dir / f"step_{step}" / "trainer" / ".metadata").touch()
+        if orchestrator:
+            (orchestrator_dir / f"step_{step}" / "orchestrator").mkdir(parents=True)
+            (orchestrator_dir / f"step_{step}" / "orchestrator" / "progress.pt").touch()
+
+    write(5, trainer=True, orchestrator=True)
+    # The orchestrator wrote its half, then the run crashed before the trainer wrote its own.
+    write(10, trainer=False, orchestrator=True)
+    (trainer_dir / "step_10" / "trainer").mkdir(parents=True)
+    write(15, trainer=True, orchestrator=False)
+    assert resolve_latest_ckpt_step(trainer_dir, orchestrator_dir) == 5
+    assert resolve_latest_ckpt_step(trainer_dir) == 15
+    assert resolve_latest_ckpt_step(tmp_path / "none", orchestrator_dir) is None
+
+
 def test_latest_trainer_checkpoint_skips_steps_without_a_complete_trainer_save(tmp_path):
     assert resolve_latest_trainer_ckpt_step(tmp_path) is None
     (tmp_path / "step_4/trainer").mkdir(parents=True)
@@ -153,3 +176,18 @@ def test_resolve_latest_ckpt_step_skips_incomplete_trainer_checkpoint(tmp_path):
     assert resolve_latest_ckpt_step(tmp_path) == 2
     (get_step_path(tmp_path, 3) / "trainer" / ".metadata").touch()
     assert resolve_latest_ckpt_step(tmp_path) == 3
+
+
+@pytest.mark.parametrize("run_id", ["..", "../keep", "a/../../keep", ""])
+def test_a_run_id_that_is_not_one_path_component_deletes_nothing(tmp_path, monkeypatch, run_id):
+    # The bundle of a submission is replaced by run ID; these IDs would name launcher/keep, outside the bundles.
+    from prime_rl.configs.entrypoints.inference import InferenceConfig
+    from prime_rl.entrypoints.attempt import write_bundle
+
+    run_dir = tmp_path / "run"
+    keep = run_dir / "launcher" / "keep"
+    keep.mkdir(parents=True)
+    monkeypatch.setenv("PRL_RUN_ID", run_id)
+    with pytest.raises(ValueError, match="is not a run ID"):
+        write_bundle(InferenceConfig(output_dir=run_dir), run_dir)
+    assert keep.exists()
