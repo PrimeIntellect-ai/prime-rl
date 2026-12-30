@@ -342,20 +342,19 @@ def to_checkpoint(_, tensors):
 
 
 class ExpertEngine(nn.Module):
-    """Holds four of the experts in another order, always as gate, then up, and copies them one by one."""
+    """Holds some of the experts, always as gate, then up, and copies them one by one."""
 
-    ORDER = (4, 1, 3, 2)
-
-    def __init__(self):
+    def __init__(self, order=(4, 1, 3, 2)):
         super().__init__()
+        self.order = order
         for name in ("joined", "rows", "columns"):
-            weight = torch.zeros(len(self.ORDER), 2 * OUTPUTS, INPUTS, dtype=torch.bfloat16)
+            weight = torch.zeros(len(order), 2 * OUTPUTS, INPUTS, dtype=torch.bfloat16)
             self.register_parameter(name, nn.Parameter(weight))
-        self.down = nn.Parameter(torch.zeros(len(self.ORDER), INPUTS, OUTPUTS, dtype=torch.bfloat16))
+        self.down = nn.Parameter(torch.zeros(len(order), INPUTS, OUTPUTS, dtype=torch.bfloat16))
 
     def load_weights(self, weights):
         for name, tensor in weights:
-            for at, expert in enumerate(self.ORDER):
+            for at, expert in enumerate(self.order):
                 source, target = tensor[expert], getattr(self, name).data[at]
                 if name in ("columns", "down"):
                     source = source.mT.contiguous()
@@ -389,6 +388,54 @@ def test_experts_that_the_checkpoint_fuses_or_transposes(connect, monkeypatch):
     assert not sparse.reader.memory.full_reads
 
 
+def link(monkeypatch, group):
+    """Make the workers one engine, each in a thread of its own."""
+    barrier, sent = Barrier(2, timeout=30), []
+
+    def all_reduce(values, group):
+        sent.append(values.clone())
+        barrier.wait()
+        values.copy_(sum(sent[-2:]))
+        barrier.wait()
+
+    for sparse in group:
+        sparse.engine.group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+
+@pytest.mark.parametrize("torn_reads", [1, 4])
+def test_workers_that_hold_other_experts_of_one_tensor_compare_it_together(connect, monkeypatch, torn_reads):
+    import prime_rl.transports.weights.sender.sparse_encoder as encoder_side
+
+    monkeypatch.setattr(encoder_side, "convert_state_dict_to_hf", to_checkpoint)
+    trainer, engines = ExpertTrainer().cuda(), [ExpertEngine(order).cuda() for order in ((0, 1, 2), (3, 4, 5))]
+    encoder, first = connect(trainer, engines[0])
+    group = [first, join(encoder, engines[1])]
+    link(monkeypatch, group)
+    write, is_torn = first.weights.write, iter([True] * torn_reads + [False] * 9)
+
+    def torn_write(pages):
+        write(pages)
+        engines[0].down.data[0, 0, 0] += next(is_torn)
+
+    monkeypatch.setattr(first.weights, "write", torn_write)
+
+    def update(sparse):
+        sparse.pull("", 0)
+        sparse.apply()
+
+    with ThreadPoolExecutor(2) as threads:
+        updates = [threads.submit(update, sparse) for sparse in group]
+    if torn_reads == 4:
+        for done in updates:
+            with pytest.raises(RuntimeError, match="3 times, 1 weights of the engine differ .* such as down"):
+                done.result()
+        return
+    for done, engine in zip(updates, engines):
+        done.result()
+        assert torch.equal(engine.down, trainer.down[list(engine.order)])
+
+
 @pytest.mark.parametrize("fails", ["request", "write", "post-load hook"])
 def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, fails):
     """No worker of a tensor-parallel group may wait for one that raised."""
@@ -402,18 +449,10 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
         "post-load hook": (engines[0], "process_weights_after_loading"),
     }[fails]
     setattr(owner, name, Mock(side_effect=ConnectionError("no answer")))
-    barrier, sent = Barrier(2, timeout=30), []
-
-    def all_reduce(values, group):
-        sent.append(values.clone())
-        barrier.wait()
-        values.copy_(sum(sent[-2:]))
-        barrier.wait()
-
     set_workers(monkeypatch, 2)
+    link(monkeypatch, group)
     for sparse in group:
-        sparse.shards.group.size = sparse.engine.group.size = lambda: 2
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+        sparse.shards.group = sparse.engine.group
 
     def update(sparse):
         worker = SimpleNamespace(device=sparse.device, _sparse=sparse)

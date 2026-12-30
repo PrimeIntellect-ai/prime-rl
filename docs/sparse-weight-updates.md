@@ -119,6 +119,8 @@ The first two find a changed, missing or old byte in what was read. The last one
 
 The vLLM worker does the second one in the first update, after it has read all weights, and when it catches up by more than one version. Otherwise it does the first one.
 
+Some tensors have all experts of a layer, of which each data parallel rank holds a few. All ranks together compare those, after the update.
+
 ## Versions
 
 Every update has the number of its version and of its base version. The changes of a version lead on from its base version, and the log mostly has the updates before it too. So there are three cases:
