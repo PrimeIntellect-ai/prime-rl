@@ -270,25 +270,48 @@ def test_an_engine_that_restarted_catches_up_from_the_log_of_sparse_updates(tmp_
     run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse", "--engine-restarts-at", "2"])
 
 
+# docs/sparse-weight-updates.md says why
+NO_SPARSE = {"qwen3_5_moe", "qwen3_8_flash_next", "inkling2", "inkling2_loop", "gpt_oss", "nemotron_h"}
+TP2, DP2 = {"tensor_parallel_size": 2}, {"data_parallel_size": 2}
+EP = {"enable_expert_parallel": True}
+# Two engines in a layout take the updates of the same run
+SPARSE_LAYOUTS = {
+    "llama-fsdp4-tp4": ({}, [{"tensor_parallel_size": 4}]),
+    "llama-hsdp2-tp2_dp2": ({"dp_replicate": 2}, [TP2 | DP2]),
+    "llama-cp2-tp2-dp2": ({"cp": 2}, [TP2, DP2]),
+    "qwen3_moe-ep2-tp2_dp2_ep": ({"ep": 2}, [TP2 | DP2 | EP]),
+    "qwen3_moe-cp2_ep4-tp2_ep-dp2_ep": ({"cp": 2, "ep": 4}, [TP2 | EP, DP2 | EP]),
+    "glm_moe_dsa-hsdp2_ep2-tp4_ep": ({"dp_replicate": 2, "ep": 2}, [{"tensor_parallel_size": 4} | EP]),
+    "deepseek_v4-cp2_ep2-dp4_ep": ({"cp": 2, "ep": 2}, [{"data_parallel_size": 4} | EP]),
+}
+
+
+def sparse_layout_params():
+    """The layouts above, and every architecture from four trainer GPUs to a data parallel engine."""
+    for layout, (model, engines) in SPARSE_LAYOUTS.items():
+        case = next(case for case in CASES if case.name == layout.partition("-")[0])
+        yield pytest.param(case, model, engines, id=layout)
+    for case in CASES:
+        # Those with a dash differ only in the KV cache
+        if case.name in NO_SPARSE or "-" in case.name:
+            continue
+        is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
+        layout = "ep4-dp4_ep" if is_moe else "fsdp4-dp4"
+        model, engine = (MOE_LAYOUTS if is_moe else DENSE_LAYOUTS)[layout]
+        yield pytest.param(case, model, [engine], id=f"{case.name}-{layout}")
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
-@pytest.mark.parametrize(
-    ("name", "model", "engine"),
-    [
-        pytest.param("llama", *DENSE_LAYOUTS["fsdp4-tp4"], id="llama-fsdp4-tp4"),
-        pytest.param("llama", *DENSE_LAYOUTS["hsdp2-tp2_dp2"], id="llama-hsdp2-tp2_dp2"),
-        pytest.param("qwen3_moe", *MOE_LAYOUTS["ep4-dp4_ep"], id="qwen3_moe-ep4-dp4_ep"),
-        pytest.param("qwen3_moe", *MOE_LAYOUTS["ep2-tp2_dp2_ep"], id="qwen3_moe-ep2-tp2_dp2_ep"),
-        pytest.param("glm_moe_dsa", *MOE_LAYOUTS["hsdp2_ep2-tp4_ep"], id="glm_moe_dsa-hsdp2_ep2-tp4_ep"),
-    ],
-)
-def test_sparse_update_is_bit_exact_across_layouts(name: str, model: dict, engine: dict, tmp_path: Path):
+@pytest.mark.parametrize(("case", "model", "engines"), sparse_layout_params())
+def test_sparse_update_is_bit_exact_across_layouts(case: Case, model: dict, engines: list[dict], tmp_path: Path):
+    gpus = ["4,5,6,7"] if len(engines) == 1 else ["4,5", "6,7"]
     run_check(
-        next(case for case in CASES if case.name == name),
+        case,
         tmp_path,
         trainer_gpus="0,1,2,3",
-        engines=[{"gpus": "4,5,6,7", "vllm": {"enforce_eager": False, **engine}}],
+        engines=[{"gpus": x, "vllm": {"enforce_eager": False, **engine}} for x, engine in zip(gpus, engines)],
         model_override=model,
-        extra_args=["--sparse", *STAGING, "--forward"],
+        extra_args=["--sparse", "--forward"],
     )
 
 
@@ -363,8 +386,15 @@ def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer_across_layout
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
-@pytest.mark.parametrize("name", ["llama", "qwen3_moe", "deepseek_v4", "glm_moe_dsa"])
-def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_path: Path):
+@pytest.mark.parametrize(
+    ("name", "update"),
+    [
+        *((name, "full") for name in ("llama", "qwen3_moe", "deepseek_v4", "glm_moe_dsa")),
+        # Sparse updates do not support DeepSeek-V4 with tensor parallelism
+        *((name, "sparse") for name in ("llama", "qwen3_moe", "deepseek_v41", "glm_moe_dsa")),
+    ],
+)
+def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, update: str, tmp_path: Path):
     """One update installs into a prefill and a decode engine with different layouts and NIXL connectors."""
     is_moe = name != "llama"
     prefill = {"enforce_eager": False, "tensor_parallel_size": 2}
@@ -380,7 +410,7 @@ def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_p
             {"gpus": "6,7", "role": "decode", "vllm": decode, "config": {"pd_kv_transfer": {}}},
         ],
         model_override={"ep": 2} if is_moe else {},
-        extra_args=[*STAGING, "--forward"],
+        extra_args=[*(["--sparse"] if update == "sparse" else STAGING), "--forward"],
     )
 
 

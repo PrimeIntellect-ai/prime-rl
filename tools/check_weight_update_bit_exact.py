@@ -297,19 +297,26 @@ def build_optimizer(model, config: dict, parallel_dims):
     return optimizer
 
 
-def optimizer_step(model, optimizer, step: int) -> None:
-    """Train on random tokens, other ones on each rank."""
+def optimizer_step(model, optimizer, step: int, parallel_dims) -> None:
+    """Train on random tokens, other ones on each rank. Context parallel ranks share a row."""
     import torch
 
     from prime_rl.trainer.model import forward
     from prime_rl.trainer.world import get_world
+    from prime_rl.utils.cp import setup_cp_params, shard_for_cp
 
-    generator = torch.Generator().manual_seed(1000 * step + get_world().rank)
+    cp = parallel_dims.cp
+    generator = torch.Generator().manual_seed(1000 * step + get_world().rank // cp)
     vocab_size = model.config.get_text_config().vocab_size
     tokens = torch.randint(vocab_size, (1, 128), generator=generator).cuda()
     positions = torch.arange(128, device="cuda")[None]
     seq_lens = torch.tensor([128], device="cuda")
-    loss = forward(model, tokens, positions, seq_lens=seq_lens, labels=tokens.roll(-1, 1))["loss"]
+    labels = tokens.roll(-1, 1)
+    if cp > 1:
+        cp_rank = parallel_dims.world_mesh["cp"].get_local_rank()
+        tokens, positions = setup_cp_params(tokens, positions, cp_rank, cp)
+        labels = shard_for_cp(labels, cp_rank=cp_rank, cp_world_size=cp)
+    loss = forward(model, tokens, positions, seq_lens=seq_lens, seq_lens_are_pre_shard=cp > 1, labels=labels)["loss"]
     (loss / 128).backward()
     optimizer.step()
     optimizer.zero_grad()
@@ -348,6 +355,7 @@ def train(plan: dict) -> None:
     from prime_rl.trainer.utils import setup_torch_distributed
     from prime_rl.trainer.world import get_world
     from prime_rl.transports.weights.sender import setup_weight_sender
+    from prime_rl.utils.cp import setup_context_parallel
     from prime_rl.utils.logger import setup_logger
 
     setup_logger("info")
@@ -364,6 +372,8 @@ def train(plan: dict) -> None:
     resolve_ep(configs[0])
     parallel_dims = get_parallel_dims(configs[0])
     model = setup_model(configs[0], parallel_dims)
+    if parallel_dims.cp_enabled:
+        setup_context_parallel(model, configs[0], parallel_dims)
     if plan["export"]:
         for version, path in enumerate(plan["checkpoints"]):
             set_adapters(model, version)
@@ -390,7 +400,7 @@ def train(plan: dict) -> None:
             set_adapters(model, version)
         elif is_trained and step > start:
             sender.before_optimizer_step()
-            optimizer_step(model, optimizer, step)
+            optimizer_step(model, optimizer, step, parallel_dims)
             align_replicas(model)
             export_version(model, plan["model_dir"], Path(plan["checkpoints"][step]), plan["frozen"])
         elif step and not is_trained:
