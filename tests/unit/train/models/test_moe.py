@@ -14,6 +14,7 @@ from prime_rl.trainer.models.layers.moe import (
     GroupedExperts,
     MoE,
     MoEArgs,
+    normalized_route_weights,
 )
 from prime_rl.trainer.models.qwen3_5 import (
     Qwen3_5Config,
@@ -306,3 +307,35 @@ def test_expert_load_stats():
     assert stats.keys() == expected.keys()
     for name, value in expected.items():
         assert stats[name].item() == pytest.approx(value)
+
+
+def test_normalized_route_weights_match_the_sum():
+    top_scores = torch.rand(64, 8, generator=torch.Generator().manual_seed(0))
+    expected = top_scores / (top_scores.sum(dim=-1, keepdim=True) + 1e-20)
+    torch.testing.assert_close(normalized_route_weights(top_scores), expected)
+
+
+@pytest.mark.gpu
+def test_route_weights_do_not_depend_on_the_compiled_block_size(monkeypatch):
+    from torch._inductor.runtime import triton_heuristics
+
+    original = triton_heuristics._persistent_reduction_configs
+    generator = torch.Generator("cuda").manual_seed(0)
+    logits = torch.randn(16384, 512, device="cuda", generator=generator)
+    selected = torch.randint(0, 512, (16384, 8), device="cuda", generator=generator)
+
+    def route(logits: torch.Tensor) -> torch.Tensor:
+        return normalized_route_weights(torch.sigmoid(logits).gather(1, selected)) * 2.5
+
+    outputs = []
+    for xblock in (1, 8, 32, 128):
+
+        def only(*args, xblock=xblock, **kwargs):
+            return [config for config in original(*args, **kwargs) if config.kwargs.get("XBLOCK") == xblock]
+
+        monkeypatch.setattr(triton_heuristics, "_persistent_reduction_configs", only)
+        torch._dynamo.reset()
+        with torch._inductor.config.patch(force_disable_caches=True, compile_threads=1):
+            outputs.append(torch.compile(route)(logits))
+    for xblock, output in zip((8, 32, 128), outputs[1:]):
+        assert torch.equal(output, outputs[0]), f"XBLOCK {xblock} changes the weights"
