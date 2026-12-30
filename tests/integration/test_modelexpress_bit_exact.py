@@ -270,6 +270,13 @@ def test_an_engine_that_restarted_catches_up_from_the_log_of_sparse_updates(tmp_
     run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse", "--engine-restarts-at", "2"])
 
 
+def test_sparse_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Path):
+    """The new trainer does not know what the engine holds, so the engine reads all weights once, and then changes."""
+    case = next(case for case in CASES if case.name == "qwen3_moe")
+    args = ["--sparse", "--forward", "--trainer-dies-at", "2"]
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
+
+
 # docs/sparse-weight-updates.md says why
 NO_SPARSE = {"qwen3_5_moe", "qwen3_8_flash_next", "inkling2", "inkling2_loop", "gpt_oss", "nemotron_h"}
 TP2, DP2 = {"tensor_parallel_size": 2}, {"data_parallel_size": 2}
