@@ -384,8 +384,8 @@ class DataLoader:
         )
 
         self.retain = config.retain
-        self.stores: set[str] = set()
-        """The rollout stores holding arrays of a step no checkpoint covers yet."""
+        self.stores: dict[str, int] = {}
+        """Latest uncommitted step using each rollout store."""
         self.prefetcher = StepPrefetcher(self.receiver, self._prepare)
 
     def wait_for_batch(self) -> None:
@@ -445,9 +445,10 @@ class DataLoader:
             # Arrays a checkpoint holds (`file://`) stay with it: no rollout store has them.
             urls = [url for url in self.payload_urls if not url.startswith("file://")]
             stores = {url.rpartition("/")[0] for url in urls}
-            for store in stores - self.stores:
-                require_rollout_store(store)
-            self.stores |= stores
+            for store in stores:
+                if store not in self.stores:
+                    require_rollout_store(store)
+                self.stores[store] = self.step
             mark_trained(self.stores, urls, self.step, self.receiver.committed)
         else:
             delete_payloads(self.payload_urls)
@@ -459,7 +460,7 @@ class DataLoader:
         self.receiver.committed = step
         if self.retain and release:
             mark_trained(self.stores, [], step, step)
-            self.stores = set()
+            self.stores = {store: last for store, last in self.stores.items() if last > step}
 
     def _micro_batch_to_tensor(self, micro_batch: MicroBatch) -> TensorMicroBatch:
         """Convert a MicroBatch (msgspec struct of raw buffers) to a TensorMicroBatch (dict with tensors)."""

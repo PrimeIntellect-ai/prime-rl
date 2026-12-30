@@ -418,12 +418,21 @@ def test_a_retaining_trainer_leaves_the_arrays_of_a_checkpoint_alone(tmp_path):
     resumed = tmp_path / "checkpoints" / "resumed"
     resumed.mkdir(parents=True)
     loader = DataLoader.__new__(DataLoader)
-    loader.retain, loader.stores, loader.step = True, set(), 3
-    loader.receiver = SimpleNamespace(committed=2)
+    loader.retain, loader.stores, loader.step = True, {}, 3
+    loader.receiver = SimpleNamespace(committed=1)
+    store.put("a", b"step 3")
     loader.payload_urls = [f"{store.url}/a", (resumed / "b").as_uri()]
     loader.release_payloads()
     wait_for_deletes()
-    assert loader.stores == {store.url}
+    assert loader.stores == {store.url: 3}
+
+    # Step 3 still needs its arrays when the background save of step 2 completes.
+    loader.commit(2, release=True)
+    wait_for_deletes()
+    assert store.get("a") == b"step 3"
+    loader.commit(3, release=True)
+    wait_for_deletes()
+    assert store.get("a") is None
 
 
 def test_a_pool_without_a_rollout_store_rejects_retention(tmp_path):

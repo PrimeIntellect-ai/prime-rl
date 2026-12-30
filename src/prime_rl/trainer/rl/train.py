@@ -413,6 +413,7 @@ def train(config: TrainerConfig):
         prof = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=True).__enter__()
         maybe_record_function = record_function
     start_step = progress.step
+    committed_step = None
     # One rank per data rank releases its micro batches' arrays.
     is_data_master = world.rank % (world.world_size // parallel_dims.get_mesh("dp").size()) == 0
     # A trainer restarted on its own trains the retained steps again, and inference already
@@ -907,17 +908,17 @@ def train(config: TrainerConfig):
             if step_action == "checkpoint":
                 # The action commits once the checkpoint is on storage, including the remote.
                 ckpt_manager.flush()
-            elif config.rollout_transport.retain:
-                # Releasing retained rollouts needs the checkpoint on storage.
-                ckpt_manager.wait()
-            dataloader.commit(progress.step, release=is_data_master)
-            if step_action == "checkpoint":
                 controller.mark_saved(progress.step)
             save_ckpt_time = time.perf_counter() - save_ckpt_start_time
-
-            ckpt_manager.maybe_clean()
         else:
             save_ckpt_time = 0
+
+        # An async write can finish during a later step. Only release batches covered by that write.
+        saved_step = ckpt_manager.last_saved_step
+        if saved_step is not None and saved_step != committed_step:
+            dataloader.commit(saved_step, release=is_data_master)
+            committed_step = saved_step
+            ckpt_manager.maybe_clean()
 
         # Optionally, dump memory snapshot
         if memory_profiler is not None:
