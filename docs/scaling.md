@@ -162,6 +162,14 @@ attn = "auto"                # auto = FA3 on Hopper, FA4 on datacenter Blackwell
 cp = 2                       # CP degree
 ```
 
+A contiguous split gives rank `r` the `r`-th of `cp` chunks of a row, so under causal attention the last rank does the most work. With `cp_layout = "zigzag"` a row is cut into `2 * cp` chunks and rank `r` holds chunks `r` and `2 * cp - 1 - r`, which evens out rows that are one long document. Rows packed with several documents can come out less even than under the contiguous layout. Rows are padded to a multiple of `2 * cp`. DeepSeek-V4.1 supports it in SFT and pretraining, not RL.
+
+```toml
+[model]
+cp = 8
+cp_layout = "zigzag"
+```
+
 ### Activation Checkpointing and Offloading
 
 | Knob | Memory ↓ | Throughput ↓ |

@@ -66,7 +66,7 @@ WIRE_FP32.update(
     {
         "inkling2_loop": WIRE_FP32["inkling2"],
         "glm_moe_dsa-bf16_kv": WIRE_FP32["glm_moe_dsa"],
-        "glm5_next-bf16_kv-cutlass_moe": WIRE_FP32["glm5_next"],
+        "glm5_next-bf16_kv": WIRE_FP32["glm5_next"],
     }
 )
 
@@ -407,7 +407,7 @@ def run_check(
     config = serveable_config(case.config)
     if on_sm100() and case.name == "deepseek_v41":
         # The trainer does not model the NVFP4 KV cache that vLLM serves V4.1 with on SM100
-        case = replace(case, model={**case.model, "dsv4_kv_precision": "bf16"})
+        case = replace(case, model={**case.model, "kv_precision": "bf16"})
     # As in its recipe: at this model's size, vLLM's fallback for DeepGEMM's hyper-connection kernel does not run
     use_deep_gemm = case.name == "deepseek_v41"
     engines = [
