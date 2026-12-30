@@ -62,7 +62,9 @@ def _fake_runner(
 ):
     import json
 
-    hf_cfg = json.dumps({"_name_or_path": model_path, "architectures": ["DeepseekV4ForCausalLM"], "hidden_size": hidden_size})
+    hf_cfg = json.dumps(
+        {"_name_or_path": model_path, "architectures": ["DeepseekV4ForCausalLM"], "hidden_size": hidden_size}
+    )
     factors = {
         "model": {
             "model": model_path,
