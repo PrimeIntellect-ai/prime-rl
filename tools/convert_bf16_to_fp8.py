@@ -158,6 +158,15 @@ def quantize_state_dict(
             kept_fused_experts = weight_name.endswith(FUSED_EXPERT_SUFFIXES) and is_fused_expert_tensor(tensor)
             if kept_fused_experts:
                 modules_to_not_convert.append(weight_name.rpartition(".")[0])
+            elif (
+                "expert" in weight_name
+                and tensor.ndim > 2
+                and tensor.is_floating_point()
+                and tensor.element_size() > 1
+                and tensor.numel() > 1_000_000
+            ):
+                # vLLM would load it as FP8 with placeholder scales.
+                raise ValueError(f"Unsupported fused expert layout: {weight_name} {tuple(tensor.shape)}")
             if weight_name.endswith(".weight") and tensor.ndim == 2 and tensor.is_floating_point():
                 modules_to_not_convert.append(weight_name.removesuffix(".weight"))
             if kept_fused_experts or (

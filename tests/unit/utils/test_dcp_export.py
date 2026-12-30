@@ -748,3 +748,9 @@ def test_fp8_exports_a_qwen3_5_moe_with_per_expert_weights(tmp_path, fp8_tool):
                 name = f"model.layers.{layer}.mlp.experts.{expert}.{proj}.weight"
                 assert exported[name].dtype == torch.float8_e4m3fn
                 assert name + "_scale_inv" in exported
+
+
+def test_fp8_rejects_unknown_fused_expert_layouts(fp8_tool):
+    tensors = {"layers.0.mlp.experts.w13": torch.zeros(2, 1024, 512, dtype=torch.bfloat16)}
+    with pytest.raises(ValueError, match="Unsupported fused expert layout: layers.0.mlp.experts.w13"):
+        fp8_tool.quantize_state_dict(tensors, 128, "cpu")
