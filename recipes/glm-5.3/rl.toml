@@ -16,11 +16,9 @@ seq_len = 131072
 name = "zai-org/GLM-5.3-BF16"
 
 [weight_broadcast]
-type = "nccl"
-port = 29502
 timeout = 12000
-
 # The GLM-5 family is pretrained with Muon, which also keeps less optimizer state than AdamW.
+
 [trainer.optim]
 type = "muon"
 lr = 1e-6

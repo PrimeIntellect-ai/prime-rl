@@ -339,9 +339,8 @@ class Inkling2Model(nn.Module):
         messages = None
         if bank is not None:
             # All four streams' messages, then the fp32 attention mixes they blend into.
-            messages = attn_res(
-                bank[:-1], bank[-1], None, self.message_queries[i - self.loop_core.start], None, 0.0, True
-            )
+            message_queries = self.message_queries[i - self.loop_core.start] * self.attn_res.scale
+            messages = attn_res(bank[:-1], bank[-1], None, message_queries, None, 0.0, True)
             query = self.attn_res.attn_queries[i - 1]
             dests = attn_res(stack[:num_blocks], partial, None, query, None, 0.0, self.normalize_values)
             norm_weight = layer.attn_norm.weight
@@ -433,9 +432,10 @@ class Inkling2LoopModel(Inkling2Model):
         self.visits = [(i, 0) for i in range(core.start)]
         self.visits += [(i, pass_idx) for pass_idx in range(config.num_loop_passes) for i in core]
         self.visits += [(i, 0) for i in range(core.stop, config.num_hidden_layers)]
-        # Message pseudo-queries per core layer, in `LOOP_STREAMS` order and
-        # pre-scaled by `hidden_size**-0.5` at load time. The checkpoint holds
-        # two tables of two rows per core layer: attn/mlp and k/v.
+        # Message pseudo-queries per core layer, in `LOOP_STREAMS` order. The
+        # checkpoint holds two tables of two rows per core layer: attn/mlp and
+        # k/v. They are scaled in the forward pass, since a ModelExpress update
+        # can only replay plain copies into a part of a parameter.
         self.message_queries = nn.Parameter(
             torch.zeros(len(core), len(LOOP_STREAMS), config.hidden_size, dtype=torch.float32),
             requires_grad=False,
@@ -445,8 +445,8 @@ class Inkling2LoopModel(Inkling2Model):
     def _load_message_queries(self, param: nn.Parameter, loaded: torch.Tensor, shard_id: int) -> None:
         pairs = loaded.view(-1, 2, self.config.hidden_size)
         first, second = ((0, 3), (1, 2))[shard_id]
-        param.data[:, first].copy_(pairs[:, 0]).mul_(self.attn_res.scale)
-        param.data[:, second].copy_(pairs[:, 1]).mul_(self.attn_res.scale)
+        param.data[:, first].copy_(pairs[:, 0])
+        param.data[:, second].copy_(pairs[:, 1])
 
     def forward(
         self, positions: torch.Tensor, inputs_embeds: torch.Tensor

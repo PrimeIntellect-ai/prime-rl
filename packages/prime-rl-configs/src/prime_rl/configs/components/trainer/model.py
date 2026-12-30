@@ -211,13 +211,6 @@ class PretrainedInit(BaseConfig):
 InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
 
 
-FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
-    "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
-    "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
-    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
-)
-
-
 def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
     """The trainer leaves frozen n-gram tables out of every update, so inference must load them from HF weights."""
     if not model.freeze_engram_tables:
@@ -285,6 +278,14 @@ class TrainerModelConfig(BaseModelConfig):
 
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
+
+    cp_layout: Literal["contiguous", "zigzag"] = "contiguous"
+    """How CP splits a row. `contiguous`: rank `r` holds chunk `r` of `cp`. `zigzag`: chunks `r` and `2 * cp - 1 - r`
+    of `2 * cp` (`cp_chunks`), evening out single-document rows. SFT and pretraining, for models that support it."""
+
+    @property
+    def cp_chunks(self) -> int:
+        return self.cp * (2 if self.cp_layout == "zigzag" and self.cp > 1 else 1)
 
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""

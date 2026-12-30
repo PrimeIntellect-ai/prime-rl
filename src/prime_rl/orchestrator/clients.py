@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import TypeVar
 
 import httpx
 import verifiers.v1 as vf
@@ -189,8 +189,8 @@ class InferenceClient:
 # that tenacity retries. Sized for `/pause`, which drains in-flight requests
 # (mode="keep") and so can legitimately take a while.
 ADMIN_TIMEOUT_S = 300.0
-# `/update_weights` runs a collective NCCL receive across all DP workers, which
-# can take longer than the other admin ops.
+# `/update_weights` reads the whole checkpoint on every engine, which can take
+# longer than the other admin ops.
 UPDATE_WEIGHTS_TIMEOUT_S = 720.0
 
 
@@ -205,7 +205,6 @@ LORA_LOAD_TOTAL_TIMEOUT_S = 120.0
 
 # An engine-wide update must not stall on a stale connection from an earlier request.
 ADMIN_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
-FANOUT_HEADER = "X-Prl-Fanout"
 ENGINES_HEADER = "X-Prl-Engines"
 TIMEOUT_HEADER = "X-Prl-Timeout-S"
 
@@ -304,8 +303,6 @@ class AdminPlane:
         if not engines:
             raise RuntimeError("router reported no engines")
         direct = engines[0].get("direct", False)
-        if direct and headers.pop(FANOUT_HEADER, None) == "per-engine":
-            kwargs["json"] = kwargs["json"][0]
         results: dict[int, dict] = {}
         async for attempt in AsyncRetrying(
             retry=retry_if_exception(retry) if retry is not None and not allow_failures else retry_never,
@@ -366,44 +363,10 @@ class AdminPlane:
             "body": body,
         }
 
-    async def initialize_nccl(
-        self,
-        *,
-        host: str,
-        port: int,
-        timeout: int,
-        inference_world_size: int,
-    ) -> None:
-        engines = await self.engines()
-        gpus_per_server = inference_world_size // len(engines)
-        get_logger().info(
-            f"Initializing NCCL broadcast: {len(engines)} servers, "
-            f"inference_world_size={inference_world_size}, gpus_per_server={gpus_per_server}"
-        )
-        bodies = [
-            {
-                "host": host,
-                "port": port,
-                "rank_offset": index * gpus_per_server,
-                "inference_world_size": inference_world_size,
-                "timeout": timeout,
-            }
-            for index in range(len(engines))
-        ]
-        await self.fanout(
-            "POST",
-            "/init_broadcaster",
-            json=bodies,
-            headers={FANOUT_HEADER: "per-engine"},
-            timeout_s=max(ADMIN_TIMEOUT_S, timeout),
-            retry=None,
-        )
-
     async def update_weights(
         self,
         weight_dir: Path | None,
         *,
-        transport: Literal["filesystem", "nccl"],
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
     ) -> None:
@@ -419,9 +382,6 @@ class AdminPlane:
                 "/update_weights",
                 json={"weight_dir": weight_dir_posix, "weight_version": step},
                 timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-                # An NCCL transfer is one collective with the trainer, which broadcasts once: a replay
-                # would wait for a broadcast that never comes, or take the next step's.
-                retry=_is_retryable_admin_error if transport == "filesystem" else None,
             )
         )
         if self.after_transfer is not None:

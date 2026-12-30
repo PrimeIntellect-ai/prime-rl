@@ -60,6 +60,15 @@ class GatedDeltaNet(nn.Module):
         # The lower bound keeps log(A) finite.
         self.A_log.uniform_(0.01, 16).log_()
 
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        return {
+            self.in_proj_qkv.weight: (self.key_dim, self.key_dim, self.value_dim),
+            self.in_proj_z.weight: None,
+            self.in_proj_a.weight: None,
+            self.in_proj_b.weight: None,
+            self.out_proj.weight: None,
+        }
+
     def attention_flops(self, seq_len: int) -> int:
         return delta_rule_flops(
             num_heads=self.num_value_heads,

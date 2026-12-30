@@ -41,13 +41,12 @@ def trainer_ports(
         ports.append(LaunchPort(name="rendezvous", port=RENDEZVOUS_PORT, nodes="first"))
     if control is not None:
         ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
-    if weight_broadcast is not None and weight_broadcast.type == "nccl":
-        ports.append(LaunchPort(name="weight-broadcast", port=weight_broadcast.port, nodes="first"))
     if weight_broadcast is not None and weight_broadcast.type == "modelexpress":
-        # Each local rank serves its NIXL metadata on the base port plus its device id.
-        ports.append(
-            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node)
-        )
+        # Each local rank listens on both base ports plus its device id.
+        ports += [
+            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node),
+            LaunchPort(name="mx-manifest", port=weight_broadcast.manifest_port, count=placement.gpus_per_node),
+        ]
     return ports
 
 
@@ -215,9 +214,8 @@ class SupervisedTrainerSection(TrainerRunConfig):
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
     weight_broadcast: WeightBroadcastSection | None = None
-    """Trainer-to-inference weight transport for online evals. Defaults to NCCL; set
-    ``type = "modelexpress"`` to send weights through ModelExpress. LoRA and external
-    inference use filesystem broadcast."""
+    """Trainer-to-inference weight transport for online evals. Defaults to ModelExpress. LoRA that sends only its
+    adapter and external inference use filesystem broadcast."""
 
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config. If None, does not resume."""
@@ -265,7 +263,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
         longest = max(val_set.seq_len for val_set in self.val.set)
         if self.val.micro_batch_tokens is None:
             row_len = max(self.data.seq_len * self.data.micro_batch_size, longest)
-            self.val.micro_batch_tokens = -(-row_len // self.model.cp) * self.model.cp
+            self.val.micro_batch_tokens = -(-row_len // self.model.cp_chunks) * self.model.cp_chunks
         elif self.val.micro_batch_tokens < longest:
             raise ValueError(f"val.micro_batch_tokens must be at least the longest set seq_len ({longest})")
         return self
@@ -273,12 +271,14 @@ class SupervisedTrainerSection(TrainerRunConfig):
     @model_validator(mode="after")
     def validate_cp_seq_len(self):
         if self.model.cp > 1:
-            if self.data.seq_len % self.model.cp != 0:
-                raise ValueError("Sequence length must be divisible by CP degree")
-            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % self.model.cp != 0:
-                raise ValueError("val.micro_batch_tokens must be divisible by CP degree")
-            if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % self.model.cp != 0:
-                raise ValueError("Validation sequence length must be divisible by CP degree")
+            chunks = self.model.cp_chunks
+            what = "CP degree" if chunks == self.model.cp else "2 * CP degree (model.cp_layout = 'zigzag')"
+            if self.data.seq_len % chunks != 0:
+                raise ValueError(f"Sequence length must be divisible by {what}")
+            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % chunks != 0:
+                raise ValueError(f"val.micro_batch_tokens must be divisible by {what}")
+            if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % chunks != 0:
+                raise ValueError(f"Validation sequence length must be divisible by {what}")
         return self
 
     @model_validator(mode="after")

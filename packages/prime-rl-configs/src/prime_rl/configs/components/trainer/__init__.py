@@ -11,7 +11,7 @@ from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerR
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, rl_micro_batch_multiple
+from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import RLAdamWConfig, RLOptimizerConfig
 
@@ -30,6 +30,13 @@ class TrainerSection(BaseTrainerConfig):
 
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
+
+    @model_validator(mode="after")
+    def refuse_zigzag_cp(self):
+        # The RL step shards label supports and routed-expert replays as contiguous CP slices.
+        if self.model.cp_layout != "contiguous":
+            raise ValueError(f"model.cp_layout = {self.model.cp_layout!r} is supported by SFT and pretraining, not RL")
+        return self
 
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,
@@ -106,7 +113,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
         lora, broadcast = self.model.lora, self.weight_broadcast
         if lora is None:
             return self
-        if not lora.merge_for_inference and broadcast.type in ("nccl", "modelexpress"):
+        if not lora.merge_for_inference and broadcast.type == "modelexpress":
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
                 "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
@@ -120,21 +127,7 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
         return self
 
     @model_validator(mode="after")
-    def validate_frozen_engram_tables_broadcast(self):
-        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
-            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
-        return self
-
-    @model_validator(mode="after")
     def validate_retain(self):
-        if not self.rollout_transport.retain:
-            return self
-        if not (self.ckpt and self.ckpt.interval):
+        if self.rollout_transport.retain and not (self.ckpt and self.ckpt.interval):
             raise ValueError("rollout_transport.retain needs ckpt.interval: only a checkpoint releases a retained step")
-        if self.weight_broadcast.type != "filesystem":
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
         return self

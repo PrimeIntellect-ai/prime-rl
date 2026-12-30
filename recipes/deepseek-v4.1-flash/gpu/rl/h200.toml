@@ -15,10 +15,8 @@ num_train_nodes = 7
 num_infer_nodes = 1
 
 [weight_broadcast]
-type = "nccl"
 # The first broadcast waits on vLLM's online FP8 quantization of every expert.
 timeout = 12000
-
 # --- Trainer: DeepGEMM FP8 routed experts, matching vLLM's online per-block FP8 ---
 
 [trainer]
