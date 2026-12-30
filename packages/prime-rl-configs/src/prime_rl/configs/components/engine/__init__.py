@@ -368,9 +368,8 @@ class EngineConfig(EngineSection, ComponentConfig):
         # With the Hub offline, vLLM would name the model by its cache path, which ModelExpress rejects.
         # The LoRA adapter is registered under the model name clients send, and vLLM rejects
         # an adapter named like a served base model, so serve the base under another name.
-        if "served_model_name" not in extra_fields:
-            model = self.vllm.model
-            namespace.served_model_name = [f"{model}-base" if self.vllm.enable_lora else model]
+        if not getattr(namespace, "served_model_name", None):
+            namespace.served_model_name = [served_model_name(self.vllm)]
 
         kv_transfer_config = self.build_kv_transfer_config()
         if kv_transfer_config is not None:
@@ -381,6 +380,16 @@ class EngineConfig(EngineSection, ComponentConfig):
             namespace.moe_backend = default_moe_backend
 
         return namespace
+
+
+def served_model_name(vllm: VllmConfig) -> str:
+    """The primary model name vLLM serves under (``model_config.served_model_name``)."""
+    served = (vllm.model_extra or {}).get("served_model_name")
+    if isinstance(served, str) and served:
+        return served
+    if isinstance(served, (list, tuple)) and served and served[0]:
+        return str(served[0])
+    return f"{vllm.model}-base" if vllm.enable_lora else vllm.model
 
 
 def set_max_lora_rank(vllm: VllmConfig, rank: int) -> None:

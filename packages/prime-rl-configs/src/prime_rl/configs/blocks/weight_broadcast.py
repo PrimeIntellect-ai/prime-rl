@@ -86,7 +86,7 @@ def resolve_weight_broadcast(
 
 class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
     """``[weight_broadcast]`` through ModelExpress as a process takes it: the section plus the transfer group
-    size."""
+    size and served model name."""
 
     host: str | None = None
     """ModelExpress server host. None finds the run's own server, the ``modelexpress-server`` component, in
@@ -94,6 +94,10 @@ class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
 
     inference_world_size: int = Field(1, ge=1)
     """Inference GPUs across all engines. Each one pulls its shards from the server."""
+
+    model_name: str | None = None
+    """Model name registered with ModelExpress (vLLM's ``served_model_name``). None falls back to the trainer's
+    ``model.name``."""
 
 
 WeightBroadcastConfig: TypeAlias = Annotated[
@@ -104,13 +108,18 @@ WeightBroadcastConfig: TypeAlias = Annotated[
 
 
 def weight_broadcast_config(
-    section: WeightBroadcastSection, inference_world_size: int, starts_modelexpress_server: bool
+    section: WeightBroadcastSection,
+    inference_world_size: int,
+    starts_modelexpress_server: bool,
+    model_name: str | None = None,
 ) -> dict[str, Any]:
-    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size. A ModelExpress
-    broadcast keeps the section's server host only when the run does not start its own server."""
+    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size and served model
+    name. A ModelExpress broadcast keeps the section's server host only when the run does not start its own server."""
     config = dump_resolved_config(section)
     if section.type == "modelexpress":
         config["inference_world_size"] = inference_world_size
         if starts_modelexpress_server:
             config["host"] = None
+        if model_name is not None:
+            config["model_name"] = model_name
     return config

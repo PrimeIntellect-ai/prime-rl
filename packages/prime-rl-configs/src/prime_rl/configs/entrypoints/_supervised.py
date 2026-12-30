@@ -24,6 +24,7 @@ from prime_rl.configs.blocks.weight_broadcast import (
 )
 from prime_rl.configs.components.engine import (
     EngineConfig,
+    served_model_name,
     set_max_lora_rank,
     setup_dummy_load,
 )
@@ -185,8 +186,12 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         """The ``weight_broadcast`` of a process that takes part in the weight transfer."""
         if self.weight_broadcast is None:
             return None
+        inference = self.resolved_inference()
         return weight_broadcast_config(
-            self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
+            self.weight_broadcast,
+            self.inference_world_size,
+            self.modelexpress_server_config() is not None,
+            model_name=served_model_name(inference.vllm) if inference is not None else None,
         )
 
     def trainer_config(self) -> SupervisedTrainerSection:
