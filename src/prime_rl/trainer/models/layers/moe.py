@@ -37,6 +37,10 @@ from prime_rl.utils.cp import CPContext
 
 ScoreFuncType = Literal["softmax", "sigmoid", "topk_softmax", "sqrtsoftplus"]
 
+# The expert id (uint16) an engine returns for a layer it did not run on a row, because nothing the layer computes
+# there reaches a sampled token.
+NOT_ROUTED = 0xFFFF
+
 
 @torch.library.custom_op(
     "prime_rl::record_moe_routing_statistics",
@@ -201,6 +205,7 @@ class TokenChoiceTopKRouter(nn.Module):
         Args:
             x (torch.Tensor): Input tensor with shape ``(bs*slen, dim)``.
             routed_experts (torch.Tensor | None, optional): Optional tensor with shape ``(bs * slen, top_k)``.
+                Rows of ``NOT_ROUTED`` take the router's own experts.
 
         Returns:
             tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -236,8 +241,10 @@ class TokenChoiceTopKRouter(nn.Module):
         recording = self.balancing and torch.is_grad_enabled() and routed_experts is None and not self.force_balanced
 
         if routed_experts is not None:
-            top_scores = scores.gather(dim=1, index=routed_experts)
-            selected_experts_indices = routed_experts
+            selection_scores = scores if self.selection_bias is None else scores + self.selection_bias
+            _, own_experts = router_topk(selection_scores.detach(), self.top_k, self.fast_kernels)
+            selected_experts_indices = torch.where(routed_experts == NOT_ROUTED, own_experts, routed_experts)
+            top_scores = scores.gather(dim=1, index=selected_experts_indices)
         elif self.force_balanced:
             num_tokens = scores.shape[0]
             arange = torch.arange(num_tokens * self.top_k, device=scores.device)
