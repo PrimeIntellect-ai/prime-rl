@@ -7,6 +7,7 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import OPSDAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.algo.routing import mask_reference_logprobs
 from prime_rl.orchestrator.clients import ModelScorer
 from prime_rl.orchestrator.utils import episode_env_name
 
@@ -70,4 +71,4 @@ class OPSDAlgorithm(Algorithm):
         hint = self.template.format(demonstration=context["demonstration"])
         hint_block = renderer.render_ids([{"role": "system", "content": hint}], add_generation_prompt=False)
         full_logprobs = await teacher.score([*hint_block, *token_ids.tolist()])
-        return np.where(sampled, np.asarray(full_logprobs[len(hint_block) :], dtype=np.float32), np.float32(0.0))
+        return mask_reference_logprobs(full_logprobs[len(hint_block) :], sampled)

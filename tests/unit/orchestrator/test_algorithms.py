@@ -1,6 +1,7 @@
 import asyncio
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import numpy as np
 import pydantic
 import pytest
 import verifiers.v1 as vf
@@ -10,6 +11,8 @@ from verifiers.v1.types import AssistantMessage, ToolMessage, UserMessage
 from prime_rl.configs.blocks.algorithm import AlgoConfig, FrozenModelConfig
 from prime_rl.orchestrator.algo import (
     EchoAlgorithm,
+    OPDAlgorithm,
+    OPSDAlgorithm,
     assign_advantage,
     assign_advantages,
     stamp_loss_routing,
@@ -85,6 +88,31 @@ def test_opd_teacher_must_be_a_frozen_endpoint():
         _build(type="opd")
     with pytest.raises(ValueError, match="FrozenModelConfig"):
         _build(type="opd", teacher="policy")
+
+
+@pytest.mark.parametrize("algorithm_type", ["opd", "opsd"])
+@pytest.mark.parametrize("logprob", [-0.5, float("nan"), float("inf"), float("-inf"), -1e100])
+def test_distillation_requires_finite_sampled_logprobs(algorithm_type, logprob):
+    scores = [float("nan"), logprob]
+    if algorithm_type == "opd":
+        algorithm = OPDAlgorithm(_build(type="opd", teacher=FROZEN), None)
+    else:
+        algorithm = OPSDAlgorithm(_build(type="opsd"), None)
+        algorithm.renderer = MagicMock()
+        algorithm.renderer.render_ids.return_value = [99]
+        scores = [0.0, *scores]
+    algorithm.teacher_clients = MagicMock()
+    algorithm.teacher_clients.score = AsyncMock(return_value=scores)
+    token_ids = np.array([1, 2], dtype=np.int32)
+    sampled = np.array([False, True])
+
+    if logprob == -0.5:
+        result = asyncio.run(algorithm.score_sample(token_ids, sampled, {"demonstration": "answer"}))
+        assert result.dtype == np.float32
+        assert result.tolist() == [0.0, -0.5]
+    else:
+        with pytest.raises(ValueError, match="non-finite"), np.errstate(over="ignore"):
+            asyncio.run(algorithm.score_sample(token_ids, sampled, {"demonstration": "answer"}))
 
 
 def test_sft_requires_teacher():

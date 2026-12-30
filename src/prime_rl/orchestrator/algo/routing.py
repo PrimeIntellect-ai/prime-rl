@@ -65,6 +65,15 @@ def assign_rl_weight(trace: TraceHead, value: float) -> None:
     trace.info[RL_WEIGHT_KEY] = float(value)
 
 
+def mask_reference_logprobs(logprobs: list[float], sampled: np.ndarray) -> np.ndarray:
+    """Keep finite float32 reference scores on sampled tokens, zero elsewhere."""
+    with np.errstate(over="ignore"):
+        values = np.where(sampled, np.asarray(logprobs, dtype=np.float32), np.float32(0.0))
+    if not np.isfinite(values).all():
+        raise ValueError("Teacher returned non-finite reference logprobs on sampled tokens")
+    return values
+
+
 def is_trainable(trace: TraceHead) -> bool:
     """Whether the trace's sampled tokens carry nonzero RL credit."""
     values = advantage_values(trace)
