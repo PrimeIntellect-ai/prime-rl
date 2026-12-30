@@ -98,7 +98,7 @@ class AfmoeFlashAttention(AfmoeAttentionBase):
 
     def _compute_attention(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens, max_seqlen):
         """Run the flash attention kernel. q/k/v are [total_tokens, heads, dim]."""
-        kwargs: dict = {"causal": True}
+        kwargs: dict = {"causal": True, "softmax_scale": self.scaling}
         if self.sliding_window is not None:
             kwargs["window_size"] = (self.sliding_window - 1, 0)
         if self._flash_attn_version == 4:

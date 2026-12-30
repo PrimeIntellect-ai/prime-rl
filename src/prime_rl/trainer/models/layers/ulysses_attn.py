@@ -198,6 +198,7 @@ def substitute_ulysses_attn(
             cp_size=cp_size,
             flash_attn_version=flash_attn_version,
             window_size=window_size,
+            softmax_scale=self.scaling,
         )
 
     from prime_rl.trainer.models.layers.attn import FlashAttention
