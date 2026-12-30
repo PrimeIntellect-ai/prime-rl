@@ -84,7 +84,7 @@ image = (
         add_python="3.12",
     )
     .apt_install("git", "build-essential")
-    .dockerfile_commands("COPY --from=ghcr.io/astral-sh/uv:0.11.9 /uv /uvx /usr/local/bin/")
+    .dockerfile_commands("COPY --from=ghcr.io/astral-sh/uv:0.13.16 /uv /uvx /usr/local/bin/")
     .env(
         {
             "CUDA_HOME": "/usr/local/cuda",

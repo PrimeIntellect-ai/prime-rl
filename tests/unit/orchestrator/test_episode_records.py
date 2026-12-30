@@ -143,7 +143,7 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     # With the run recorded on the episode and its traces, as the env worker does, the SDK
     # uploads `to_json` as is; it carries what the SDK stamped on the record before.
     upload = RecordUpload(received, record)
-    assert names_run(upload, "prime-run", "train")
+    assert names_run(upload, "prime-run")
     assert msgspec.json.decode(upload.to_json()) == msgspec.json.decode(
         _encode_record(stamp_run(to_mapping(source), "prime-run", "train"), 1)
     )
@@ -164,7 +164,7 @@ def test_received_episode_encodes_as_its_record_did(tmp_path):
     # A retry after the queue owner has moved on must see the same record.
     del queue
     assert restamped.to_json() == expected_json
-    assert names_run(restamped, "other", "train")
+    assert names_run(restamped, "other")
     assert restamped.run.work == received.run.work
     assert [t.run.work for t in restamped.traces] == [received.run.work, received.run.work]
     assert msgspec.json.decode(restamped.to_json()) == msgspec.json.decode(
