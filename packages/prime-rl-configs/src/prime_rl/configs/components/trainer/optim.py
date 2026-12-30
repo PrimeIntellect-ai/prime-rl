@@ -259,11 +259,14 @@ class RLAdamWConfig(AdamWConfig):
 
 
 class RLMuonConfig(MuonConfig):
-    """Muon of the RL trainer: zero weight decay by default."""
+    """Muon of the RL trainer: zero weight decay by default, momentum 0.9."""
 
     weight_decay: Annotated[float, Field(ge=0)] = 0.0
     """L2 weight-decay coefficient. RL optimizes the reward objective, not a fixed dataset, so 0.0 instead of the
     base 0.01."""
+
+    mu: float = Field(0.9, ge=0)
+    """Momentum factor for the Muon algorithm. RL defaults to 0.9; SFT and pretraining keep the base 0.95."""
 
 
 class RLDimuonConfig(DimuonConfig):
