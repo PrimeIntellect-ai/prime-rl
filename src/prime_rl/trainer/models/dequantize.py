@@ -115,17 +115,25 @@ class Dequantize(ConvOp):
 
 @dataclass
 class RejectQuantized(ConvOp):
-    """Raise a `ValueError` ending in `hint` for any weight still stored with a `.scale` sibling."""
+    """Raise a `ValueError` ending in `hint` for any weight still stored with a scale sibling."""
 
     hint: str
+    scale_suffix: str = ".scale"
 
     def hf_to_prime(self, sd: StateDict) -> None:
         for key in sd:
-            if key.endswith(".scale") and (weight := key.removesuffix(".scale") + ".weight") in sd:
+            if key.endswith(self.scale_suffix) and (weight := key.removesuffix(self.scale_suffix) + ".weight") in sd:
                 raise ValueError(f"{weight} is quantized; {self.hint}")
 
     def prime_to_hf(self, sd: StateDict) -> None:
         return None
+
+
+def reject_fp8_release() -> ConvOp:
+    """Reject the blockwise FP8 layout of Qwen's releases, a `.weight` with a `.weight_scale_inv` sibling."""
+    return RejectQuantized(
+        "load the BF16 release or dequantize it with tools/convert_fp8_to_bf16.py first", ".weight_scale_inv"
+    )
 
 
 def dequantize_ops(weights: Iterable[str], hint: str) -> list[ConvOp]:
