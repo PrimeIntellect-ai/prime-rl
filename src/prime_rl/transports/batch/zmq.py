@@ -1,5 +1,4 @@
 import asyncio
-import os
 import time
 from collections.abc import Collection
 from pathlib import Path
@@ -12,6 +11,7 @@ from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.transports.batch.log import BatchLog
 from prime_rl.transports.batch.types import StepBatch
 from prime_rl.utils.logger import get_logger
+from prime_rl.utils.wiring import Wiring
 
 POLL_INTERVAL_MS = 5
 """Milliseconds ``BatchReceiver.poll`` waits per call for a step that is not there yet."""
@@ -20,11 +20,6 @@ LOG_POLL_INTERVAL_MS = 1000
 OFFER, STEP = b"offer", b"step"
 """Message kinds to a rank: a step's bytes ahead of its request, and the step handed over (empty
 for a rank that holds the offer)."""
-
-
-def resolve_rollout_transport_host(host: str) -> str:
-    """Allow an external orchestrator to wire the rollout transport host via env."""
-    return os.environ.get("PRL_ROLLOUT_TRANSPORT_HOST") or host
 
 
 class BatchRequest(msgspec.Struct):
@@ -80,7 +75,8 @@ class BatchSender:
         self.socket: zmq.asyncio.Socket = self.context.socket(zmq.ROUTER)
         # Replying to a rank that went away raises instead of dropping silently
         self.socket.setsockopt(zmq.ROUTER_MANDATORY, 1)
-        host = resolve_rollout_transport_host(transport.host)
+        # The orchestrator binds its node; the trainer connects to it.
+        host = Wiring.from_env().bind_host
         self.socket.bind(f"tcp://{host}:{transport.port}")
         self.logger.debug(f"Initialized ZMQ step sender (endpoint=tcp://{host}:{transport.port})")
 
@@ -224,7 +220,7 @@ class BatchReceiver:
         self._log_checked: int | None = None
         self.context = zmq.Context.instance()
         self.socket: zmq.Socket = self.context.socket(zmq.DEALER)
-        host = resolve_rollout_transport_host(transport.host)
+        host = Wiring.from_env().host("orchestrator")
         self.socket.connect(f"tcp://{host}:{transport.port}")
         self.logger.debug(f"Initialized ZMQ step receiver (endpoint=tcp://{host}:{transport.port})")
 

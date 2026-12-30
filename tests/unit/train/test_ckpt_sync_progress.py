@@ -1,6 +1,3 @@
-import asyncio
-import json
-import time
 from pathlib import Path
 
 import obstore
@@ -9,10 +6,8 @@ from obstore.store import LocalStore
 
 from prime_rl.trainer import ckpt_sync
 from prime_rl.trainer.ckpt_sync import (
-    PROGRESS_FILE,
     CheckpointSync,
     _upload_total_bytes,
-    read_sync_progress,
 )
 from prime_rl.utils.pathing import get_step_path
 
@@ -84,43 +79,14 @@ def test_multinode_upload_progress_bounds_and_eta(
         return ([path / f"__{rank}_0.distcp" for rank in ranks], [])
 
     monkeypatch.setattr(ckpt_sync, "_split_rank_files", fake_split_rank_files)
-    monkeypatch.setattr(ckpt_sync, "PROGRESS_WRITE_INTERVAL_SECONDS", 0.01)
-
-    snapshots: list[dict] = []
-    real_put_async = obstore.put_async
-    shard_order = 0
-
-    async def tracked_put_async(store, key, file, **kwargs):
-        nonlocal shard_order
-        # Stagger node 0's two shards so the first completes cleanly before the second, giving a mid-upload snapshot.
-        if key.endswith(".distcp"):
-            my_order = shard_order
-            shard_order += 1
-            await asyncio.sleep(0.02 if my_order == 0 else 0.08)
-        result = await real_put_async(store, key, file, **kwargs)
-        # Let the caller's post-put update run before sampling on the next put/yield.
-        return result
-
-    real_update = ckpt_sync._ProgressReporter.update
-    shifted = False
-
-    def capture_update(self, bytes_transferred: int, *, force: bool = False) -> None:
-        nonlocal shifted
-        if not shifted:
-            # Backdate start so elapsed time yields a non-zero integer ETA in a fast test.
-            self.started_at -= 10.0
-            shifted = True
-        real_update(self, bytes_transferred, force=force)
-        progress = read_sync_progress(ckpt_dir)
-        if progress is not None:
-            snapshots.append(progress)
-
-    monkeypatch.setattr(obstore, "put_async", tracked_put_async)
-    monkeypatch.setattr(ckpt_sync._ProgressReporter, "update", capture_update)
-
-    sync = CheckpointSync(remote, ckpt_dir, node_rank=0, num_nodes=num_nodes, ranks_per_node=ranks_per_node)
+    updates = []
+    sync = CheckpointSync(
+        remote, ckpt_dir, node_rank=0, num_nodes=num_nodes, ranks_per_node=ranks_per_node, on_progress=updates.append
+    )
     sync.upload(step)
 
+    assert updates[-1] is None
+    snapshots = updates[:-1]
     expected_total = num_nodes * ranks_per_node * 1000 + 200 + 100 + 50
     assert snapshots
     assert all(s["bytes_total"] == expected_total for s in snapshots)
@@ -130,92 +96,17 @@ def test_multinode_upload_progress_bounds_and_eta(
     mid = next(s for s in snapshots if s["bytes_transferred"] == 4300)
     assert mid["bytes_transferred"] < mid["bytes_total"]
     assert mid["rate_bytes_per_sec"] > 0
-    assert mid["eta_seconds"] is not None and mid["eta_seconds"] > 0
-    assert mid["eta_seconds"] == int((expected_total - 4300) / mid["rate_bytes_per_sec"])
-    assert read_sync_progress(ckpt_dir) is None
+    assert mid["eta_seconds"] == (expected_total - 4300) // mid["rate_bytes_per_sec"]
+    assert not list(ckpt_dir.rglob(".sync_progress.json"))
 
 
-def test_large_shard_upload_heartbeat_prevents_stale_expiry(
-    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    step = 4
-    ckpt_dir = tmp_path / "run"
-    step_dir = get_step_path(ckpt_dir, step)
-    trainer_dir = step_dir / "trainer"
-    shard = _write_file(trainer_dir / "__0_0.distcp", 4096)
-    _write_file(trainer_dir / ".metadata", 50)
-
-    monkeypatch.setattr(ckpt_sync, "_split_rank_files", lambda path, ranks: ([shard], []))
-    monkeypatch.setattr(ckpt_sync, "PROGRESS_WRITE_INTERVAL_SECONDS", 0.05)
-
-    max_age = 0.15
-    real_put_async = obstore.put_async
-    sampled: list[dict | None] = []
-
-    async def slow_put_async(store, key, file, **kwargs):
-        if key.endswith(".distcp"):
-            # Outlasts max_age by >2x while a single shard is in flight.
-            for _ in range(4):
-                await asyncio.sleep(0.09)
-                sampled.append(read_sync_progress(ckpt_dir, max_age_seconds=max_age))
-        return await real_put_async(store, key, file, **kwargs)
-
-    monkeypatch.setattr(obstore, "put_async", slow_put_async)
-
-    sync = CheckpointSync(remote, ckpt_dir, node_rank=0, num_nodes=1, ranks_per_node=1)
-    sync.upload(step)
-
-    assert len(sampled) == 4
-    assert all(entry is not None for entry in sampled)
-    timestamps = [entry["updated_at"] for entry in sampled if entry is not None]
-    assert timestamps[-1] > timestamps[0]
-    assert read_sync_progress(ckpt_dir, max_age_seconds=max_age) is None
-
-
-def test_slow_download_heartbeat_prevents_stale_expiry(
-    tmp_path: Path, remote: LocalStore, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    step = 6
-    ckpt_dir = tmp_path / "fresh"
-    obstore.put(remote, f"step_{step}/trainer/__0_0.distcp", b"x" * 4096)
-    obstore.put(remote, f"step_{step}/trainer/.metadata", b"meta")
-
-    monkeypatch.setattr(ckpt_sync, "PROGRESS_WRITE_INTERVAL_SECONDS", 0.05)
-
-    max_age = 0.15
-    real_get_range_async = obstore.get_range_async
-    sampled: list[dict | None] = []
-
-    async def slow_get_range_async(store, key, *, start, end):
-        for _ in range(4):
-            await asyncio.sleep(0.09)
-            sampled.append(read_sync_progress(ckpt_dir, max_age_seconds=max_age))
-        return await real_get_range_async(store, key, start=start, end=end)
-
-    monkeypatch.setattr(obstore, "get_range_async", slow_get_range_async)
-
-    sync = CheckpointSync(remote, ckpt_dir, node_rank=0, num_nodes=1, ranks_per_node=1)
-    assert sync.pull(step) == f"pulled {step}"
-
-    assert len(sampled) == 4
-    assert all(entry is not None and entry["direction"] == "download" for entry in sampled)
-    timestamps = [entry["updated_at"] for entry in sampled if entry is not None]
-    assert timestamps[-1] > timestamps[0]
-    assert read_sync_progress(ckpt_dir, max_age_seconds=max_age) is None
-
-
-def test_read_sync_progress_drops_stale_file(tmp_path: Path) -> None:
-    (tmp_path / PROGRESS_FILE).write_text(
-        json.dumps(
-            {
-                "step": 1,
-                "direction": "upload",
-                "bytes_transferred": 100,
-                "bytes_total": 1000,
-                "rate_bytes_per_sec": 10,
-                "eta_seconds": 90,
-                "updated_at": time.time() - 120,
-            }
-        )
-    )
-    assert read_sync_progress(tmp_path) is None
+def test_download_reports_and_clears_in_memory(tmp_path, remote):
+    obstore.put(remote, "step_6/trainer/__0_0.distcp", b"x" * 4096)
+    obstore.put(remote, "step_6/trainer/.metadata", b"meta")
+    updates = []
+    sync = CheckpointSync(remote, tmp_path, node_rank=0, num_nodes=1, ranks_per_node=1, on_progress=updates.append)
+    assert sync.pull(6) == "pulled 6"
+    assert updates[0]["direction"] == "download"
+    assert updates[-2]["bytes_transferred"] == 4096
+    assert updates[-1] is None
+    assert not list(tmp_path.rglob(".sync_progress.json"))

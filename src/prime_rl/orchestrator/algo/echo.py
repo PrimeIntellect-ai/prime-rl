@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Callable
 import numpy as np
 
 from prime_rl.configs.blocks.algorithm import EchoAlgoConfig
+from prime_rl.orchestrator.algo.base import has_uniform_reward
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.trajectories import iter_trainable_branches
 from prime_rl.utils.utils import import_object
@@ -13,6 +14,7 @@ from prime_rl.utils.utils import import_object
 if TYPE_CHECKING:
     import verifiers.v1 as vf
 
+    from prime_rl.env.heads import TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
 
 
@@ -24,6 +26,10 @@ class EchoAlgorithm(GRPOAlgorithm):
     mask and its denominator. An optional user filter narrows the selection
     per rollout (e.g. dropping tool-output warnings)."""
 
+    # The ce term does not need reward contrast, so a uniform-reward group still trains it, with
+    # zero rl advantage (see charges_length).
+    skip_uniform_reward = False
+
     def __init__(self, config: EchoAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.role_weights = {
@@ -34,6 +40,10 @@ class EchoAlgorithm(GRPOAlgorithm):
         self.filter_fn: Callable[..., list[list[bool]]] | None = None
         if config.filter is not None:
             self.filter_fn = partial(import_object(config.filter.import_path), **config.filter.kwargs)
+
+    def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:
+        # A uniform-reward group's rl advantage is zero; a length penalty alone would train it.
+        return not has_uniform_reward(traces) and super().charges_length(traces, passed)
 
     async def score_episode(self, episode: vf.Episode) -> None:
         for trace in episode.traces:

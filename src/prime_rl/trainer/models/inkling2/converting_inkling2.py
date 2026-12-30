@@ -45,6 +45,10 @@ class InterleavedGateUp(ConvOp):
     up: str
     dim: int = 1
 
+    @property
+    def preserves_rows(self) -> bool:
+        return self.dim != 0
+
     def hf_to_prime(self, sd: StateDict) -> None:
         if self.hf not in sd:
             return

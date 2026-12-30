@@ -1,5 +1,18 @@
+import queue
+import time
+from collections import defaultdict
 from concurrent.futures import Future
 from types import SimpleNamespace
+
+import pytest
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake_store.worker import MooncakeStoreWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_scheduler import NixlBaseConnectorScheduler
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.base_worker import NixlBaseConnectorWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import RemoteMeta, ReqMeta
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_scheduler import NixlPullConnectorScheduler
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.pull_worker import NixlPullConnectorWorker
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.stats import NixlKVConnectorStats
+from vllm.v1.kv_cache_interface import KVCacheGroup
 
 from prime_rl.inference import kv_spill
 
@@ -45,7 +58,7 @@ def test_block_buffers_cover_every_kernel_block_of_the_group_regions():
 
 
 def _scheduler(sliding=(0, 4)):
-    groups = [SimpleNamespace(kv_cache_spec=SimpleNamespace(block_size=size)) for size in (256, 64)]
+    groups = [KVCacheGroup(kv_cache_specs={}, manager_config=None, block_size=size) for size in (256, 64)]
     return SimpleNamespace(
         kv_cache_config=SimpleNamespace(hash_block_size=64, transfer_groups=groups), blocks_per_sw=list(sliding)
     )
@@ -223,3 +236,99 @@ def test_request_being_fetched_from_the_store_is_left_alone_by_a_repeated_read()
     assert not kv_spill.fetch_in_flight(worker, "turn-2")
     state.fetches["turn-2"] = Future()
     assert kv_spill.fetch_in_flight(worker, "turn-2") and not kv_spill.fetch_in_flight(worker, "turn-3")
+
+
+def test_spill_uses_the_store_of_the_mooncake_connector_and_registers_the_regions_it_lacks(monkeypatch):
+    registered = []
+    store = SimpleNamespace(register_buffer=lambda base, length: registered.append((base, length)) or 0)
+    store_worker = object.__new__(MooncakeStoreWorker)
+    store_worker.__dict__.update(store=store, store_replicate_config="replicate", _device_regions={1000: 990})
+    group = SimpleNamespace(
+        sub_connectors=[SimpleNamespace(connector_worker=object()), SimpleNamespace(connector_worker=store_worker)]
+    )
+    monkeypatch.setattr("vllm.distributed.kv_transfer.has_kv_transfer_group", lambda: True)
+    monkeypatch.setattr("vllm.distributed.kv_transfer.get_kv_transfer_group", lambda: group)
+
+    worker = _engine(**_worker().__dict__, region_num_blocks=[10, 10])
+    state = kv_spill._make_state(worker, 10.0, 6.0)
+    assert state.store is store and state.replicate_config == "replicate"
+    assert registered == [(50_000, 98)]
+
+
+@pytest.fixture
+def nixl_worker(monkeypatch):
+    """A vLLM NIXL pull worker with the spill installed, its transport stubbed."""
+    for cls, names in {
+        NixlPullConnectorScheduler: ("request_finished", "update_state_after_alloc"),
+        NixlBaseConnectorScheduler: ("build_connector_meta",),
+        NixlPullConnectorWorker: ("start_load_kv", "_read_blocks_for_req"),
+        NixlBaseConnectorWorker: ("_reap_expired_send_leases", "get_transfer_results", "_handle_failed_transfer"),
+    }.items():
+        for name in names:
+            monkeypatch.setattr(cls, name, getattr(cls, name))
+    monkeypatch.delattr(NixlPullConnectorWorker.start_load_kv, "_prime_rl_spills_kv", raising=False)
+    kv_spill.monkey_patch_nixl_spill_expiring_kv_to_store()
+
+    notifs: list[bytes] = []
+    worker = object.__new__(NixlPullConnectorWorker)
+    worker.__dict__.update(
+        notifs=notifs,
+        nixl_wrapper=SimpleNamespace(get_new_notifs=lambda: {"peer": [notifs.pop()]} if notifs else {}),
+        transfer_topo=SimpleNamespace(
+            get_engine_info=lambda engine_id: SimpleNamespace(
+                remote_block_size=256, remote_physical_blocks_per_logical=1
+            ),
+            block_size_ratio=lambda remote_block_size: 1,
+        ),
+        xfer_stats=NixlKVConnectorStats(),
+        tp_rank=0,
+        use_mla=False,
+        use_host_buffer=False,
+        enable_permute_local_kv=False,
+        enable_heterogeneous_attn_post_process=False,
+        _has_mamba=False,
+        _physical_blocks_per_logical_kv_block=1,
+        _report_invalid_block_ids=False,
+        _reqs_to_send={},
+        _reqs_to_process=set(),
+        _expired_send_reqs=set(),
+        _replicated_pcp_done_sending=set(),
+        consumer_notification_counts_by_req=defaultdict(int),
+        expected_consumer_notifications_by_req={},
+        _recving_metadata={},
+        _recving_transfers=defaultdict(list),
+        _recv_failures=set(),
+        _failed_recv_reqs=queue.Queue(),
+        _pending_recv_notifs={},
+        _engine_clock_offset={"decode-0": 0.0},
+        _remote_leases={},
+        _lease_safety_margin=5.0,
+        _prime_rl_spill=_state(),
+    )
+    return worker
+
+
+@pytest.mark.parametrize("in_store", [True, False])
+def test_turn_fetched_after_its_lease_is_loaded_and_a_miss_fails(nixl_worker, in_store):
+    """vLLM fails a read that completes past the lease: decode may have reused the blocks. The store's copy does not
+    depend on the lease."""
+    remote = RemoteMeta([[4, 5]], "host", 1, "decode-0", "turn-1", blocks_expiry_time=time.perf_counter() - 60)
+    nixl_worker._recving_metadata["turn-2"] = ReqMeta([[20, 21]], [[20, 21]], tp_size=1, remote=remote)
+    nixl_worker._prime_rl_spill.fetches["turn-2"] = _done(in_store)
+    results = nixl_worker.get_transfer_results()
+    assert results.finished_recving == {"turn-2"}
+    assert results.failed_recving == (set() if in_store else {"turn-2"})
+
+
+def test_readback_that_completes_during_a_put_is_reported_after_the_put(nixl_worker):
+    state, put = nixl_worker._prime_rl_spill, Future()
+    nixl_worker._reqs_to_process.add("turn-1")
+    nixl_worker._reqs_to_send["turn-1"] = float("inf")
+    state.putting["turn-1"] = (put, time.perf_counter() + 5)
+
+    nixl_worker.notifs.append(b"turn-1:1")
+    assert nixl_worker.get_transfer_results().finished_sending == set()
+
+    put.set_result(True)
+    nixl_worker._reap_expired_send_leases(nixl_worker._expired_send_reqs)
+    assert nixl_worker.get_transfer_results().finished_sending == {"turn-1"}

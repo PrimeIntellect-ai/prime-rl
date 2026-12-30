@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from prime_rl.orchestrator.types import Policy, VersionObserver
-from prime_rl.transports.weights import WeightReceiver
+from prime_rl.transports.weights.receiver import WeightReceiver
 from prime_rl.utils.async_utils import safe_cancel
 from prime_rl.utils.logger import format_time, get_logger
 

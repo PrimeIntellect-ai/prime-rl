@@ -9,8 +9,9 @@ Releases are driven by [`.github/workflows/release.yml`](../../.github/workflows
 
 1. You create a **draft GitHub Release** with the notes inline (`gh release create --draft`).
 2. You open a **draft PR** that bumps `version` in `pyproject.toml`.
-3. Maintainer merges. The workflow tags the commit, publishes the draft, and triggers the
-   image build (`image.yml`).
+3. Maintainer merges. The workflow tags the commit, builds the `prl-router` wheels with the
+   release's version, attaches them to the draft, publishes it, and triggers the image build
+   (`image.yml`).
 
 Release notes live on the GitHub Release, not in the repo. Prime-rl is **not** on PyPI. `.dev` tags are handled separately by `prerelease.yml`; `release.yml` ignores them.
 
@@ -24,12 +25,31 @@ gh release list --repo PrimeIntellect-ai/prime-rl --limit 5
 
 SemVer (`MAJOR.MINOR.PATCH`). Confirm with the user before continuing.
 
-## 2. Draft the notes
+The release pins a `prl-router` dev build. Check that the pin holds the latest router:
+
+```bash
+git log -1 --format='%h %cI %s' origin/main -- packages/prl-router          # last router change
+git log -1 --format='%h %cI %s' -G'prl_router-' origin/main -- pyproject.toml  # last pin move
+```
+
+If the router changed after the pin moved, move the pin first (`packages/prl-router/README.md`, Release).
+
+## 2. Remove the due back-compat shims
+
+Checkpoint shims live for three release cycles (see the back-compat rules in `AGENTS.md`). Each one has a `TODO(<version>)` note that names the release three minor versions after the first release that ships it. List the notes:
+
+```bash
+grep -rnE 'TODO\([0-9]+\.[0-9]+\.[0-9]+\)' src packages tools scripts tests
+```
+
+Remove each shim whose version is the new version or older, with its tests and docs mentions, before the release. List each checkpoint format that no longer resumes under `# Breaking Changes`. Also list there every config field and CLI flag that changed since the last release, with its migration.
+
+## 3. Draft the notes
 
 Match the prior release's structure: numbered highlights (`# 1.`, ...), then `# Breaking Changes`, `# Bug Fixes`, `# Misc`, `# Contributors`. Use `##` subsections inside a highlight when it bundles multiple items.
 
 ```bash
-PREV=$(gh release list --limit 1 --json tagName --jq '.[0].tagName')
+PREV=$(gh release list --exclude-pre-releases --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName')
 gh release view "$PREV" --json body --jq .body          # style reference
 git log "$PREV"..origin/main --oneline --no-merges      # commits since
 gh pr list --base main --state merged --search \
@@ -42,7 +62,7 @@ Tips:
 - Contributors: order by commit count, use the GH `@username` from the API (not git author names).
 - Verify any TOML field names against the actual config classes.
 
-## 3. Create the draft release
+## 4. Create the draft release
 
 ```bash
 NEW=v0.6.0
@@ -52,7 +72,7 @@ gh release view "$NEW" --json isDraft,tagName --jq '{tagName, isDraft}'   # expe
 
 Iterate with `gh release edit "$NEW" --notes-file /tmp/release-notes-$NEW.md`.
 
-## 4. Open the version-bump PR
+## 5. Open the version-bump PR
 
 ```bash
 git switch -c chore/release-$NEW

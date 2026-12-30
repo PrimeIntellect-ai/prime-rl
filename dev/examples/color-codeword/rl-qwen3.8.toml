@@ -17,8 +17,7 @@ freeze_vision_encoder = true
 type = "multi_node"
 gpus_per_node = 8
 num_train_nodes = 4
-num_infer_nodes = 1
-num_infer_replicas = 4
+num_infer_nodes = 4
 orchestrator_on_inference = true
 
 [slurm]
@@ -31,7 +30,6 @@ keep_last = 1
 keep_interval = 200
 
 [weight_broadcast]
-type = "nccl"
 timeout = 7200
 
 [trainer]
@@ -110,10 +108,6 @@ enable_return_routed_experts = true
 
 [inference.vllm.engram_config]
 cpu_offload = true
-
-[inference.router]
-type = "vllm-router"
-policy = "sticky_least_loaded"
 
 [inference.env_vars]
 VLLM_ENGINE_READY_TIMEOUT_S = "7200"

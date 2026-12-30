@@ -2,16 +2,16 @@ from pathlib import Path
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import ComponentConfig, default_output_dir
+from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig
+from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig, trainer_ports
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, rl_micro_batch_multiple
+from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 
 
@@ -28,6 +28,13 @@ class TrainerSection(BaseTrainerConfig):
 
     loss: LossConfig = IPOLossConfig()
     """Loss config for the rl loss component (see ``setup_rl_loss_fn``). The ce / ref_kl components are fixed and do not read this."""
+
+    @model_validator(mode="after")
+    def refuse_zigzag_cp(self):
+        # The RL step shards label supports and routed-expert replays as contiguous CP slices.
+        if self.model.cp_layout != "contiguous":
+            raise ValueError(f"model.cp_layout = {self.model.cp_layout!r} is supported by SFT and pretraining, not RL")
+        return self
 
     annotations: bool = True
     """Write the trainer's recomputed per-token logprobs and entropies as trace annotations,
@@ -60,10 +67,26 @@ class TrainerSection(BaseTrainerConfig):
             )
         return self
 
+    @model_validator(mode="after")
+    def validate_moe_balance_unsupported_in_rl(self):
+        if self.model.moe_balance is not None:
+            raise ValueError("model.moe_balance is only supported in supervised training (sft / pretrain).")
+        return self
+
 
 class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     """Config of the RL trainer process. The ``rl`` launcher fills the fields it adds to ``TrainerSection``: the
     run-level settings of ``rl`` and the wiring to the other components."""
+
+    role = "trainer"
+    command = ["python", "-m", "prime_rl.components.torchrun", "prime_rl.trainer.rl.train"]
+    kind = "task"
+
+    def admin_token_use(self) -> AdminTokenUse:
+        return AdminTokenUse(checks=self.control.admin_token_var if self.control else None)
+
+    def ports(self, placement: Placement) -> list[LaunchPort]:
+        return trainer_ports(self.control, self.weight_broadcast, placement)
 
     ckpt: TrainerCheckpointConfig | None = None
     """Checkpointing. If None, the run saves no checkpoints."""
@@ -85,29 +108,24 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
-        if self.model.lora is not None and self.weight_broadcast.type in ("nccl", "modelexpress"):
+        lora, broadcast = self.model.lora, self.weight_broadcast
+        if lora is None:
+            return self
+        if not lora.merge_for_inference and broadcast.type == "modelexpress":
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
-                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from."
+                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
+                "Set model.lora.merge_for_inference = true to send merged weights instead."
             )
-        return self
-
-    @model_validator(mode="after")
-    def validate_frozen_engram_tables_broadcast(self):
-        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
-            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
+        if lora.merge_for_inference and broadcast.type == "modelexpress" and broadcast.staging_mode == "IN_PLACE":
+            raise ValueError(
+                "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+                "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
+            )
         return self
 
     @model_validator(mode="after")
     def validate_retain(self):
-        if not self.rollout_transport.retain:
-            return self
-        if not (self.ckpt and self.ckpt.interval):
+        if self.rollout_transport.retain and not (self.ckpt and self.ckpt.interval):
             raise ValueError("rollout_transport.retain needs ckpt.interval: only a checkpoint releases a retained step")
-        if self.weight_broadcast.type != "filesystem":
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
-            )
         return self

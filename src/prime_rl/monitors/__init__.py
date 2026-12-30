@@ -17,13 +17,13 @@ from prime_rl.configs.base import BaseConfig
 from prime_rl.configs.blocks.monitors import FileMonitorConfig, PrimeMonitorConfig, WandbMonitorConfig
 from prime_rl.monitors.base import Kind, Monitor
 from prime_rl.monitors.file import FileMonitor
-from prime_rl.monitors.prime import EVAL_ID_VAR, PrimeMonitor
 from prime_rl.monitors.wandb import WandbMonitor
 from prime_rl.utils.logger import format_time, get_logger
 
 if TYPE_CHECKING:
     from prime_rl.env.heads import EpisodeHead, EpisodeRecord
     from prime_rl.env.types import RecordRequest
+    from prime_rl.monitors.prime import PrimeMonitor
 
 __all__ = [
     "Monitor",
@@ -35,6 +35,17 @@ __all__ = [
     "log",
     "finalize",
 ]
+
+
+def __getattr__(name: str):
+    # Lazy-load PrimeMonitor so read-only callers (e.g. dashboard -> monitors.file.traces)
+    # do not pull in prime_runs and training configs on import.
+    if name in ("PrimeMonitor", "EVAL_ID_VAR"):
+        from prime_rl.monitors import prime
+
+        return getattr(prime, name)
+    raise AttributeError(name)
+
 
 # All monitors registered for the current run.
 MONITORS: list[Monitor] = []
@@ -63,9 +74,11 @@ async def setup(
     if rank != 0:
         return
 
-    # A platform launch creates the run ($RUN_ID, or a hosted eval's $PRIME_RUNS_EVAL_ID) and builds
-    # the component configs with the default, which leaves the monitor off: log to that run anyway.
-    if prime is None and (os.getenv("RUN_ID") or os.getenv(EVAL_ID_VAR)):
+    # A hosted eval creates its evaluation ($PRIME_RUNS_EVAL_ID) and builds the eval config with the
+    # default, which leaves the monitor off: log to that evaluation anyway.
+    from prime_rl.monitors.prime import EVAL_ID_VAR, PrimeMonitor
+
+    if prime is None and os.getenv(EVAL_ID_VAR):
         prime = PrimeMonitorConfig()
 
     monitors: list[tuple[str, Monitor, dict[str, Any]]] = []

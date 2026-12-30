@@ -103,15 +103,18 @@ more than the local GPU architecture.
 
 Verify: `uv run python -c 'import deep_ep; print(deep_ep.__file__)'`.
 
-### llm-d router backend
+### prl-router
 
-Any deployment can route through the upstream llm-d Endpoint Picker instead of `vllm-router` (set `[inference.router] type = "llm-d"`). It needs three native binaries — install once:
+Every deployment routes through `prl-router`, a Rust binary in `packages/prl-router`. `uv sync` installs it on Linux from a prebuilt wheel (pinned in `[tool.uv.sources]`) into `.venv/bin`. No Rust toolchain is needed.
+
+To run a changed router, build it and point `PRL_ROUTER_BIN` at the build:
 
 ```bash
-bash scripts/install_llmd.sh   # builds epp + pd-sidecar from a pinned llm-d-router commit (vendored Go), fetches envoy
+cargo build --release --manifest-path packages/prl-router/Cargo.toml
+export PRL_ROUTER_BIN=$PWD/packages/prl-router/target/release/prl-router
 ```
 
-Binaries land in `third_party/llmd/bin/{epp,envoy,pd-sidecar}` (a shared path, so SLURM nodes see them). `epp` is pinned to the commit that includes the `vllmhttp-parser` (PR #1248) so prime-rl's renderer/TITO `/inference/v1/generate` path routes correctly. Override the pin with `LLMD_ROUTER_REF=<sha>`. The router process (`src/prime_rl/components/router.py`) renders the EPP, Envoy and endpoints configs from `router.json` and the engine URLs, and starts `epp` and `envoy` from `third_party/llmd/bin`. Under P/D, each decode engine starts its own `pd-sidecar` (`EngineConfig.pd_sidecar`).
+`uv run router` runs `$PRL_ROUTER_BIN`, else `prl-router` in the environment, else `prl-router` on the `PATH`. To ship a changed router, push the change to a PR. `.github/workflows/prl-router.yml` publishes dev wheels to the `prl-router-dev` prerelease and lists their URLs in its run summary. Then move the pins in `[tool.uv.sources]` to those URLs and run `uv lock`.
 
 ## Key files
 

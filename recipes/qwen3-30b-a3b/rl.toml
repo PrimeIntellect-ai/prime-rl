@@ -1,0 +1,28 @@
+# Qwen3-30B-A3B (128-expert MoE, 40k native context) RL recipe.
+# Model settings only: compose it with a compute overlay from `gpu/rl/` and a data overlay from
+# `recipes/data/rl/` (defaults to `loss_aggregation = "token"`):
+#
+#   uv run rl @ recipes/qwen3-30b-a3b/rl.toml @ recipes/qwen3-30b-a3b/gpu/rl/h200.toml @ recipes/data/rl/tool-use.toml
+
+seq_len = 40960
+
+[slurm]
+
+[model]
+name = "Qwen/Qwen3-30B-A3B"
+
+[trainer.optim]
+type = "muon"
+lr = 2e-6
+
+[trainer.loss]
+type = "icepop"
+score_centering = true
+
+[inference.vllm]
+max_model_len = 40960
+enable_prefix_caching = true
+
+[ckpt]
+interval = 50
+keep_last = 2

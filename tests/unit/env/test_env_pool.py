@@ -64,7 +64,7 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
     procs = []
 
     def fake_spawn() -> None:
-        i = len(pool.workers)
+        i = len(procs)
         addr = f"ipc://{pool._worker_path(i)}"
         srv = pool.ctx.socket(zmq.ROUTER)
         srv.bind(addr)
@@ -75,7 +75,9 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
         proc.is_alive.return_value = True
         sockets.append(srv)
         procs.append(proc)
-        pool.workers.append({"process": proc, "dealer": dealer, "pipe": MagicMock(), "active": 0, "index": i})
+        pool.workers.append(
+            {"process": proc, "dealer": dealer, "pipe": MagicMock(), "active": 0, "index": i, "ready": True}
+        )
         if pool._poller is not None:
             pool._poller.register(dealer, zmq.POLLIN)
 
@@ -113,3 +115,29 @@ async def test_broadcast_completes_when_a_worker_exits() -> None:
             await task
         except asyncio.CancelledError:
             pass
+
+
+@pytest.mark.asyncio
+async def test_a_client_refuses_the_pool_of_another_run_on_its_port() -> None:
+    """Two runs on one host that give their pools the same port: the second run's pool fails to bind, and its
+    clients must not run their episodes on the first run's pool."""
+    import asyncio
+
+    from prime_rl.configs.components.env_worker_pool import StaticPoolConfig
+    from prime_rl.env.client import EnvClient
+    from prime_rl.env.pool import EnvWorkerPool
+
+    pool = EnvWorkerPool(StaticPoolConfig(num_workers=1), "tcp://127.0.0.1:0", {}, None, None, owner="runs/first")
+    pool._spawn_worker = lambda: None  # type: ignore[method-assign]
+    task = asyncio.create_task(pool.run())
+    await asyncio.sleep(0.05)
+    own, other = EnvClient(address=pool.address), EnvClient(address=pool.address)
+    try:
+        await own.wait_for_pool_startup(timeout=5, owner="runs/first")
+        with pytest.raises(RuntimeError, match="belongs to the run runs/first, not to runs/second"):
+            await other.wait_for_pool_startup(timeout=5, owner="runs/second")
+    finally:
+        await own.close()
+        await other.close()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)

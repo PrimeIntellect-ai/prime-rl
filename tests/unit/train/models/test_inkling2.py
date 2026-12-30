@@ -10,13 +10,14 @@ from torch.nn.attention.flex_attention import AuxOutput
 from transformers import AutoConfig
 
 from prime_rl.trainer.models import custom_causal_lm_from_config
+from prime_rl.trainer.models.conversion_ops import apply_hf_to_prime
 from prime_rl.trainer.models.inkling2 import (
     Inkling2Config,
     Inkling2LoopConfig,
-    Inkling2LoopForCausalLM,
     Inkling2LoopTextConfig,
     modeling_inkling2,
 )
+from prime_rl.trainer.models.inkling2.modeling_inkling2 import Inkling2LoopForCausalLM
 from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
 
 # Blocks span 2 layers and layers 3 and 7 attend globally. The clip thresholds are sized for 16-dim heads, so
@@ -423,7 +424,7 @@ def test_release_layout():
         for name in expected
         if name.startswith(("attn_res.", "middle_cycle_")) or name.endswith("mlp.gate.bias")
     }
-    restored = model.convert_to_prime(dict(checkpoint))
+    restored = apply_hf_to_prime(dict(checkpoint), model.conversion_chain(model.config))
     assert restored.keys() == model.state_dict().keys()
 
 
