@@ -6,7 +6,7 @@ from prime_rl.utils.wiring import Wiring
 
 
 def test_a_process_started_on_its_own_runs_every_component_on_localhost(monkeypatch):
-    for var in ("PRL_HOSTS", "PRL_COMPONENT", "PRL_NODE_RANK"):
+    for var in ("PRL_HOSTS", "PRL_COMPONENT", "PRL_NODE_RANK", "PRL_HOST"):
         monkeypatch.delenv(var, raising=False)
     wiring = Wiring.from_env()
     assert (wiring.host("orchestrator"), wiring.nodes("engine"), wiring.own_host) == (
@@ -36,6 +36,16 @@ def test_a_process_finds_its_peers_and_itself_in_the_hosts(monkeypatch):
         "PRL_COMPONENT": "trainer",
         "PRL_NODE_RANK": "0",
     }
+
+
+def test_a_process_finds_itself_by_its_host(monkeypatch):
+    monkeypatch.setenv("PRL_HOSTS", json.dumps({"engine": ["engine-0-0", "engine-0-1", "engine-1-0", "engine-1-1"]}))
+    monkeypatch.setenv("PRL_COMPONENT", "engine")
+    monkeypatch.setenv("PRL_HOST", "engine-1-0")
+    assert Wiring.from_env().node_rank == 2
+    monkeypatch.setenv("PRL_HOST", "engine-2-0")
+    with pytest.raises(ValueError, match="is not a node of engine"):
+        Wiring.from_env()
 
 
 @pytest.mark.parametrize(

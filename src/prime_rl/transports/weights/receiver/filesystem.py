@@ -28,7 +28,11 @@ class FileSystemWeightReceiver(WeightReceiver):
                 with contextlib.suppress(FileNotFoundError):
                     self._ack(step)
             await poll.sleep()
+        await self._install(step)
+
+    async def _install(self, step: int, engines: list[int] | None = None) -> None:
+        weights_dir = self.step_dir(step)
         if (weights_dir / "adapter_config.json").exists():
-            await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step)
+            await self.admin_plane.load_lora_adapter(self.model_name, weights_dir, step, engines=engines)
         else:
-            await self.admin_plane.update_weights(weights_dir, step=step)
+            await self.admin_plane.update_weights(weights_dir, step=step, engines=engines)

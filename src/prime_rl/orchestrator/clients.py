@@ -192,6 +192,7 @@ ADMIN_TIMEOUT_S = 300.0
 # `/update_weights` reads the whole checkpoint on every engine, which can take
 # longer than the other admin ops.
 UPDATE_WEIGHTS_TIMEOUT_S = 720.0
+ENGINES_BEHIND_TIMEOUT_S = 5.0
 
 
 # Per-attempt and total bounds for `/load_lora_adapter`. A LoRA load is fast
@@ -207,6 +208,8 @@ LORA_LOAD_TOTAL_TIMEOUT_S = 120.0
 ADMIN_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
 ENGINES_HEADER = "X-Prl-Engines"
 TIMEOUT_HEADER = "X-Prl-Timeout-S"
+# The status of an engine that is gone: the router cannot reach it, its connection broke, or its core died.
+ENGINE_LOST = 502
 
 
 def _is_retryable_admin_error(exception: BaseException) -> bool:
@@ -254,6 +257,8 @@ class AdminPlane:
         self._skip_model_check = client_config.skip_model_check
         self._wait_for_ready_timeout = client_config.wait_for_ready_timeout
         self._modelexpress_lock = asyncio.Lock()
+        self._modelexpress: dict | None = None
+        """The body of `/init_broadcaster`, once ModelExpress is initialized."""
         self._engines: list[dict] | None = None
 
     async def wait_for_ready(self, model_name: str) -> None:
@@ -289,20 +294,28 @@ class AdminPlane:
         retry_for_s: float | None = None,
         allow_failures: bool = False,
         headers: dict[str, str] | None = None,
+        engines: list[int] | None = None,
+        skip_lost: bool = False,
         **kwargs,
     ) -> list[dict]:
         """Run ``method path`` on every engine through the router. Returns the per-engine results in ``/engines``
         order. Each engine gets ``timeout_s``. A failure that ``retry`` accepts reruns the request, for up to
         ``retry_for_s`` (default ``2 * timeout_s``), on the engines that failed or were not reached only: an engine
-        that succeeded must not, for example, load the weights twice. Raises ``httpx.HTTPStatusError`` when an engine still failed, unless ``allow_failures``, which
-        returns the failed engines' results too and never retries."""
+        that succeeded must not, for example, load the weights twice. Raises ``httpx.HTTPStatusError`` when an engine
+        still failed, unless ``allow_failures``, which returns the failed engines' results too and never retries.
+        ``engines`` limits the request to these indices. ``skip_lost`` leaves out the engines that the router could not
+        reach, or whose connection broke."""
+        if engines == []:
+            return []
         headers = {**(headers or {}), TIMEOUT_HEADER: str(timeout_s)}
+        if engines is not None:
+            headers[ENGINES_HEADER] = ",".join(map(str, engines))
         # The router pauses prefill engines before decode engines, and each group gets the full timeout.
         phases = 2 if path == "/pause" else 1
-        engines = await self.engines()
-        if not engines:
+        known = await self.engines()
+        if not known:
             raise RuntimeError("router reported no engines")
-        direct = engines[0].get("direct", False)
+        direct = known[0].get("direct", False)
         results: dict[int, dict] = {}
         async for attempt in AsyncRetrying(
             retry=retry_if_exception(retry) if retry is not None and not allow_failures else retry_never,
@@ -311,11 +324,11 @@ class AdminPlane:
             reraise=True,
         ):
             with attempt:
-                failed = [index for index, result in results.items() if not 200 <= result["status"] < 300]
+                failed = [index for index, result in results.items() if _failed(result, skip_lost)]
                 if failed:
                     headers[ENGINES_HEADER] = ",".join(map(str, failed))
                 if direct:
-                    results[0] = await self._direct_request(method, path, engines[0], timeout_s, kwargs)
+                    results[0] = await self._direct_request(method, path, known[0], timeout_s, kwargs)
                     if not allow_failures and not 200 <= results[0]["status"] < 300:
                         raise _status_error(results[0], method, path)
                 else:
@@ -333,14 +346,20 @@ class AdminPlane:
                         response.raise_for_status()
                         raise
                     results.update((result["index"], result) for result in attempt_results)
-                    if not allow_failures and not response.is_success:
-                        for result in attempt_results:
-                            if not 200 <= result["status"] < 300:
-                                get_logger().error(
-                                    f"Admin {method} {path} failed on {result['url']}: HTTP {result['status']}"
-                                )
-                        response.raise_for_status()
-        return [results[index] for index in sorted(results)]
+                    failures = [result for result in attempt_results if _failed(result, skip_lost)]
+                    if failures and not allow_failures:
+                        for result in failures:
+                            get_logger().error(
+                                f"Admin {method} {path} failed on {result['url']}: HTTP {result['status']}"
+                            )
+                        raise _status_error(failures[0], method, path)
+        answered = [results[index] for index in sorted(results)]
+        if not skip_lost:
+            return answered
+        for result in answered:
+            if result["status"] == ENGINE_LOST:
+                get_logger().warning(f"Admin {method} {path} skipped {result['url']}: {result['body']}")
+        return [result for result in answered if result["status"] != ENGINE_LOST]
 
     async def _direct_request(self, method: str, path: str, engine: dict, timeout_s: float, kwargs: dict) -> dict:
         """Run ``method path`` on an endpoint that is not a router, as the router reports an engine's result."""
@@ -363,31 +382,75 @@ class AdminPlane:
             "body": body,
         }
 
+    async def engines_behind(self, step: int) -> list[int]:
+        """The engines that are back but do not serve v{step}: ones that restarted, or that missed the update."""
+        try:
+            results = await self.fanout(
+                "GET", "/weight_version", timeout_s=ENGINES_BEHIND_TIMEOUT_S, allow_failures=True
+            )
+        except httpx.TransportError as error:
+            get_logger().warning(f"Could not ask the router for the engines' weight versions: {error!r}")
+            return []
+        whole = _whole_groups([result for result in results if result["status"] == 200])
+        return [result["index"] for result in whole if result["body"]["weight_version"] != str(step)]
+
     async def update_weights(
         self,
         weight_dir: Path | None,
         *,
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
+        engines: list[int] | None = None,
     ) -> None:
-        """Resume only after every engine has installed the policy and any draft swap has succeeded."""
+        """Load a checkpoint from disk on every engine, or on ``engines`` only."""
         weight_dir_posix = weight_dir.as_posix() if weight_dir is not None else None
+        await self._update("/update_weights", {"weight_dir": weight_dir_posix}, step, on_paused, engines)
 
-        pause_times = await self._pause(step)
+    async def _update(
+        self,
+        path: str,
+        payload: dict,
+        step: int,
+        on_paused: Callable[[], None] | None,
+        engines: list[int] | None,
+        retry: Callable[[BaseException], bool] | None = _is_retryable_admin_error,
+    ) -> None:
+        """Resume only after the engines have installed the policy and any draft swap has succeeded. An engine that is
+        gone misses the update."""
+        get_logger().debug(f"Pausing inference engines to update weights to policy v{step}")
+        present = engines
+        if present is None:
+            present = _indices(_whole_groups(await self.fanout("GET", "/weight_version", skip_lost=True)))
+        paused = await self.fanout(
+            "POST", "/pause", params={"mode": "keep", "clear_cache": "false"}, engines=present, skip_lost=True
+        )
         if on_paused is not None:
             on_paused()
-        transfer_times = _elapsed(
-            await self.fanout(
-                "POST",
-                "/update_weights",
-                json={"weight_dir": weight_dir_posix, "weight_version": step},
-                timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-            )
+        ready = _indices(paused)
+        if self._modelexpress is not None:
+            # A no-op on an engine that has it. One that restarted since the last update does not.
+            ready = await self._init_broadcaster(ready)
+        transferred = await self.fanout(
+            "POST",
+            path,
+            json={**payload, "weight_version": step},
+            timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
+            retry=retry,
+            engines=ready,
+            skip_lost=True,
         )
-        if self.after_transfer is not None:
+        if self.after_transfer is not None and engines is None:
             await self.after_transfer()
-        resume_times = await self._resume()
-        self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
+        # Resuming is idempotent, so retrying transient failures is safe; a dropped /resume would leave engines paused
+        # indefinitely.
+        resumed = await self.fanout("POST", "/resume", engines=_indices(transferred), skip_lost=True)
+        get_logger().debug(f"{len(resumed)} inference engines resumed on policy v{step}")
+        if engines is None:
+            self.update_times = {
+                "pause": _elapsed(paused),
+                "transfer": _elapsed(transferred),
+                "resume": _elapsed(resumed),
+            }
 
     async def update_draft_weights(self, weight_dir: Path) -> None:
         """Load a draft checkpoint from disk on every engine. Call while the engines are paused."""
@@ -397,11 +460,12 @@ class AdminPlane:
             json={"weight_dir": weight_dir.as_posix()},
             timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
             retry=None,
+            skip_lost=True,
         )
 
     async def draft_digests(self) -> list[str]:
         """One digest of the draft-owned tensors per inference worker."""
-        results = await self.fanout("GET", "/weight_fingerprint/draft")
+        results = await self.fanout("GET", "/weight_fingerprint/draft", skip_lost=True)
         return [
             hashlib.sha256(json.dumps(sorted((name, t["sha256"]) for name, t in worker.items())).encode()).hexdigest()
             for result in results
@@ -414,27 +478,20 @@ class AdminPlane:
         version_uid: str,
         step: int = 0,
         on_paused: Callable[[], None] | None = None,
+        engines: list[int] | None = None,
     ) -> None:
         """Install an exact MX version; keep inference paused if installation is uncertain."""
         async with self._modelexpress_lock:
             if not version_uid:
                 raise ValueError("modelexpress requires version_uid")
-            pause_times = await self._pause(step)
-            if on_paused is not None:
-                on_paused()
-            transfer_times = _elapsed(
-                await self.fanout(
-                    "POST",
-                    "/update_weights_from_modelexpress",
-                    json={"version_uid": version_uid, "weight_version": step},
-                    timeout_s=UPDATE_WEIGHTS_TIMEOUT_S,
-                    retry=None,
-                )
+            await self._update(
+                "/update_weights_from_modelexpress",
+                {"version_uid": version_uid},
+                step,
+                on_paused,
+                engines,
+                retry=None,
             )
-            if self.after_transfer is not None:
-                await self.after_transfer()
-            resume_times = await self._resume()
-            self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
     async def initialize_modelexpress(
         self,
@@ -445,7 +502,7 @@ class AdminPlane:
         staging_buffers_count: int,
     ) -> None:
         # Every engine gets the same request: each worker names itself, so no inference layout is needed here.
-        payload = {
+        self._modelexpress = {
             "host": host,
             "port": port,
             "timeout": timeout,
@@ -453,11 +510,26 @@ class AdminPlane:
             "staging_buffer_bytes": staging_buffer_bytes,
             "staging_buffers_count": staging_buffers_count,
         }
-        await self.fanout(
-            "POST", "/init_broadcaster", json=payload, timeout_s=max(ADMIN_TIMEOUT_S, timeout), retry=None
+        await self._init_broadcaster()
+
+    async def _init_broadcaster(self, engines: list[int] | None = None) -> list[int]:
+        """Connect the engines to ModelExpress. Returns those that are not gone."""
+        assert self._modelexpress is not None
+        return _indices(
+            await self.fanout(
+                "POST",
+                "/init_broadcaster",
+                json=self._modelexpress,
+                timeout_s=max(ADMIN_TIMEOUT_S, self._modelexpress["timeout"]),
+                retry=None,
+                engines=engines,
+                skip_lost=True,
+            )
         )
 
-    async def load_lora_adapter(self, lora_name: str, lora_path: Path, step: int) -> None:
+    async def load_lora_adapter(
+        self, lora_name: str, lora_path: Path, step: int, engines: list[int] | None = None
+    ) -> None:
         """Load a LoRA adapter on every engine through our wrapper around vLLM's /v1/load_lora_adapter.
 
         The prefix cache is not reset here; the orchestrator salts it per weight version (see
@@ -472,24 +544,33 @@ class AdminPlane:
             timeout_s=LORA_LOAD_READ_TIMEOUT_S,
             retry=_is_retryable_lora_error,
             retry_for_s=LORA_LOAD_TOTAL_TIMEOUT_S,
+            engines=engines,
         )
-
-    async def _pause(self, step: int) -> list[float]:
-        """Pause every engine, waiting for in-flight requests to drain. Returns each engine's pause time."""
-        get_logger().debug(f"Pausing inference engines to update weights to policy v{step}")
-        pause_times = _elapsed(await self.fanout("POST", "/pause", params={"mode": "keep", "clear_cache": "false"}))
-        get_logger().debug(f"All inference engines paused in {min(pause_times):.2f}-{max(pause_times):.2f}s")
-        return pause_times
-
-    async def _resume(self) -> list[float]:
-        """Resume every engine. Resuming is idempotent, so retrying transient failures is safe; a dropped /resume
-        would leave engines paused indefinitely."""
-        resume_times = _elapsed(await self.fanout("POST", "/resume"))
-        get_logger().debug("All inference engines resumed")
-        return resume_times
 
     async def aclose(self) -> None:
         await self.client.aclose()
+
+
+def _failed(result: dict, skip_lost: bool) -> bool:
+    if skip_lost and result["status"] == ENGINE_LOST:
+        return False
+    return not 200 <= result["status"] < 300
+
+
+def _indices(results: list[dict]) -> list[int]:
+    return [result["index"] for result in results]
+
+
+def _whole_groups(results: list[dict]) -> list[dict]:
+    """The ``/weight_version`` results of the groups whose every server answered. A pause of only some of a group's
+    servers waits for the others. The servers of a group are neighbors in the fan-out order."""
+    answered = set(_indices(results))
+
+    def is_whole(result: dict) -> bool:
+        first = result["index"] - result["body"]["group_rank"]
+        return answered.issuperset(range(first, first + result["body"]["group_size"]))
+
+    return [result for result in results if is_whole(result)]
 
 
 def _elapsed(results: list[dict]) -> list[float]:

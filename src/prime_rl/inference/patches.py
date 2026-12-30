@@ -108,6 +108,23 @@ def apply_shared_vllm_patches():
     # Set by `server()` when the LoRA target modules include no expert layers.
     if os.environ.get("PRIME_NO_MOE_LORA") == "1":
         monkey_patch_no_moe_lora()
+    # Set by `server()` for an engine that waits for its first weight update.
+    if os.environ.get("PRIME_STARTS_PAUSED") == "1":
+        monkey_patch_scheduler_starts_paused()
+
+
+def monkey_patch_scheduler_starts_paused():
+    """Start the scheduler as `/pause` leaves it: requests queue until `/resume`."""
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    original = Scheduler.__init__
+
+    def __init__(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        self.set_pause_state(PauseState.PAUSED_ALL)
+
+    Scheduler.__init__ = __init__
 
 
 def monkey_patch_nixl_bidirectional_single_pull():

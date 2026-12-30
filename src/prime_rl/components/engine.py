@@ -200,13 +200,15 @@ def wire_engine(config: EngineConfig, wiring: Wiring) -> EngineConfig:
 
 
 def engine(config: EngineConfig) -> None:
-    """Serve the engine of this node: its one API server, or a server per rank."""
+    """Serve the engine of this node, its one API server or a server per rank, until it stops. An engine outlives its
+    run, so also a clean stop, as on SIGTERM, exits non-zero: whatever started it starts it again."""
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     setup_engine_process(config)
     with mooncake_client_context(config.kv_cache_offload):
         if config.server_per_rank:
             sys.exit(serve_per_rank(config))
         serve(config)
+    sys.exit(1)
 
 
 def rank_server(config: EngineConfig) -> None:

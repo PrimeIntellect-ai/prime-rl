@@ -50,6 +50,7 @@ class ModelExpressWeightSender(WeightSender):
         self._control: ModelExpressControlClient | None = None
         self._mesh_id: str | None = None
         self._tensors: dict[str, torch.Tensor] = {}
+        self._published: WeightVersionRef | None = None
 
     def _initialize(self, model: nn.Module) -> None:
         tensors = self._tensors
@@ -71,6 +72,8 @@ class ModelExpressWeightSender(WeightSender):
                 server_url=server_url,
                 staging_mode=TrainerStagingMode[self.config.staging_mode],
                 payload_format=WeightPayloadFormat.FULL_TENSOR,
+                # Also bounds the wait for an engine that died while it read a version: its lease expires after 90 s.
+                rpc_timeout_seconds=float(self.timeout),
             )
         )
         atexit.register(self._trainer.close)
@@ -105,6 +108,7 @@ class ModelExpressWeightSender(WeightSender):
 
     @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
+        self._retire()
         if self._trainer is None:
             self._initialize(model)
         else:
@@ -132,6 +136,7 @@ class ModelExpressWeightSender(WeightSender):
         offered = broadcast_bytes(offered.encode() if offered is not None else None).decode()
         version = WeightVersionRef(offered)
         self._trainer.publish_version(version=version)
+        self._published = version
 
         # Installation acknowledgment is a PrimeRL outcome, not MX retirement.
         installation_failed = False
@@ -156,8 +161,26 @@ class ModelExpressWeightSender(WeightSender):
             if installation_error is not None:
                 raise installation_error
             raise RuntimeError("Inference weight installation failed on trainer rank zero")
-        self._trainer.release_version(version=version)
+        # A copied version stays up until the next one, for engines that restart meanwhile. The trainer's own storage
+        # changes with the next step.
+        if self.config.staging_mode == "IN_PLACE":
+            self._retire()
         # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
         # splits) would otherwise stay allocated through every training step.
         self._tensors.clear()
         dist.barrier()
+
+    def close(self) -> None:
+        self._retire()
+
+    def _retire(self) -> None:
+        """Take back the published version. Returns once no engine reads it."""
+        version, self._published = self._published, None
+        if version is None:
+            return
+        assert self._trainer is not None
+        if self.world.is_master:
+            assert self._control is not None
+            self._control.delete_weight_version(version.version_id)
+        dist.barrier()
+        self._trainer.release_version(version=version)

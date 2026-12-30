@@ -69,6 +69,19 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
+@admin_router.get("/weight_version")
+async def weight_version(request: Request):
+    """The policy version that the last weight update installed, "default" before the first one, and this server's
+    place among the servers that only pause and resume together."""
+    args = request.app.state.args
+    grouped = args.data_parallel_rank is not None
+    return {
+        "weight_version": await engine_client(request).get_weight_version(),
+        "group_rank": args.data_parallel_rank if grouped else 0,
+        "group_size": args.data_parallel_size if grouped else 1,
+    }
+
+
 @admin_router.post("/update_weights")
 async def update_weights(request: Request):
     data = await request.json()
@@ -217,6 +230,8 @@ SAGEMAKER_ROUTE_PATHS = frozenset({"/invocations", "/adapters", "/adapters/{adap
 # prime-rl loads adapters through its own /load_lora_adapter and never unloads them.
 LORA_ROUTE_PATHS = frozenset({"/v1/load_lora_adapter", "/v1/unload_lora_adapter"})
 
+LOST_ENGINE_MIDDLEWARE = "prime_rl.inference.lost_engine.LostEngineMiddleware"
+
 UNUSED_ROUTE_PATHS = SAGEMAKER_ROUTE_PATHS | LORA_ROUTE_PATHS
 
 
@@ -230,6 +245,7 @@ def custom_build_app(args: Namespace, supported_tasks: tuple, model_config=None)
     """
     Wrap build_app to include our custom router and drop the vLLM routes prime-rl does not use.
     """
+    args = Namespace(**{**vars(args), "middleware": [*args.middleware, LOST_ENGINE_MIDDLEWARE]})
     app = _original_build_app(args, supported_tasks, model_config)
     drop_unused_routes(app)
     app.include_router(router)
@@ -263,6 +279,8 @@ def server(config: EngineConfig):
     lora_target_modules = config.vllm.lora_target_modules
     if lora_target_modules and not any("expert" in m for m in lora_target_modules):
         os.environ["PRIME_NO_MOE_LORA"] = "1"
+    if config.starts_paused:
+        os.environ["PRIME_STARTS_PAUSED"] = "1"
 
     token_var = config.server.admin_token_var
     if config.server.require_admin_token and expected_admin_digest(token_var) is None:
@@ -287,4 +305,5 @@ def server(config: EngineConfig):
             run_multi_api_server(args)
         else:
             # Single API server (this process).
-            uvloop.run(run_server(args))
+            # vLLM stops the engine before this server, so a request still open then can never finish.
+            uvloop.run(run_server(args, timeout_graceful_shutdown=1))

@@ -49,7 +49,7 @@ def broadcast(tmp_path):
 
     installed, states = [], {}
 
-    async def install(*, version_uid, step):
+    async def install(*, version_uid, step, engines=None):
         installed.append((version_uid, step))
 
     receiver = ModelExpressWeightReceiver(
@@ -58,9 +58,7 @@ def broadcast(tmp_path):
         SimpleNamespace(update_modelexpress_weights=install),
         "model",
     )
-    receiver._control = SimpleNamespace(
-        get_weight_version=lambda uid: SimpleNamespace(state=states[uid]), delete_weight_version=lambda uid: None
-    )
+    receiver._control = SimpleNamespace(get_weight_version=lambda uid: SimpleNamespace(state=states[uid]))
     return receiver, Trainer(receiver.step_dir(STEP), states), installed
 
 
@@ -100,6 +98,30 @@ def test_receiver_rejects_a_broadcast_that_another_run_finished(broadcast):
     with pytest.raises(RuntimeError, match="from another run"):
         asyncio.run(receiver.receive(STEP))
     assert not installed
+
+
+@pytest.mark.parametrize("staging_mode", ["COPY_TO_HOST", "IN_PLACE"])
+def test_a_restarted_engine_gets_the_installed_version(broadcast, staging_mode):
+    receiver, _, _ = broadcast
+    receiver.config = ModelExpressWeightBroadcastConfig(staging_mode=staging_mode)
+    receiver._version_uid = "current"
+    installs = []
+
+    async def engines_behind(step):
+        return [1]
+
+    async def install(*, version_uid, step, engines):
+        installs.append((version_uid, step, engines))
+
+    receiver.admin_plane = SimpleNamespace(engines_behind=engines_behind, update_modelexpress_weights=install)
+
+    if staging_mode == "IN_PLACE":
+        with pytest.raises(RuntimeError, match="use COPY_TO_HOST"):
+            asyncio.run(receiver.rejoin(STEP))
+        assert installs == []
+    else:
+        asyncio.run(receiver.rejoin(STEP))
+        assert installs == [("current", STEP, [1])]
 
 
 def test_a_long_wait_looks_for_markers_less_often(monkeypatch):

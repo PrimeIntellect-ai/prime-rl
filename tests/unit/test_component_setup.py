@@ -172,6 +172,16 @@ def test_rank_servers_skip_the_node_setup_of_their_engine(monkeypatch):
     assert calls == ["rank_server", "engine"]
 
 
+def test_an_engine_that_stops_cleanly_exits_non_zero(monkeypatch):
+    monkeypatch.setattr(engine_module, "setup_engine_process", lambda config: None)
+    monkeypatch.setattr(engine_module, "serve", lambda config: None)
+
+    with pytest.raises(SystemExit) as stop:
+        engine_module.engine(EngineConfig())
+
+    assert stop.value.code == 1
+
+
 def test_the_slurm_job_leaves_node_setup_to_the_processes(tmp_path: Path):
     deployment = {"type": "disaggregated", "decode_kv_cache_offload": MOONCAKE}
     config = InferenceConfig(deployment=deployment, slurm={}, kv_cache_offload=MOONCAKE, output_dir=tmp_path)

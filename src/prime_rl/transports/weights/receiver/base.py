@@ -66,6 +66,18 @@ class WeightReceiver(ABC):
     async def receive(self, step: int) -> None:
         """Acknowledge the offered v{step} and move the engines onto it."""
 
+    @abstractmethod
+    async def _install(self, step: int, engines: list[int] | None = None) -> None:
+        """Move every engine, or ``engines`` only, onto the received v{step}."""
+
+    async def rejoin(self, step: int) -> None:
+        """Move the engines that do not serve v{step}, such as restarted ones, onto it."""
+        engines = await self.admin_plane.engines_behind(step)
+        if not engines:
+            return
+        self.logger.info(f"Moving inference engines {engines} onto policy v{step}")
+        await self._install(step, engines)
+
     async def sync_startup(self, step: int, timeout: float) -> None:
         """Rendezvous with the trainer's startup broadcast of v{step}."""
         await asyncio.wait_for(self.wait_published(step), timeout=timeout)

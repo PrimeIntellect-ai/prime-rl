@@ -75,6 +75,9 @@ class WeightSender(ABC):
             time.sleep(MARKER_POLL_INTERVAL)
         self.logger.debug("Receiver ready, starting the transfer")
 
+    def close(self) -> None:
+        """Take back the last broadcast version. Every rank calls it, once training ends."""
+
     @abstractmethod
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
         """Move v{step}'s weights to the consumer. All ranks enter only after

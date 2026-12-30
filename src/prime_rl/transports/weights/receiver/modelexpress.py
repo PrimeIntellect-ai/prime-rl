@@ -43,8 +43,8 @@ class ModelExpressWeightReceiver(WeightReceiver):
         while not marker_exists(step_dir / FINISHED_MARKER):
             uid = self._announced(step)
             if uid is not None and uid != installed and await self._is_ready(uid):
-                await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-                await asyncio.to_thread(self._control.delete_weight_version, uid)
+                self._version_uid = uid
+                await self._install(step)
                 installed = uid
                 with contextlib.suppress(FileNotFoundError):
                     pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
@@ -56,6 +56,14 @@ class ModelExpressWeightReceiver(WeightReceiver):
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"
             )
+
+    async def _install(self, step: int, engines: list[int] | None = None) -> None:
+        if engines is not None and self.config.staging_mode == "IN_PLACE":
+            raise RuntimeError(
+                f"Inference engines {engines} restarted, and weight_broadcast.staging_mode = 'IN_PLACE' keeps no copy "
+                "of the weights for them; use COPY_TO_HOST to let engines restart during a run"
+            )
+        await self.admin_plane.update_modelexpress_weights(version_uid=self._version_uid, step=step, engines=engines)
 
     def _announced(self, step: int) -> str | None:
         """The id of the version that the trainer currently offers as v{step}, acknowledging the offer first."""

@@ -494,7 +494,7 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
     timeout, output_dir = plan["timeout"], Path(plan["output_dir"])
 
     class AuditedAdminPlane(AdminPlane):
-        async def update_modelexpress_weights(self, *, version_uid, step=0, on_paused=None):
+        async def update_modelexpress_weights(self, *, version_uid, step=0, on_paused=None, engines=None):
             expected = json.loads((output_dir / "expected_wire.json").read_text())
             # An engine needs only one replica of each shard, but this compares the shards of every trainer rank
             deadline = time.monotonic() + PUBLISH_TIMEOUT_S
@@ -506,7 +506,9 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
             wire[step] = wire_mismatches(expected, actual)
             if not wire[step]["matches"]:
                 (output_dir / f"actual_wire_step_{step}.json").write_text(json.dumps(actual))
-            await super().update_modelexpress_weights(version_uid=version_uid, step=step, on_paused=on_paused)
+            await super().update_modelexpress_weights(
+                version_uid=version_uid, step=step, on_paused=on_paused, engines=engines
+            )
 
     ranks = len(plan["trainer_gpus"])
     plan["metadata_port"] = free_port_range(2 * ranks)

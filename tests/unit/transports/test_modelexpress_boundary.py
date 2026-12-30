@@ -231,6 +231,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
             state_dict[f"{prefix}q"], state_dict[f"{prefix}k"] = packed.clone().split(2)
 
     published = []
+    held = []
 
     class FakeTrainer:
         worker_id = "trainer-0"
@@ -240,20 +241,24 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
             return SimpleNamespace(logical_shard_id="shard-0", metadata_endpoint="host:5655")
 
         def publish_version(self, *, version):
+            assert held == [], "the previous version still reads the staging buffers"
+            held.append(version.version_id)
             published.append({name: tensor.clone() for name, tensor in self.bound.items()})
             self.copies = [weakref.ref(self.bound[name]) for name in ("q", "k")]
             (tmp_path / f"step_{len(published)}" / ".installed").write_text(version.version_id)
 
         def release_version(self, *, version):
-            pass
+            held.remove(version.version_id)
 
         def close(self):
             pass
 
     versions = iter(range(100))
+    retired = []
     control = SimpleNamespace(
         create_trainer_mesh=lambda **kwargs: SimpleNamespace(mesh_id="mesh-0"),
         create_weight_version=lambda **kwargs: SimpleNamespace(version_id=f"version-{next(versions)}"),
+        delete_weight_version=lambda uid: retired.append(uid),
         delete_trainer_mesh=lambda mesh_id: None,
         close=lambda: None,
     )
@@ -283,6 +288,9 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
         sender._broadcast(model, step, tmp_path / f"step_{step}")
         gc.collect()
         assert all(copy() is None for copy in sender._trainer.copies)
+        assert held == [f"version-{step - 1}"]
+    sender.close()
+    assert held == [] and retired == ["version-0", "version-1", "version-2"]
 
     for step, tensors in enumerate(published, start=1):
         assert torch.equal(tensors["q"], torch.tensor([0.0, 1.0]) + step)
@@ -362,8 +370,8 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     for rank in (0, 1):
         sender = SimpleNamespace(
             world=SimpleNamespace(is_master=rank == 0),
+            config=SimpleNamespace(staging_mode="COPY_TO_HOST"),
             timeout=0,
-            _trainer=SimpleNamespace(release_version=lambda **kwargs: calls.append((rank, "release"))),
             _tensors={},
         )
         step_dir = tmp_path if rank == 0 else tmp_path / "non_master_local_fs"
@@ -375,7 +383,7 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
                 namespace["acknowledge"](sender, step_dir, SimpleNamespace(version_id="version-a"))
             errors.append(str(exc.value))
     assert len(messages) == 1
-    assert calls == ([(0, "release"), (0, "barrier"), (1, "release"), (1, "barrier")] if outcome == "success" else [])
+    assert calls == ([(0, "barrier"), (1, "barrier")] if outcome == "success" else [])
     if errors:
         assert errors[1] == "Inference weight installation failed on trainer rank zero"
 
