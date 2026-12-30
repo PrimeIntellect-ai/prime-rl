@@ -1592,20 +1592,18 @@ class Orchestrator:
         }
 
     def _inference_progress(self) -> InferenceProgress | None:
-        admin_plane = getattr(self, "admin_plane", None)
-        if admin_plane is None:
+        if self.admin_plane is None:
             return None
-        watcher = getattr(self, "watcher", None)
-        updating_to = watcher.updating_to if watcher is not None else None
+        updating_to = self.watcher.updating_to
         snapshot: InferenceProgress = {
             "phase": "updating_weights" if updating_to is not None else "serving",
             "weightVersion": self.policy.version,
-            "enginesTotal": len(admin_plane.clients),
+            "enginesTotal": self.admin_plane.engine_count,
         }
         if updating_to is not None:
             snapshot["updatingTo"] = updating_to
-        if watcher is not None and watcher.update_count > 0:
-            snapshot["lastSyncSeconds"] = round(watcher.last_update_weights_time, 2)
+        if self.watcher.update_count > 0:
+            snapshot["lastSyncSeconds"] = round(self.watcher.last_update_weights_time, 2)
         return snapshot
 
     def _report_progress(self, *, force: bool = False) -> None:
