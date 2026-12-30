@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from pydantic import create_model
 from verifiers.v1.delta import EpisodeAssembly
 
@@ -108,7 +109,8 @@ def test_live_trace_removed_between_stat_and_open(tmp_path, monkeypatch):
     path = tmp_path / "live.jsonl"
     path.write_bytes(b"{}\n")
     folds = LiveFolds()
-    folds._folds[path] = (0, {}, EpisodeAssembly())
+    stat = path.stat()
+    folds._folds[path] = (0, {}, EpisodeAssembly(), (stat.st_dev, stat.st_ino))
     original_open = Path.open
 
     def remove_before_open(self, *args, **kwargs):
@@ -119,3 +121,79 @@ def test_live_trace_removed_between_stat_and_open(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "open", remove_before_open)
     assert folds.read(path) is None
     assert path not in folds._folds
+
+
+@pytest.mark.parametrize("factory", [EpisodeAssembly, server.LiveView, lambda: server.LiveView(True)])
+@pytest.mark.parametrize("replacement", ["new", "a longer replacement"])
+def test_live_trace_replacement_resets_the_fold_and_appends_stay_incremental(
+    tmp_path, monkeypatch, factory, replacement
+):
+    path = tmp_path / "live.jsonl"
+
+    def record(text, step):
+        return (
+            json.dumps(
+                {
+                    "trace": "t",
+                    "open": {"id": "t"},
+                    "dispatch": {"step": step},
+                    "nodes": [{"message": {"role": "assistant", "content": text}}],
+                }
+            )
+            + "\n"
+        )
+
+    path.write_text(record("old", 1))
+    folds = LiveFolds(factory)
+    assert folds.read(path)[0] == {"step": 1}
+    staged = path.with_suffix(".new")
+    staged.write_text(record(replacement, 2))
+    staged.replace(path)
+    dispatch, trace = folds.read(path)
+    assert dispatch == {"step": 2}
+    assert trace["nodes"][-1]["message"]["content"] == replacement
+
+    class CountedAssembly(EpisodeAssembly):
+        def __init__(self):
+            super().__init__()
+            self.applied = 0
+
+        def apply(self, delta):
+            self.applied += 1
+            super().apply(delta)
+
+    original_open = Path.open
+    reads = []
+
+    def count_reads(self, *args, **kwargs):
+        if self == path and args == ("rb",):
+            reads.append(self)
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", count_reads)
+    counted = LiveFolds(CountedAssembly)
+    counted.read(path)
+    assembly = counted._folds[path][2]
+    counted.read(path)
+    assert assembly.applied == 1
+    assert len(reads) == 1
+    with path.open("a") as stream:
+        stream.write(json.dumps({"trace": "t", "set": {"num_turns": 2}}) + "\n")
+    assert counted.read(path)[1]["num_turns"] == 2
+    assert counted._folds[path][2] is assembly
+    assert assembly.applied == 2
+    assert len(reads) == 2
+
+
+@pytest.mark.parametrize("factory", [EpisodeAssembly, server.LiveView, lambda: server.LiveView(True)])
+def test_live_trace_observed_empty_truncation_drops_the_cached_fold(tmp_path, factory):
+    path = tmp_path / "live.jsonl"
+    delta = {"trace": "t", "open": {"id": "t"}, "dispatch": {"step": 1}}
+    path.write_text(json.dumps(delta) + "\n")
+    folds = LiveFolds(factory)
+    assert folds.read(path)[0] == {"step": 1}
+    path.write_bytes(b"")
+    assert folds.read(path) is None
+    delta["dispatch"]["step"] = 2
+    path.write_text(json.dumps(delta) + "\n")
+    assert folds.read(path)[0] == {"step": 2}
