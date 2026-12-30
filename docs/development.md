@@ -9,6 +9,7 @@ This page covers workflows for developing on `prime-rl` itself — running the t
   - [Running Tests Locally](#running-tests-locally)
   - [CI Workflows](#ci-workflows)
   - [Markers](#markers)
+- [Running a Branch on Model Factory](#running-a-branch-on-model-factory)
 - [Pre-Commit Hooks](#pre-commit-hooks)
 - [Adding a New Model](#adding-a-new-model)
   - [Implement the Modeling Code](#implement-the-modeling-code)
@@ -60,6 +61,27 @@ Three pytest markers are declared in `pyproject.toml` (`addopts = "--strict-mark
 - `gpu` — gate a test that needs CUDA. CPU CI uses `-m "not gpu"`; the `Full (GPU)` job runs every `gpu` test. A GPU test in a file that no group in `scripts/gpu_ci.py` lists runs in the full suite's `rest` group, so a test file that takes minutes of its own gets a new group there, with the GPU memory it needs (`vram`). A test of a kernel that only runs on Blackwell, or takes another code path there, also goes into a `b200-*` group.
 - `slow` — gate a test that's expensive enough you'd usually skip it locally. Deselect with `-m "not slow"`.
 - `tiny` — add a GPU test to the fast subset that the `Tiny (GPU)` job runs on Modal for every push to a non-draft PR: distributed invariance, offloading and checkpointing, the GPU loss tests, and short RL and SFT runs. `scripts/modal_ci.py` runs the test groups side by side, so the job takes about as long as its slowest group, the RL run. A tiny test in a file that no group lists runs in the `rest` group, so a test that needs 2 GPUs or minutes of its own gets a new group there. Check the test's time with `--durations=0` before marking it.
+
+## Running a Branch on Model Factory
+
+Python changes don't need an image build. Push your commit to this repo and pass it with `--ref`: each pod of the run fetches it and installs it over the prebuilt image before its process starts.
+
+```bash
+git push origin HEAD
+prime train validate rl.toml --ref "$(git rev-parse HEAD)"   # checks access and config, creates no run
+prime train run rl.toml --ref "$(git rev-parse HEAD)"
+```
+
+`--ref` takes a branch, tag or commit, and `--pr <number>` takes the head of an open PR. `prime train run --help` doesn't list either flag. Your team needs source-ref access from Prime and its own dedicated cluster; without access, `validate` fails with a 403. To check what a run is using, look for `source overlay at <commit>` at the start of a pod's log.
+
+You need an image build ([`image.yml`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/.github/workflows/image.yml)) only when you change:
+
+- a package that the overlay can't rebuild, such as torch, vLLM, flash-attn or `prime-kernels`. The pod stops at startup and names the package. The full list is `HEAVY` in [`docker-entrypoint.sh`](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/scripts/docker-entrypoint.sh).
+- system packages, CUDA or the entrypoint itself.
+
+Every new commit still means new pods and another model load. To edit and rerun quickly, work on a GPU machine or [SLURM](scaling.md#slurm) first. Before a long Model Factory run, do a short one on the same commit that saves a checkpoint and resumes from it, since startup, networking, storage and restarts work differently there.
+
+For submodules, private code and custom environments, see [custom code](https://github.com/PrimeIntellect-ai/prime-rl/blob/main/skills/model-factory/references/custom-code.md).
 
 ## Pre-Commit Hooks
 
