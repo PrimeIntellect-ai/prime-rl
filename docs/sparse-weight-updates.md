@@ -2,9 +2,11 @@
 
 With `[weight_broadcast] sparse = true`, the trainer sends only the values that a step changed. Every trainer rank keeps two things in its host memory: a copy of the weights it sends, as of the last version, and a log with the changes of the last versions, as many as fit. It registers both with [ModelExpress](model-express.md) (MX) as plain `uint8` tensors, and engines read them over RDMA (NIXL). An engine reads the changes while it serves, and pauses only to write them. The trainer goes on meanwhile, and waits for the engines only if they have not installed a version when it has the next one.
 
+![A full and a sparse weight update of INTELLECT-4 on the same time axis. Full: the trainer is blocked for 3.92 s and the engines are paused for 2.63 s. Sparse: 1.08 s and 0.18 s, and the engines read the changes while they serve.](assets/sparse-weight-updates.svg)
+
 An engine that missed versions, or that copied the weights of another engine while that one was updated, catches up from the log. One that cannot, such as one that started with random weights, reads all its weights from the trainer's copy instead, while it is paused.
 
-![Sparse weight updates: the trainer keeps a log of what each step changed. Running engines read it while they serve and pause only to write. A new engine copies a running engine and catches up from the log.](assets/sparse-weight-updates.svg)
+![What each engine reads: a running engine the last step's changes, one that missed updates all changes since then, a new one copies a running engine and then reads the changes, and one that is too far behind reads all weights from the trainer's copy.](assets/sparse-weight-log.svg)
 
 ```toml
 [weight_broadcast]

@@ -61,7 +61,7 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 With [sparse weight updates](docs/sparse-weight-updates.md), the trainer sends the inference engines only the weights that a step changed. Engines read them over RDMA while they serve and pause only to write them, and the trainer goes on with its next step meanwhile.
 
 <p align="center">
-  <img src="docs/assets/sparse-weight-updates.svg" width="830" alt="Sparse weight updates: the trainer keeps a log of what each step changed. Running engines read it while they serve and pause only to write. A new engine copies a running engine and catches up from the log.">
+  <img src="docs/assets/sparse-weight-updates.svg" width="830" alt="A full and a sparse weight update of INTELLECT-4 on the same time axis. Full: the trainer is blocked for 3.92 s and the engines are paused for 2.63 s. Sparse: 1.08 s and 0.18 s, and the engines read the changes while they serve.">
 </p>
 
 They are off by default and meant for full fine-tuning at small learning rates. Turn them on with `sparse = true` under `[weight_broadcast]`.
