@@ -274,7 +274,8 @@ about 65k prompt tokens per turn), output tok/s per GPU in a first run and a rep
 | **DEP8** (`gpu/infer/b300.toml`) | 1 | NVFP4 | 396 / 397 | 634 / 636 |
 
 NVFP4 experts leave 2.2M tokens of KV cache per GPU instead of 1.4M, so 20 sessions per GPU still fit; at 30 the
-cache overflows and throughput collapses.
+cache overflows and throughput collapses. Returning the routed experts for router replay costs 1-2% on this recipe,
+with vLLM's own return or with `routed_experts_in_kv_cache`.
 
 GLM-5.3 Flash (BF16, ScaleSWE-like multi-turn load: ~40 turns, contexts of 38k tokens on average,
 tool waits), per GPU with prefill GPUs included:
