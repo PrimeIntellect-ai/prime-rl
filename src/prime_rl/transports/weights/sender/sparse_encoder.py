@@ -182,8 +182,8 @@ def trainer_tensors(model: nn.Module) -> dict[str, torch.Tensor]:
 
 
 def local_shard(key: str, value: torch.Tensor, is_master: bool) -> tuple[torch.Tensor, int] | None:
-    """This rank's dim-0 slice of ``value`` and the index of its first element, or None when another rank sends the
-    elements."""
+    """This rank's slice of ``value`` and the index of its first element, or None when another rank sends the elements.
+    The slice is of the first dimension that has more than one element, so it is contiguous."""
     if not isinstance(value, DTensor):
         return (value.detach(), 0) if is_master else None
     if all(placement.is_replicate() for placement in value.placements):
@@ -193,9 +193,10 @@ def local_shard(key: str, value: torch.Tensor, is_master: bool) -> tuple[torch.T
     if coordinate is None or any(p.is_replicate() and i != 0 for p, i in zip(value.placements, coordinate)):
         return None
     shape, offset = compute_local_shape_and_global_offset(value.shape, value.device_mesh, value.placements)
-    if tuple(shape[1:]) != tuple(value.shape[1:]) or any(offset[1:]):
+    dim = next((dim for dim, size in enumerate(value.shape) if size > 1), 0)
+    if tuple(shape[dim + 1 :]) != tuple(value.shape[dim + 1 :]):
         raise NotImplementedError(f"Sparse weight updates need dim-0 shards ({key}: {value.placements})")
-    return master_tensor(value).detach()[: shape[0]], offset[0] * math.prod(value.shape[1:])
+    return master_tensor(value).detach().narrow(dim, 0, shape[dim]), offset[dim] * math.prod(value.shape[dim + 1 :])
 
 
 def device_address(tensor: torch.Tensor) -> int:

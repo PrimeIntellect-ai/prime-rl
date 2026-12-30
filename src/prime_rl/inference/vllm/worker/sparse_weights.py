@@ -98,7 +98,8 @@ def never_written(model: Module, written: set[str]) -> set[str]:
     derives from ``kv_b_proj``, and the weights that the trainer may leave out."""
     params = dict(model.named_parameters(remove_duplicate=False))
     storages = {name: param.untyped_storage()._cdata for name, param in params.items()}
-    filled = {storages[name] for name in written}
+    # A loader may also write buffers
+    filled = {storages[name] for name in written if name in storages}
     written = {name for name, storage in storages.items() if storage in filled}
     latent = [name for name, module in model.named_modules() if hasattr(module, "kv_b_proj")]
     derived = tuple(f"{name}.{matrix}" for name in latent for matrix in ("W_UK_T", "W_UV"))
@@ -305,10 +306,13 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
         width = shape[-1] if shape else 1
         writes[name] = [Write(0, math.prod(shape) // width, 0, width, f"checkpoint.{name}", 0, width, 1)]
 
+    # Some of our own models check in ``load_weights`` that they get everything
+    load = getattr(model, "load_some_weights", model.load_weights)
+
     def finish() -> None:
         if copies:
             # A loader may change what it gets
-            model.load_weights((name, copies[f"checkpoint.{name}"].clone()) for name in tensors if name in sizes)
+            load((name, copies[f"checkpoint.{name}"].clone()) for name in tensors if name in sizes)
         # What vLLM computes from the weights once, such as the matrices of latent attention
         finalize_model_weights(model)
 

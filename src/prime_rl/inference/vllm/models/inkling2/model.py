@@ -633,6 +633,17 @@ class Inkling2ForCausalLM(nn.Module):
             raise ValueError(f"Unexpected expert tensor: {name}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loaded = self.load_some_weights(weights)
+        # The router bias is the gate's Parameter, aliased onto the routed experts; it is loaded through
+        # `mlp.gate.expert_bias`, so it never arrives under the experts name.
+        params = dict(self.named_parameters())
+        missing = {name for name in params.keys() - loaded if not name.endswith(".e_score_correction_bias")}
+        if missing:
+            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
+        return loaded
+
+    def load_some_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load only a part of the checkpoint, as sparse weight updates do."""
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
         num_experts = self.text_config.n_routed_experts
@@ -701,12 +712,6 @@ class Inkling2ForCausalLM(nn.Module):
             fused = next(f for f in num_shards if f in name)
             if count == num_shards[fused]:
                 loaded.add(name)
-        # The router bias is the gate's Parameter, aliased onto the routed
-        # experts; it is loaded through `mlp.gate.expert_bias` and re-linked
-        # below, so it never arrives under the experts name.
-        missing = {name for name in params.keys() - loaded if not name.endswith(".e_score_correction_bias")}
-        if missing:
-            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         for moe in expert_modules.values():
             moe.refresh_router_bias()
         return loaded
