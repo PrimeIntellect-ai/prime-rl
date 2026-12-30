@@ -111,7 +111,9 @@ SCRATCH = r"\.(topk_indices_buffer|workspace|_prefetch_ids|_prefetch_buffer|stag
 UNSTABLE_TP_FORWARD = {"minimax_m2"}
 # vLLM 0.35 cannot start this model compiled with tensor parallelism on Blackwell: its fused all-reduce and RMS norm
 # requires a norm weight, which this model lacks
-EAGER_TP = {"muse_glimmer"}
+# With two tensor-parallel ranks, Mamba's input projection in this tiny config of Nemotron-H is 644 wide. PyTorch may pad
+# it to a multiple of 8 if a benchmark says so, and then vLLM's next compiled graph fails on the stride
+EAGER_TP = {"muse_glimmer", "nemotron_h"}
 # vLLM 0.35 serves the MXFP8 experts of these models with Marlin on Blackwell, whose kernels fail to load there with
 # CUDA 13.0 ("PTX was compiled with an unsupported toolchain")
 NO_MXFP8 = {"gpt_oss", "inkling2", "inkling2_loop"}
@@ -309,11 +311,15 @@ def sparse_layout_params():
 @pytest.mark.parametrize(("case", "model", "engines"), sparse_layout_params())
 def test_sparse_update_is_bit_exact_across_layouts(case: Case, model: dict, engines: list[dict], tmp_path: Path):
     gpus = ["4,5,6,7"] if len(engines) == 1 else ["4,5", "6,7"]
+    engines = [
+        {"enforce_eager": case.name in EAGER_TP and engine.get("tensor_parallel_size", 1) > 1, **engine}
+        for engine in engines
+    ]
     run_check(
         case,
         tmp_path,
         trainer_gpus="0,1,2,3",
-        engines=[{"gpus": x, "vllm": {"enforce_eager": False, **engine}} for x, engine in zip(gpus, engines)],
+        engines=[{"gpus": x, "vllm": engine} for x, engine in zip(gpus, engines)],
         model_override=model,
         extra_args=["--sparse", "--forward"],
     )
