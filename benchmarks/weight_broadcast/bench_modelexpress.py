@@ -116,7 +116,7 @@ def train(plan: dict) -> None:
             sender.before_optimizer_step()
             torch.cuda.synchronize()
             snapshot = time.perf_counter() - started
-            optimizer_step(model, optimizer, step)
+            optimizer_step(model, optimizer, step, parallel_dims)
             torch.cuda.synchronize()
             dist.barrier()
         started = time.perf_counter()
