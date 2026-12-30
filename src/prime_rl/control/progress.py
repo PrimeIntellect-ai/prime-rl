@@ -44,6 +44,7 @@ class Progress:
         evaluations: list[tuple[str, int, int, int]] | None = None,
         inflight_train: int = 0,
         inflight_eval: int = 0,
+        inference: dict[str, Any] | None = None,
     ) -> None:
         snapshot: dict[str, Any] = {"phase": phase, "step": step}
         if batch is not None:
@@ -53,6 +54,8 @@ class Progress:
                 {"name": name, "step": epoch, "current": current, "total": total}
                 for name, epoch, current, total in evaluations or ()
             ]
+        if inference is not None:
+            snapshot["inference"] = inference
         with self._lock:
             if "transfer" in self._latest:
                 snapshot["transfer"] = self._latest["transfer"]
