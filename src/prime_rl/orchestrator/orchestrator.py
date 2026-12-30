@@ -45,7 +45,7 @@ from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
-from prime_rl.control.progress import COUNTER_INTERVAL
+from prime_rl.control.progress import COUNTER_INTERVAL, InferenceProgress
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
@@ -1591,11 +1591,11 @@ class Orchestrator:
             "revision": self.config_revision,
         }
 
-    def _inference_progress(self) -> dict[str, object] | None:
+    def _inference_progress(self) -> InferenceProgress | None:
         if self.admin_plane is None:
             return None
         updating_to = self.watcher.updating_to if getattr(self, "watcher", None) is not None else None
-        snapshot: dict[str, object] = {
+        snapshot: InferenceProgress = {
             "phase": "updating_weights" if updating_to is not None else "serving",
             "weightVersion": self.policy.version,
             "enginesTotal": len(self.admin_plane.clients),

@@ -3,9 +3,17 @@
 import asyncio
 import threading
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal, Required, TypedDict
 
 COUNTER_INTERVAL = 0.25
+
+
+class InferenceProgress(TypedDict, total=False):
+    phase: Required[Literal["starting", "serving", "updating_weights", "degraded"]]
+    weightVersion: Required[int]
+    enginesTotal: Required[int]
+    updatingTo: int
+    lastSyncSeconds: float
 
 
 class Progress:
@@ -44,7 +52,7 @@ class Progress:
         evaluations: list[tuple[str, int, int, int]] | None = None,
         inflight_train: int = 0,
         inflight_eval: int = 0,
-        inference: dict[str, Any] | None = None,
+        inference: InferenceProgress | None = None,
     ) -> None:
         snapshot: dict[str, Any] = {"phase": phase, "step": step}
         if batch is not None:
