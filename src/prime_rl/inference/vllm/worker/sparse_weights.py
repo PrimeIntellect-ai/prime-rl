@@ -9,7 +9,7 @@ import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn import Module
 from torch.utils._python_dispatch import TorchDispatchMode
-from torch.utils._pytree import tree_leaves
+from torch.utils._pytree import tree_leaves, tree_map_only
 from vllm.distributed.parallel_state import get_tp_group, get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import convert_to_unquantized_kernel_format
@@ -123,8 +123,8 @@ def arranged_experts(model: Module, device) -> Iterator[tuple[torch.Tensor, Arra
 
 
 class RecordedLoader(TorchDispatchMode):
-    """Runs a model's own loader on placeholder tensors, with every copy recorded instead of done, so this covers its
-    name mapping, packing (qkv, gate and up, experts) and slicing.
+    """Runs a model's own loader on placeholders without memory, with every copy recorded instead of done, so this covers
+    its name mapping, packing (qkv, gate and up, experts) and slicing.
 
     ``writes`` then has where the loader copies blocks of rows and columns of the checkpoint's tensors. ``computed`` has
     the tensors for which it does more, such as scaling them, with the reason."""
@@ -153,10 +153,10 @@ class RecordedLoader(TorchDispatchMode):
         self._reasons: dict[int, str] = {}
         """Why a parameter cannot be written by copying alone."""
 
-    def run(self, model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]], device) -> None:
+    def run(self, model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> None:
         def placeholders() -> Iterator[tuple[str, torch.Tensor]]:
             for name, (shape, dtype) in tensors.items():
-                tensor = torch.empty(shape, dtype=dtype, device=device)
+                tensor = torch.empty(shape, dtype=dtype, device="meta")
                 self._shapes[name] = shape
                 self._placeholders[StorageWeakRef(tensor.untyped_storage())] = name
                 yield name, tensor
@@ -176,17 +176,23 @@ class RecordedLoader(TorchDispatchMode):
         if func is torch.ops.aten.copy_.default:
             self._copy(*args[:2])
             return args[0]
-        if func is torch.ops.aten.clone.default and self._placeholder(args[0]) is not None:
-            return args[0]
+        if func in (torch.ops.aten.clone.default, torch.ops.aten._to_copy.default):
+            if self._placeholder(args[0]) is not None and kwargs.get("dtype") in (None, args[0].dtype):
+                # Also a move to the GPU
+                return args[0]
         for index, argument in enumerate(func._schema.arguments):
             if argument.alias_info is not None and argument.alias_info.is_write:
                 value = args[index] if index < len(args) else kwargs.get(argument.name)
                 for tensor in value if isinstance(value, (list, tuple)) else [value]:
                     self._change(func._schema.name, tensor)
+        inputs = [x for x in tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
+        if any(x.is_meta for x in inputs):
+            # A loader may compute with the checkpoint's tensors and others together
+            args, kwargs = tree_map_only(torch.Tensor, lambda x: x.to("meta"), (args, kwargs))
+            if "device" in kwargs:
+                kwargs["device"] = "meta"
         result = func(*args, **kwargs)
-        inputs, outputs = (
-            [x for x in tree_leaves(xs) if isinstance(x, torch.Tensor)] for xs in ((args, kwargs), result)
-        )
+        outputs = [x for x in tree_leaves(result) if isinstance(x, torch.Tensor)]
         known = {tensor.untyped_storage()._cdata for tensor in inputs}
         # Most operations only make views
         if new := [tensor for tensor in outputs if tensor.untyped_storage()._cdata not in known]:
@@ -214,10 +220,10 @@ class RecordedLoader(TorchDispatchMode):
         return all(end <= first or last <= start for first, last, _ in copied)
 
     def _copy(self, target: torch.Tensor, source: torch.Tensor) -> None:
-        if target.is_meta or not target.numel():
+        storage, names = target.untyped_storage()._cdata, self._sources(source)
+        if not target.numel() or (target.is_meta and storage in self.owners):
             # vLLM leaves parameters that it does not use without storage, such as vision weights of a text-only engine
             return
-        storage, names = target.untyped_storage()._cdata, self._sources(source)
         if storage not in self.owners:
             reference, name = StorageWeakRef(target.untyped_storage()), self._placeholder(source)
             is_same = (target.shape, target.dtype) == (source.shape, source.dtype)
@@ -296,7 +302,7 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
         if param.storage_offset() == 0 and param.is_contiguous():
             params.setdefault(param.untyped_storage()._cdata, name)
     loader = RecordedLoader(model, params)
-    loader.run(model, tensors, device)
+    loader.run(model, tensors)
     writes = dict(loader.writes)
     if kept := never_written(model, loader.filled):
         raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")

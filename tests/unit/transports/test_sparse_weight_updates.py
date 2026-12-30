@@ -403,22 +403,25 @@ def link(monkeypatch, group):
     monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
 
 
-@pytest.mark.parametrize("torn_reads", [1, 4])
-def test_workers_that_hold_other_experts_of_one_tensor_compare_it_together(connect, monkeypatch, torn_reads):
+@pytest.mark.parametrize("wrong_writes", [0, 1, 4])
+def test_workers_that_hold_other_experts_of_one_tensor_compare_it_together(connect, monkeypatch, wrong_writes):
     import prime_rl.transports.weights.sender.sparse_encoder as encoder_side
 
     monkeypatch.setattr(encoder_side, "convert_state_dict_to_hf", to_checkpoint)
     trainer, engines = ExpertTrainer().cuda(), [ExpertEngine(order).cuda() for order in ((0, 1, 2), (3, 4, 5))]
+    for engine in engines:
+        engine.load_weights(to_checkpoint(None, trainer.state_dict()).items())
     encoder, first = connect(trainer, engines[0])
     group = [first, join(encoder, engines[1])]
     link(monkeypatch, group)
-    write, is_torn = first.weights.write, iter([True] * torn_reads + [False] * 9)
+    # The first two write no changes, and all weights for the copy of ``columns`` that this engine starts without
+    write, is_wrong = first.weights.write, iter([False] + [True] * wrong_writes + [False])
 
-    def torn_write(pages):
+    def write_wrong(pages):
         write(pages)
-        engines[0].down.data[0, 0, 0] += next(is_torn)
+        engines[0].down.data[0, 0, 0] += next(is_wrong)
 
-    monkeypatch.setattr(first.weights, "write", torn_write)
+    monkeypatch.setattr(first.weights, "write", write_wrong)
 
     def update(sparse):
         sparse.pull("", 0)
@@ -426,7 +429,7 @@ def test_workers_that_hold_other_experts_of_one_tensor_compare_it_together(conne
 
     with ThreadPoolExecutor(2) as threads:
         updates = [threads.submit(update, sparse) for sparse in group]
-    if torn_reads == 4:
+    if wrong_writes == 4:
         for done in updates:
             with pytest.raises(RuntimeError, match="3 times, 1 weights of the engine differ .* such as down"):
                 done.result()
@@ -434,6 +437,7 @@ def test_workers_that_hold_other_experts_of_one_tensor_compare_it_together(conne
     for done, engine in zip(updates, engines):
         done.result()
         assert torch.equal(engine.down, trainer.down[list(engine.order)])
+    assert not list(is_wrong)
 
 
 @pytest.mark.parametrize("fails", ["request", "write", "post-load hook"])
