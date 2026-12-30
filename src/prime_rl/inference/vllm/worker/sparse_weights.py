@@ -305,6 +305,8 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
         copies[f"checkpoint.{name}"] = torch.zeros(shape, dtype=dtype, device=device)
         width = shape[-1] if shape else 1
         writes[name] = [Write(0, math.prod(shape) // width, 0, width, f"checkpoint.{name}", 0, width, 1)]
+    if copies:
+        logger.info("Holding copies of %d weights that the loader computes with, such as %s", len(sizes), min(sizes))
 
     # Some of our own models check in ``load_weights`` that they get everything
     load = getattr(model, "load_some_weights", model.load_weights)
