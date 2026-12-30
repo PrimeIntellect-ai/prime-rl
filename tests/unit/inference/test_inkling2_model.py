@@ -1,7 +1,8 @@
+import pytest
 import torch
+from vllm.triton_utils import HAS_TRITON
 
 from prime_rl.inference.vllm.models.inkling2.configs import Inkling2ModelConfig
-from prime_rl.inference.vllm.models.inkling2.model import _patch_attention_for_rl
 
 
 def test_loop_share_cache_roundtrip():
@@ -10,6 +11,7 @@ def test_loop_share_cache_roundtrip():
     assert Inkling2ModelConfig.from_dict(config.to_dict()).loop_share_cache
 
 
+@pytest.mark.skipif(not HAS_TRITON, reason="Native Inkling2 imports Triton Gluon")
 def test_attention_reload_preserves_storage(monkeypatch):
     from prime_rl.inference.vllm.models.inkling2 import model
 
@@ -20,7 +22,7 @@ def test_attention_reload_preserves_storage(monkeypatch):
     attn.q_scale = torch.nn.Parameter(torch.empty(2), requires_grad=False)
     attn.r_scale = torch.nn.Parameter(torch.empty(2), requires_grad=False)
     attn.rel_logits_proj = torch.zeros(2)
-    _patch_attention_for_rl(attn)
+    model._patch_attention_for_rl(attn)
     attn.process_weights_after_loading()
     shifted = attn.rel_proj_shifted
     for step in (1, 2):
