@@ -1,6 +1,7 @@
 """Where one worker of an engine keeps the checkpoint's tensors, and the kernels that write changes there. Works for
 every engine that keeps its weights in PyTorch tensors on a CUDA GPU; the engine only lists the places."""
 
+import math
 from collections import defaultdict
 from typing import Callable, NamedTuple
 
@@ -37,6 +38,8 @@ def _check_kernel(pages, starts, tables, sums, BITS: tl.constexpr):
 @triton.jit
 def _places(write, r, c, mask):
     """Where a write (a row of ``HeldWeights.table``) keeps the elements at its rows ``r`` and columns ``c``."""
+    is_transposed = tl.load(write + 13) != 0
+    r, c = tl.where(is_transposed, c, r), tl.where(is_transposed, r, c)
     order = tl.load(write + 11)
     ordered = tl.load(order.to(tl.pointer_type(tl.int32)) + r, mask=mask & (order != 0), other=0)
     r = tl.where(order == 0, r, ordered.to(tl.int64))
@@ -52,12 +55,14 @@ def _changes_kernel(
     starts,
     tables,
     writes,
-    num_cols,
+    candidates,
+    shapes,
     addresses,
     sums,
     BITS: tl.constexpr,
     PARAM_BITS: tl.constexpr,
     SHIFT: tl.constexpr,
+    IS_STACK: tl.constexpr,
     MAX_WRITES: tl.constexpr,
     WRITE: tl.constexpr,
 ):
@@ -71,13 +76,20 @@ def _changes_kernel(
     value = tl.load(tl.load(tables + page * 5 + 2).to(tl.pointer_type(BITS)) + at, mask=mask, other=0)
     index = tl.load(tables + page * 5 + 3) + (offset.to(tl.int64) & 65535)
     name = tl.load(tables + page * 5 + 4)
-    width = tl.load(num_cols + name)
+    width = tl.load(shapes + name * 3)
     row, col = index // width, index % width
+    matrix = tl.load(shapes + name * 3 + 1)
+    if IS_STACK:
+        matrix = matrix + row // tl.load(shapes + name * 3 + 2)
     added = tl.full([1024], 0, tl.int64)
     for k in tl.static_range(MAX_WRITES):
-        write = writes + (name * MAX_WRITES + k) * 12
+        write = writes + tl.load(candidates + matrix * MAX_WRITES + k) * 15
         r, c = row - tl.load(write), col - tl.load(write + 2)
-        hit = mask & (r >= 0) & (r < tl.load(write + 1)) & (c >= 0) & (c < tl.load(write + 3))
+        hit = mask & (r >= 0) & (c >= 0) & (c < tl.load(write + 3))
+        step = tl.load(write + 12)
+        hit &= r % step == 0
+        r = r // step
+        hit &= r < tl.load(write + 1)
         param = tl.load(addresses + tl.load(write + 4)).to(tl.pointer_type(PARAM_BITS))
         place = param + _places(write, r, c, hit)
         if WRITE:
@@ -94,24 +106,23 @@ def _sum_kernel(
     pages,
     starts,
     writes,
-    num_cols,
+    shapes,
     addresses,
     sums,
     PARAM_BITS: tl.constexpr,
     SHIFT: tl.constexpr,
-    MAX_WRITES: tl.constexpr,
 ):
     """The checksum of the elements that each write put into the live parameters."""
     pid = tl.program_id(0)
-    number = tl.load(pages + pid)
-    write, name = writes + number * 12, number // MAX_WRITES
+    write = writes + tl.load(pages + pid) * 15
+    name = tl.load(write + 14)
     at = tl.load(starts + pid) + tl.arange(0, 4096)
     cols = tl.load(write + 3)
     mask = at < tl.load(write + 1) * cols
     r, c = at // cols, at % cols
     param = tl.load(addresses + tl.load(write + 4)).to(tl.pointer_type(PARAM_BITS))
     value = tl.load(param + _places(write, r, c, mask), mask=mask, other=0) >> SHIFT
-    index = (tl.load(write) + r) * tl.load(num_cols + name) + tl.load(write + 2) + c
+    index = (tl.load(write) + r * tl.load(write + 12)) * tl.load(shapes + name * 3) + tl.load(write + 2) + c
     tl.atomic_add(sums + name, tl.sum(tl.where(mask, (index + 1) * value.to(tl.int64), 0)))
 
 
@@ -132,6 +143,11 @@ class Write(NamedTuple):
     block_stride: int = 0
     row_places: torch.Tensor | None = None
     """Where each row is (int32), None if they are in order."""
+    row_step: int = 1
+    """From one row of the checkpoint tensor to the next one of this block."""
+    is_transposed: bool = False
+    """Whether the rows of the checkpoint tensor are the columns of the engine's matrix, which is what the fields from
+    ``row_stride`` to ``row_places`` are about."""
 
 
 class Prepared(NamedTuple):
@@ -181,22 +197,43 @@ class HeldWeights:
             for other in kept:
                 self.kept_sizes[number] = other.itemsize
                 self.sizes[dtype.itemsize, other.itemsize].append(number)
-        self.max_writes = max(map(len, writes.values()))
-        numbers = {name: number for number, name in enumerate(self.param_names)}
-        table = np.zeros((len(tensors) * self.max_writes, len(Write._fields)), np.int64)
-        table[:, Write._fields.index("cols")] = table[:, Write._fields.index("block")] = 1
+        params_at = {name: number for number, name in enumerate(self.param_names)}
+        rows, self.numbers = [], {}
+        """The tables' rows of each tensor's writes."""
         for number, name in enumerate(self.names):
-            for k, write in enumerate(writes.get(name, ())):
+            self.numbers[name] = range(len(rows), len(rows) + len(writes.get(name, ())))
+            for write in writes.get(name, ()):
                 places = 0 if write.row_places is None else write.row_places.data_ptr()
-                table[number * self.max_writes + k] = write._replace(param=numbers[write.param], row_places=places)
-        self.table = torch.from_numpy(table).to(self.device)
-        widths = [shape[-1] if shape else 1 for shape, _ in tensors.values()]
-        self.num_cols = torch.tensor(widths, dtype=torch.int64, device=self.device)
+                rows.append((*write._replace(param=params_at[write.param], row_places=places), number))
+        # A stack of matrices, such as experts, may have writes for each of them. A change looks only at its matrix's
+        self.is_stack = np.array([len(shape) > 2 for shape, _ in tensors.values()])
+        shapes, by_matrix = [], []
+        for name, (shape, _) in tensors.items():
+            num_rows = math.prod(shape[1:-1]) if len(shape) > 2 else 1 << 62
+            shapes.append((shape[-1] if shape else 1, len(by_matrix), num_rows))
+            matrices = [[] for _ in range(shape[0] if len(shape) > 2 else 1)]
+            for at, write in zip(self.numbers[name], writes.get(name, ())):
+                last = write.row + (write.rows - 1) * write.row_step
+                for matrix in matrices[write.row // num_rows : last // num_rows + 1]:
+                    matrix.append(at)
+            by_matrix += matrices
+        self.max_writes = max(map(len, by_matrix))
+        # The last write has no elements
+        nothing = Write(0, 0, 0, 1, 0, 0, 0, 0, block=1, row_places=0)
+        candidates = np.full((len(by_matrix), self.max_writes), len(rows))
+        for matrix, numbers in zip(candidates, by_matrix):
+            matrix[: len(numbers)] = numbers
+        self.table = torch.tensor([*rows, (*nothing, 0)], dtype=torch.int64, device=self.device)
+        self.candidates = torch.from_numpy(candidates).to(self.device)
+        self.shapes = torch.tensor(shapes, dtype=torch.int64, device=self.device)
 
     def rows(self) -> dict[str, tuple[int, int]]:
         """The rows of each checkpoint tensor that this worker holds."""
         return {
-            name: (min(write.row for write in writes), max(write.row + write.rows for write in writes))
+            name: (
+                min(write.row for write in writes),
+                max(write.row + (write.rows - 1) * write.row_step + 1 for write in writes),
+            )
             for name, writes in self.writes.items()
         }
 
@@ -208,13 +245,13 @@ class HeldWeights:
     def prepare(self, changes: PageChanges) -> Prepared:
         """Bring the table of the changes to the GPU. Runs while the engine serves."""
         columns = changes.counts, changes.offsets, changes.values, changes.starts, changes.tensors
-        kept_sizes = self.kept_sizes[changes.tensors]
+        kinds = np.stack([self.kept_sizes[changes.tensors], self.is_stack[changes.tensors]], 1)
         variants = []
-        for kept in np.unique(kept_sizes):
-            pages = np.flatnonzero(kept_sizes == kept)
+        for kept, is_stack in np.unique(kinds, axis=0).tolist():
+            pages = np.flatnonzero((kinds == (kept, is_stack)).all(1))
             programs = split(pages, changes.counts[pages], CHUNK, self.device)
-            types = {"BITS": _TL_BITS[changes.itemsize], **self._types(changes.itemsize, int(kept))}
-            variants.append((programs, types))
+            types = {"BITS": _TL_BITS[changes.itemsize], **self._types(changes.itemsize, kept)}
+            variants.append((programs, {**types, "IS_STACK": bool(is_stack)}))
         return Prepared(torch.from_numpy(np.stack(columns, 1)).to(self.device), variants, changes.checksums)
 
     def is_intact(self, changes: Prepared) -> bool:
@@ -232,7 +269,7 @@ class HeldWeights:
 
     def write(self, changes: list[Prepared]) -> None:
         """Write the changes. ``finish`` must follow before the engine goes on."""
-        self._run(changes, self.num_cols, write=True)
+        self._run(changes, self.shapes, write=True)
 
     def finish(self) -> None:
         """Bring all that depends on the written weights up to date."""
@@ -246,12 +283,10 @@ class HeldWeights:
         sums = torch.zeros(len(self.names), dtype=torch.int64, device=self.device)
         addresses = self._addresses()
         for sizes, numbers in self.sizes.items():
-            blocks = {i * self.max_writes + k: x for i in numbers for k, x in enumerate(self.writes[self.names[i]])}
-            counts = np.array([write.rows * write.cols for write in blocks.values()])
-            programs = split(np.array(list(blocks)), counts, BLOCK, self.device)
-            _sum_kernel[(len(programs[0]),)](
-                *programs, self.table, self.num_cols, addresses, sums, **self._types(*sizes)
-            )
+            names = [self.names[number] for number in numbers]
+            counts = np.array([write.rows * write.cols for name in names for write in self.writes[name]])
+            programs = split(np.concatenate([self.numbers[name] for name in names]), counts, BLOCK, self.device)
+            _sum_kernel[(len(programs[0]),)](*programs, self.table, self.shapes, addresses, sums, **self._types(*sizes))
         return sums
 
     def _addresses(self) -> torch.Tensor:
@@ -261,15 +296,14 @@ class HeldWeights:
 
     def _types(self, wire: int, kept: int) -> dict:
         """The kernel variant for values of ``wire`` bytes in parameters of ``kept``: bf16 is the upper half of fp32."""
-        return {"PARAM_BITS": _TL_BITS[kept], "SHIFT": 8 * (kept - wire), "MAX_WRITES": self.max_writes}
+        return {"PARAM_BITS": _TL_BITS[kept], "SHIFT": 8 * (kept - wire)}
 
     def _run(self, changes: list[Prepared], sums: torch.Tensor, write: bool) -> None:
-        addresses = self._addresses()
+        tables = self.table, self.candidates, self.shapes, self._addresses()
+        constants = {"MAX_WRITES": self.max_writes, "WRITE": write}
         for part in changes:
             for programs, types in part.variants:
-                _changes_kernel[(len(programs[0]),)](
-                    *programs, part.pages, self.table, self.num_cols, addresses, sums, **types, WRITE=write
-                )
+                _changes_kernel[(len(programs[0]),)](*programs, part.pages, *tables, sums, **types, **constants)
 
 
 def split(ids: np.ndarray, counts: np.ndarray, size: int, device) -> tuple[torch.Tensor, torch.Tensor]:

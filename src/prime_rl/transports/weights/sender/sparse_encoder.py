@@ -18,6 +18,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from prime_rl.trainer.models.fusions import get_model_packed_parameters, join_module_path
 from prime_rl.trainer.models.layers.quantized_weights import master_tensor
 from prime_rl.trainer.utils import empty_pinned
+from prime_rl.transports.weights.sender.checkpoint_places import KEY_SHIFT, RecordedJoins, Scattered, scattered_piece
 from prime_rl.utils.sparse_weights import ITEMSIZES, PAGE, Layout, PartBuffer, Piece
 from prime_rl.utils.weights import convert_state_dict_to_hf, drop_frozen_ngram_tables, resolve_fqn, resolve_wire_dtype
 
@@ -45,17 +46,32 @@ def _load_bits(
     lengths,
     block_pieces,
     block_starts,
+    tables,
+    places,
     SOURCE: tl.constexpr,
     WIRE: tl.constexpr,
     BITS: tl.constexpr,
 ):
-    """A block of the live weights as they go out."""
+    """A block of the live weights as they go out. ``tables`` and ``places`` are None if each piece is contiguous in
+    the live weights too. Otherwise they have the places of ``Scattered`` pieces, and ``live`` the trainer's tensors."""
     pid = tl.program_id(0)
     piece = tl.load(block_pieces + pid)
-    offsets = tl.load(block_starts + pid) + tl.arange(0, 4096)
+    start = tl.load(block_starts + pid)
+    offsets = start + tl.arange(0, 4096)
     mask = offsets < tl.load(lengths + piece)
-    source = tl.load(live + piece).to(tl.pointer_type(SOURCE))
-    bits = tl.load(source + offsets, mask=mask, other=0).to(WIRE).to(BITS, bitcast=True)
+    if tables is None:
+        source = tl.load(live + piece).to(tl.pointer_type(SOURCE)) + offsets
+    else:
+        width = tl.load(tables + piece * 3)
+        first_row = start // width
+        in_rows = (start - first_row * width).to(tl.int32) + tl.arange(0, 4096)
+        row = in_rows // width.to(tl.int32)
+        col = in_rows - row * width.to(tl.int32)
+        place = tl.load(places + tl.load(tables + piece * 3 + 1) + first_row + row, mask=mask, other=0)
+        place += tl.load(places + tl.load(tables + piece * 3 + 2) + col, mask=mask, other=0)
+        source = tl.load(live + (place >> 40), mask=mask, other=0).to(tl.pointer_type(SOURCE))
+        source += place & 1099511627775
+    bits = tl.load(source, mask=mask, other=0).to(WIRE).to(BITS, bitcast=True)
     return pid, piece, offsets, mask, bits
 
 
@@ -66,6 +82,8 @@ def _snapshot_kernel(
     lengths,
     block_pieces,
     block_starts,
+    tables,
+    places,
     starts,
     states,
     SOURCE: tl.constexpr,
@@ -73,7 +91,9 @@ def _snapshot_kernel(
     BITS: tl.constexpr,
 ):
     """Copy the live weights, and each piece's part of its tensor's checksum."""
-    _, piece, offsets, mask, new = _load_bits(live, lengths, block_pieces, block_starts, SOURCE, WIRE, BITS)
+    _, piece, offsets, mask, new = _load_bits(
+        live, lengths, block_pieces, block_starts, tables, places, SOURCE, WIRE, BITS
+    )
     tl.store(tl.load(held + piece).to(tl.pointer_type(BITS)) + offsets, new, mask=mask)
     weights = tl.load(starts + piece) + offsets + 1
     tl.atomic_add(states + piece, tl.sum(tl.where(mask, weights * new.to(tl.int64), 0)))
@@ -86,6 +106,8 @@ def _count_kernel(
     lengths,
     block_pieces,
     block_starts,
+    tables,
+    places,
     starts,
     counts,
     states,
@@ -94,7 +116,9 @@ def _count_kernel(
     BITS: tl.constexpr,
 ):
     """Changes per block, and each piece's part of its tensor's checksum."""
-    pid, piece, offsets, mask, new = _load_bits(live, lengths, block_pieces, block_starts, SOURCE, WIRE, BITS)
+    pid, piece, offsets, mask, new = _load_bits(
+        live, lengths, block_pieces, block_starts, tables, places, SOURCE, WIRE, BITS
+    )
     old = tl.load(tl.load(last + piece).to(tl.pointer_type(BITS)) + offsets, mask=mask, other=0)
     tl.store(counts + pid, tl.sum(((old != new) & mask).to(tl.int32)))
     weights = tl.load(starts + piece) + offsets + 1
@@ -109,6 +133,8 @@ def _write_kernel(
     lengths,
     block_pieces,
     block_starts,
+    tables,
+    places,
     block_pages,
     ends,
     checksums,
@@ -119,7 +145,9 @@ def _write_kernel(
     BITS: tl.constexpr,
 ):
     """Write each block's changes up to its end, and take them over into the copy in host memory."""
-    pid, piece, offsets, mask, new = _load_bits(live, lengths, block_pieces, block_starts, SOURCE, WIRE, BITS)
+    pid, piece, offsets, mask, new = _load_bits(
+        live, lengths, block_pieces, block_starts, tables, places, SOURCE, WIRE, BITS
+    )
     old = tl.load(tl.load(last + piece).to(tl.pointer_type(BITS)) + offsets, mask=mask, other=0)
     changed = (old != new) & mask
     count = changed.to(tl.int32)
@@ -191,23 +219,23 @@ class Source(NamedTuple):
 class SparseEncoder:
     """The changes of this rank's weights since the last published version, in checkpoint coordinates.
 
-    The conversion to the checkpoint's tensors is replayed once on meta tensors: each of them must be a contiguous view
-    of one trainer tensor. The last version's bits stay in pinned host memory for the engines that read all weights.
+    The conversion to the checkpoint's tensors is replayed once on meta tensors, which shows where in the trainer's
+    tensors their elements are (``checkpoint_places``). The last version's bits stay in pinned host memory for the engines that read all weights.
     The kernels compare the live weights with them, chunk by chunk, or with a copy on the GPU from right before the
     optimizer step (``snapshot``)."""
 
     def __init__(self, model: nn.Module, is_master: bool, buffer_fraction: float):
         self.model, self.is_master = model, is_master
         device = torch.device("cuda", torch.cuda.current_device())
-        self.parts = [_Part(*dtypes, rows, buffer_fraction, device) for dtypes, rows in self._pieces().items()]
+        self.parts = [_Part(*kind[:2], rows, buffer_fraction, device) for kind, rows in self._pieces().items()]
         self._is_first = True
         self._peak_memory: int | None = None
         """The most that was allocated without a snapshot, None before the first optimizer step."""
         self.has_snapshot = False
         """Whether the last ``count`` had the last version on the GPU."""
 
-    def _pieces(self) -> dict[tuple[str, torch.dtype], list[tuple[Piece, Source]]]:
-        """This rank's pieces by their dtype on the wire and in the trainer."""
+    def _pieces(self) -> dict[tuple[str, torch.dtype, bool], list[tuple[Piece, Source | Scattered]]]:
+        """This rank's pieces by their dtype on the wire and in the trainer, and whether they are ``Scattered``."""
         keep_in_fp32 = getattr(self.model, "keep_in_fp32_for_weight_transfer", None)
         # A tied weight goes out once, under its first name
         tensors: dict[int, tuple[str, torch.Tensor]] = {}
@@ -219,28 +247,32 @@ class SparseEncoder:
             floating = value.is_floating_point()
             wire[key] = resolve_wire_dtype(keep_in_fp32, key, torch.bfloat16) if floating else value.dtype
             tensor = canonical[resolve_fqn(self.model, key)] = torch.empty(value.shape, dtype=wire[key], device="meta")
-            owners[id(tensor)] = key
+            owners[tensor.untyped_storage()._cdata] = key
         meta = dict(canonical)  # keeps the ids in ``owners`` alive
         for packed in get_model_packed_parameters(self.model):
             if packed.fqn in canonical:
                 # The checkpoint names of packed parameters are views of them
                 views = packed.spec.split_into_logical_views(canonical.pop(packed.fqn))
                 canonical.update(zip(packed.logical_fqns, views))
-        segments = defaultdict(list)
-        for name, tensor in convert_state_dict_to_hf(self.model, canonical).items():
-            base = tensor if tensor._base is None else tensor._base
-            if id(base) not in owners or not tensor.is_contiguous():
-                raise NotImplementedError(f"Sparse weight updates cannot map {name} to a contiguous trainer slice")
-            segments[owners[id(base)]].append((tensor.storage_offset(), name, tuple(tensor.shape)))
+        segments, scattered = defaultdict(list), []
+        with RecordedJoins(owners) as joins:
+            converted = convert_state_dict_to_hf(self.model, canonical)
+        for name, tensor in converted.items():
+            shape, blocks = tuple(tensor.shape), joins.blocks(name, tensor)
+            if not all(block.is_contiguous for block in blocks):
+                scattered.append((name, shape, blocks))
+                continue
+            for block in blocks:
+                segments[block.key].append((block.key_start, name, shape, block.start, math.prod(block.shape)))
         del meta
         pieces = defaultdict(list)
-        for key, value in tensors.values():
-            shard = local_shard(key, value, self.is_master)
+        shards = {key: local_shard(key, value, self.is_master) for key, value in tensors.values()}
+        for key, shard in shards.items():
             if shard is None:
                 continue
             local, offset = shard
-            for start, name, shape in sorted(segments[key]):
-                begin, end = max(start, offset), min(start + math.prod(shape), offset + local.numel())
+            for start, name, shape, at, count in sorted(segments[key]):
+                begin, end = max(start, offset), min(start + count, offset + local.numel())
                 if begin == end or begin > end:
                     continue
                 # A piece is contiguous in the parameter, also in a strided view of it
@@ -249,8 +281,15 @@ class SparseEncoder:
                     for at in (begin - offset, end - 1 - offset)
                 )
                 assert last - first == end - 1 - begin
-                piece, source = Piece(name, shape, begin - start, end - begin), Source(key, first)
-                pieces[WIRE_NAMES[wire[key]], local.dtype].append((piece, source))
+                piece, source = Piece(name, shape, at + begin - start, end - begin), Source(key, first)
+                pieces[WIRE_NAMES[wire[key]], local.dtype, False].append((piece, source))
+        for name, shape, blocks in scattered:
+            if (found := scattered_piece(name, shape, blocks, shards)) is None:
+                continue
+            dtypes = {(WIRE_NAMES[wire[block.key]], shards[block.key][0].dtype) for block in blocks}
+            if len(dtypes) > 1:
+                raise NotImplementedError(f"The trainer has {name} in several dtypes")
+            pieces[*dtypes.pop(), True].append(found)
         return pieces
 
     def _addresses(self) -> dict[str, int]:
@@ -303,11 +342,11 @@ class _Part:
         self,
         wire: str,
         source: torch.dtype,
-        rows: list[tuple[Piece, Source]],
+        rows: list[tuple[Piece, Source]] | list[tuple[Piece, Scattered]],
         buffer_fraction: float,
         device: torch.device,
     ):
-        pieces, self.sources = zip(*rows)
+        pieces, sources = zip(*rows)
         self.layout = Layout(wire, pieces)
         self.itemsize = ITEMSIZES[wire]
         self.constants = {
@@ -337,7 +376,6 @@ class _Part:
         block_pieces = np.repeat(np.arange(len(pieces)), num_blocks)
         block_starts = (np.arange(len(block_pieces)) - first_blocks[block_pieces]) * BLOCK
         block_pages = self.layout.first_pages[block_pieces] + block_starts // PAGE
-        self.source_offsets = np.array([first for _, first in self.sources], np.int64) * source.itemsize
 
         def table(values, dtype=torch.int64) -> torch.Tensor:
             return torch.as_tensor(np.asarray(values), dtype=dtype).to(device)
@@ -352,6 +390,20 @@ class _Part:
         self.starts, self.block_pages = table([piece.start for piece in pieces]), table(block_pages, torch.int32)
         self.last_blocks = table(np.searchsorted(block_pages, np.arange(header.num_pages), side="right") - 1)
         self.num_chunk_blocks = CHUNK_BYTES // (BLOCK * self.itemsize)
+        self.scattered = (None, None)
+        """For each of the ``Scattered`` pieces its width and where in the second table its rows and columns begin."""
+        if isinstance(sources[0], Scattered):
+            tables, places, keys, at = [], [], [], 0
+            for piece, (names, rows, cols) in zip(pieces, sources):
+                tables.append((piece.shape[-1], at, at + len(rows)))
+                places += [rows + (len(keys) << KEY_SHIFT), cols]
+                keys += names
+                at += len(rows) + len(cols)
+            self.scattered = table(tables).flatten(), table(np.concatenate(places))
+            sources = [Source(key, 0) for key in keys]
+        self.sources = sources
+        """Where each piece begins, or the tensors that the places of ``Scattered`` pieces count."""
+        self.source_offsets = np.array([first for _, first in sources], np.int64) * source.itemsize
 
     def _live(self, addresses: dict[str, int]) -> torch.Tensor:
         live = np.array([addresses[key] for key, _ in self.sources], np.int64) + self.source_offsets
@@ -387,7 +439,7 @@ class _Part:
         states = torch.zeros(self.buffer.header.num_pieces, dtype=torch.int64, device=self.held.device)
         grid = (len(self.block_pages),)
         tables = self._live(addresses), target, self.lengths, self.block_pieces, self.block_starts
-        _snapshot_kernel[grid](*tables, self.starts, states, **self.constants)
+        _snapshot_kernel[grid](*tables, *self.scattered, self.starts, states, **self.constants)
         return states.cpu().numpy().view(np.uint64)
 
     def snapshot(self, addresses: dict[str, int]) -> None:
@@ -413,7 +465,7 @@ class _Part:
         checksums = torch.zeros(self.buffer.header.num_pages, dtype=torch.int64, device=device)
         self.num_changes, self.changes = 0, []
         for blocks, last in self._last_version():
-            tables = self.lengths, self.block_pieces[blocks], self.block_starts[blocks]
+            tables = self.lengths, self.block_pieces[blocks], self.block_starts[blocks], *self.scattered
             grid = (blocks.stop - blocks.start,)
             _count_kernel[grid](live, last, *tables, self.starts, counts[blocks], states, **self.constants)
             ends = counts[blocks].cumsum(0)

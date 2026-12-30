@@ -1,14 +1,15 @@
 """Where a vLLM worker keeps the checkpoint's tensors, for sparse weight updates (``docs/sparse-weight-updates.md``)."""
 
+import math
 from collections import defaultdict
 from copy import copy
-from functools import partial
-from typing import Callable, Iterator, NamedTuple
+from typing import Iterator, NamedTuple
 
 import torch
 from torch.multiprocessing.reductions import StorageWeakRef
 from torch.nn import Module
 from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 from vllm.distributed.parallel_state import get_tp_group, get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import convert_to_unquantized_kernel_format
@@ -20,6 +21,10 @@ from prime_rl.inference.sparse_weights.updater import SparseUpdater, WorkerGroup
 from prime_rl.inference.vllm.untrained_weights import untrained_groups
 
 logger = init_logger("vllm.prime_rl.sparse_weights")
+
+MAX_COMPUTED_BYTES = 256 << 20
+"""How much a worker holds of the checkpoint's tensors for a loader that does more than copy them. Large weights should
+not take that detour."""
 
 
 class Arrangement(NamedTuple):
@@ -35,8 +40,9 @@ class Arrangement(NamedTuple):
     def move(self, write: Write) -> Write:
         matrix, start = divmod(write.offset, self.rows * self.cols)
         row, col = divmod(start, self.cols)
-        is_inside = row + write.rows <= self.rows and col + write.cols <= self.cols
-        if not is_inside or write.col_stride != 1 or (write.rows > 1 and write.row_stride != self.cols):
+        rows, cols = (write.cols, write.rows) if write.is_transposed else (write.rows, write.cols)
+        is_inside = row + rows <= self.rows and col + cols <= self.cols
+        if not is_inside or write.col_stride != 1 or (rows > 1 and write.row_stride != self.cols):
             raise NotImplementedError("The engine's loader does more than copy blocks of single experts")
         return write._replace(
             offset=matrix * self.rows * self.cols,
@@ -79,36 +85,6 @@ def expert_arrangements(backend, moe_config, shapes: list[tuple[int, int]], devi
     return found
 
 
-class InPlaceWrites(TorchDispatchMode):
-    """Calls ``on_copy`` with target and source instead of every copy into a tensor, and ``on_write`` with every other
-    operation that is about to change a tensor in place, and that tensor."""
-
-    def __init__(
-        self,
-        on_copy: Callable[[torch.Tensor, torch.Tensor], None],
-        on_write: Callable[[str, torch.Tensor], None],
-    ):
-        super().__init__()
-        self.on_copy = on_copy
-        self.on_write = on_write
-
-    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
-        kwargs = kwargs or {}
-        if func is torch.ops.aten.copy_.default:
-            self.on_copy(*args[:2])
-            return args[0]
-        if func is torch.ops.aten._to_copy.default and args[0].is_meta:
-            if kwargs.get("dtype") in (None, args[0].dtype):
-                # A loader moves a placeholder to the GPU
-                return args[0]
-        for index, argument in enumerate(func._schema.arguments):
-            if argument.alias_info is not None and argument.alias_info.is_write:
-                value = args[index] if index < len(args) else kwargs.get(argument.name)
-                for tensor in value if isinstance(value, (list, tuple)) else [value]:
-                    self.on_write(func._schema.name, tensor)
-        return func(*args, **kwargs)
-
-
 def extent(tensor: torch.Tensor) -> tuple[int, int]:
     """The first element of a tensor in its storage, and the one after its last."""
     last = sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride()))
@@ -145,70 +121,152 @@ def arranged_experts(model: Module, device) -> Iterator[tuple[torch.Tensor, Arra
         yield from zip(weights, known[key])
 
 
-def recorded_writes(
-    model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]], params: dict[int, str]
-) -> dict[str, list[Write]]:
-    """Where the model's own loader puts each of the checkpoint's tensors.
+class RecordedLoader(TorchDispatchMode):
+    """Runs a model's own loader on placeholder tensors, with every copy recorded instead of done, so this covers its
+    name mapping, packing (qkv, gate and up, experts) and slicing.
 
-    It runs on placeholders without memory, with every copy recorded instead of done, so this covers its name mapping,
-    packing (qkv, gate and up, experts) and slicing. Every copy must be of a block of rows and columns, and the loader
-    may not change weights in another way than to fill padding. ``params``: names by the id of their storage."""
-    # Weak references, so that nothing that the loader computes gets the address of a placeholder that is gone
-    sources: dict[StorageWeakRef, str] = {}
-    records: dict[str, list[Write]] = defaultdict(list)
-    copied: dict[int, list[tuple[int, int]]] = defaultdict(list)
-    owners = {
-        tensor.untyped_storage()._cdata: name for name, tensor in (*model.named_parameters(), *model.named_buffers())
-    }
+    ``writes`` then has where the loader copies blocks of rows and columns of the checkpoint's tensors. ``computed`` has
+    the tensors for which it does more, such as scaling them, with the reason."""
 
-    def record_copy(target: torch.Tensor, source: torch.Tensor) -> None:
-        if target.is_meta:
+    def __init__(self, model: Module, params: dict[int, str]):
+        """``params``: the names of the contiguous parameters by the id of their storage."""
+        super().__init__()
+        self.params = params
+        self.owners = {
+            tensor.untyped_storage()._cdata: name
+            for name, tensor in (*model.named_parameters(), *model.named_buffers())
+        }
+        self.writes: dict[str, list[Write]] = defaultdict(list)
+        self.computed: dict[str, str] = {}
+        self.filled: set[str] = set()
+        """The parameters into which the loader wrote anything."""
+        self._shapes: dict[str, tuple[int, ...]] = {}
+        # Weak references, so that nothing that the loader computes gets the address of a tensor that is gone
+        self._placeholders: dict[StorageWeakRef, str] = {}
+        self._derived: dict[StorageWeakRef, set[str]] = {}
+        """The checkpoint tensors from which the loader computed other tensors."""
+        self._copied: dict[int, list[tuple[int, int, str]]] = defaultdict(list)
+        self._reasons: dict[int, str] = {}
+        """Why a parameter cannot be written by copying alone."""
+
+    def run(self, model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]], device) -> None:
+        def placeholders() -> Iterator[tuple[str, torch.Tensor]]:
+            for name, (shape, dtype) in tensors.items():
+                tensor = torch.empty(shape, dtype=dtype, device=device)
+                self._shapes[name] = shape
+                self._placeholders[StorageWeakRef(tensor.untyped_storage())] = name
+                yield name, tensor
+
+        with self:
+            model.load_weights(placeholders())
+        for storage, reason in self._reasons.items():
+            self.computed.update(dict.fromkeys((name for _, _, name in self._copied[storage]), reason))
+        for name in self.computed:
+            self.writes.pop(name, None)
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func is torch.ops.aten.copy_.default:
+            self._copy(*args[:2])
+            return args[0]
+        if func is torch.ops.aten.clone.default and self._placeholder(args[0]) is not None:
+            return args[0]
+        for index, argument in enumerate(func._schema.arguments):
+            if argument.alias_info is not None and argument.alias_info.is_write:
+                value = args[index] if index < len(args) else kwargs.get(argument.name)
+                for tensor in value if isinstance(value, (list, tuple)) else [value]:
+                    self._change(func._schema.name, tensor)
+        result = func(*args, **kwargs)
+        inputs = [x for x in tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
+        if names := set().union(*map(self._sources, inputs)):
+            known = {x.untyped_storage()._cdata for x in inputs}
+            for tensor in tree_leaves(result):
+                if isinstance(tensor, torch.Tensor) and tensor.untyped_storage()._cdata not in known:
+                    self._derived[StorageWeakRef(tensor.untyped_storage())] = names
+        return result
+
+    def _placeholder(self, tensor: torch.Tensor) -> str | None:
+        return self._placeholders.get(StorageWeakRef(tensor.untyped_storage()))
+
+    def _sources(self, tensor: torch.Tensor) -> set[str]:
+        """The checkpoint tensors on which this tensor depends."""
+        if (name := self._placeholder(tensor)) is not None:
+            return {name}
+        copied = {name for _, _, name in self._copied.get(tensor.untyped_storage()._cdata, ())}
+        return copied | self._derived.get(StorageWeakRef(tensor.untyped_storage()), set())
+
+    def _is_uncopied(self, tensor: torch.Tensor) -> bool:
+        start, end = extent(tensor)
+        copied = self._copied[tensor.untyped_storage()._cdata]
+        return all(end <= first or last <= start for first, last, _ in copied)
+
+    def _copy(self, target: torch.Tensor, source: torch.Tensor) -> None:
+        if target.is_meta or not target.numel():
             # vLLM leaves parameters that it does not use without storage, such as vision weights of a text-only engine
             return
-        name = sources.get(StorageWeakRef(source.untyped_storage()))
-        param = params.get(target.untyped_storage()._cdata)
-        if name is None or param is None or source.shape != target.shape:
-            raise NotImplementedError(
-                f"The engine's loader does more than copy blocks of {name or 'the checkpoint'} into {param}"
-            )
-        copied[target.untyped_storage()._cdata].append(extent(target))
-        shape = tensors[name][0]
-        width = shape[-1] if shape else 1
+        storage, names = target.untyped_storage()._cdata, self._sources(source)
+        if storage not in self.owners:
+            self._derived[StorageWeakRef(target.untyped_storage())] = names | self._sources(target)
+            return
+        self.filled.add(self.owners[storage])
+        if not names and self._is_uncopied(target):
+            # Padding
+            return
+        name, param = self._placeholder(source), self.params.get(storage)
+        found = [] if name is None or param is None else self._blocks(name, param, target, source)
+        if found:
+            self.writes[name] += found
+        else:
+            what = " and ".join(sorted(names)) or "the checkpoint"
+            self._reasons[storage] = f"does more than copy blocks of {what} into {self.owners[storage]}"
+        self._copied[storage] += [(*extent(target), name) for name in names]
+
+    def _blocks(self, name: str, param: str, target: torch.Tensor, source: torch.Tensor) -> list[Write]:
+        """A copy as blocks of rows and columns of the checkpoint tensor, none if it is not that."""
+        if source.shape != target.shape:
+            return []
+        order = sorted(range(source.dim()), key=source.stride, reverse=True)
+        source, target = source.permute(order), target.permute(order)
+        width = self._shapes[name][-1] if self._shapes[name] else 1
         is_part_of_row = source.is_contiguous() and source.numel() <= width
         block = (1, -1) if is_part_of_row else (-1, source.shape[-1])
         try:
             source, target = source.view(block), target.view(block)
-        except RuntimeError as error:
-            raise NotImplementedError(f"The engine's loader reorders {name}") from error
+        except RuntimeError:
+            if source.dim() < 3:
+                return []
+            parts = [self._blocks(name, param, *pair) for pair in zip(target, source)]
+            return [write for part in parts for write in part] if all(parts) else []
         row, col = divmod(source.storage_offset(), width)
         rows, cols = source.shape
-        if source.stride(1) != 1 or (rows > 1 and source.stride(0) != width) or col + cols > width:
-            raise NotImplementedError(f"The engine's loader reorders {name}")
-        records[name].append(Write(row, rows, col, cols, param, target.storage_offset(), *target.stride()))
+        step, rest = divmod(source.stride(0), width) if rows > 1 else (1, 0)
+        if source.stride(1) != 1 or rest or not step or col + cols > width:
+            return []
+        strides, is_transposed = target.stride(), rows > 1 and cols > 1 and target.stride(0) < target.stride(1)
+        strides = strides[::-1] if is_transposed else strides
+        offset = target.storage_offset()
+        return [Write(row, rows, col, cols, param, offset, *strides, row_step=step, is_transposed=is_transposed)]
 
-    def check_write(operation: str, tensor: torch.Tensor) -> None:
+    def _change(self, operation: str, tensor: torch.Tensor) -> None:
         storage = tensor.untyped_storage()._cdata
-        name = owners.get(storage) or sources.get(StorageWeakRef(tensor.untyped_storage()))
-        if name is None or not tensor.numel():
-            return
-        start, end = extent(tensor)
-        is_padding = storage in owners and all(end <= first or last <= start for first, last in copied[storage])
-        if not is_padding or operation not in ("aten::fill_", "aten::zero_"):
-            raise NotImplementedError(f"The engine's loader changes {name} in place, not only by copying")
-
-    def placeholders() -> Iterator[tuple[str, torch.Tensor]]:
-        for name, (shape, dtype) in tensors.items():
-            tensor = torch.empty(shape, dtype=dtype, device="meta")
-            sources[StorageWeakRef(tensor.untyped_storage())] = name
-            yield name, tensor
-
-    with InPlaceWrites(record_copy, check_write):
-        model.load_weights(placeholders())
-    return dict(records)
+        name = self._placeholder(tensor)
+        if name is not None:
+            self.computed[name] = f"changes {name} in place"
+        elif storage in self.owners and tensor.numel():
+            self.filled.add(self.owners[storage])
+            if operation in ("aten::fill_", "aten::zero_") and self._is_uncopied(tensor):
+                return
+            reason = f"changes {self.owners[storage]} in place, not only by copying"
+            if not self._copied[storage]:
+                raise NotImplementedError(f"The engine's loader {reason}")
+            self._reasons[storage] = reason
 
 
 def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> HeldWeights:
     """What a model of vLLM's holds of the trainer's tensors. Runs its loader, so nothing else may use the model.
+
+    Where the loader does more than copy, this holds a copy of the checkpoint's tensors and runs the loader on them
+    after every update. The checksums are of these copies.
 
     Of what vLLM does to parameters after loading, this knows how experts are rearranged for their kernel. Other changes
     show in the checksums, which then never match."""
@@ -217,18 +275,36 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
     for name, param in model.named_parameters():
         if param.storage_offset() == 0 and param.is_contiguous():
             params.setdefault(param.untyped_storage()._cdata, name)
-    writes = recorded_writes(model, tensors, params)
-    if kept := never_written(model, {write.param for blocks in writes.values() for write in blocks}):
+    loader = RecordedLoader(model, params)
+    loader.run(model, tensors, device)
+    writes = dict(loader.writes)
+    if kept := never_written(model, loader.filled):
         raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")
+    sizes = {name: math.prod(tensors[name][0]) * tensors[name][1].itemsize for name in loader.computed}
+    if sum(sizes.values()) > MAX_COMPUTED_BYTES:
+        name = max(sizes, key=sizes.get)
+        raise NotImplementedError(f"The engine's loader {loader.computed[name]}")
     arrangements = {
         params.get(param.untyped_storage()._cdata): arrangement
         for param, arrangement in arranged_experts(model, device)
     }
     for blocks in writes.values():
         blocks[:] = [arrangements[x.param].move(x) if x.param in arrangements else x for x in blocks]
-    # What vLLM computes from the weights once, such as the matrices of latent attention, has to follow every update
-    finish = partial(finalize_model_weights, model)
-    return HeldWeights(tensors, writes, lambda: dict(model.named_parameters()), finish)
+    copies = {}
+    for name in sizes:
+        shape, dtype = tensors[name]
+        copies[f"checkpoint.{name}"] = torch.zeros(shape, dtype=dtype, device=device)
+        width = shape[-1] if shape else 1
+        writes[name] = [Write(0, math.prod(shape) // width, 0, width, f"checkpoint.{name}", 0, width, 1)]
+
+    def finish() -> None:
+        if copies:
+            # A loader may change what it gets
+            model.load_weights((name, copies[f"checkpoint.{name}"].clone()) for name in tensors if name in sizes)
+        # What vLLM computes from the weights once, such as the matrices of latent attention
+        finalize_model_weights(model)
+
+    return HeldWeights(tensors, writes, lambda: {**dict(model.named_parameters()), **copies}, finish)
 
 
 def shard_workers(device: torch.device) -> WorkerGroup:

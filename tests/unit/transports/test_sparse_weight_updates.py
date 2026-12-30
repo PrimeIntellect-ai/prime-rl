@@ -4,6 +4,7 @@ import ctypes
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -242,31 +243,124 @@ def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):
         connect(Trainer().cuda(), engine)
 
 
-def test_a_loader_that_scales_a_weight_after_copying_it_is_refused(connect):
-    """Updates would write the unscaled values, which have the right checksums."""
+def scales(engine, load, weights):
+    load(weights)
+    engine.scale.data.mul_(2)
+
+
+def computes(engine, load, weights, seen=set()):
+    """The computed tensor may get the address of a placeholder that is gone, and could pass for a copy of it."""
+    for name, tensor in weights:
+        if name == "gain":
+            computed = [tensor.flip(0) for _ in range(100)]
+            tensor = next((x for x in computed if x.untyped_storage()._cdata in seen), computed[0])
+        seen.add(tensor.untyped_storage()._cdata)
+        load([(name, tensor)])
+
+
+@pytest.mark.parametrize("does_more", [scales, computes])
+def test_a_loader_that_does_more_than_copy_runs_after_every_update(connect, does_more):
+    trainer, engine, expected = Trainer().cuda(), Engine().cuda(), Engine().cuda()
+    for model in (engine, expected):
+        model.load_weights = partial(does_more, model, model.load_weights)
+    encoder, sparse = connect(trainer, engine)
+    for version in range(3):
+        if version:
+            train(trainer)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        expected.load_weights(wire_weights(trainer))
+        for (name, live), wanted in zip(engine.named_parameters(), expected.parameters()):
+            assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
+        if version == 0:
+            # It does not have the values from before the loader computed its own
+            assert sparse.reader.memory.full_reads
+            sparse.reader.memory.full_reads = 0
+    assert not sparse.reader.memory.full_reads
+
+
+def test_a_loader_that_computes_large_weights_is_refused(connect, monkeypatch):
+    monkeypatch.setattr("prime_rl.inference.vllm.worker.sparse_weights.MAX_COMPUTED_BYTES", 100)
     engine = Engine().cuda()
-    load = engine.load_weights
-    engine.load_weights = lambda weights: (load(weights), engine.scale.data.mul_(2))
-    with pytest.raises(NotImplementedError, match="changes scale in place"):
+    engine.load_weights = partial(computes, engine, engine.load_weights)
+    with pytest.raises(NotImplementedError, match="more than copy blocks of gain into gain"):
         connect(Trainer().cuda(), engine)
 
 
-def test_a_loader_that_computes_a_weight_is_refused(connect):
-    """Also if the computed tensor gets the address of a placeholder that is gone, and could pass for a copy of it."""
-    engine = Engine().cuda()
-    load, seen = engine.load_weights, set()
+EXPERTS, OUTPUTS, INPUTS = 6, 40, 192
 
-    def load_weights(weights):
+
+class ExpertTrainer(nn.Module):
+    """Keeps apart what its checkpoint has in one tensor: one after the other, or in turns by row or by column."""
+
+    def __init__(self):
+        super().__init__()
+        for name in ("joined", "rows", "columns"):
+            for part in ("gate", "up"):
+                weight = torch.randn(EXPERTS, OUTPUTS, INPUTS, dtype=torch.bfloat16)
+                self.register_parameter(f"{name}_{part}", nn.Parameter(weight))
+        self.down = nn.Parameter(torch.randn(EXPERTS, INPUTS, OUTPUTS, dtype=torch.bfloat16))
+
+
+def to_checkpoint(_, tensors):
+    def pair(name):
+        return tensors[f"{name}_gate"], tensors[f"{name}_up"]
+
+    return {
+        "joined": torch.cat(pair("joined"), 1),
+        "rows": torch.stack(pair("rows"), 2).flatten(1, 2),
+        "columns": torch.stack([weight.mT for weight in pair("columns")], -1).flatten(-2),
+        "down": tensors["down"].mT,
+    }
+
+
+class ExpertEngine(nn.Module):
+    """Holds four of the experts in another order, always as gate, then up, and copies them one by one."""
+
+    ORDER = (4, 1, 3, 2)
+
+    def __init__(self):
+        super().__init__()
+        for name in ("joined", "rows", "columns"):
+            weight = torch.zeros(len(self.ORDER), 2 * OUTPUTS, INPUTS, dtype=torch.bfloat16)
+            self.register_parameter(name, nn.Parameter(weight))
+        self.down = nn.Parameter(torch.zeros(len(self.ORDER), INPUTS, OUTPUTS, dtype=torch.bfloat16))
+
+    def load_weights(self, weights):
         for name, tensor in weights:
-            if name == "gain":
-                computed = [tensor.flip(0) for _ in range(100)]
-                tensor = next((x for x in computed if x.untyped_storage()._cdata in seen), computed[0])
-            seen.add(tensor.untyped_storage()._cdata)
-            load([(name, tensor)])
+            for at, expert in enumerate(self.ORDER):
+                source, target = tensor[expert], getattr(self, name).data[at]
+                if name in ("columns", "down"):
+                    source = source.mT.contiguous()
+                if name == "rows":
+                    target[:OUTPUTS].copy_(source[0::2])
+                    target[OUTPUTS:].copy_(source[1::2])
+                elif name == "columns":
+                    target[:OUTPUTS].copy_(source[0::2])
+                    target[OUTPUTS:].copy_(source[1::2])
+                else:
+                    target.copy_(source)
 
-    engine.load_weights = load_weights
-    with pytest.raises(NotImplementedError, match="more than copy blocks of the checkpoint into gain"):
-        connect(Trainer().cuda(), engine)
+
+def test_experts_that_the_checkpoint_fuses_or_transposes(connect, monkeypatch):
+    import prime_rl.transports.weights.sender.sparse_encoder as encoder_side
+
+    monkeypatch.setattr(encoder_side, "convert_state_dict_to_hf", to_checkpoint)
+    trainer, engine, expected = ExpertTrainer().cuda(), ExpertEngine().cuda(), ExpertEngine().cuda()
+    encoder, sparse = connect(trainer, engine)
+    for version in range(3):
+        if version:
+            train(trainer)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        expected.load_weights(to_checkpoint(None, trainer.state_dict()).items())
+        for (name, live), wanted in zip(engine.named_parameters(), expected.parameters()):
+            assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
+        if version == 0:
+            sparse.reader.memory.full_reads = 0
+    assert not sparse.reader.memory.full_reads
 
 
 @pytest.mark.parametrize("fails", ["request", "write", "post-load hook"])
