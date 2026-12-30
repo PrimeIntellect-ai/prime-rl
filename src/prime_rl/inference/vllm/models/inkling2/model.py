@@ -563,6 +563,7 @@ class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
         from .ops.attention_sm90_opt import install_hopper_attention_opt
+        from .ops.moe_opt import install_moe_opt
 
         install_hopper_attention_opt()
         config: Inkling2MMConfig = vllm_config.model_config.hf_config
@@ -578,6 +579,7 @@ class Inkling2ForCausalLM(nn.Module, SupportsEagle3):
         self._local_expert_ids: dict[str, tuple[int, ...]] = {}
         model_cls = Inkling2Model if text_config.loop_config is None else Inkling2LoopModel
         self.model = model_cls(text_config, quant_config, f"{prefix}model")
+        install_moe_opt(self.model.layers)
         self.lm_head = ParallelLMHead(text_config.padded_vocab_size, text_config.hidden_size)
         self.logits_processor = LogitsProcessor(
             text_config.padded_vocab_size,
