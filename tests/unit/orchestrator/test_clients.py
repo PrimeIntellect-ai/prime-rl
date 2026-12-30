@@ -13,44 +13,9 @@ from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLL
 from prime_rl.orchestrator.clients import (
     AdminPlane,
     InferenceClient,
-    _is_retryable_lora_error,
     check_health,
     setup_client,
 )
-
-
-def test_is_retryable_lora_error_returns_true_for_404():
-    response = MagicMock()
-    response.status_code = 404
-    error = httpx.HTTPStatusError("Not found", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is True
-
-
-def test_is_retryable_lora_error_returns_true_for_500():
-    response = MagicMock()
-    response.status_code = 500
-    error = httpx.HTTPStatusError("Server error", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is True
-
-
-@pytest.mark.parametrize("status", [502, 503, 504])
-def test_is_retryable_lora_error_retries_engines_the_router_did_not_reach(status):
-    response = MagicMock()
-    response.status_code = status
-    error = httpx.HTTPStatusError("Router error", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is True
-
-
-def test_is_retryable_lora_error_returns_false_for_400():
-    response = MagicMock()
-    response.status_code = 400
-    error = httpx.HTTPStatusError("Bad request", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is False
-
-
-def test_is_retryable_lora_error_returns_false_for_non_http_error():
-    assert _is_retryable_lora_error(ValueError("some error")) is False
-
 
 ENGINES = [{"url": "http://p0:8100", "role": "prefill"}, {"url": "http://d0:8200", "role": "decode"}]
 
@@ -112,28 +77,20 @@ def test_fanout_raises_on_a_failed_engine_unless_failures_are_allowed():
     assert [result["status"] for result in results] == [200, 502]
 
 
-def test_load_lora_adapter_goes_through_the_router():
+def test_load_lora_adapter_retries_only_the_engines_that_failed():
     admin_plane = AdminPlane(ClientConfig())
-    requests = fake_router(admin_plane)
+    requests = fake_router(admin_plane, statuses=[[200, 503], [None, 200]])
 
-    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
-
-    [request] = requests
-    assert (request.method, request.url.path, request.url.params["weight_version"]) == (
-        "POST",
-        "/admin/load_lora_adapter",
-        "3",
-    )
-    assert json.loads(request.content) == {"lora_name": "test-lora", "lora_path": "/test/path"}
-
-
-def test_load_lora_adapter_retries_only_the_engines_without_the_adapter():
-    admin_plane = AdminPlane(ClientConfig())
-    requests = fake_router(admin_plane, statuses=[[200, 404], [None, 200]])
-
-    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
+    asyncio.run(admin_plane.load_lora_adapter("test-lora", server_url="trainer:8001", version_uid="v3", step=3))
 
     assert [request.headers.get("X-Prl-Engines") for request in requests] == [None, "1"]
+    assert {request.url.path for request in requests} == {"/admin/load_lora_adapter"}
+    assert json.loads(requests[0].content) == {
+        "lora_name": "test-lora",
+        "server_url": "trainer:8001",
+        "version_uid": "v3",
+        "weight_version": 3,
+    }
 
 
 def test_a_weight_transfer_is_not_retried():

@@ -41,7 +41,7 @@ def trainer_ports(
         ports.append(LaunchPort(name="rendezvous", port=RENDEZVOUS_PORT, nodes="first"))
     if control is not None:
         ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
-    if weight_broadcast is not None and not weight_broadcast.adapter_only:
+    if weight_broadcast is not None:
         # Each local rank listens on both base ports plus its device id.
         ports += [
             LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node),
@@ -58,15 +58,17 @@ def validate_lora_broadcast(lora: LoRAConfig | None, broadcast: WeightBroadcastC
             f"weight_broadcast.adapter_only must be {str(sends_adapter).lower()}, here and in the config of the process "
             "that receives the weights: only LoRA without model.lora.merge_for_inference sends just its adapter."
         )
-    if lora is None or sends_adapter:
+    if lora is None:
+        return
+    if broadcast.sparse:
+        raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
+    if sends_adapter:
         return
     if broadcast.staging_mode == "IN_PLACE":
         raise ValueError(
             "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
             "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
         )
-    if broadcast.sparse:
-        raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
 
 
 class BaseTrainerConfig(BaseConfig):

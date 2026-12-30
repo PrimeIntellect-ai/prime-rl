@@ -22,6 +22,11 @@ from prime_rl.utils.wiring import LOCALHOST, local_ip
 
 
 class ModelExpressWeightReceiver(WeightReceiver):
+    @property
+    def _stays_readable(self) -> bool:
+        """Whether the trainer goes on while the engines read a version, and keeps it until it has a new one."""
+        return self.config.sparse or self.config.adapter_only
+
     async def initialize(self) -> None:
         host = modelexpress_host(self.config)
         await asyncio.to_thread(wait_for_port, host, self.config.port)
@@ -30,7 +35,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
         # The engines connect to the server too, also ones on another machine
         host = local_ip() if host == LOCALHOST else host
         self._server_url = f"{host}:{self.config.port}"
-        if self.config.sparse:
+        if self._stays_readable:
             return
         await self.admin_plane.initialize_modelexpress(
             host,
@@ -45,16 +50,19 @@ class ModelExpressWeightReceiver(WeightReceiver):
         installed = None
         poll = MarkerPoll()
         # A trainer restarted mid-broadcast offers the version again under a new id: serve every offer. Only a trainer
-        # that outlived the transfer finishes it, so weights read from a dying one never count as installed. A sparse
-        # version is finished once it can be read, and its checksums say whether the weights are right.
+        # that outlived the transfer finishes it, so weights read from a dying one never count as installed. A version
+        # that stays readable is finished once it can be read, and its checksums say whether the weights are right.
         while True:
             is_finished = marker_exists(step_dir / FINISHED_MARKER)
             uid = self._announced(step)
-            if is_finished and (installed is not None or uid is None or not self.config.sparse):
+            if is_finished and (installed is not None or uid is None or not self._stays_readable):
                 break
             if uid is not None and uid != installed and await self._is_ready(uid):
-                if self.config.sparse:
-                    # The version stays readable until the trainer has a new one
+                if self.config.adapter_only:
+                    await self.admin_plane.load_lora_adapter(
+                        self.model_name, server_url=self._server_url, version_uid=uid, step=step
+                    )
+                elif self.config.sparse:
                     await self.admin_plane.update_sparse_weights(
                         server_url=self._server_url, version_uid=uid, step=step
                     )

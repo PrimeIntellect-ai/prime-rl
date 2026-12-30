@@ -2,7 +2,6 @@ from pathlib import Path
 
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.trainer.model import LoRAConfig
-from prime_rl.transports.weights.sender.adapter import AdapterSender
 from prime_rl.transports.weights.sender.base import WeightSender
 
 __all__ = ["WeightSender", "setup_weight_sender"]
@@ -17,7 +16,9 @@ def setup_weight_sender(
 ) -> WeightSender:
     if config.adapter_only:
         assert lora_config is not None
-        return AdapterSender(output_dir, config.timeout, lora_config)
+        from prime_rl.transports.weights.sender.adapter import AdapterSender
+
+        return AdapterSender(output_dir, config, lora_config, model_name=model_name)
     if config.sparse:
         from prime_rl.transports.weights.sender.sparse_modelexpress import SparseModelExpressWeightSender
 

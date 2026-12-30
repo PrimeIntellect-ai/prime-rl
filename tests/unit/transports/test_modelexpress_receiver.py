@@ -58,6 +58,9 @@ def broadcast(tmp_path):
         SimpleNamespace(
             update_modelexpress_weights=install,
             update_sparse_weights=lambda *, server_url, version_uid, step: install(version_uid=version_uid, step=step),
+            load_lora_adapter=lambda name, *, server_url, version_uid, step: install(
+                version_uid=version_uid, step=step
+            ),
         ),
         "model",
     )
@@ -95,11 +98,13 @@ def test_receiver_serves_the_offer_of_a_restarted_trainer(broadcast, dies):
     assert installed == [("first", STEP)] * (dies == "installed") + [("second", STEP)]
 
 
-def test_receiver_installs_a_sparse_version_that_the_trainer_has_already_finished(broadcast):
+@pytest.mark.parametrize("kind", ["sparse", "adapter_only"])
+def test_receiver_installs_a_readable_version_that_the_trainer_has_already_finished(broadcast, kind):
     from modelexpress_rl import WeightVersionState
 
     receiver, trainer, installed = broadcast
-    receiver.config.sparse, receiver._server_url = True, ""
+    setattr(receiver.config, kind, True)
+    receiver._server_url = ""
     trainer.step_dir.mkdir(parents=True)
     (trainer.step_dir / SENDER_READY_MARKER).touch()
     (trainer.step_dir / VERSION_MARKER).write_text("first")

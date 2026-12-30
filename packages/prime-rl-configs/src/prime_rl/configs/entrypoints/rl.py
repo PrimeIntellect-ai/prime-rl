@@ -513,7 +513,7 @@ class RLConfig(EntrypointConfig):
 
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
         """The config of the ModelExpress server that the run starts, or None if it starts none."""
-        if self.sends_adapter or not self.launches_orchestrator:
+        if not self.launches_orchestrator:
             return None
         if self.slurm is not None and not self.slurm.launch_modelexpress:
             return None
