@@ -868,6 +868,8 @@ class CheckpointManager:
         self.writer: ThreadPoolExecutor | None = None
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
+        self.last_saved_step: int | None = None
+        """Last successful local write in this process, excluding checkpoints found at startup."""
         self._work = threading.RLock()
         """Held by a save, wait, or close. A stop takes it to finish the checkpoint, and keeps it."""
         self._stopping = False
@@ -1605,6 +1607,7 @@ class CheckpointManager:
         if self.config.remote is not None and step not in self.remote_steps:
             bisect.insort(self.remote_steps, step)
         self._send(f"upload {step}")
+        self.last_saved_step = step
 
     def wait_for_staging(self) -> None:
         """The mutation fence of an async save: call before anything mutates the checkpointed state (the

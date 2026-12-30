@@ -202,6 +202,26 @@ elastic = true
 staging_mode = "IN_PLACE"
 ```
 
+To retry a single-pod trainer independently, use a shared run volume, enable the operator’s retry policy and keep the environment workers and their rollout stores alive. Configure the run to resume from its latest complete checkpoint. For example, to checkpoint every four steps and overlap writes with training, add these sections to the RL config.
+
+```toml
+[resume]
+
+[rollout_transport]
+retain = true
+
+[ckpt]
+interval = 4
+keep_last = 2
+
+[trainer.ckpt]
+async_save = true
+```
+
+The trainer releases retained batches only once the checkpoint covering them is complete on the shared volume. If the trainer dies while writing step 8 and step 4 is complete, its replacement restores step 4 and replays batches 5 through 8. If inference already serves v8, the trainer skips those broadcasts and publishes v9 next. A replacement orchestrator can recover its last offered batch and ask the router to reconcile the policy with live donors.
+
+[Asynchronous saves](training.md#asynchronous-checkpoints) are optional. They use pinned host memory for one checkpoint shard per rank. A slow write can delay the next save and increase the number of batches to replay.
+
 The orchestrator sends the desired policy to the router and reasserts it after a router restart. The router discovers engines via DNS. On each policy change it pauses prefill before decode, installs the trainer publication, and resumes complete groups. The trainer releases its publication after acknowledgment.
 
 Between updates, each joining rank pulls the exact serving version from an inference GPU in the same role over MX. Donors drain active reads before updating. A new policy supersedes unfinished joins. The router admits a group only after every rank has installed the desired version.

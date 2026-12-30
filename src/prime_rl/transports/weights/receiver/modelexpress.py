@@ -57,6 +57,11 @@ class ModelExpressWeightReceiver(WeightReceiver):
                     pending.replace(step_dir / INSTALLED_MARKER)
                 poll.restart()
             await poll.sleep()
+        if installed is None and self.config.elastic:
+            uid = (step_dir / INSTALLED_MARKER).read_text()
+            while not await self.admin_plane.reconcile_elastic(uid, step):
+                await poll.sleep()
+            return
         if installed is None:
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"
