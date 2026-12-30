@@ -603,7 +603,7 @@ def test_sft_dataset_passes_tools_through_from_the_mapped_column(dummy_renderer)
 
     tools = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
     dataset = Dataset.from_list(
-        [{"messages": [{"role": "assistant", "content": "a0"}], "schemas": json.dumps(tools), "tools": []}]
+        [{"messages": [{"role": "assistant", "content": "a0"}], "schemas": json.dumps(tools), "tools": "[]"}]
     )
     seen: list = []
 
@@ -618,7 +618,7 @@ def test_sft_dataset_passes_tools_through_from_the_mapped_column(dummy_renderer)
     HFSource(dataset, lambda _: RecordingRenderer()).sample(0)
     HFSource(dataset, lambda _: RecordingRenderer(), columns=SFTColumnsConfig(tools="schemas")).sample(0)
 
-    assert seen == [[], tools]
+    assert seen == [None, tools]
 
 
 @pytest.mark.parametrize("model", ["zai-org/GLM-5", "Qwen/Qwen3-0.6B"])
