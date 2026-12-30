@@ -270,15 +270,6 @@ def test_an_engine_that_restarted_catches_up_from_the_log_of_sparse_updates(tmp_
     run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse", "--engine-restarts-at", "2"])
 
 
-def test_sparse_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Path):
-    """The new trainer does not know what the engine holds, so the engine reads all weights once, and then changes."""
-    case = next(case for case in CASES if case.name == "qwen3_moe")
-    args = ["--sparse", "--forward", "--trainer-dies-at", "2"]
-    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
-
-
-# docs/sparse-weight-updates.md says why
-NO_SPARSE = {"qwen3_5_moe", "qwen3_8_flash_next", "inkling2", "inkling2_loop", "gpt_oss", "nemotron_h"}
 TP2, DP2 = {"tensor_parallel_size": 2}, {"data_parallel_size": 2}
 EP = {"enable_expert_parallel": True}
 # Two engines in a layout take the updates of the same run
@@ -290,6 +281,12 @@ SPARSE_LAYOUTS = {
     "qwen3_moe-cp2_ep4-tp2_ep-dp2_ep": ({"cp": 2, "ep": 4}, [TP2 | EP, DP2 | EP]),
     "glm_moe_dsa-hsdp2_ep2-tp4_ep": ({"dp_replicate": 2, "ep": 2}, [{"tensor_parallel_size": 4} | EP]),
     "deepseek_v4-cp2_ep2-dp4_ep": ({"cp": 2, "ep": 2}, [{"data_parallel_size": 4} | EP]),
+    # Their checkpoints fuse experts, or their loaders compute weights
+    "deepseek_v4-ep2-tp4_ep": ({"ep": 2}, [{"tensor_parallel_size": 4} | EP]),
+    "qwen3_5_moe-ep4-tp2-tp2_ep": ({"ep": 4}, [TP2, TP2 | EP]),
+    "gpt_oss-ep2-tp2-dp2_ep": ({"ep": 2}, [TP2, DP2 | EP]),
+    "inkling2-ep4-tp2-tp2_ep": ({"ep": 4}, [TP2, TP2 | EP]),
+    "nemotron_h-ep2-tp2-tp2_ep": ({"ep": 2}, [TP2, TP2 | EP]),
 }
 
 
@@ -300,7 +297,7 @@ def sparse_layout_params():
         yield pytest.param(case, model, engines, id=layout)
     for case in CASES:
         # Those with a dash differ only in the KV cache
-        if case.name in NO_SPARSE or "-" in case.name:
+        if "-" in case.name:
             continue
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
         layout = "ep4-dp4_ep" if is_moe else "fsdp4-dp4"
@@ -397,8 +394,7 @@ def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer_across_layout
     ("name", "update"),
     [
         *((name, "full") for name in ("llama", "qwen3_moe", "deepseek_v4", "glm_moe_dsa")),
-        # Sparse updates do not support DeepSeek-V4 with tensor parallelism
-        *((name, "sparse") for name in ("llama", "qwen3_moe", "deepseek_v41", "glm_moe_dsa")),
+        *((name, "sparse") for name in ("llama", "qwen3_moe", "deepseek_v4", "deepseek_v41", "glm_moe_dsa")),
     ],
 )
 def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, update: str, tmp_path: Path):

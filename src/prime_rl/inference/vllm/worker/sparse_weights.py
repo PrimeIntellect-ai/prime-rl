@@ -140,6 +140,8 @@ class RecordedLoader(TorchDispatchMode):
         self.computed: dict[str, str] = {}
         self.filled: set[str] = set()
         """The parameters into which the loader wrote anything."""
+        self.rewritten: set[str] = set()
+        """Those into which it writes again for the ``computed`` tensors."""
         self._shapes: dict[str, tuple[int, ...]] = {}
         # Weak references, so that nothing that the loader computes gets the address of a tensor that is gone
         self._placeholders: dict[StorageWeakRef, str] = {}
@@ -163,6 +165,9 @@ class RecordedLoader(TorchDispatchMode):
             self.computed.update(dict.fromkeys((name for _, _, name in self._copied[storage]), reason))
         for name in self.computed:
             self.writes.pop(name, None)
+        for storage, copied in self._copied.items():
+            if any(name in self.computed for _, _, name in copied):
+                self.rewritten.add(self.owners[storage])
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
@@ -177,12 +182,14 @@ class RecordedLoader(TorchDispatchMode):
                 for tensor in value if isinstance(value, (list, tuple)) else [value]:
                     self._change(func._schema.name, tensor)
         result = func(*args, **kwargs)
-        inputs = [x for x in tree_leaves((args, kwargs)) if isinstance(x, torch.Tensor)]
-        if names := set().union(*map(self._sources, inputs)):
-            known = {x.untyped_storage()._cdata for x in inputs}
-            for tensor in tree_leaves(result):
-                if isinstance(tensor, torch.Tensor) and tensor.untyped_storage()._cdata not in known:
-                    self._derived[StorageWeakRef(tensor.untyped_storage())] = names
+        inputs, outputs = (
+            [x for x in tree_leaves(xs) if isinstance(x, torch.Tensor)] for xs in ((args, kwargs), result)
+        )
+        known = {tensor.untyped_storage()._cdata for tensor in inputs}
+        # Most operations only make views
+        if new := [tensor for tensor in outputs if tensor.untyped_storage()._cdata not in known]:
+            names = set().union(*map(self._sources, inputs))
+            self._derived.update((StorageWeakRef(tensor.untyped_storage()), names) for tensor in new)
         return result
 
     def _placeholder(self, tensor: torch.Tensor) -> str | None:
@@ -281,13 +288,14 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
     if kept := never_written(model, loader.filled):
         raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")
     sizes = {name: math.prod(tensors[name][0]) * tensors[name][1].itemsize for name in loader.computed}
-    if sum(sizes.values()) > MAX_COMPUTED_BYTES:
-        name = max(sizes, key=sizes.get)
-        raise NotImplementedError(f"The engine's loader {loader.computed[name]}")
     arrangements = {
         params.get(param.untyped_storage()._cdata): arrangement
         for param, arrangement in arranged_experts(model, device)
     }
+    # The loader does not know that experts are rearranged since
+    if sum(sizes.values()) > MAX_COMPUTED_BYTES or loader.rewritten & arrangements.keys():
+        name = max(sizes, key=sizes.get)
+        raise NotImplementedError(f"The engine's loader {loader.computed[name]}")
     for blocks in writes.values():
         blocks[:] = [arrangements[x.param].move(x) if x.param in arrangements else x for x in blocks]
     copies = {}
