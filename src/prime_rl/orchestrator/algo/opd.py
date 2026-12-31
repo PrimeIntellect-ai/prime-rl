@@ -7,6 +7,7 @@ import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import OPDAlgoConfig
 from prime_rl.orchestrator.algo.base import Algorithm
+from prime_rl.orchestrator.algo.routing import mask_reference_logprobs
 from prime_rl.orchestrator.clients import ModelScorer, setup_client
 
 if TYPE_CHECKING:
@@ -39,4 +40,4 @@ class OPDAlgorithm(Algorithm):
         teacher = self.teacher_clients
         assert teacher is not None, "teacher not bound — Algorithm.bind() must run first"
         logprobs = await teacher.score(token_ids.tolist())
-        return np.where(sampled, np.asarray(logprobs, dtype=np.float32), np.float32(0.0))
+        return mask_reference_logprobs(logprobs, sampled)
