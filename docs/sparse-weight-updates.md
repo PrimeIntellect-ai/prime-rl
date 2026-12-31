@@ -14,7 +14,7 @@ sparse = true
 sparse_buffer_fraction = 0.05
 ```
 
-Turn it on for full fine-tuning at a small learning rate, where most bf16 values round to what they were before the step, and engines that keep the weights in bf16 or [MXFP8](#formats). The trainer log says after every update which share of the weights changed, and what the fullest bf16 or MXFP8 log on any rank needed of its `sparse_buffer_fraction`. If a step needs more, every engine reads all weights.
+Turn it on for full fine-tuning at a small learning rate, where most bf16 values round to what they were before the step, and engines that keep the weights in bf16 or [FP8](#formats). The trainer log says after every update which share of the weights changed, and what the fullest bf16 or FP8 log on any rank needed of its `sparse_buffer_fraction`. If a step needs more, every engine reads all weights.
 
 The rest of this page is the contract between the trainer and an engine, which can be written in any language.
 
@@ -68,7 +68,7 @@ The trainer takes an update out of the header before it writes over it, and ente
 
 ### Size
 
-A log has room for `ceil(sparse_buffer_fraction * elements)` changes of its part, at least 4,096, and for 64 indexes. It never grows. With steps that change 0.2% of the weights, the default of 5% keeps more than 20 versions. `sparse_buffer_fraction` applies to bf16 and MXFP8 weights only: a step changes nearly every fp32 value, so a part whose values have 4 bytes or more has room to change all its elements 8 times. A change takes 2 bytes plus its value: 3 for MXFP8, 4 for bf16, 6 for fp32. An index takes 16 bytes per page.
+A log has room for `ceil(sparse_buffer_fraction * elements)` changes of its part, at least 4,096, and for 64 indexes. It never grows. With steps that change 0.2% of the weights, the default of 5% keeps more than 20 versions. `sparse_buffer_fraction` applies to bf16 and FP8 weights only: a step changes nearly every fp32 value, so a part whose values have 4 bytes or more has room to change all its elements 8 times. A change takes 2 bytes plus its value: 3 for FP8, 4 for bf16, 6 for fp32. An index takes 16 bytes per page.
 
 The copy of all weights holds the elements of a part's pieces one after the other, in the part's dtype and without gaps. Like the buffers, it is page-locked host memory. For bf16 and the default `sparse_buffer_fraction`, both together take 2.2 bytes for each element that the rank sends: 630 GB for 284B parameters, summed over all ranks, of which 61 GB are logs.
 
@@ -86,17 +86,37 @@ Some engines quantize weights when they load them. The trainer does the same bef
 
 The formats are fixed from then on. An engine that joins later and keeps a tensor in another one is refused with the tensor's name.
 
-The only format so far is `mxfp8`. A tensor in it goes out as `<tensor>:mxfp8`, its values in a part of dtype `F8_E4M3`, and `<tensor>:mxfp8_scale`, its scales in one of dtype `U8` and shape `[..., columns / 32]`. When the scale of a block changes, all bytes of the block that differ are in the same version.
+There are two formats. Both keep the weights as E4M3 values, and differ in the scales:
 
-The bytes that an engine starts from must come from the same rounding. It is defined on bits, for each row's blocks of 32 bf16 values, whose largest magnitude has exponent field `k` and mantissa field `m`:
+| Format | A scale for | Parts of `<tensor>:<format>`, the values | Parts of `<tensor>:<format>_scale` |
+|---|---|---|---|
+| `mxfp8` (Blackwell) | every 32 weights of a row | `F8_E4M3` | `U8`, `[..., columns / 32]` |
+| `fp8_128x128` (Hopper, also runs on Blackwell) | every block of 128 rows and 128 columns | `F8_E4M3` | `F32`, `[rows / 128, columns / 128]`, rounded up |
+
+When the scale of a block changes, all bytes of the block that differ are in the same version.
+
+The bytes that an engine starts from must come from the same rounding, of the bf16 weights and not of the fp32 ones. An engine that rounds differently reads all weights at its first update.
+
+**`mxfp8`** is defined on bits. The largest magnitude of a block has exponent field `k` and mantissa field `m`:
 
 - the scale byte is `k - 8`, plus 1 if `m > 96`, clamped to 0..254. That is the smallest power of two with which the block fits below 448, the largest E4M3 value.
 - each value is divided by `2^(scale - 127)`, and rounded to the nearest E4M3 value, ties to even. A value that rounds to zero keeps its sign (0x80), also -0.0.
 - if the scale byte is 0, all values of the block are zeros with their signs.
 
-Quantize the bf16 weights, not the fp32 ones. vLLM's `mxfp8_e4m3_quantize` gives the same bytes when FlashInfer is installed. Its PyTorch fallback differs at scale 0, where it writes values other than zero; that takes a block whose largest magnitude is above 0 and at most 2.6e-36. An engine that rounds differently reads all weights at its first update.
+vLLM's `mxfp8_e4m3_quantize` gives the same bytes when FlashInfer is installed. Its PyTorch fallback differs at scale 0, where it writes values other than zero; that takes a block whose largest magnitude is above 0 and at most 2.6e-36.
 
-The vLLM worker finds out which weights vLLM quantized (`quantization = "mxfp8"`, or a `quantization_config` with `mxfp8`, on NVIDIA GPUs), and how each kernel wants their values and scales arranged. It refuses if a kernel does more than reorder and pad them.
+**`fp8_128x128`** is defined in fp32 arithmetic:
+
+- the scale is `max(largest magnitude, 1e-4) * r`, with `r` the fp32 number nearest to 1/448. Dividing by 448 gives another last bit for half of the scales.
+- each value is multiplied by the inverse of the scale, and rounded to the nearest E4M3 value, ties to even. The inverse comes from the GPU's `div.full.f32`, which Triton makes of `1.0 / scale`. Its last bit can differ from that of the exact division.
+- blocks are counted from the first row and column of the checkpoint's tensor. Those at its end may have fewer rows or columns.
+- only matrices are supported, and not experts that the checkpoint fuses into one tensor, as in Qwen3.5-MoE.
+
+![One scale for each block of 128 x 128 weights. If a step does not change the largest weight of a block, engines get only the bytes that changed. If it does, the block is rounded again, and they also get the new scale. Two trainer GPUs that share a block agree on its largest weight first.](assets/sparse-weight-blocks.svg)
+
+These are the bytes of vLLM's `per_block_cast_to_fp8` when it is compiled, as it is by default, and those of the trainer's own FP8 kernels. Trainer ranks whose shards end inside of a block agree on its largest magnitude first, and the one with its first row sends the scale.
+
+The vLLM worker finds out which weights vLLM quantized (`mxfp8` or `fp8_per_block`, as `quantization` or in a `quantization_config`, on NVIDIA GPUs), and how each kernel wants their values and scales arranged. It refuses if vLLM's blocks are not those of the checkpoint's tensors, or if a kernel does more than reorder and pad them. The first happens if a tensor-parallel worker's share of a matrix, or a matrix that vLLM packs with others, is not a multiple of 128. The second happens if DeepGEMM runs `fp8_per_block`: by default it rounds the weights again, to scales that are powers of two. On Hopper, `VLLM_USE_DEEP_GEMM_E8M0 = "0"` in the engine's `env_vars` turns that off.
 
 ## Reading a version
 
@@ -171,7 +191,7 @@ It is off by default, because MX packs whole cache folders and unpacks them over
 ## Limitations
 
 - The weights must be sharded along their first dimension (a weight of one row along its columns). A checkpoint tensor may be a slice of a trainer tensor or its transpose, or join several of them, such as the gate and up projections of experts. Each rank must then have whole slices of its first dimension. LoRA is not supported.
-- The vLLM worker supports tensors that the engine keeps as blocks of rows and columns, in the trainer's dtype, a narrower one (fp32 as bf16, int64 as int32), or bf16 as fp32. Of a tensor in a narrower dtype, such as the norms of DeepSeek-V4, it holds a copy in the trainer's dtype and rounds that. The checksums are of the copy, so such an engine reads all weights at the first update unless the checkpoint's values are the same in the narrower dtype. The model's loader should only copy weights and fill padding. Where it does more, the worker holds a copy of the checkpoint's tensors, and runs the loader on them again after every update. That is the case for the `A_log` of Nemotron-H, of which vLLM keeps the negative exponential, for some biases of gpt-oss, and for the attention sinks of DeepSeek-V4 with tensor parallelism. The checksums are of these copies too, so such an engine reads all weights at the first update. More than 256 MB of them are not supported, nor are experts. N-gram tables may be on the GPU or in page-locked host memory, also shared by the ranks of a node, but not on disk. Tensors that vLLM derives from the weights after loading are derived again in every update. The only quantization that it supports is [MXFP8](#formats), and not of layers for which the loader does more than copy, nor of weights of which the engine keeps the transpose.
+- The vLLM worker supports tensors that the engine keeps as blocks of rows and columns, in the trainer's dtype, a narrower one (fp32 as bf16, int64 as int32), or bf16 as fp32. Of a tensor in a narrower dtype, such as the norms of DeepSeek-V4, it holds a copy in the trainer's dtype and rounds that. The checksums are of the copy, so such an engine reads all weights at the first update unless the checkpoint's values are the same in the narrower dtype. The model's loader should only copy weights and fill padding. Where it does more, the worker holds a copy of the checkpoint's tensors, and runs the loader on them again after every update. That is the case for the `A_log` of Nemotron-H, of which vLLM keeps the negative exponential, for some biases of gpt-oss, and for the attention sinks of DeepSeek-V4 with tensor parallelism. The checksums are of these copies too, so such an engine reads all weights at the first update. More than 256 MB of them are not supported, nor are experts. N-gram tables may be on the GPU or in page-locked host memory, also shared by the ranks of a node, but not on disk. Tensors that vLLM derives from the weights after loading are derived again in every update. The only quantizations that it supports are MXFP8 and FP8 with a scale per 128 x 128 block ([Formats](#formats)), and not of layers for which the loader does more than copy, nor of weights of which the engine keeps the transpose.
 - A model or an engine that is not supported stops the run at its first update, with the name of a tensor. So does a parameter of the engine that the trainer does not send, because it would keep its old values without notice. The exceptions are n-gram tables, and the vision weights of DeepSeek-V4.1, which the trainer does not train.
 - Weights that no worker holds, and replicated heads (fewer key-value heads than tensor-parallel workers), are not covered by the checksum after the update. An engine with replicated heads reads all weights at the first update, as it cannot tell whether it holds them.
 - An engine reads whole pages. With tensor parallelism, it also reads the columns that it does not keep.

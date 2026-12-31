@@ -17,6 +17,7 @@ from vllm.distributed.parallel_state import get_tp_group, get_world_group
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import convert_to_fp8_moe_kernel_format
 from vllm.model_executor.layers.fused_moe.oracle.unquantized import convert_to_unquantized_kernel_format
+from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerBlockOnlineLinearMethod, Fp8PerBlockOnlineMoEMethod
 from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLinearMethod, Mxfp8OnlineMoEMethod
 from vllm.model_executor.model_loader.reload.layerwise import LAYERWISE_INFO, _get_original_loader, _get_weight_loader
 from vllm.model_executor.model_loader.reload.meta import restore_layer_on_meta
@@ -27,7 +28,7 @@ from prime_rl.inference.sparse_weights.held import HeldWeights, Write
 from prime_rl.inference.sparse_weights.reader import SparseReader, checkpoint_tensors
 from prime_rl.inference.sparse_weights.updater import SparseUpdater, WorkerGroup
 from prime_rl.inference.vllm.untrained_weights import untrained_groups
-from prime_rl.utils.sparse_weights import MXFP8, MXFP8_BLOCK, mxfp8_names
+from prime_rl.utils.sparse_weights import FP8_BLOCKS, MXFP8, SCALE_BLOCKS, quantized_names
 
 logger = init_logger("vllm.prime_rl.sparse_weights")
 
@@ -36,41 +37,62 @@ MAX_COMPUTED_BYTES = 256 << 20
 not take that detour."""
 
 
+SCALE_NAMES = {MXFP8: "scale", FP8_BLOCKS: "scale_inv"}
+"""What vLLM adds to the name of a parameter for that of its scales."""
+
+
+MORE_THAN_MOVED = (
+    "A kernel does more than reorder and pad the weights. DeepGEMM does for FP8, and on Hopper "
+    "VLLM_USE_DEEP_GEMM_E8M0=0 turns that off"
+)
+
+
 class Arrangement(NamedTuple):
-    """How a kernel wants the matrices of a parameter: with the rows in another order, and the columns cut into
-    blocks."""
+    """How a kernel wants the matrices of a parameter, or of its scales: with the rows in another order, and the
+    columns cut into blocks."""
 
     rows: int
     cols: int
+    """Of the matrix of weights."""
     size: int
     """Elements of a matrix as the kernel wants it, which may have padding."""
     row_offsets: torch.Tensor
     """Where each row starts."""
     block: int
     block_stride: int
+    shared: tuple[int, int] = (1, 1)
+    """The rows and columns of weights that share an element here."""
 
-    def move(self, write: Write, shared: int = 1) -> Write:
-        """``shared``: the columns that share an element here, 32 for the scales of MXFP8."""
-        cols = self.cols * shared
-        matrix, start = divmod(write.offset, self.rows * cols)
-        row, col = divmod(start, cols)
+    def move(self, write: Write, shape: tuple[int, ...]) -> Write:
+        """``shape``: that of the checkpoint tensor."""
+        matrix, start = divmod(write.offset, self.rows * self.cols)
+        row, col = divmod(start, self.cols)
         num_rows, num_cols = (write.cols, write.rows) if write.is_transposed else (write.rows, write.cols)
-        is_inside = row + num_rows <= self.rows and col + num_cols <= cols
-        if not is_inside or write.col_stride != 1 or (num_rows > 1 and write.row_stride != cols):
+        is_inside = row + num_rows <= self.rows and col + num_cols <= self.cols
+        if not is_inside or write.col_stride != 1 or (num_rows > 1 and write.row_stride != self.cols):
             raise NotImplementedError("The engine's loader does more than copy blocks of single matrices")
-        if shared > 1 and write.is_transposed:
-            raise NotImplementedError("The engine keeps the transpose of weights in MXFP8")
-        if write.col % shared or write.cols % shared or col % shared:
-            raise NotImplementedError("The engine cuts the weights inside of MXFP8 blocks")
+        height, width = self.shared
+        if (write.is_transposed and self.shared != (1, 1)) or (write.row_step > 1 and height > 1):
+            raise NotImplementedError("The engine has the weights that share a scale in another order")
+        # Only at the end of the checkpoint tensor may a block have fewer weights
+        ends = (write.row + write.rows, height, math.prod(shape[:-1])), (write.col + write.cols, width, shape[-1])
+        if (
+            any(x % height for x in (write.row, row))
+            or any(x % width for x in (write.col, col))
+            or any(end % size and end != last for end, size, last in ends)
+        ):
+            raise NotImplementedError("The engine cuts the weights inside of blocks that share a scale")
         return write._replace(
-            col=write.col // shared,
-            cols=write.cols // shared,
+            row=write.row // height,
+            rows=-(-write.rows // height),
+            col=write.col // width,
+            cols=-(-write.cols // width),
             offset=matrix * self.size,
             row_stride=0,
-            first_col=col // shared,
+            first_col=col // width,
             block=self.block,
             block_stride=self.block_stride,
-            row_offsets=self.row_offsets[row:],
+            row_offsets=self.row_offsets[row // height :],
         )
 
 
@@ -81,9 +103,9 @@ def bf16_experts(backend, moe_config, *weights: torch.Tensor) -> Sequence[torch.
     return convert_to_unquantized_kernel_format(backend, moe_config, *weights)
 
 
-def mxfp8_experts(experts_cls, module: Module, *weights: torch.Tensor) -> Sequence[torch.Tensor]:
+def fp8_experts(experts_cls, module: Module, *weights: torch.Tensor) -> Sequence[torch.Tensor]:
     """The ``w13`` and ``w2`` matrices of experts, and the scales of both, as vLLM arranges them for a kernel in
-    MXFP8."""
+    MXFP8 or FP8 blocks."""
     # vLLM notes the padded sizes in the config
     layer = SimpleNamespace(
         moe_config=copy(module.moe_config), activation=module.activation, weight_block_size=module.weight_block_size
@@ -91,40 +113,53 @@ def mxfp8_experts(experts_cls, module: Module, *weights: torch.Tensor) -> Sequen
     return convert_to_fp8_moe_kernel_format(experts_cls, layer, *weights, None, None)
 
 
-def mxfp8_linear(kernel, *weights: torch.Tensor) -> Sequence[torch.Tensor]:
-    """The weight of a linear layer and its scales as vLLM arranges them for a kernel in MXFP8."""
+def fp8_linear(kernel, kind: str, *weights: torch.Tensor) -> Sequence[torch.Tensor]:
+    """The weight of a linear layer and its scales as vLLM arranges them for a kernel in MXFP8 or FP8 blocks."""
     layer = Module()
     # As in the engine, vLLM puts what it rearranged into new memory
     layer.quant_method = SimpleNamespace(uses_meta_device=True)
-    layer.weight, layer.weight_scale = (Parameter(x[0], requires_grad=False) for x in weights)
+    layer.weight_block_size, names = list(SCALE_BLOCKS[kind]), ("weight", f"weight_{SCALE_NAMES[kind]}")
+    for name, tensor in zip(names, weights):
+        setattr(layer, name, Parameter(tensor[0], requires_grad=False))
     kernel.process_weights_after_loading(layer)
-    return layer.weight.data[None], layer.weight_scale.data[None]
+    return [getattr(layer, name).data[None] for name in names]
 
 
 def find_arrangements(
-    transform: Callable[..., Sequence[torch.Tensor]], shapes: list[tuple[int, int]], dtype: torch.dtype, device
+    transform: Callable[..., Sequence[torch.Tensor]], shapes: list[tuple[int, int]], kind: str, device
 ) -> list[Arrangement]:
-    """How ``transform`` arranges matrices of each shape for a kernel. In MXFP8, the matrices of their scales follow.
-    Found by letting it move the elements' numbers, of which each pass has as many bits as an element."""
-    dtypes = [dtype] * len(shapes)
-    if dtype == torch.float8_e4m3fn:
-        shapes = [*shapes, *((rows, cols // MXFP8_BLOCK) for rows, cols in shapes)]
-        dtypes += [torch.uint8] * len(dtypes)
-    bits = 8 * dtype.itemsize
+    """How ``transform`` arranges matrices of each shape for a kernel in bf16 (""), or in the format ``kind``. The
+    matrices of their scales follow then. Found by letting it move the elements' numbers, of which each pass has as many
+    bits as an element, except for scales in fp32, which take whole numbers."""
+    dtypes, shared = [torch.float8_e4m3fn if kind else torch.bfloat16] * len(shapes), [(1, 1)] * len(shapes)
+    if kind:
+        dtypes += [{MXFP8: torch.uint8, FP8_BLOCKS: torch.float32}[kind]] * len(shapes)
+        shared += [SCALE_BLOCKS[kind]] * len(shapes)
+        shapes = [*shapes, *shapes]
+    bits = 8 * dtypes[0].itemsize
     integer, mask = {8: torch.uint8, 16: torch.int16}[bits], (1 << bits) - 1
+    grids = [(-(-rows // height), -(-cols // width)) for (rows, cols), (height, width) in zip(shapes, shared)]
     # They start at 1, as padding may be 0. It may also be 127, the scale 1.0, which makes numbers above all others.
     numbers = [
-        torch.arange(rows * cols, dtype=torch.int32, device=device).view(1, rows, cols) + 1 for rows, cols in shapes
+        torch.arange(rows * cols, dtype=torch.int32, device=device).view(1, rows, cols) + 1 for rows, cols in grids
     ]
     moved = [0] * len(shapes)
     for shift in range(0, 32, bits):
-        matrices = [(x >> shift & mask).to(integer).view(dtype) for x, dtype in zip(numbers, dtypes)]
-        for i, matrix in enumerate(transform(*matrices)):
+        matrices = [
+            x.float() if dtype == torch.float32 else (x >> shift & mask).to(integer).view(dtype)
+            for x, dtype in zip(numbers, dtypes)
+        ]
+        for i, (matrix, dtype) in enumerate(zip(transform(*matrices), dtypes)):
             # Column by column, if the kernel wants it transposed
-            flat = (matrix if matrix.is_contiguous() else matrix.mT).contiguous().view(integer).flatten()
-            moved[i] = moved[i] | (flat.int() & mask) << shift
+            flat = matrix if matrix.is_contiguous() else matrix.mT
+            if not flat.is_contiguous() or (dtype == torch.float32 and matrix.dtype != dtype):
+                raise NotImplementedError(MORE_THAN_MOVED)
+            if dtype == torch.float32:
+                moved[i] = flat.flatten().int()
+            else:
+                moved[i] = moved[i] | (flat.view(integer).flatten().int() & mask) << shift
     found = []
-    for (rows, cols), number in zip(shapes, moved):
+    for shape, (rows, cols), block_of_weights, number in zip(shapes, grids, shared, moved):
         at = ((number > 0) & (number <= rows * cols)).nonzero().flatten()
         places = torch.full((rows * cols,), -1, device=device)
         places[number[at].long() - 1] = at
@@ -136,8 +171,8 @@ def find_arrangements(
         col = torch.arange(cols, device=device)
         expected = row_offsets[:, None] + col // block * block_stride + col % block
         if len(at) != rows * cols or not torch.equal(places, expected):
-            raise NotImplementedError("The layout that a kernel wants is not known")
-        found.append(Arrangement(rows, cols, number.numel(), row_offsets, block, block_stride))
+            raise NotImplementedError(MORE_THAN_MOVED)
+        found.append(Arrangement(*shape, number.numel(), row_offsets, block, block_stride, block_of_weights))
     return found
 
 
@@ -157,7 +192,9 @@ def never_written(model: Module, written: set[str]) -> set[str]:
     # A loader may also write buffers
     filled = {storages[name] for name in written if name in storages}
     written = {name for name, storage in storages.items() if storage in filled}
-    latent = [name for name, module in model.named_modules() if hasattr(module, "kv_b_proj")]
+    # GLM-5.3-Flash has its layers under two names
+    modules = model.named_modules(remove_duplicate=False)
+    latent = [name for name, module in modules if hasattr(module, "kv_b_proj")]
     derived = tuple(f"{name}.{matrix}" for name in latent for matrix in ("W_UK_T", "W_UV"))
     kept = {name for name, param in params.items() if not param.is_meta and not name.startswith(derived)} - written
     return kept.difference(*(group for group in untrained_groups(model) if group.isdisjoint(written)))
@@ -194,35 +231,39 @@ def loadable(model: Module) -> Iterator[set[int]]:
                 layer.register_buffer(name, buffer, persistent=name not in non_persistent)
 
 
-def is_mxfp8(module: Module) -> bool:
-    """Whether vLLM quantized the weights of a layer to MXFP8 after loading them."""
-    return isinstance(getattr(module, "quant_method", None), (Mxfp8OnlineLinearMethod, Mxfp8OnlineMoEMethod))
+def online_format(module: Module) -> str:
+    """To what vLLM quantized the weights of a layer after loading them, "" if it did not."""
+    method = getattr(module, "quant_method", None)
+    if isinstance(method, (Mxfp8OnlineLinearMethod, Mxfp8OnlineMoEMethod)):
+        return MXFP8
+    return FP8_BLOCKS if isinstance(method, (Fp8PerBlockOnlineLinearMethod, Fp8PerBlockOnlineMoEMethod)) else ""
 
 
 def find_kernel_layouts(model: Module, shapes: dict[str, torch.Size], device) -> Iterator[tuple[str, Arrangement]]:
     """How the parameters are arranged that vLLM rearranges after loading. ``shapes``: of those that its loader
-    fills. For one in MXFP8, that of its scales follows as ``<parameter>_scale``."""
+    fills. For a quantized one, that of its scales follows."""
     known = {}
     for path, module in model.named_modules():
-        method = getattr(module, "quant_method", None)
-        names, dtype = ["w13_weight", "w2_weight"], torch.float8_e4m3fn
-        if isinstance(method, Mxfp8OnlineLinearMethod):
-            names, kernel = ["weight"], type(method.kernel)
-            transform = partial(mxfp8_linear, method.kernel)
-        elif isinstance(method, Mxfp8OnlineMoEMethod):
+        method, kind = getattr(module, "quant_method", None), online_format(module)
+        names = ["w13_weight", "w2_weight"]
+        if isinstance(method, (Mxfp8OnlineLinearMethod, Fp8PerBlockOnlineLinearMethod)):
+            linear_kernel = method.kernel if kind == MXFP8 else method.fp8_linear
+            names, kernel = ["weight"], type(linear_kernel)
+            transform = partial(fp8_linear, linear_kernel, kind)
+        elif kind:
             kernel = method.experts_cls, module.moe_config.is_act_and_mul
-            transform = partial(mxfp8_experts, method.experts_cls, module)
+            transform = partial(fp8_experts, method.experts_cls, module)
         elif backend := getattr(method, "unquantized_backend", None):
-            dtype, kernel = torch.bfloat16, (backend, module.moe_config.is_act_and_mul)
+            kernel = backend, module.moe_config.is_act_and_mul
             transform = partial(bf16_experts, backend, module.moe_config)
         else:
             continue
         matrices = [tuple(shapes[f"{path}.{name}"][-2:]) for name in names]
-        key = kernel, *matrices
+        key = kind, kernel, *matrices
         if key not in known:
-            known[key] = find_arrangements(transform, matrices, dtype, device)
-        if is_mxfp8(module):
-            names += [f"{name}_scale" for name in names]
+            known[key] = find_arrangements(transform, matrices, kind, device)
+        if kind:
+            names += [f"{name}_{SCALE_NAMES[kind]}" for name in names]
         yield from zip((f"{path}.{name}" for name in names), known[key])
 
 
@@ -418,20 +459,25 @@ def param_device(model: Module) -> torch.device:
     return next(param.device for param in model.parameters() if not param.is_meta)
 
 
+def quantized_params(model: Module) -> dict[str, str]:
+    """The format of every parameter that vLLM quantized after loading. Not among them are others of the same layers,
+    such as biases."""
+    return {
+        f"{path}.{name}": kind
+        for path, module in model.named_modules()
+        if (kind := online_format(module))
+        for name in module._parameters
+        if f"{name}_{SCALE_NAMES[kind]}" in module._parameters
+    }
+
+
 def weight_formats(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> dict[str, str]:
     """The checkpoint's tensors that this worker holds, and in which format if not as they are (""). Runs the model's
     loader, so nothing else may use the model."""
     loader, _ = recorded_loader(model, tensors)
-    # Not every parameter of a layer in MXFP8 is: its bias stays as it is
-    quantized = {
-        f"{path}.{name}"
-        for path, module in model.named_modules()
-        if is_mxfp8(module)
-        for name in module._parameters
-        if f"{name}_scale" in module._parameters
-    }
+    quantized = quantized_params(model)
     formats = {
-        name: MXFP8 if any(x.param in quantized for x in blocks) else "" for name, blocks in loader.writes.items()
+        name: max((quantized.get(x.param, "") for x in blocks), default="") for name, blocks in loader.writes.items()
     }
     return formats | dict.fromkeys(loader.computed, "")
 
@@ -442,11 +488,12 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
     Where the loader does more than copy, this holds a copy of the checkpoint's tensors and runs the loader on them
     after every update. The checksums are of these copies.
 
-    Of what vLLM does to parameters after loading, this knows how weights are quantized to MXFP8 and rearranged for
-    their kernel. Other changes show in the checksums, which then never match."""
+    Of what vLLM does to parameters after loading, this knows how weights are quantized to MXFP8 or FP8 blocks and
+    rearranged for their kernel. Other changes show in the checksums, which then never match."""
     device, checkpoint = param_device(model), checkpoint_tensors(tensors)
     loader, shapes = recorded_loader(model, checkpoint)
     arrangements = dict(find_kernel_layouts(model, shapes, device))
+    quantized = quantized_params(model)
     sizes = {name: math.prod(checkpoint[name][0]) * checkpoint[name][1].itemsize for name in loader.computed}
     # The loader does not know that experts are rearranged since
     if sum(sizes.values()) > MAX_COMPUTED_BYTES or loader.rewritten & arrangements.keys():
@@ -454,16 +501,16 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
         raise NotImplementedError(f"The engine's loader {loader.computed[name]}")
     writes: dict[str, list[Write]] = {}
     for name, blocks in loader.writes.items():
-        quantized = [f"{write.param}_scale" in arrangements for write in blocks]
-        if any(quantized) and not all(quantized):
-            raise NotImplementedError(f"The engine keeps only a part of {name} in MXFP8")
-        moved = [arrangements[x.param].move(x) if x.param in arrangements else x for x in blocks]
-        if any(quantized):
-            values, scales = mxfp8_names(name)
-            writes[values] = moved
-            writes[scales] = [
-                arrangements[f"{x.param}_scale"].move(x, MXFP8_BLOCK)._replace(param=f"{x.param}_scale") for x in blocks
-            ]
+        shape, kinds = checkpoint[name][0], {quantized.get(write.param, "") for write in blocks}
+        if len(kinds) > 1:
+            raise NotImplementedError(f"The engine keeps only a part of {name} in {max(kinds)}")
+        moved = [arrangements[x.param].move(x, shape) if x.param in arrangements else x for x in blocks]
+        if kind := max(kinds, default=""):
+            values, scales = quantized_names(name, kind)
+            writes[values], writes[scales] = moved, []
+            for write in blocks:
+                param = f"{write.param}_{SCALE_NAMES[kind]}"
+                writes[scales].append(arrangements[param].move(write, shape)._replace(param=param))
         else:
             writes[name] = moved
     if other := sorted((writes.keys() | sizes.keys()) - tensors.keys()):

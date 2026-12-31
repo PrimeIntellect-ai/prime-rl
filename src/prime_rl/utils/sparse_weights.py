@@ -30,16 +30,16 @@ ITEMSIZES = {"BF16": 2, "F32": 4, "I64": 8, "I32": 4, "F8_E4M3": 1, "U8": 1}
 """Bytes per value of the dtypes that a part can have."""
 
 
-MXFP8 = "mxfp8"
-"""The format of weights that engines keep as E4M3 values and scales, instead of as the checkpoint has them."""
+MXFP8, FP8_BLOCKS = "mxfp8", "fp8_128x128"
+"""The formats of weights that engines keep as E4M3 values and scales, instead of as the checkpoint has them."""
 
-MXFP8_BLOCK = 32
-"""MXFP8 values share a power of two as scale in every 32 of a row."""
+SCALE_BLOCKS = {MXFP8: (1, 32), FP8_BLOCKS: (128, 128)}
+"""The rows and columns of weights that share a scale: a power of two in MXFP8 (U8), any number in FP8 blocks (F32)."""
 
 
-def mxfp8_names(name: str) -> tuple[str, str]:
-    """What the values and the scales of a checkpoint tensor in MXFP8 are called."""
-    return f"{name}:{MXFP8}", f"{name}:{MXFP8}_scale"
+def quantized_names(name: str, kind: str) -> tuple[str, str]:
+    """What the values and the scales of a checkpoint tensor in the format ``kind`` are called."""
+    return f"{name}:{kind}", f"{name}:{kind}_scale"
 
 
 class Piece(NamedTuple):

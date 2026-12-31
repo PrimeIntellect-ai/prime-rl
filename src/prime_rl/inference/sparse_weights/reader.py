@@ -25,8 +25,8 @@ from modelexpress_rl import refit_pb2_grpc as rpc
 from prime_rl.utils.sparse_weights import (
     HEADER_BYTES,
     ITEMSIZES,
-    MXFP8,
     PAGE,
+    SCALE_BLOCKS,
     Header,
     Index,
     Layout,
@@ -58,7 +58,7 @@ def checkpoint_tensors(sent: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> 
     found = {}
     for name, (shape, dtype) in sent.items():
         name, _, kind = name.partition(":")
-        if kind in ("", MXFP8):
+        if kind in ("", *SCALE_BLOCKS):
             found[name] = shape, dtype if not kind else torch.bfloat16
     return found
 
