@@ -20,15 +20,25 @@ if TYPE_CHECKING:
 class EvalSink:
     """Aggregate completed evaluation episodes into per-environment epochs."""
 
-    def __init__(self, *, eval_envs: EvalEnvs) -> None:
+    def __init__(
+        self,
+        *,
+        eval_envs: EvalEnvs,
+        straggler_cap_enabled: bool = False,
+    ) -> None:
         self.eval_envs = eval_envs
+        self.straggler_cap_enabled = straggler_cap_enabled
         self.pending: dict[tuple[str, int], EvalAccumulator] = {}
 
     def _accumulator(self, key: tuple[str, int]) -> EvalAccumulator:
         acc = self.pending.get(key)
         if acc is None:
             env_name, _ = key
-            acc = EvalAccumulator(env_name, group_size=self.group_size_for(env_name))
+            acc = EvalAccumulator(
+                env_name,
+                group_size=self.group_size_for(env_name),
+                straggler_cap_enabled=self.straggler_cap_enabled,
+            )
             self.pending[key] = acc
         return acc
 
@@ -47,11 +57,16 @@ class EvalSink:
         return self._complete(key)
 
     def cancel(self, cancellation: GroupCancellation) -> EvalBatch | None:
-        """Count a dispatcher-cancelled group toward its superseded eval epoch."""
+        """Count a dispatcher cancellation toward its eval epoch, distinguishing
+        straggler ``capped_early`` cancellations from superseded-epoch cancellations."""
         if cancellation.kind != "eval":
             raise ValueError(f"EvalSink cannot process a {cancellation.kind} group cancellation")
         key = (cancellation.env_name, cancellation.step)
-        self._accumulator(key).add_cancellation(cancellation.count)
+        acc = self._accumulator(key)
+        if cancellation.reason == "capped_early":
+            acc.add_capped_early(cancellation)
+        else:
+            acc.add_cancellation(cancellation.count)
         return self._complete(key)
 
     def _complete(self, key: tuple[str, int]) -> EvalBatch | None:
@@ -76,5 +91,9 @@ class EvalSink:
 
     def process_batch(self, key: tuple[str, int]) -> EvalBatch:
         env_name, step = key
-        acc = self.pending.pop(key, None) or EvalAccumulator(env_name, group_size=self.group_size_for(env_name))
+        acc = self.pending.pop(key, None) or EvalAccumulator(
+            env_name,
+            group_size=self.group_size_for(env_name),
+            straggler_cap_enabled=self.straggler_cap_enabled,
+        )
         return EvalBatch(env_name=env_name, step=step, accumulator=acc)

@@ -33,10 +33,13 @@ class EvalSource(Reconfigurable):
         intervals: dict[str, int] | None = None,
         skip_first_step: bool = False,
         is_resumed: bool = False,
+        track_occurrences: bool = False,
     ) -> None:
         """``intervals`` is the step interval per env of a training run's online evals;
         a standalone eval has none and fires every env on its one trigger."""
         self.skip_first_step = skip_first_step
+        self.track_occurrences = track_occurrences
+        self.occurrences: dict[str, int] = {}
 
         self.tasks_by_env: dict[str, list[vf.Task]] = {}
         self.group_sizes: dict[str, int] = {}
@@ -55,6 +58,37 @@ class EvalSource(Reconfigurable):
     def reconfigure(self, update: ConfigUpdate) -> None:
         """New intervals apply from the next policy update; an epoch already queued runs out."""
         self.intervals = dict(update.config.eval.intervals)
+
+    def _plan(self, name: str, saved: list[SavedEpisode]):
+        tasks, size = self.tasks_by_env[name], self.group_sizes[name]
+        if not self.track_occurrences:
+            for task, kept, owed in plan_rollouts(tasks, size, saved):
+                yield task, kept, owed, None
+            return
+
+        # Different occurrences of the same task can finish out of order. Reserve their
+        # own siblings first, then fill free slots with older, hash-only records.
+        indexed: dict[tuple[str, int], list[SavedEpisode]] = defaultdict(list)
+        unindexed = []
+        for entry in saved:
+            if (occurrence := getattr(entry, "occurrence", None)) is None:
+                unindexed.append(entry)
+            else:
+                indexed[entry.task.hash, occurrence].append(entry)
+        legacy: dict[str, deque[SavedEpisode]] = defaultdict(deque)
+        if unindexed:
+            for task, kept, _ in plan_rollouts(tasks, size, unindexed):
+                legacy[task.hash].extend(kept)
+        counts: dict[str, int] = defaultdict(int)
+        for task in tasks:
+            key = task.hash
+            occurrence = counts[key]
+            counts[key] += 1
+            kept = indexed.get((key, occurrence), [])[:size]
+            if key in legacy:
+                while legacy[key] and len(kept) < size:
+                    kept.append(legacy[key].popleft())
+            yield task, kept, size - len(kept), occurrence
 
     def trigger(
         self, step: int, *, force: bool = False, completed: Iterable[SavedEpisode] = ()
@@ -79,14 +113,16 @@ class EvalSource(Reconfigurable):
         # dispatcher rotates at example granularity. ``try_schedule``'s
         # continue-group branch still keeps each example's group_size
         # rollouts back-to-back, so per-example prefix-cache locality holds
-        iters = [iter(plan_rollouts(self.tasks_by_env[name], self.group_sizes[name], saved[name])) for name in fired]
+        iters = [self._plan(name, saved[name]) for name in fired]
         for round_tasks in zip_longest(*iters):
             for env_name, planned in zip(fired, round_tasks, strict=True):
                 if planned is None:
                     continue
-                task, kept, rollouts = planned
+                task, kept, rollouts, occurrence = planned
                 # Each selected occurrence owns one group, including its restored episodes.
                 group = vf.GroupInfo(id=str(uuid.uuid4()))
+                if occurrence is not None:
+                    self.occurrences[group.id] = occurrence
                 for episode in kept:
                     episode.group = group
                 restored.extend(kept)
