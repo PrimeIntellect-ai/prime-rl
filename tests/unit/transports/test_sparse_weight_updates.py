@@ -4,6 +4,7 @@ import ctypes
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from functools import partial
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -242,31 +243,201 @@ def test_an_engine_that_would_keep_an_old_weight_is_refused(connect):
         connect(Trainer().cuda(), engine)
 
 
-def test_a_loader_that_scales_a_weight_after_copying_it_is_refused(connect):
-    """Updates would write the unscaled values, which have the right checksums."""
-    engine = Engine().cuda()
+def scales(engine, load, weights):
+    load(weights)
+    engine.scale.data.mul_(2)
+
+
+def computes(engine, load, weights, seen=set()):
+    """The computed tensor may get the address of a placeholder that is gone, and could pass for a copy of it."""
+    for name, tensor in weights:
+        if name == "gain":
+            computed = [tensor.flip(0) for _ in range(100)]
+            tensor = next((x for x in computed if x.untyped_storage()._cdata in seen), computed[0])
+        seen.add(tensor.untyped_storage()._cdata)
+        load([(name, tensor)])
+
+
+@pytest.mark.parametrize("does_more", [scales, computes])
+def test_a_loader_that_does_more_than_copy_runs_after_every_update(connect, does_more):
+    trainer, engine, expected = Trainer().cuda(), Engine().cuda(), Engine().cuda()
+    for model in (engine, expected):
+        model.load_weights = partial(does_more, model, model.load_weights)
+        # As with the convolutions of Nemotron-H: a buffer that shares a parameter's memory
+        model.register_buffer("packed_view", model.packed.view(1, ROWS, COLS))
+    encoder, sparse = connect(trainer, engine)
+    for version in range(3):
+        if version:
+            train(trainer)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        expected.load_weights(wire_weights(trainer))
+        for (name, live), wanted in zip(engine.named_parameters(), expected.parameters()):
+            assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
+        if version == 0:
+            # It does not have the values from before the loader computed its own
+            assert sparse.reader.memory.full_reads
+            sparse.reader.memory.full_reads = 0
+    assert not sparse.reader.memory.full_reads
+
+
+def test_a_table_in_host_memory_takes_updates(connect):
+    """Its loader may first copy the checkpoint's tensor to host memory, as with the n-gram tables of Qwen3.8."""
+    trainer, engine = Trainer().cuda(), Engine().cuda()
+    engine.packed.data = engine.packed.data.cpu().pin_memory()
     load = engine.load_weights
-    engine.load_weights = lambda weights: (load(weights), engine.scale.data.mul_(2))
-    with pytest.raises(NotImplementedError, match="changes scale in place"):
-        connect(Trainer().cuda(), engine)
 
-
-def test_a_loader_that_computes_a_weight_is_refused(connect):
-    """Also if the computed tensor gets the address of a placeholder that is gone, and could pass for a copy of it."""
-    engine = Engine().cuda()
-    load, seen = engine.load_weights, set()
-
-    def load_weights(weights):
+    def staged(weights):
         for name, tensor in weights:
-            if name == "gain":
-                computed = [tensor.flip(0) for _ in range(100)]
-                tensor = next((x for x in computed if x.untyped_storage()._cdata in seen), computed[0])
-            seen.add(tensor.untyped_storage()._cdata)
-            load([(name, tensor)])
+            yield name, torch.empty_like(tensor, device="cpu").copy_(tensor) if name == "other" else tensor
 
-    engine.load_weights = load_weights
-    with pytest.raises(NotImplementedError, match="more than copy blocks of the checkpoint into gain"):
+    engine.load_weights = lambda weights: load(staged(weights))
+    encoder, sparse = connect(trainer, engine)
+    for version in range(3):
+        if version:
+            train(trainer)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        engine.packed.data, table = engine.packed.data.cuda(), engine.packed.data
+        assert_same(trainer, engine)
+        engine.packed.data = table
+    assert not any(name.startswith("checkpoint.") for name in sparse.weights.param_names)
+
+
+def test_a_loader_that_computes_large_weights_is_refused(connect, monkeypatch):
+    monkeypatch.setattr("prime_rl.inference.vllm.worker.sparse_weights.MAX_COMPUTED_BYTES", 100)
+    engine = Engine().cuda()
+    engine.load_weights = partial(computes, engine, engine.load_weights)
+    with pytest.raises(NotImplementedError, match="more than copy blocks of gain into gain"):
         connect(Trainer().cuda(), engine)
+
+
+EXPERTS, OUTPUTS, INPUTS = 6, 40, 192
+
+
+class ExpertTrainer(nn.Module):
+    """Keeps apart what its checkpoint has in one tensor: one after the other, or in turns by row or by column."""
+
+    def __init__(self):
+        super().__init__()
+        for name in ("joined", "rows", "columns"):
+            for part in ("gate", "up"):
+                weight = torch.randn(EXPERTS, OUTPUTS, INPUTS, dtype=torch.bfloat16)
+                self.register_parameter(f"{name}_{part}", nn.Parameter(weight))
+        self.down = nn.Parameter(torch.randn(EXPERTS, INPUTS, OUTPUTS, dtype=torch.bfloat16))
+
+
+def to_checkpoint(_, tensors):
+    def pair(name):
+        return tensors[f"{name}_gate"], tensors[f"{name}_up"]
+
+    return {
+        "joined": torch.cat(pair("joined"), 1),
+        "rows": torch.stack(pair("rows"), 2).flatten(1, 2),
+        "columns": torch.stack([weight.mT for weight in pair("columns")], -1).flatten(-2),
+        "down": tensors["down"].mT,
+    }
+
+
+class ExpertEngine(nn.Module):
+    """Holds some of the experts, always as gate, then up, and copies them one by one."""
+
+    def __init__(self, order=(4, 1, 3, 2)):
+        super().__init__()
+        self.order = order
+        for name in ("joined", "rows", "columns"):
+            weight = torch.zeros(len(order), 2 * OUTPUTS, INPUTS, dtype=torch.bfloat16)
+            self.register_parameter(name, nn.Parameter(weight))
+        self.down = nn.Parameter(torch.zeros(len(order), INPUTS, OUTPUTS, dtype=torch.bfloat16))
+
+    def load_weights(self, weights):
+        for name, tensor in weights:
+            for at, expert in enumerate(self.order):
+                source, target = tensor[expert], getattr(self, name).data[at]
+                if name in ("columns", "down"):
+                    source = source.mT.contiguous()
+                if name == "rows":
+                    target[:OUTPUTS].copy_(source[0::2])
+                    target[OUTPUTS:].copy_(source[1::2])
+                elif name == "columns":
+                    target[:OUTPUTS].copy_(source[0::2])
+                    target[OUTPUTS:].copy_(source[1::2])
+                else:
+                    target.copy_(source)
+
+
+def test_experts_that_the_checkpoint_fuses_or_transposes(connect, monkeypatch):
+    import prime_rl.transports.weights.sender.sparse_encoder as encoder_side
+
+    monkeypatch.setattr(encoder_side, "convert_state_dict_to_hf", to_checkpoint)
+    trainer, engine, expected = ExpertTrainer().cuda(), ExpertEngine().cuda(), ExpertEngine().cuda()
+    encoder, sparse = connect(trainer, engine)
+    for version in range(3):
+        if version:
+            train(trainer)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        expected.load_weights(to_checkpoint(None, trainer.state_dict()).items())
+        for (name, live), wanted in zip(engine.named_parameters(), expected.parameters()):
+            assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
+        if version == 0:
+            sparse.reader.memory.full_reads = 0
+    assert not sparse.reader.memory.full_reads
+
+
+def link(monkeypatch, group):
+    """Make the workers one engine, each in a thread of its own."""
+    barrier, sent = Barrier(2, timeout=30), []
+
+    def all_reduce(values, group):
+        sent.append(values.clone())
+        barrier.wait()
+        values.copy_(sum(sent[-2:]))
+        barrier.wait()
+
+    for sparse in group:
+        sparse.engine.group = SimpleNamespace(size=lambda: 2)
+    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+
+
+@pytest.mark.parametrize("wrong_writes", [0, 1, 4])
+def test_workers_that_hold_other_experts_of_one_tensor_compare_it_together(connect, monkeypatch, wrong_writes):
+    import prime_rl.transports.weights.sender.sparse_encoder as encoder_side
+
+    monkeypatch.setattr(encoder_side, "convert_state_dict_to_hf", to_checkpoint)
+    trainer, engines = ExpertTrainer().cuda(), [ExpertEngine(order).cuda() for order in ((0, 1, 2), (3, 4, 5))]
+    for engine in engines:
+        engine.load_weights(to_checkpoint(None, trainer.state_dict()).items())
+    encoder, first = connect(trainer, engines[0])
+    group = [first, join(encoder, engines[1])]
+    link(monkeypatch, group)
+    # The first two write no changes, and all weights for the copy of ``columns`` that this engine starts without
+    write, is_wrong = first.weights.write, iter([False] + [True] * wrong_writes + [False])
+
+    def write_wrong(pages):
+        write(pages)
+        engines[0].down.data[0, 0, 0] += next(is_wrong)
+
+    monkeypatch.setattr(first.weights, "write", write_wrong)
+
+    def update(sparse):
+        sparse.pull("", 0)
+        sparse.apply()
+
+    with ThreadPoolExecutor(2) as threads:
+        updates = [threads.submit(update, sparse) for sparse in group]
+    if wrong_writes == 4:
+        for done in updates:
+            with pytest.raises(RuntimeError, match="3 times, 1 weights of the engine differ .* such as down"):
+                done.result()
+        return
+    for done, engine in zip(updates, engines):
+        done.result()
+        assert torch.equal(engine.down, trainer.down[list(engine.order)])
+    assert not list(is_wrong)
 
 
 @pytest.mark.parametrize("fails", ["request", "write", "post-load hook"])
@@ -282,18 +453,10 @@ def test_a_failure_of_one_worker_fails_the_update_on_all(connect, monkeypatch, f
         "post-load hook": (engines[0], "process_weights_after_loading"),
     }[fails]
     setattr(owner, name, Mock(side_effect=ConnectionError("no answer")))
-    barrier, sent = Barrier(2, timeout=30), []
-
-    def all_reduce(values, group):
-        sent.append(values.clone())
-        barrier.wait()
-        values.copy_(sum(sent[-2:]))
-        barrier.wait()
-
     set_workers(monkeypatch, 2)
+    link(monkeypatch, group)
     for sparse in group:
-        sparse.shards.group.size = sparse.engine.group.size = lambda: 2
-    monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+        sparse.shards.group = sparse.engine.group
 
     def update(sparse):
         worker = SimpleNamespace(device=sparse.device, _sparse=sparse)
@@ -318,10 +481,10 @@ def test_a_slow_read_keeps_its_lease_and_its_error(monkeypatch):
     service.ListWeightVersionShards.return_value.shards = shards
     memory = object.__new__(TrainerMemory)
     memory._service, memory._worker_id = service, "engine"
-    memory._parts = lambda shard: [shard.logical_shard_id]
+    memory._buffers_of = lambda shard: {shard.logical_shard_id: None}
 
-    with pytest.raises(ValueError, match="the read failed"), memory.open("version") as parts:
-        assert parts == ["a", "b"]
+    with pytest.raises(ValueError, match="the read failed"), memory.buffers("version") as buffers:
+        assert list(buffers) == ["a", "b"]
         time.sleep(0.7)
         assert service.RegisterVersionLease.call_count >= 3
         raise ValueError("the read failed")

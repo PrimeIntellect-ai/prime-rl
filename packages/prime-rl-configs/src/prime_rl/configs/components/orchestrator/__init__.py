@@ -24,7 +24,7 @@ from prime_rl.configs.blocks.model import BaseModelConfig
 from prime_rl.configs.blocks.monitors import FileMonitorTracesConfig, MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
-from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
 from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
@@ -357,8 +357,8 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
     max_steps: int | None = None
     """Maximum training steps. If None, runs indefinitely."""
 
-    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
-    """Transport used to receive updated weights from the trainer."""
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+    """How updated weights come from the trainer."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory, shared with the trainer: checkpoints, rollouts, and logs are written as subdirectories. Defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""

@@ -74,7 +74,7 @@ uv run sft @ dev/examples/reverse-text/sft.toml --dry-run
 
 ## `inference` — vLLM server
 
-OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly. It starts `prl-router` on `server.port` (default 8000, the client-facing URL) fronting the engine on `backend_port` (default `server.port + 100`, i.e. 8100). Send admin calls to the router as `/admin/<path>`: it fans them out to every engine. The router keeps each rollout on one engine and assigns new sessions to the least-loaded engine; RL and SFT online eval release completed sessions.
+OpenAI-compatible API plus prime-rl custom endpoints (`/update_weights_from_modelexpress`, `/load_lora_adapter`, `/init_broadcaster`). Always use this entrypoint — never `vllm serve` directly. It starts `prl-router` on `server.port` (default 8000, the client-facing URL) fronting the engine on `backend_port` (default `server.port + 100`, i.e. 8100). Send admin calls to the router as `/admin/<path>`: it fans them out to every engine. The router keeps each rollout on one engine and assigns new sessions to the least-loaded engine; RL and SFT online eval release completed sessions.
 
 ```bash
 uv run inference --vllm.model Qwen/Qwen3-0.6B

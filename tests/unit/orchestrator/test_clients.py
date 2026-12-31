@@ -13,44 +13,9 @@ from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER, ClientConfig, VLL
 from prime_rl.orchestrator.clients import (
     AdminPlane,
     InferenceClient,
-    _is_retryable_lora_error,
     check_health,
     setup_client,
 )
-
-
-def test_is_retryable_lora_error_returns_true_for_404():
-    response = MagicMock()
-    response.status_code = 404
-    error = httpx.HTTPStatusError("Not found", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is True
-
-
-def test_is_retryable_lora_error_returns_true_for_500():
-    response = MagicMock()
-    response.status_code = 500
-    error = httpx.HTTPStatusError("Server error", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is True
-
-
-@pytest.mark.parametrize("status", [502, 503, 504])
-def test_is_retryable_lora_error_retries_engines_the_router_did_not_reach(status):
-    response = MagicMock()
-    response.status_code = status
-    error = httpx.HTTPStatusError("Router error", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is True
-
-
-def test_is_retryable_lora_error_returns_false_for_400():
-    response = MagicMock()
-    response.status_code = 400
-    error = httpx.HTTPStatusError("Bad request", request=MagicMock(), response=response)
-    assert _is_retryable_lora_error(error) is False
-
-
-def test_is_retryable_lora_error_returns_false_for_non_http_error():
-    assert _is_retryable_lora_error(ValueError("some error")) is False
-
 
 ENGINES = [{"url": "http://p0:8100", "role": "prefill"}, {"url": "http://d0:8200", "role": "decode"}]
 
@@ -84,7 +49,7 @@ def test_fanout_retries_only_the_engines_that_failed():
     admin_plane = AdminPlane(ClientConfig())
     requests = fake_router(admin_plane, statuses=[[200, 503], [None, 200]])
 
-    results = asyncio.run(admin_plane.fanout("POST", "/update_weights", json={}))
+    results = asyncio.run(admin_plane.fanout("POST", "/pull_sparse_weights", json={}))
 
     assert [result["status"] for result in results] == [200, 200]
     assert "X-Prl-Engines" not in requests[0].headers
@@ -112,63 +77,39 @@ def test_fanout_raises_on_a_failed_engine_unless_failures_are_allowed():
     assert [result["status"] for result in results] == [200, 502]
 
 
-def test_load_lora_adapter_goes_through_the_router():
+def test_load_lora_adapter_retries_only_the_engines_that_failed():
     admin_plane = AdminPlane(ClientConfig())
-    requests = fake_router(admin_plane)
+    requests = fake_router(admin_plane, statuses=[[200, 503], [None, 200]])
 
-    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
-
-    [request] = requests
-    assert (request.method, request.url.path, request.url.params["weight_version"]) == (
-        "POST",
-        "/admin/load_lora_adapter",
-        "3",
-    )
-    assert json.loads(request.content) == {"lora_name": "test-lora", "lora_path": "/test/path"}
-
-
-def test_load_lora_adapter_retries_only_the_engines_without_the_adapter():
-    admin_plane = AdminPlane(ClientConfig())
-    requests = fake_router(admin_plane, statuses=[[200, 404], [None, 200]])
-
-    asyncio.run(admin_plane.load_lora_adapter("test-lora", Path("/test/path"), 3))
+    asyncio.run(admin_plane.load_lora_adapter("test-lora", server_url="trainer:8001", version_uid="v3", step=3))
 
     assert [request.headers.get("X-Prl-Engines") for request in requests] == [None, "1"]
+    assert {request.url.path for request in requests} == {"/admin/load_lora_adapter"}
+    assert json.loads(requests[0].content) == {
+        "lora_name": "test-lora",
+        "server_url": "trainer:8001",
+        "version_uid": "v3",
+        "weight_version": 3,
+    }
 
 
-@pytest.mark.parametrize(
-    ("transport", "statuses", "attempts"),
-    [
-        ("modelexpress", [[200, 200], [200, 503], [200, 200]], 1),
-        ("filesystem", [[200, 200], [200, 503], [None, 200], [200, 200]], 2),
-    ],
-)
-def test_only_a_filesystem_weight_transfer_is_retried(transport, statuses, attempts):
+def test_a_weight_transfer_is_not_retried():
     admin_plane = AdminPlane(ClientConfig())
-    requests = fake_router(admin_plane, statuses=statuses)
-
-    if transport == "modelexpress":
-        with pytest.raises(httpx.HTTPStatusError) as error:
-            asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
-        assert error.value.response.status_code == 503
-        assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
-    else:
-        asyncio.run(admin_plane.update_weights(Path("/w"), step=1))
-        assert [request.url.path for request in requests] == [
-            "/admin/pause",
-            *["/admin/update_weights"] * attempts,
-            "/admin/resume",
-        ]
+    requests = fake_router(admin_plane, statuses=[[200, 200], [200, 503], [200, 200]])
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+    assert error.value.response.status_code == 503
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
 
 
 def test_failed_transfer_reports_every_failed_engine_without_resuming():
     admin_plane = AdminPlane(ClientConfig())
     requests = fake_router(admin_plane, statuses=[[200, 200], [400, 504]])
     with patch("prime_rl.orchestrator.clients.get_logger") as logger, pytest.raises(httpx.HTTPStatusError) as error:
-        asyncio.run(admin_plane.update_weights(Path("/w")))
+        asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1"))
 
     assert error.value.response.status_code == 400
-    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
     errors = [call.args[0] for call in logger.return_value.error.call_args_list]
     assert len(errors) == 2
     assert ENGINES[0]["url"] in errors[0] and "400" in errors[0]
@@ -180,8 +121,8 @@ def test_update_weights_does_not_resume_when_draft_swap_fails():
     requests = fake_router(admin_plane)
     admin_plane.after_transfer = AsyncMock(side_effect=RuntimeError("draft swap failed"))
     with pytest.raises(RuntimeError, match="draft swap failed"):
-        asyncio.run(admin_plane.update_weights(Path("/w")))
-    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+        asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1"))
+    assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights_from_modelexpress"]
 
 
 APPLY_SECONDS = {"pause": 0.1, "transfer": 0.2, "resume": 0.3}

@@ -32,6 +32,33 @@ def untrained_groups(model: nn.Module) -> list[set[str]]:
     return [set().union(*(names[id(parameter)] for parameter in group)) for group in groups]
 
 
+def owned_ngram_tables(model: nn.Module) -> set[str]:
+    """The n-gram tables that this replica loads itself. Data-parallel replicas that share a table in CPU memory leave
+    it to the first of them."""
+    from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
+    from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding, Qwen4ExpPLESharedHostEmbedding
+
+    return {
+        f"{name}.{leaf}"
+        for name, module in model.named_modules()
+        if isinstance(module, (ParallelEngramEmbedding, Qwen4ExpPLEEmbedding))
+        and not (isinstance(module, Qwen4ExpPLESharedHostEmbedding) and module._shared_group.rank_in_group != 0)
+        for leaf, _ in module.named_parameters()
+    }
+
+
+def skipped_weights(model: nn.Module, written: set[str], load_format: str) -> frozenset[str]:
+    """The parameters that the trainer left out of an update that writes to ``written``. Fails if n-gram tables are among
+    them and the engine started from placeholder weights: they would stay random."""
+    skipped = frozenset().union(*(group for group in untrained_groups(model) if group.isdisjoint(written)))
+    if load_format == "dummy" and skipped & owned_ngram_tables(model):
+        raise ValueError(
+            "The inference server started from placeholder weights, and the trainer's update has no n-gram tables "
+            "because they are frozen: start inference from the HF model that holds them"
+        )
+    return skipped
+
+
 def drop_unbuilt_parameters(model: nn.Module) -> None:
     """Remove the parameters that vLLM never gave storage, such as DeepSeek-V4.1's image vectors when it serves text
     only. The engine does not read them, and ModelExpress takes a parameter without storage for a failed update."""
@@ -71,7 +98,7 @@ def patch_untrained_weight_capture() -> None:
     def capture(self, manifest):
         captured = original_capture(self, manifest)
         written = {copy.param_name for copy in captured[0].copies}
-        skipped = frozenset().union(*(group for group in untrained_groups(self._model) if group.isdisjoint(written)))
+        skipped = skipped_weights(self._model, written, self._vllm_config.load_config.load_format)
         if skipped != untrained_weights(self):
             # Only a capture shows which engine weights the trainer sends, so plan again without the others
             self._prime_rl_untrained_weights = skipped

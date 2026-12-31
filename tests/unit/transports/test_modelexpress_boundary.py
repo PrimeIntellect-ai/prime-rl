@@ -3,6 +3,7 @@
 import ast
 import sys
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -215,7 +216,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     from torch import nn
 
     import prime_rl.transports.weights.sender.modelexpress as sender_module
-    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 
     class PackedModel(nn.Module):
         def __init__(self):
@@ -268,9 +269,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     monkeypatch.delenv("MX_METADATA_PORT", raising=False)
     monkeypatch.delenv("MX_WORKER_GRPC_PORT", raising=False)
 
-    sender = sender_module.ModelExpressWeightSender(
-        tmp_path, ModelExpressWeightBroadcastConfig(timeout=5), model_name="model-a"
-    )
+    sender = sender_module.ModelExpressWeightSender(tmp_path, WeightBroadcastConfig(timeout=5), model_name="model-a")
     sender.world = SimpleNamespace(is_master=True, local_rank=0)
 
     model = PackedModel()
@@ -314,7 +313,7 @@ def test_an_inference_gpu_stages_through_the_buffers_that_fit(free_gib, buffers)
 @pytest.mark.parametrize("outcome", ["success", "timeout", "wrong_uid", "read_error"])
 def test_modelexpress_installation_outcome_reaches_non_master_without_shared_storage(tmp_path, monkeypatch, outcome):
     import prime_rl.transports.weights.sender.modelexpress as sender_module
-    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 
     messages = []
     calls = []
@@ -338,7 +337,7 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     errors = []
     for rank in (0, 1):
         sender = sender_module.ModelExpressWeightSender(
-            tmp_path, ModelExpressWeightBroadcastConfig(timeout=0), model_name="model-a"
+            tmp_path, WeightBroadcastConfig(timeout=0), model_name="model-a"
         )
         sender.world = SimpleNamespace(is_master=rank == 0)
         sender._trainer = SimpleNamespace(release_version=lambda **kwargs: calls.append((rank, "release")))
@@ -509,11 +508,17 @@ def test_untouched_ngram_tables_leave_the_captured_layout(monkeypatch, table, wr
 
     installer = _VllmInstaller.__new__(_VllmInstaller)
     installer._model = model
+    installer._vllm_config = SimpleNamespace(load_config=SimpleNamespace(load_format="auto"))
     for _ in range(2):
         result, parameter_layout = installer.capture(None)
         assert result is copies and list(parameter_layout) == kept
     # Only the first update plans twice, and only if it leaves weights out
     assert len(captures) == (3 if len(kept) == 1 else 2)
+
+    installer._vllm_config.load_config.load_format = "dummy"
+    model.embed._shared_group = SimpleNamespace(rank_in_group=0)
+    with pytest.raises(ValueError, match="n-gram tables") if len(kept) == 1 else nullcontext():
+        installer.capture(None)
 
 
 def test_partly_written_layer_keeps_its_untrained_weights(monkeypatch):

@@ -25,6 +25,7 @@ MAX_UPDATES = 64
 PAGE = 1 << 16
 """Elements per page: a change is its offset in its page, as u16."""
 
+CHECKSUM_BLOCK = 1 << 16
 ITEMSIZES = {"BF16": 2, "F32": 4, "I64": 8, "I32": 4}
 """Bytes per value of the dtypes that a part can have."""
 
@@ -105,7 +106,11 @@ class Header:
 
 def checksum(words: np.ndarray) -> int:
     """Position-weighted sum of little-endian u64 words, modulo 2^64."""
-    return int((words * np.arange(1, len(words) + 1, dtype=np.uint64)).sum(dtype=np.uint64))
+    total = 0
+    for start in range(0, len(words), CHECKSUM_BLOCK):
+        block = words[start : start + CHECKSUM_BLOCK]
+        total += int((block * np.arange(start + 1, start + 1 + len(block), dtype=np.uint64)).sum(dtype=np.uint64))
+    return total % 2**64
 
 
 @dataclass(frozen=True)

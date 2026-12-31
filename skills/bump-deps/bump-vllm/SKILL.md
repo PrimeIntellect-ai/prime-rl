@@ -65,7 +65,7 @@ See their entries in [bump-deps](../SKILL.md).
 | P/D KV transfer | `bidirectional_kv_transfer`, with and without `spill_to_store` |
 | KV cache offload | `kv_cache_offload.type`: `native` (CPU and disk tiers), `mooncake`; per P/D role too |
 | Sparse attention | `hisparse`, on a DSA model |
-| Weight broadcast | `weight_broadcast.type`: `filesystem`, `modelexpress` |
+| Weight broadcast | full weights, `weight_broadcast.sparse`, and a LoRA adapter (`trainer.model.lora`) |
 | Sampling | `enable_return_sampling_mask` with truncated sampling, `vllm.speculative_config` |
 
 Start each config from a recipe under `recipes/` that uses the path. A run covers only the paths its
@@ -78,9 +78,9 @@ requests by hand. Send them as the orchestrator does:
   holds no replayed sampling support and the run skips that path.
 - Run at least three turns per session, with the previous turns in the prompt. Only a later turn reads
   KV back from decode.
-- Between two turns, run the weight update from `src/prime_rl/orchestrator/clients.py`: `/pause` prefill,
-  then decode (`mode=keep`, `clear_cache=false`), `/update_weights` on all engines, `/resume`. Send
-  `weight_version` next to `weight_dir`: the endpoint requires it.
+- Between two turns, pause and resume as a weight update in `src/prime_rl/orchestrator/clients.py` does:
+  `/pause` prefill, then decode (`mode=keep`, `clear_cache=false`), then `/resume`. The update itself reads
+  a version that a trainer has published, so check it with `tools/check_weight_update_bit_exact.py`.
 - Find the roles by probing: prefill runs on the node that serves the router port. The order of
   `scontrol show hostnames` does not tell you.
 

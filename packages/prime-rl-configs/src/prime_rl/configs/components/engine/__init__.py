@@ -21,13 +21,6 @@ from prime_rl.configs.components.engine.layout import engine_layout, set_engine_
 from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
-class EngineWeightBroadcastConfig(BaseConfig):
-    """Weight broadcast that an engine receives updated weights over."""
-
-    type: Literal["filesystem", "modelexpress"] = "filesystem"
-    """Weight broadcast transport."""
-
-
 class EngineSection(BaseConfig):
     """The settings of one inference engine that a user writes: a vLLM server without a router."""
 
@@ -181,9 +174,6 @@ class EngineConfig(EngineSection, ComponentConfig):
             ports.append(LaunchPort(name="mooncake-client", port=MOONCAKE_CLIENT_PORT, count=MOONCAKE_MAX_CLIENTS))
         return ports
 
-    weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
-    """Transport the engine receives updated weights over. It selects the vLLM worker extension."""
-
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
@@ -211,21 +201,6 @@ class EngineConfig(EngineSection, ComponentConfig):
     def validate_server_per_rank(self):
         if self.server_per_rank and self.vllm.data_parallel_size_local is None:
             raise ValueError("server_per_rank needs vllm.data_parallel_size_local: the ranks, and servers, per node.")
-        return self
-
-    @model_validator(mode="after")
-    def validate_weight_transfer_servers(self):
-        """In-memory weight transfer waits for every worker, and vLLM starts ``api_server_count *
-        tensor_parallel_size`` workers per node, so fewer API servers than local ranks deadlock it. LoRA runs one API
-        server, a vLLM limit."""
-        vllm = self.vllm
-        local_ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
-        if self.weight_broadcast.type != "filesystem" and not vllm.enable_lora and vllm.api_server_count < local_ranks:
-            raise ValueError(
-                f"inference.vllm.api_server_count ({vllm.api_server_count}) is below the engine's {local_ranks} "
-                f"local data parallel ranks, which deadlocks the {self.weight_broadcast.type} weight transfer. "
-                "Remove it to start one API server per rank."
-            )
         return self
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:

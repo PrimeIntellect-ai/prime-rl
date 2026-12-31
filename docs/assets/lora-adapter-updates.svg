@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 372" width="960" height="372" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="t">How a LoRA adapter gets from the trainer to the engines</title>
+<desc id="d">Before: the trainer wrote the adapter to a shared filesystem, and every engine loaded the file. Now: the trainer keeps the adapter in its memory, and every engine reads it from there over RDMA while it serves.</desc>
+<style>
+.bg{fill:#fff;stroke:#d5dcd8}.ink{fill:#0b0f0c}.dim{fill:#5b6660}.busy{fill:#e6ebe8}.wait{fill:#f5b94e}.stop{fill:#e5484d}.new{fill:#00a86b}.peer{fill:#cfe0fb}.all{fill:#fbe3b5}
+.on{fill:#fff}.onwait{fill:#0b0f0c}.stoptext{fill:#c92f36}.newtext{fill:#00804f}.line{stroke:#d5dcd8}.box{fill:none;stroke:#b9c3be}.arrow{fill:none;stroke:#00a86b}.ask{fill:none;stroke:#5b6660}
+@media (prefers-color-scheme:dark){
+.bg{fill:#0d1117;stroke:#30363d}.ink{fill:#e9eef2}.dim{fill:#9aa5ae}.busy{fill:#272e36}.wait{fill:#d79a34}.stop{fill:#f0585d}.new{fill:#1fbf82}.peer{fill:#23406e}.all{fill:#594318}
+.on,.onwait{fill:#0d1117}.stoptext{fill:#ff7b7f}.newtext{fill:#3fd69b}.line{stroke:#30363d}.box{stroke:#4a535c}.arrow{stroke:#1fbf82}.ask{stroke:#9aa5ae}}
+</style>
+<rect x=".5" y=".5" width="959" height="371" rx="10" class="bg"/>
+<text x="28" y="42" font-size="20" class="ink" font-weight="600">Before</text>
+<rect x="28" y="58" width="222" height="108" rx="6" class="box"/>
+<text x="46" y="92" font-size="17" class="ink" font-weight="600">Trainer</text>
+<text x="46" y="118" font-size="15" class="dim">writes the adapter</text>
+<text x="46" y="139" font-size="15" class="dim">to disk</text>
+<rect x="366" y="58" width="230" height="108" rx="6" class="all"/>
+<text x="481" y="106" font-size="16" class="ink" text-anchor="middle" font-weight="600">Files on a filesystem</text>
+<text x="481" y="129" font-size="15" class="dim" text-anchor="middle">that all machines share</text>
+<path d="M260 112L356 112" class="ask" stroke-width="2"/>
+<path d="M347 106L356 112L347 118" class="ask" stroke-width="2"/>
+<rect x="712" y="58" width="220" height="48" rx="6" class="box"/>
+<text x="728" y="79" font-size="15" class="ink" font-weight="600">Engine</text>
+<text x="728" y="97" font-size="14" class="dim">loads the files</text>
+<rect x="712" y="118" width="220" height="48" rx="6" class="box"/>
+<text x="728" y="139" font-size="15" class="ink" font-weight="600">Engine</text>
+<text x="728" y="157" font-size="14" class="dim">loads the files</text>
+<path d="M606 82L702 82" class="ask" stroke-width="2"/>
+<path d="M693 76L702 82L693 88" class="ask" stroke-width="2"/>
+<path d="M606 142L702 142" class="ask" stroke-width="2"/>
+<path d="M693 136L702 142L693 148" class="ask" stroke-width="2"/>
+<path d="M28 188L932 188" class="line" stroke-width="1"/>
+<text x="28" y="226" font-size="20" class="ink" font-weight="600">Now</text>
+<rect x="28" y="242" width="568" height="108" rx="6" class="box"/>
+<text x="46" y="276" font-size="17" class="ink" font-weight="600">Trainer</text>
+<text x="46" y="302" font-size="15" class="dim">copies the adapter to</text>
+<text x="46" y="323" font-size="15" class="dim">page-locked memory</text>
+<rect x="366" y="256" width="216" height="80" rx="6" class="new"/>
+<text x="474" y="292" font-size="16" class="on" text-anchor="middle" font-weight="600">The adapter in its</text>
+<text x="474" y="314" font-size="16" class="on" text-anchor="middle" font-weight="600">own memory</text>
+<rect x="712" y="242" width="220" height="48" rx="6" class="box"/>
+<text x="728" y="263" font-size="15" class="ink" font-weight="600">Engine</text>
+<text x="728" y="281" font-size="14" class="dim">reads it while it serves</text>
+<rect x="712" y="302" width="220" height="48" rx="6" class="box"/>
+<text x="728" y="323" font-size="15" class="ink" font-weight="600">Engine</text>
+<text x="728" y="341" font-size="14" class="dim">reads it while it serves</text>
+<path d="M606 266L702 266" class="arrow" stroke-width="2"/>
+<path d="M693 260L702 266L693 272" class="arrow" stroke-width="2"/>
+<text x="654" y="256" font-size="14" class="newtext" text-anchor="middle" font-weight="600">RDMA</text>
+<path d="M606 326L702 326" class="arrow" stroke-width="2"/>
+<path d="M693 320L702 326L693 332" class="arrow" stroke-width="2"/>
+<text x="654" y="316" font-size="14" class="newtext" text-anchor="middle" font-weight="600">RDMA</text>
+</svg>

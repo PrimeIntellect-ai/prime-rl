@@ -91,10 +91,12 @@ class SparseUpdater:
             held = weights.elements()
         # Workers that share a tensor compare its checksum if each holds all of it, or all hold it once
         self.whole, self.once = held == numel, shards.sum(held) == numel
-        self.not_compared = [weights.names[i] for i in ((held > 0) & ~self.whole & ~self.once).nonzero().flatten()]
-        if self.not_compared:
-            count, example = len(self.not_compared), self.not_compared[0]
-            logger.warning("%d weights are not compared after an update, such as %s", count, example)
+        self.held, self.numel, self.partial = held, numel, (held > 0) & ~self.whole & ~self.once
+        self.in_engine: torch.Tensor | None = None
+        """The tensors that only all workers of the engine hold together, such as one with all experts of a layer.
+        Known from the first update on."""
+        self.not_compared = False
+        """Whether the checksums cannot tell if this worker holds the trainer's weights."""
         if wide := weights.wide:
             logger.info("%d weights are in a narrower dtype than the trainer's, such as %s", len(wide), min(wide))
         self.every_offset = torch.arange(PAGE, dtype=torch.int32, device=self.device).to(torch.int16)
@@ -122,6 +124,28 @@ class SparseUpdater:
             return "weights of another worker differ from the trainer's"
         return f"{len(wrong)} weights differ from the trainer's, such as {self.weights.names[wrong[0]]}"
 
+    def _find_in_engine(self) -> None:
+        """Find out which of the tensors that the ``shards`` cannot compare alone the engine can."""
+        partial = self.partial.to(self.engine.device)
+        held, holders = self.engine.sum(torch.stack([self.held.to(partial.device), partial.long()]))
+        once = (holders > 0) & (held == self.numel.to(partial.device))
+        self.in_engine, rest = once.nonzero().flatten(), (partial & ~once).nonzero().flatten()
+        self.not_compared = len(rest) > 0
+        if self.not_compared:
+            example = self.weights.names[rest[0]]
+            self.logger.warning("%d weights are not compared after an update, such as %s", len(rest), example)
+
+    def _mismatch_in_engine(self, expected: torch.Tensor) -> str | None:
+        """``_mismatch`` of the tensors in ``in_engine``. The same on all workers."""
+        if not len(self.in_engine):
+            return None
+        numbers = self.in_engine.to(self.device)
+        sums = self.engine.sum(self.sums[numbers].to(self.engine.device))
+        wrong = self.in_engine[sums != expected[numbers].to(self.engine.device)]
+        if not len(wrong):
+            return None
+        return f"{len(wrong)} weights of the engine differ from the trainer's, such as {self.weights.names[wrong[0]]}"
+
     def start_pull(self, version_uid: str, version: int) -> None:
         """Read what a version changed, in a thread next to the engine."""
         self._pull = self._thread.submit(self.pull, version_uid, version)
@@ -145,9 +169,6 @@ class SparseUpdater:
                 self.logger.warning("The changes of v%d do not match their checksums", version)
                 pages = None
             expected = torch.from_numpy(states.view(np.int64)).to(self.device)
-            if self.held_version is None and self.not_compared:
-                # The checksums cannot tell whether this worker holds the trainer's weights
-                pages = None
             # Several updates can change the same element, and the later ones do not replace what is live now
             is_one = pages is not None and self.sums is not None and self.reader.num_updates == 1
             sums = self.sums + self.weights.added(pages) if is_one else None
@@ -179,16 +200,28 @@ class SparseUpdater:
     def apply(self) -> None:
         """Bring the live weights to the pulled version. Raises on all ranks of a data parallel engine if one
         fails: vLLM resumes them only as a whole, so the others would wait for the one that stays paused."""
+        version_uid, version, _, _, expected = self._pulled
+        if self.in_engine is None:
+            self._find_in_engine()
         with self.engine.together():
             self._apply()
+        for reads in range(MAX_FULL_READS + 1):
+            if (mismatch := self._mismatch_in_engine(expected)) is None:
+                return
+            if reads < MAX_FULL_READS:
+                with self.engine.together():
+                    self.sums = self._read_all(version_uid, version, expected, mismatch)
+        self.forget_version()
+        raise RuntimeError(f"After reading all weights of v{version} {MAX_FULL_READS} times, {mismatch}")
 
     def _apply(self) -> None:
         """Write the changes of the pulled version, or all weights if they do not lead on from what is here. Returns
         only if the checksums are then the trainer's."""
         version_uid, version, pages, sums, expected = self._pulled
+        is_unknown = self.held_version is None and self.not_compared
         self._pulled = self.held_version = self.sums = None
         mismatch = "its changes do not lead on from the weights here"
-        if not self.shards.anywhere(pages is None):
+        if not self.shards.anywhere(pages is None or is_unknown):
             start = time.perf_counter()
             is_checked = not self.shards.anywhere(sums is None)
             # Known before anything is written if the checksums of the live weights are
@@ -203,9 +236,13 @@ class SparseUpdater:
                 mismatch = None if is_checked else self._mismatch(sums, expected)
             seconds, known = time.perf_counter() - start, "their" if is_checked else "all"
             self.logger.info("Wrote the changes of v%d in %.3fs, with %s checksums compared", version, seconds, known)
+        if mismatch is not None:
+            sums = self._read_all(version_uid, version, expected, mismatch)
+        self.held_version, self.sums, self._changes = version, sums, None
+
+    def _read_all(self, version_uid: str, version: int, expected: torch.Tensor, mismatch: str) -> torch.Tensor:
+        """Read all weights until the ``shards`` have the trainer's checksums, and return those."""
         for _ in range(MAX_FULL_READS):
-            if mismatch is None:
-                break
             self.logger.info("Reading all weights of v%d: %s", version, mismatch)
             start = time.perf_counter()
             with self.shards.together():
@@ -213,7 +250,6 @@ class SparseUpdater:
                 self.weights.finish()
                 sums = self.weights.checksums()
             self.logger.info("Read all weights of v%d in %.3fs", version, time.perf_counter() - start)
-            mismatch = self._mismatch(sums, expected)
-        if mismatch is not None:
-            raise RuntimeError(f"After reading all weights of v{version} {MAX_FULL_READS} times, {mismatch}")
-        self.held_version, self.sums, self._changes = version, sums, None
+            if (mismatch := self._mismatch(sums, expected)) is None:
+                return sums
+        raise RuntimeError(f"After reading all weights of v{version} {MAX_FULL_READS} times, {mismatch}")

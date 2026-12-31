@@ -66,7 +66,7 @@ def torchrun_command(
 def trainer_defaults(config: TrainerConfig | SFTTrainerConfig | PretrainTrainerConfig) -> dict[str, str]:
     """Env defaults of a trainer node, with the network devices ModelExpress may use."""
     env = trainer_env()
-    if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
+    if config.weight_broadcast is not None:
         env["UCX_NET_DEVICES"] = rdma_net_devices()
     return env
 

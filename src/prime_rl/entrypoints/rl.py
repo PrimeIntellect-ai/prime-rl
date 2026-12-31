@@ -90,7 +90,7 @@ def rl_slurm(config: RLConfig):
         log_message = format_log_message(
             log_dir=log_dir,
             trainer=True,
-            orchestrator=has_infer,
+            orchestrator=config.launches_orchestrator,
             inference=has_infer,
             env_names=env_names,
             num_train_nodes=config.deployment.num_train_nodes,

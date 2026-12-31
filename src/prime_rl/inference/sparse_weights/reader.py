@@ -11,6 +11,7 @@ import threading
 import uuid
 from collections import defaultdict
 from contextlib import contextmanager, suppress
+from math import prod
 from typing import Iterator, NamedTuple
 
 import grpc
@@ -53,6 +54,15 @@ class RemotePart(NamedTuple):
     device: int
 
 
+class RemoteBuffer(NamedTuple):
+    """Memory of a trainer rank."""
+
+    agent: str
+    device: int
+    address: int
+    num_bytes: int
+
+
 class HostBuffer(NamedTuple):
     memory: torch.Tensor
     registration: object
@@ -67,7 +77,7 @@ class TrainerMemory:
         self._worker_id = f"sparse-{uuid.uuid4().hex}"
         self._manager = NixlTransferManager(agent_name=self._worker_id, device_id=device)
         self._manager.initialize()
-        self._parts_by_digest: dict[str, list[RemotePart]] = {}
+        self._buffers_by_digest: dict[str, dict[str, RemoteBuffer]] = {}
 
     def _trainer_of(self, version_uid: str) -> tuple[str, int]:
         version = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version
@@ -79,7 +89,18 @@ class TrainerMemory:
 
     @contextmanager
     def open(self, version_uid: str) -> Iterator[list[RemotePart]]:
-        """The parts of a version. The trainer leaves them as they are until the block ends."""
+        """The parts of a sparse version, as ``buffers``."""
+        with self.buffers(version_uid) as buffers:
+            yield [
+                RemotePart(changes.agent, changes.address, buffers[f"weights.{number}"].address, changes.device)
+                for name, changes in buffers.items()
+                for kind, _, number in [name.partition(".")]
+                if kind == "sparse"
+            ]
+
+    @contextmanager
+    def buffers(self, version_uid: str) -> Iterator[dict[str, RemoteBuffer]]:
+        """The memory of a version. The trainer leaves it as it is until the block ends."""
         model = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version.model_name
         worker = pb.WorkerRegistration(worker_id=self._worker_id, role=pb.WORKER_ROLE_GENERATOR, model_name=model)
         lease = {"version_id": version_uid, "worker_id": self._worker_id}
@@ -101,9 +122,9 @@ class TrainerMemory:
         holder.start()
         try:
             listed = self._service.ListWeightVersionShards(pb.ListWeightVersionShardsRequest(version_id=version_uid))
-            # Layouts are read once and then found by the place of their part, so that must not change
+            # Layouts are read once and then found by the place of their buffer, so that must not change
             shards = sorted(listed.shards, key=lambda shard: shard.logical_shard_id)
-            yield [part for shard in shards for part in self._parts(shard)]
+            yield {name: buffer for shard in shards for name, buffer in self._buffers_of(shard).items()}
         finally:
             is_done.set()
             holder.join()
@@ -112,10 +133,10 @@ class TrainerMemory:
                 request = pb.DeleteVersionLeaseRequest(**lease, lease_id=lease_id)
                 self._service.DeleteVersionLease(request, timeout=LEASE_S)
 
-    def _parts(self, shard: pb.WeightVersionShard) -> list[RemotePart]:
-        """The parts of one trainer rank, from the manifest that it serves itself. Stays the same between versions."""
+    def _buffers_of(self, shard: pb.WeightVersionShard) -> dict[str, RemoteBuffer]:
+        """The memory of one trainer rank, from the manifest that it serves itself. Stays the same between versions."""
         digest = shard.stable_metadata_digest
-        if digest not in self._parts_by_digest:
+        if digest not in self._buffers_by_digest:
             with grpc.insecure_channel(shard.metadata_endpoint) as channel:
                 request = pb.GetTrainerShardMetadataRequest(metadata_digest=digest)
                 metadata = rpc.RefitWorkerServiceStub(channel).GetTrainerShardMetadata(request).metadata
@@ -123,14 +144,14 @@ class TrainerMemory:
                 raise RuntimeError("A trainer rank's manifest does not match its digest")
             manifest = json.loads(metadata)
             agent = self._manager.add_remote_agent(base64.b64decode(manifest["agent_meta_b64"]))
-            buffers = {x["name"]: x["shards"][0] for x in manifest["tensors"]}
-            self._parts_by_digest[digest] = [
-                RemotePart(agent, int(x["addr"]), int(buffers[f"weights.{number}"]["addr"]), int(x["device_id"]))
-                for name, x in buffers.items()
-                for kind, _, number in [name.partition(".")]
-                if kind == "sparse"
-            ]
-        return self._parts_by_digest[digest]
+            self._buffers_by_digest[digest] = {
+                x["name"]: RemoteBuffer(
+                    agent, int(shard["device_id"]), int(shard["addr"]), x["elsize"] * prod(x["full_shape"])
+                )
+                for x in manifest["tensors"]
+                for shard in x["shards"]
+            }
+        return self._buffers_by_digest[digest]
 
     def buffer(self, num_bytes: int) -> HostBuffer:
         """Page-locked memory that reads can go to."""
