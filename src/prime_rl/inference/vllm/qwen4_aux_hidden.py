@@ -11,6 +11,8 @@ after the last one taps the final mixer's output. The decoder computes these any
 
 import functools
 
+from vllm.utils.math_utils import round_up
+
 AUX_SPEC_METHODS = frozenset({"dflash", "dspark", "extract_hidden_states"})
 
 
@@ -44,12 +46,22 @@ def _tap(module, names: tuple[str, ...], decoder) -> None:
         setattr(module, name, tapped)
 
 
+def ring_capacity(compress_ratio: int, num_speculative_tokens: int, block_size: int) -> int:
+    """Slots of the QSA raw-key ring: whole groups covering the open group and every speculative row, and a divisor of
+    the attention block size (the ring joins the LCM that sets the scheduler block size). vLLM rounds the span up to
+    the next whole group only, which does not divide the block once drafts are long (12 slots, 1216-token block)."""
+    span = round_up(compress_ratio + num_speculative_tokens, compress_ratio)
+    return next(c for c in range(span, block_size + 1, compress_ratio) if block_size % c == 0)
+
+
 def patch_qwen4_aux_hidden_states() -> None:
     from vllm.config import speculative as speculative_config
     from vllm.distributed import get_pp_group
     from vllm.model_executor.models import config as model_configs
     from vllm.model_executor.models.interfaces import EagleModelMixin, SupportsEagle3
+    from vllm.models.qwen4_exp.common import qsa_indexer
     from vllm.models.qwen4_exp.nvidia import model as qwen4
+    from vllm.v1.kv_cache_interface import AttentionSpec
 
     decoder_cls = qwen4.Qwen4ExpModel
     if EagleModelMixin in decoder_cls.__mro__:
@@ -68,6 +80,16 @@ def patch_qwen4_aux_hidden_states() -> None:
         vllm_config.speculative_config = spec
 
     config_cls.verify_and_update_config = staticmethod(verify_and_update_config)
+
+    def get_kv_cache_config(self, vllm_config):
+        block_size = self.cache_config.block_size
+        capacity = ring_capacity(self.compress_ratio, vllm_config.num_speculative_tokens, block_size)
+        spec = AttentionSpec(
+            block_size=capacity, num_kv_heads=1, head_size=self.head_size, head_size_v=0, dtype=self.dtype
+        )
+        return qsa_indexer.CircularBufferManager.layer_config(spec)
+
+    qsa_indexer.QSARawKeyCache.get_kv_cache_config = get_kv_cache_config
 
     # The target's hf_overrides reach the draft config only for listed keys.
     speculative_config._ROPE_HF_OVERRIDE_KEYS = speculative_config._ROPE_HF_OVERRIDE_KEYS | {"aux_hidden_state"}
