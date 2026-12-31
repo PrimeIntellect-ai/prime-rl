@@ -16,6 +16,7 @@ group_size = 8
 type = "grpo"
 
 # A small pass-rate-scaled penalty on length to prefer shorter episodes in mixed groups.
+
 [orchestrator.train.algo.length_penalty]
 type = "linear"
 num_output_tokens_weight = 0.01
@@ -29,11 +30,10 @@ env.agent.harness.id = "bash"
 # Fail hung rollouts so they do not hold in-flight slots and block the pipeline.
 env.agent.timeout.rollout = 10800
 
-[orchestrator.eval]
-interval = 25
-
-[[orchestrator.eval.source]]
+[[orchestrator.train.source]]
 name = "swebench-verified"
+trainable = false
+ratio = 0.05
 env.taskset.id = "swebench-verified"
 env.agent.harness.id = "bash"
 env.agent.timeout.rollout = 3600

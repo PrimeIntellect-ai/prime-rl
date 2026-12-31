@@ -723,9 +723,8 @@ def test_progress_throttles_counters_but_reports_phase_changes_immediately(monke
     o.controller = Mock()
     o.admin_plane = None
     o.progress = SimpleNamespace(step=4)
-    o.dispatcher = SimpleNamespace(inflight_train_count=3, inflight_eval_count=0)
+    o.dispatcher = SimpleNamespace(inflight_train_count=3)
     o.train_sink = SimpleNamespace(batch_progress=lambda: (5, 8))
-    o.eval_sink = None
     o.step_loop.since = 1.0
     clock = Mock(return_value=1.0)
     monkeypatch.setattr(orchestrator_module, "time", SimpleNamespace(perf_counter=clock))

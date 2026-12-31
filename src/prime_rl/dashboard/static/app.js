@@ -1369,19 +1369,20 @@ function buildSections(meta) {
       ...COMMON_REGEXES.map((r) => ({ regex: `${escRe(scope)}/${r}` })),
     ],
   });
-  const evalSection = (name, envPattern, configured = false, env = undefined) => ({
+  // RL validation sources log eval's metrics under valid/; their rollouts are train rollouts
+  const evalSection = (name, envPattern, configured = false, env = undefined, prefix = "eval") => ({
     name,
-    kind: "eval",
+    kind: prefix === "valid" ? "train" : "eval",
     env,
     configured,
     // avg@k is the mean reward over the same traces reward/mean averages, so it
     // stands alone as the score
     panels: [
-      { regex: `eval/${envPattern}/all/[^/]+/avg@.*`, split: true },
-      { regex: `eval/${envPattern}/effective/[^/]+/avg@.*`, split: true },
-      { regex: `eval/${envPattern}/all/cancelled/mean` },
-      ...COMMON_METRICS.map((m) => ({ regex: `eval/${envPattern}/${m}` })),
-      ...COMMON_REGEXES.map((r) => ({ regex: `eval/${envPattern}/${r}` })),
+      { regex: `${prefix}/${envPattern}/all/[^/]+/avg@.*`, split: true },
+      { regex: `${prefix}/${envPattern}/effective/[^/]+/avg@.*`, split: true },
+      { regex: `${prefix}/${envPattern}/all/cancelled/mean` },
+      ...COMMON_METRICS.map((m) => ({ regex: `${prefix}/${envPattern}/${m}` })),
+      ...COMMON_REGEXES.map((r) => ({ regex: `${prefix}/${envPattern}/${r}` })),
     ],
   });
   const sections = [];
@@ -1400,8 +1401,9 @@ function buildSections(meta) {
   // one section per env; the cross-env aggregate stays on the metrics tab
   if (trainEnvs.length) sections.push(...trainEnvs.map((e) => trainSection(`train/${e}`, `train/${e}`, e)));
   else sections.push(trainSection("train", "train/agg"));
-  if (evalEnvs.length) sections.push(...evalEnvs.map((e) => evalSection(`eval/${e}`, escRe(e), true, e)));
-  else sections.push(evalSection("eval", ".*"));
+  sections.push(...(meta.valid_envs || []).map((e) => evalSection(`valid/${e}`, escRe(e), true, e, "valid")));
+  // runs from before validation sources replaced RL's interval evals
+  sections.push(...evalEnvs.map((e) => evalSection(`eval/${e}`, escRe(e), true, e)));
   sections.push({ name: "stability", panels: STABILITY_METRICS.map((m) => ({ metric: m })) });
   sections.push({ name: "inference", panels: INFERENCE_PANELS.map((metrics) => ({ metrics })) });
   sections.push({ name: "performance", panels: PERFORMANCE_METRICS.map((m) => ({ metric: m })) });
@@ -2186,6 +2188,9 @@ function trainTilesHtml() {
     const scopes = envs.length ? envs.map((e) => [`train/${escRe(e)}`, e]) : [["train/agg", "train"]];
     for (const [scope, name] of scopes) trendTiles(`${scope}/effective/[^/]+/reward/mean`, () => `${name} reward`, fmtReward, { cls: " score" });
   }
+  if (f.kinds.train)
+    for (const env of (meta.valid_envs || []).filter((e) => !f.env || e === f.env))
+      trendTiles(`valid/${escRe(env)}/all/[^/]+/avg@\\d+`, (d) => `${env} valid ${d?.label ?? "avg@k"}`, fmtReward, { cls: " score", empty: true });
   if (f.kinds.eval)
     for (const env of evalEnvs) trendTiles(`eval/${escRe(env)}/all/[^/]+/avg@\\d+`, (d) => `${env} ${d?.label ?? "avg@k"}`, fmtReward, { cls: " score", empty: true });
   if (meta.type !== "sft" && f.kinds.train) {

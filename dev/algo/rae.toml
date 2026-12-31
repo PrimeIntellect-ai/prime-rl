@@ -31,17 +31,12 @@ env.player0.runtime.type = "subprocess"
 env.player1.harness.id = "null"
 env.player1.runtime.type = "subprocess"
 
-[orchestrator.eval]
-interval = 1
-
-[orchestrator.eval.select]
-limit = 16
-
-[orchestrator.eval.sampling]
-max_completion_tokens = 512
-
-[[orchestrator.eval.source]]
-name = "kuhn-poker"
+[[orchestrator.train.source]]
+name = "kuhn-poker-valid"
+trainable = false
+ratio = 0.25
+select.limit = 16
+sampling.max_completion_tokens = 512
 env.taskset.id = "kuhn-poker"
 env.player0.harness.id = "null"
 env.player0.runtime.type = "subprocess"

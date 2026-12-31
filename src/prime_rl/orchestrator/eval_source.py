@@ -1,6 +1,6 @@
 """EvalSource: trigger-driven, finite-per-epoch pull of eval examples.
 
-The policy watcher calls ``trigger(step)`` after each applied policy,
+The eval runner calls ``trigger(step)`` for each policy it evaluates,
 including startup. The dispatcher pulls via ``next_task()`` until
 ``bool(source) == False``. Constructed only when eval is configured."""
 
@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING
 import verifiers.v1 as vf
 from verifiers.v1.utils.eval import plan_rollouts
 
-from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.types import TaskRequest
 
 if TYPE_CHECKING:
@@ -23,7 +22,7 @@ if TYPE_CHECKING:
     from prime_rl.orchestrator.envs import EvalEnvs
 
 
-class EvalSource(Reconfigurable):
+class EvalSource:
     """Finite-per-epoch source of eval examples."""
 
     def __init__(
@@ -51,10 +50,6 @@ class EvalSource(Reconfigurable):
         # A fresh run evaluates the base policy. Resumed runs apply interval
         # rules to the loaded checkpoint and later policies.
         self.first_trigger = not is_resumed
-
-    def reconfigure(self, update: ConfigUpdate) -> None:
-        """New intervals apply from the next policy update; an epoch already queued runs out."""
-        self.intervals = dict(update.config.eval.intervals)
 
     def trigger(
         self, step: int, *, force: bool = False, completed: Iterable[SavedEpisode] = ()

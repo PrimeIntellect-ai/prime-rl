@@ -61,6 +61,7 @@ async def setup(
     run_config: BaseConfig | None = None,
     train_env_names: list[str] | None = None,
     eval_env_names: list[str] | None = None,
+    valid_env_names: list[str] | None = None,
     overview_flavor: Literal["rl", "sft", "eval"] = "rl",
 ) -> None:
     """Construct, initialize, and register one monitor per non-None config.
@@ -96,6 +97,7 @@ async def setup(
                     config=run_config,
                     train_env_names=train_env_names,
                     eval_env_names=eval_env_names,
+                    valid_env_names=valid_env_names,
                     overview_flavor=overview_flavor,
                 ),
             )

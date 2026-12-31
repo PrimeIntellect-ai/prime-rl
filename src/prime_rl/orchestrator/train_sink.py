@@ -414,13 +414,15 @@ class TrainSink(Reconfigurable):
         )
         env = self.train_envs.get(env_name)
         if not env.config.trainable:
-            # A continuous online eval: its groups only measure the policy. A shutdown drop stays open, so a
+            # A validation source: its groups only measure the policy. A shutdown drop stays open, so a
             # resume re-runs it.
             if cancellation is None or cancellation.reason != "shutdown":
                 group_size = self.group_size_for(group_id, env_name)
                 self._close([group_id])
                 cancelled = cancellation.count if cancellation is not None else 0
-                self.rollout_window.observe_eval(group, failures, cancelled, env_name=env_name, group_size=group_size)
+                self.rollout_window.observe_validation(
+                    group, failures, cancelled, env_name=env_name, group_size=group_size
+                )
             return
         traces = [trace for episode in group for trace in episode.traces]
         task_idx = next((trace.task.idx for trace in traces), None)
@@ -573,9 +575,10 @@ class TrainSink(Reconfigurable):
         """Transfer accumulated step statistics before shipment."""
         if not force:
             return None
-        if not self.rollout_window.groups and not self.rollout_window.metrics.counts and not self.rollout_window.evals:
+        window = self.rollout_window
+        if not window.groups and not window.metrics.counts and not window.validation:
             return None
-        window, self.rollout_window = self.rollout_window, RolloutWindow()
+        self.rollout_window = RolloutWindow()
         return window
 
     def discard_queued(self) -> None:

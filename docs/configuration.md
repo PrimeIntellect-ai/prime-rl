@@ -151,7 +151,7 @@ Omit `type` to keep the default variant.
 
 ### Environments
 
-Training and evaluation sources are arrays of tables. Set one source per environment; training sources can optionally carry sampling weights:
+Sources are arrays of tables. Set one source per environment; training sources can optionally carry sampling weights:
 
 ```toml
 [[orchestrator.train.source]]
@@ -168,16 +168,9 @@ ratio = 1  # default — 25% of batches
 env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
-
-[[orchestrator.eval.source]]
-name = "gsm8k-eval"
-env.taskset.id = "gsm8k"
-env.taskset.split = "test"
-env.agent.harness.id = "null"
-env.agent.runtime.type = "subprocess"
 ```
 
-Each source group — `[orchestrator.train]`, `[orchestrator.eval]`, the `[eval]` block of `sft` and the top level of `eval` — holds defaults for its sources. Every field that a group and its sources both have is a default: `env`, `sampling`, `select` and `group_size`, plus `algo` on the train group and `interval` on the eval groups of a training run. Each source inherits the fields that its group sets. One rule applies to all of them: nested blocks merge key by key, a source's own values win, and a block whose `type` (e.g. of `algo`) differs from the group's is the source's alone.
+Each source group — `[orchestrator.train]`, the `[eval]` block of `sft` and the top level of `eval` — holds defaults for its sources. Every field that a group and its sources both have is a default: `env`, `sampling`, `select` and `group_size`, plus `algo` on the train group (validation sources take none) and `interval` on the eval group of an `sft` run. Each source inherits the fields that its group sets. One rule applies to all of them: nested blocks merge key by key, a source's own values win, and a block whose `type` (e.g. of `algo`) differs from the group's is the source's alone.
 
 Sampling parameters use Verifiers' shared normalization: `max_tokens` and `max_completion_tokens` name the same limit, and `extra_body` parameters merge like top-level parameters. Agent overrides apply after source defaults; an explicit null clears an inherited parameter. Resolved sampling is recorded on each trace.
 
@@ -194,26 +187,23 @@ type = "grpo"
 env.taskset.id = "math"
 group_size = 32  # this source's own value wins over the group's 16
 
-[orchestrator.eval.env]
+[orchestrator.train.env]
 retries.rules = [
   {type = "ProviderError", max_retries = 3},
   {type = "SandboxError", max_retries = 3},
 ]
 timeout.episode = 7200
-
-[orchestrator.eval.select]  # evaluate 128 tasks of each taskset
-limit = 128
 ```
 
 The group `env` block holds only the knobs that every env and taskset has: `retries`, `timeout`, `max_concurrent_agents`, `interception`, and `taskset.task` and `taskset.system_prompt`. Ids and agents stay on each source. `select` picks which tasks of a source's taskset run: `include`/`exclude` by task `idx`/`ids`/`keys`/`names`, then `shuffle`, `skip` and `limit`, in that order.
 
-`ratio` is a training-source field: it defaults to `1` (equal weight per env), and values are relative weights normalized to probabilities across envs. Eval sources of a training run carry `interval` instead, the step interval at which they fire; a standalone eval has neither.
+`ratio` is a training-source field: it defaults to `1` (equal weight per env), and values are relative weights normalized to probabilities across envs. Eval sources of an `sft` run carry `interval` instead, the step interval at which they fire; a standalone eval has neither.
 
-A training source with `trainable = false` is a continuous online eval. It is drawn by `ratio` like the other training sources, so `ratio` sets its share of the groups drawn and so of rollout compute, and it runs with its own `group_size` and sampling on the policy that is live when each rollout runs. Its groups are never scored or trained on; its tasks cycle in order, one round after another (the `standard` sampler, unless its `curriculum.sampler` is set). It needs no step interval and no fixed checkpoint, and every step logs the groups that finished during it under `eval/{name}` (`avg@k`, `pass@k`), with the policy versions they started on in `eval/{name}/policy_version/{min,max}`. Its group size need not divide `batch_size`, and its name must differ from those of `[orchestrator.eval]` sources:
+A training source with `trainable = false` is a validation source, the online eval of an RL run. It is drawn by `ratio` like the other training sources, so `ratio` sets its share of the groups drawn and so of rollout compute, and it runs with its own `group_size` and sampling on the policy that is live when each rollout runs. Its groups are never scored or trained on, and it takes no `algo`; its tasks cycle in order, one round after another (the `standard` sampler, unless its `curriculum.sampler` is set). It needs no step interval and no fixed checkpoint: every step logs the groups that finished during it under `valid/{name}` (`avg@k`, `pass@k`), with the policy versions they started on in `valid/{name}/policy_version/{min,max}`. Its group size need not divide `batch_size`:
 
 ```toml
 [[orchestrator.train.source]]
-name = "gsm8k-online"
+name = "gsm8k-valid"
 ratio = 1  # 20% of the groups drawn, next to the two sources above
 group_size = 8
 trainable = false
@@ -225,7 +215,7 @@ env.agent.runtime.type = "subprocess"
 
 Everything environment lives under the `env` block (verifiers' `[env]` shape): `env.taskset` configures the v1 taskset, and each agent is a field on the env — `env.agent.harness` selects how the single-agent env's tasks are run, and per-run caps are per-agent (`env.agent.max_turns`, `env.agent.timeout`, `env.agent.max_output_tokens`). A multi-agent env declares its own seats (`env.<role>.*`).
 
-The same taskset can appear multiple times across train and eval (or with different settings) — useful for evaluating on a held-out split or comparing two configurations side by side. When it is reused, set a distinct `name` on each entry; `name` defaults to the taskset id and must be unique across all envs in the same group.
+The same taskset can appear multiple times (or with different settings) — e.g. a training split and a held-out validation split, or two configurations side by side. When it is reused, set a distinct `name` on each entry; `name` defaults to the taskset id and must be unique across all envs in the same group.
 
 ### Environment Variables
 

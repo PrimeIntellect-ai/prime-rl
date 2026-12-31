@@ -33,11 +33,10 @@ env.agent.harness.id = "null"
 env.agent.runtime = { type = "prime", cpu = 1, memory = 2 }
 env.agent.timeout.rollout = 3600
 
-[orchestrator.eval]
-interval = 25
-
-[[orchestrator.eval.source]]
+[[orchestrator.train.source]]
 name = "general-agent-heldout"
+trainable = false
+ratio = 0.05
 select.shuffle = true
 select.limit = 128
 group_size = 4

@@ -397,7 +397,7 @@ def test_groups_close_when_they_finalize_without_shipping():
     asyncio.run(run())
 
 
-def test_untrainable_groups_log_eval_metrics_and_never_train():
+def test_validation_groups_log_valid_metrics_and_never_train():
     async def run():
         closed, results = [], []
         s = sink(batch_size=1, closed=closed, trainable=False, on_result=results.append)
@@ -409,8 +409,8 @@ def test_untrainable_groups_log_eval_metrics_and_never_train():
 
         window = s.take_rollout_window(force=True)
         assert not any(key.startswith("train/") for key in window.metrics.to_dict())
-        metrics = window.eval_metrics()
-        assert metrics["eval/test/policy_version/min"] == metrics["eval/test/policy_version/max"] == 3.0
+        metrics = window.validation_metrics()
+        assert metrics["valid/test/policy_version/min"] == metrics["valid/test/policy_version/max"] == 3.0
         assert [value for key, value in metrics.items() if key.endswith("/all/agent/avg@1")] == [1.0]
 
     asyncio.run(run())

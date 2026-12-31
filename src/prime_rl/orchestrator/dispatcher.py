@@ -187,7 +187,7 @@ class Dispatcher:
     Pulls examples from ``TrainSource`` / ``EvalSource``, schedules episodes
     under shared capacity, and emits native verifier episodes to ``out_q``.
     The watcher drives ``on_version_pending`` around weight updates; the
-    orchestrator triggers eval epochs."""
+    eval runner triggers eval epochs."""
 
     def __init__(
         self,

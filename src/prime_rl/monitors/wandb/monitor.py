@@ -26,6 +26,7 @@ class WandbMonitor(Monitor):
         config: BaseConfig | None = None,
         train_env_names: list[str] | None = None,
         eval_env_names: list[str] | None = None,
+        valid_env_names: list[str] | None = None,
         overview_flavor: Literal["rl", "sft", "eval"] = "rl",
     ) -> None:
         import wandb
@@ -129,6 +130,7 @@ class WandbMonitor(Monitor):
                     train_envs=train_env_names or [],
                     eval_envs=eval_env_names or [],
                     flavor=overview_flavor,
+                    valid_envs=valid_env_names or [],
                 )
                 if url:
                     self.logger.info(f"Created W&B overview view - {url}")

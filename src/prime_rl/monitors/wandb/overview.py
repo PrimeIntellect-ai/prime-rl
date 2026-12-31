@@ -139,20 +139,24 @@ def train_section(name: str, scope: str) -> ws.Section:
     )
 
 
-def eval_section(name: str, env_pattern: str) -> ws.Section:
+def eval_section(name: str, env_pattern: str, prefix: str = "eval") -> ws.Section:
     # Same metrics as train, but eval's reward is the per-agent "avg@k" (dynamic k → regex).
-    # Everything is a regex so one section can also serve any env (env_pattern=".*").
+    # Everything is a regex so one section can also serve any env (env_pattern=".*"). RL validation
+    # sources log the same metrics under ``valid/``.
     return section(
         name,
-        regexes=[f"eval/{env_pattern}/all/[^/]+/avg@.*", f"eval/{env_pattern}/effective/[^/]+/avg@.*"]
-        + [f"eval/{env_pattern}/all/cancelled/mean"]
-        + [f"eval/{env_pattern}/{m}" for m in COMMON_METRICS]
-        + [f"eval/{env_pattern}/{r}" for r in COMMON_REGEXES],
+        regexes=[f"{prefix}/{env_pattern}/all/[^/]+/avg@.*", f"{prefix}/{env_pattern}/effective/[^/]+/avg@.*"]
+        + [f"{prefix}/{env_pattern}/all/cancelled/mean"]
+        + [f"{prefix}/{env_pattern}/{m}" for m in COMMON_METRICS]
+        + [f"{prefix}/{env_pattern}/{r}" for r in COMMON_REGEXES],
     )
 
 
 def build_sections(
-    train_envs: Sequence[str] = (), eval_envs: Sequence[str] = (), flavor: Literal["rl", "sft", "eval"] = "rl"
+    train_envs: Sequence[str] = (),
+    eval_envs: Sequence[str] = (),
+    flavor: Literal["rl", "sft", "eval"] = "rl",
+    valid_envs: Sequence[str] = (),
 ) -> list[ws.Section]:
     # A standalone eval run has no training signal: one section per eval env.
     if flavor == "eval":
@@ -178,13 +182,9 @@ def build_sections(
         sections = [train_section("train/agg", "train/agg")]
         sections += [train_section(f"train/{env}", f"train/{env}") for env in train_envs]
     else:
-        # Env names unknown (e.g. SFT): fall back to the aggregate.
+        # Env names unknown: fall back to the aggregate.
         sections = [train_section("train", "train/agg")]
-    if eval_envs:
-        sections += [eval_section(f"eval/{env}", re.escape(env)) for env in eval_envs]
-    else:
-        # Env names unknown (e.g. SFT): one regex section matching any eval env.
-        sections.append(eval_section("eval", ".*"))
+    sections += [eval_section(f"valid/{env}", re.escape(env), prefix="valid") for env in valid_envs]
     sections.append(section("stability", metrics=STABILITY_METRICS))
     sections.append(inference_section())
     sections.append(section("performance", metrics=PERFORMANCE_METRICS))
@@ -209,7 +209,7 @@ def list_views(entity: str, project: str) -> list[tuple[str, str]]:
 
 def view_signature(sections: Sequence[ws.Section]) -> tuple:
     train = sorted(s.name[len("train/") :] for s in sections if s.name.startswith("train/") and s.name != "train/agg")
-    evals = sorted(s.name[len("eval/") :] for s in sections if s.name.startswith("eval/"))
+    evals = sorted(s.name for s in sections if s.name.startswith(("eval/", "valid/")))
     panels = {
         (getattr(p.x, "name", p.x), tuple(getattr(m, "name", m) for m in p.y or ()), p.metric_regex)
         for s in sections
@@ -234,11 +234,12 @@ def ensure_overview_view(
     train_envs: Sequence[str] = (),
     eval_envs: Sequence[str] = (),
     flavor: Literal["rl", "sft", "eval"] = "rl",
+    valid_envs: Sequence[str] = (),
 ) -> str | None:
     """Ensure an overview saved view exists for this run's env set. Reuses an existing overview built
     for the same envs; when the env set is new, creates a fresh versioned view (``overview`` →
     ``overview-v2`` → …). Returns the URL of a newly created view, else None."""
-    sections = build_sections(train_envs, eval_envs, flavor)
+    sections = build_sections(train_envs, eval_envs, flavor, valid_envs)
     target = view_signature(sections)
     overviews = [(dn, iname) for dn, iname in list_views(entity, project) if dn == name or dn.startswith(f"{name}-v")]
     for _, internal_name in overviews:

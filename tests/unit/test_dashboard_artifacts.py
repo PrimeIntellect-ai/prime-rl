@@ -36,6 +36,7 @@ def test_standalone_components_populate_dashboard(tmp_path, monkeypatch):
             "source": [
                 {"name": "training-env", "env": {"taskset": {"id": "taskset"}}},
                 {"env": {"id": "paired-env", "taskset": {"id": "taskset"}}},
+                {"name": "held-out", "env": {"taskset": {"id": "taskset"}}, "trainable": False},
             ]
         },
         eval={"source": [{"env": {"taskset": {"id": "eval-env"}}}]},
@@ -53,6 +54,7 @@ def test_standalone_components_populate_dashboard(tmp_path, monkeypatch):
     assert metadata["model"] == "test-model"
     assert metadata["max_steps"] == 50
     assert metadata["train_envs"] == ["paired-env+taskset", "training-env"]
+    assert metadata["valid_envs"] == ["held-out"]
     assert metadata["eval_envs"] == ["eval-env"]
     assert server.list_configs("standalone")["files"] == [
         "orchestrator.toml",

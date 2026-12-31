@@ -31,7 +31,6 @@ from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorModelConfig, OrchestratorSection
 from prime_rl.configs.components.orchestrator.sources import (
     EvalSourcesConfig,
-    RLOnlineEvalConfig,
     ScheduledEvalConfig,
     TrainConfig,
     TrainSourceConfig,
@@ -1055,7 +1054,7 @@ def test_sources_inherit_the_group_fields_they_leave_unset(
     reloaded = EvalConfig.model_validate(config.model_dump(mode="json"))
     assert reloaded.source[1].model_dump() == b.model_dump()
 
-    online = RLOnlineEvalConfig.model_validate(
+    online = ScheduledEvalConfig.model_validate(
         {
             "interval": 5,
             "source": [
@@ -1091,8 +1090,8 @@ def test_train_sources_can_use_their_own_group_sizes():
 
 
 def test_untrainable_sources_fill_no_batch_and_cannot_train_alone():
-    def orchestrator(*sources: dict, **fields) -> OrchestratorConfig:
-        return OrchestratorConfig.model_validate({"batch_size": 16, "train": {"source": list(sources)}, **fields})
+    def orchestrator(*sources: dict) -> OrchestratorConfig:
+        return OrchestratorConfig.model_validate({"batch_size": 16, "train": {"source": list(sources)}})
 
     task = {"env": {"taskset": {"id": "reverse-text"}}}
     held_out = {**task, "name": "held-out", "trainable": False}
@@ -1100,8 +1099,6 @@ def test_untrainable_sources_fill_no_batch_and_cannot_train_alone():
     assert not orchestrator(task, {**held_out, "group_size": 3}).train.source[1].trainable
     with pytest.raises(ValidationError, match="must be trainable"):
         orchestrator(held_out)
-    with pytest.raises(ValidationError, match="share names"):
-        orchestrator(task, held_out, eval={"source": [{**task, "name": "held-out"}]})
 
 
 @pytest.mark.parametrize(
@@ -1161,18 +1158,7 @@ def test_policy_sources_accept_different_top_p_values():
 
     assert [source.sampling.top_k for source in config.train.source] == [10000, 10000]
     assert all(source.sampling.extra_body["extra_args"]["prl_replay"] for source in config.train.source)
-    data = config.model_dump(mode="json")
-    data["eval"] = {
-        "source": [
-            {"name": "nucleus", "env": {"taskset": {"id": "reverse-text"}}, "sampling": {"top_p": 0.95}},
-            {"name": "greedy", "env": {"taskset": {"id": "reverse-text"}}, "sampling": {"temperature": 0}},
-        ]
-    }
-    mixed = OrchestratorConfig.model_validate(data)
-    for source in mixed.eval.source:
-        assert source.sampling.top_k == -1
-        assert source.sampling.logprobs is None
-    assert OrchestratorConfig.model_validate_json(mixed.model_dump_json()) == mixed
+    assert OrchestratorConfig.model_validate_json(config.model_dump_json()) == config
 
 
 @pytest.mark.parametrize("frozen", [False, True])
@@ -2400,7 +2386,7 @@ def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
 
 
 def _rl_config_with_env_sources(tmp_path) -> RLConfig:
-    """A run with a launcher-managed train source, an eval source, and an externally served one."""
+    """A run with a launcher-managed train source, a validation source, and an externally served one."""
     return RLConfig.model_validate(
         {
             "output_dir": str(tmp_path / "run"),
@@ -2415,9 +2401,9 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
                             "env": {"taskset": {"id": "harbor"}},
                             "serve": {"address": "tcp://pool:5000"},
                         },
+                        {"name": "valid", "env": {"taskset": {"id": "harbor"}}, "trainable": False},
                     ]
                 },
-                "eval": {"source": [{"env": {"taskset": {"id": "harbor"}}}]},
             },
         }
     )
@@ -2459,16 +2445,17 @@ def test_rl_launcher_writes_exactly_the_components(tmp_path):
     components = dump_components(config)
     assert keys == list(components)
     # The externally served source gets no pool.
-    assert sorted(name for name in components if name.startswith("envs/")) == ["envs/eval/harbor", "envs/train/harbor"]
-    assert components["envs/eval/harbor"]["eval_only"]
+    assert sorted(name for name in components if name.startswith("envs/")) == ["envs/train/harbor", "envs/train/valid"]
+    # A validation source keeps no training samples
+    assert components["envs/train/valid"]["eval_only"]
     assert not components["envs/train/harbor"]["eval_only"]
-    assert env_worker_pool_names(keys, "train") == env_worker_pool_names(keys, "eval") == ["harbor"]
+    assert env_worker_pool_names(keys, "train") == ["harbor", "valid"]
     for name, component in components.items():
         assert json.loads((cfg_dir / f"{name}.json").read_text()) == component
     # Each pool listens on a fixed port, which the orchestrator connects to on each of the pool's hosts.
-    assert components["envs/train/harbor"]["port"] != components["envs/eval/harbor"]["port"]
+    assert components["envs/train/harbor"]["port"] != components["envs/train/valid"]["port"]
     assert components["orchestrator"]["env_worker_pool_ports"] == {
-        key: components[key]["port"] for key in ("envs/train/harbor", "envs/eval/harbor")
+        key: components[key]["port"] for key in ("envs/train/harbor", "envs/train/valid")
     }
     assert env_worker_pool_command(cfg_dir, "train", "harbor") == [
         "env-worker-pool",
@@ -2963,12 +2950,17 @@ MULTI_NODE_RL = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 
 PD_INFERENCE = {"deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1}}
 
 
-RL_EVAL = {"eval": {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}}
+REVERSE_TEXT_SOURCE = {"env": {"taskset": {"id": "reverse-text"}}}
+RL_VALID = {
+    "train": {
+        "source": [REVERSE_TEXT_SOURCE, {**REVERSE_TEXT_SOURCE, "name": "reverse-text-valid", "trainable": False}]
+    }
+}
 PRETRAIN_DATA = {"data": {"source": [{"name": "a", "path": "a"}]}}
 MODELEXPRESS = {"port": 9000}
 ENTRYPOINTS = {
     "rl": lambda: rl_config(),
-    "rl-inference-eval": lambda: rl_config(inference={}, orchestrator=RL_EVAL),
+    "rl-inference-valid": lambda: rl_config(inference={}, orchestrator=RL_VALID),
     "rl-control": lambda: rl_config(inference={}, trainer={"control": {}}, orchestrator={"control": {}}),
     "rl-multi-node": lambda: rl_config(deployment=MULTI_NODE_RL, inference={}, slurm={}),
     "rl-multi-node-pd": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_INFERENCE, slurm={}),

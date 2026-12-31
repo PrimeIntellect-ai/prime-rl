@@ -95,10 +95,11 @@ class TrainSourceConfig(EnvConfig):
     """Sampling weight for this environment in the buffer. Relative weights are normalized to probabilities across envs (e.g. [1, 1] and [0.5, 0.5] are equivalent)."""
 
     trainable: bool = True
-    """Whether this source's rollouts train. An untrainable source is a continuous online eval: it is drawn by
-    ``ratio`` like any training source, with its own ``group_size`` and sampling, on the policy that is live when
-    each rollout runs. Its groups are never scored or trained on, and its results log at every step under
-    ``eval/{name}``. Its tasks cycle in order (the standard sampler) unless its curriculum sets a sampler."""
+    """Whether this source's rollouts train. An untrainable source is a validation source, the online eval of an
+    RL run: it is drawn by ``ratio`` like any training source, with its own ``group_size`` and sampling, on the
+    policy that is live when each rollout runs. Its groups are never scored or trained on, and its results log at
+    every step under ``valid/{name}``. Its tasks cycle in order (the standard sampler) unless its curriculum sets a
+    sampler. It has no algorithm: the group's ``algo`` does not apply to it."""
 
     group_size: Annotated[int, Live()] = Field(1, ge=1)
     """Rollouts generated per example for GRPO group-relative advantages. Overrides the
@@ -116,11 +117,10 @@ class TrainSourceConfig(EnvConfig):
     fields keeps the group's curriculum for the rest."""
 
     @model_validator(mode="after")
-    def validate_untrainable_policy(self):
-        if not self.trainable and self.algo.rollout_model != "policy":
-            raise ValueError(
-                f"Untrainable source '{self.resolved_name}' evaluates the policy: unset algo.rollout_model"
-            )
+    def drop_untrainable_algo(self):
+        # An untrainable source trains nothing and samples the policy: it inherits no algorithm.
+        if not self.trainable:
+            self.algo = GRPOAlgoConfig()
         return self
 
     @model_validator(mode="after")
@@ -275,7 +275,7 @@ class EvalSourcesConfig(SourceGroupConfig):
         if not self.source:
             raise ValueError(
                 "At least one eval source is required. Add a source block "
-                "(e.g. [[source]] or [[orchestrator.eval.source]]) or drop the eval block entirely to disable eval."
+                "(e.g. [[source]] or [[eval.source]]) or drop the eval block entirely to disable eval."
             )
         return self
 
@@ -312,8 +312,3 @@ class ScheduledEvalConfig(EvalSourcesConfig):
     def intervals(self) -> dict[str, int]:
         """Step interval per eval env, by resolved name."""
         return {source.resolved_name: source.interval for source in self.source}
-
-
-class RLOnlineEvalConfig(ScheduledEvalConfig):
-    """The ``[orchestrator.eval]`` block: online evals against the orchestrator's
-    inference pool, on the policy the train rollouts see."""
