@@ -75,7 +75,7 @@ def _mx_cast_rows_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    e = tl.program_id(axis=0)
+    e = tl.program_id(axis=0).to(tl.int64)  # all experts' weights can hold more than 2**31 elements
     pid_c = tl.program_id(axis=1)
     pid_r = tl.program_id(axis=2)
     r = pid_r * BLOCK_R + tl.arange(0, BLOCK_R)
