@@ -133,6 +133,11 @@ def _patch_qwen4_config_loading() -> None:
             return config_dict, config
 
         adapted = copy.deepcopy(config_dict)
+        # vLLM keys Qwen4Exp behaviour on the architecture name (e.g. the node-local Engram DP group that lets
+        # co-located DP ranks share one host PLE table), so present the checkpoint under its native names.
+        adapted["architectures"] = [
+            arch.replace("Qwen4Moe", "Qwen4Exp") for arch in adapted.get("architectures") or []
+        ]
         from_dict_kwargs = dict(vllm_config_utils.without_trust_remote_code(kwargs))
         from_dict_kwargs.pop("hf_overrides", None)
         from_dict_kwargs.setdefault("local_files_only", huggingface_hub.constants.HF_HUB_OFFLINE)
