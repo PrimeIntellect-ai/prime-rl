@@ -48,7 +48,8 @@ class HostMemorySender(ModelExpressWeightSender):
 
     def _retire(self) -> None:
         """Wait for the engines that still read the last version, before its memory takes the next one. One that died
-        does not renew its lease, so only engines that go on reading take long."""
+        does not renew its lease, so only engines that go on reading take long. A lease protects the memory of all
+        ranks, and nobody gets a new one now, so once one rank may go on, all may."""
         assert self._control is not None or not self.world.is_master
         if self.world.is_master:
             self._control.delete_weight_version(self._offered.version_id)
@@ -58,7 +59,7 @@ class HostMemorySender(ModelExpressWeightSender):
             try:
                 return self._release(self._offered)
             except grpc.RpcError as error:
-                # ModelExpress itself waits 30 seconds, and its last request can run out of time
+                # ModelExpress itself tries for 30 seconds, every 50 ms, and its last request can run out of time
                 is_leased = error.details() == "weight version has an active lease"
                 if not is_leased and error.code() is not grpc.StatusCode.DEADLINE_EXCEEDED:
                     raise

@@ -10,7 +10,7 @@ import json
 import threading
 import uuid
 from collections import defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from math import prod
 from typing import Iterator, NamedTuple
 
@@ -100,8 +100,7 @@ class TrainerMemory:
 
     @contextmanager
     def buffers(self, version_uid: str) -> Iterator[dict[str, RemoteBuffer]]:
-        """The memory of a version. The trainer leaves it as it is until the block ends, if ``renew`` is called within
-        ``LEASE_S`` seconds."""
+        """The memory of a version. The trainer leaves it as it is until the block ends."""
         model = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version.model_name
         worker = pb.WorkerRegistration(worker_id=self._worker_id, role=pb.WORKER_ROLE_GENERATOR, model_name=model)
         lease = {"version_id": version_uid, "worker_id": self._worker_id}
@@ -123,7 +122,9 @@ class TrainerMemory:
         holder.start()
         try:
             listed = self._service.ListWeightVersionShards(pb.ListWeightVersionShardsRequest(version_id=version_uid))
-            yield {name: buffer for shard in listed.shards for name, buffer in self._buffers_of(shard).items()}
+            # Layouts are read once and then found by the place of their buffer, so that must not change
+            shards = sorted(listed.shards, key=lambda shard: shard.logical_shard_id)
+            yield {name: buffer for shard in shards for name, buffer in self._buffers_of(shard).items()}
         finally:
             is_done.set()
             holder.join()

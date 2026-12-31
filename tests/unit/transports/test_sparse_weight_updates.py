@@ -318,10 +318,10 @@ def test_a_slow_read_keeps_its_lease_and_its_error(monkeypatch):
     service.ListWeightVersionShards.return_value.shards = shards
     memory = object.__new__(TrainerMemory)
     memory._service, memory._worker_id = service, "engine"
-    memory._parts = lambda shard: [shard.logical_shard_id]
+    memory._buffers_of = lambda shard: {shard.logical_shard_id: None}
 
-    with pytest.raises(ValueError, match="the read failed"), memory.open("version") as parts:
-        assert parts == ["a", "b"]
+    with pytest.raises(ValueError, match="the read failed"), memory.buffers("version") as buffers:
+        assert list(buffers) == ["a", "b"]
         time.sleep(0.7)
         assert service.RegisterVersionLease.call_count >= 3
         raise ValueError("the read failed")
