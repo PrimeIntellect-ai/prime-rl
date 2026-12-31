@@ -19,6 +19,7 @@ def apply_shared_vllm_patches():
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading, patch_shared_ple_capture
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
+    from prime_rl.inference.vllm.shared_ple import patch_shared_host_ple
     from prime_rl.utils.nixl import allow_transfers_without_network
 
     TokenizerRegistry.register("intellect4", "vllm.tokenizers.hf", "CachedHfTokenizer")
@@ -29,6 +30,7 @@ def apply_shared_vllm_patches():
     patch_qwen38_weight_loading()
     patch_shared_ple_capture()
     patch_qwen4_moe()
+    patch_shared_host_ple()
     _patch_fi1s_cutedsl()
     _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()

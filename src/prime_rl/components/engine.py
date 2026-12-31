@@ -11,6 +11,7 @@ from prime_rl.components.mooncake import mooncake_client_context
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.endpoints import WILDCARD_HOSTS
 from prime_rl.configs.components.engine import MODELEXPRESS_BASE_PORTS, NIXL_SIDE_CHANNEL_BASE_PORT, EngineConfig
+from prime_rl.inference.vllm.shared_ple import SHARED_PLE_KEY_VAR, remove_shared_tables
 from prime_rl.utils.config import cli
 from prime_rl.utils.logger import get_logger, setup_logger
 from prime_rl.utils.pathing import attempt_run_dir
@@ -145,6 +146,8 @@ def serve_per_rank(config: EngineConfig) -> int:
         try:
             stop_process_groups(processes, timeout=stop_timeout)
         finally:
+            if key := os.environ.get(SHARED_PLE_KEY_VAR):
+                remove_shared_tables(key)
             signal.signal(signal.SIGTERM, previous_handler)
 
 
