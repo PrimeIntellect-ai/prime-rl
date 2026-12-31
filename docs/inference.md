@@ -141,6 +141,14 @@ num_replicas = 2  # the job runs on num_nodes * num_replicas nodes
 enable_expert_parallel = true
 ```
 
+A `data_parallel_size` that divides a node's ranks splits each node into independent expert parallel groups of that size. Smaller groups wait less for each other's prefill steps, at the cost of more expert weights per GPU. For example, two EP-4 groups on each 8-GPU node:
+
+```toml
+[inference.vllm]
+enable_expert_parallel = true
+data_parallel_size = 4
+```
+
 ## P/D Disaggregation
 
 This is the most advanced deployment shape. It allows you to disaggregate the prefill and decode stages, with KV cache flowing between them. This is useful for large scale deployments, where there are high requirements on latency, such as agentic workflows spanning 100s of turns.

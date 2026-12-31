@@ -45,9 +45,10 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
     """The API servers of a ``server_per_rank`` engine on this node, one per local data parallel rank.
 
     vLLM's external load balancing runs a server per rank, so the router sees every rank. An expert parallel
-    engine forms one data parallel group over ``nodes_per_group`` nodes, rooted on the group's first node. Any other
-    engine, also a disaggregated role, runs independent single-rank servers: vLLM rejects external data parallel
-    ranks for a dense model.
+    engine forms one data parallel group over ``nodes_per_group`` nodes, rooted on the group's first node, or, when
+    its ``data_parallel_size`` is below the ranks per node, several groups on each node, each with its own handshake
+    port. Any other engine, also a disaggregated role, runs independent single-rank servers: vLLM rejects external
+    data parallel ranks for a dense model.
     """
     vllm = config.vllm
     servers = vllm.data_parallel_size_local
@@ -56,7 +57,7 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
         raise ValueError(f"{servers} servers of {gpus_per_server} GPUs each do not fit on the GPUs {gpus}")
     group_size = vllm.data_parallel_size
     grouped = group_size > 1 and vllm.enable_expert_parallel
-    nodes_per_group = group_size // servers if grouped else 1
+    nodes_per_group = max(group_size // servers, 1) if grouped else 1
     rank_in_group = wiring.node_rank % nodes_per_group
     head = wiring.own_ip
     if rank_in_group > 0:
@@ -71,10 +72,12 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
         data["server"]["port"] = config.server.port + k
         data["vllm"] |= {"data_parallel_size": 1, "data_parallel_size_local": 1, "api_server_count": 1}
         if grouped:
+            group, rank = divmod(rank_in_group * servers + k, group_size)
             data["vllm"] |= {
                 "data_parallel_size": group_size,
-                "data_parallel_rank": rank_in_group * servers + k,
+                "data_parallel_rank": rank,
                 "data_parallel_address": head,
+                "data_parallel_rpc_port": vllm.data_parallel_rpc_port + group,
             }
         env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, server_gpus))}
         if config.pd_kv_transfer is not None:

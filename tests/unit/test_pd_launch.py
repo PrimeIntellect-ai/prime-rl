@@ -179,6 +179,22 @@ def test_a_group_spanning_nodes_runs_a_server_per_rank_rooted_on_its_first_node(
         assert (server.config.vllm.data_parallel_size, server.config.vllm.data_parallel_rank) == (1, None)
 
 
+def test_expert_parallel_groups_within_a_node_get_their_own_ranks_and_handshake_ports():
+    """data_parallel_size 4 on an 8-GPU node runs two independent EP-4 groups, both rooted on the node."""
+    config = InferenceConfig(
+        deployment={"type": "multi_node", "num_nodes": 1},
+        vllm={"enable_expert_parallel": True, "data_parallel_size": 4},
+        slurm={},
+    )
+    engine = config.components()["engine"]
+    servers = rank_servers(engine, Wiring({"engine": ["node-0"]}, "engine", 0), list(range(8)))
+    assert [server.config.vllm.data_parallel_rank for server in servers] == [0, 1, 2, 3] * 2
+    port = engine.vllm.data_parallel_rpc_port
+    assert [server.config.vllm.data_parallel_rpc_port for server in servers] == [port] * 4 + [port + 1] * 4
+    assert {server.config.vllm.data_parallel_size for server in servers} == {4}
+    assert [server.config.server.port for server in servers] == [engine.server.port + k for k in range(8)]
+
+
 @pytest.mark.parametrize("expert_parallel", [False, True])
 def test_pd_ranks_form_one_external_lb_group_only_with_expert_parallel(tmp_path: Path, expert_parallel: bool):
     """vLLM rejects external-LB data parallel ranks for a dense model, so P/D ranks join one external-LB group only
