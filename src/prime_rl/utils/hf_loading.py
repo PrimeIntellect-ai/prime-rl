@@ -58,6 +58,26 @@ SAFETENSORS_DTYPES = {
     "U64": torch.uint64,
     "U8": torch.uint8,
 }
+QUANTIZED_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2, torch.int8, torch.uint8)
+
+
+def reject_quantized_weights(snapshot_path: Path) -> None:
+    """Raise if the snapshot stores weights as FP8 or INT8, whose raw values would load as if they were the weights.
+    DeepSeek's format, a ``.scale`` next to each weight, is left to the ops of ``models/dequantize.py``."""
+    index = _index_safetensors(snapshot_path)
+    quantized = [
+        key
+        for key, source in index.items()
+        if key.endswith(".weight")
+        and source.dtype in QUANTIZED_DTYPES
+        and key.removesuffix(".weight") + ".scale" not in index
+    ]
+    if quantized:
+        raise ValueError(
+            f"{snapshot_path} stores {len(quantized)} weights quantized, e.g. {quantized[0]} "
+            f"({index[quantized[0]].dtype}). Train from the model's BF16 weights: use its BF16 release, or convert an "
+            "FP8 one with tools/convert_fp8_to_bf16.py."
+        )
 
 
 def load_converted_state_dict(

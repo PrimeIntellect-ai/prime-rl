@@ -80,7 +80,7 @@ from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
 from prime_rl.utils.cp import CPLayout
-from prime_rl.utils.hf_loading import load_converted_state_dict
+from prime_rl.utils.hf_loading import load_converted_state_dict, reject_quantized_weights
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
 from prime_rl.utils.weights import load_state_dict_keys
@@ -825,6 +825,7 @@ def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig, *, materializ
             f"Loading model weights from path {config.name}, skipping snapshot download. If this is not expected, please remove the directory {config.name} and run again"
         )
         snapshot_path = Path(config.name)
+    reject_quantized_weights(snapshot_path)
 
     model_state_dict = model.state_dict()
     to_prime = snapshot_converts_to_prime(model, dict.fromkeys(load_state_dict_keys(snapshot_path)), model_state_dict)
