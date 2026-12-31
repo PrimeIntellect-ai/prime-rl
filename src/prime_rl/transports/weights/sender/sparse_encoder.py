@@ -400,8 +400,12 @@ class SparseEncoder:
                 pieces[WIRE_NAMES[dtype], held, "", is_scattered].append((piece, source))
             if MXFP8 in formats:
                 _, block = SCALE_BLOCKS[MXFP8]
-                if shape[-1] % block or dtype != torch.bfloat16:
+                if not shape or shape[-1] % block or dtype != torch.bfloat16:
                     raise ValueError(f"{name} ({dtype}, {shape}) cannot be in MXFP8")
+                if start % block or count % block:
+                    raise NotImplementedError(
+                        f"The trainer cuts {name} inside of MXFP8 blocks (start={start}, count={count})"
+                    )
                 values, scales = quantized_names(name, MXFP8)
                 pieces["F8_E4M3", held, MXFP8, is_scattered].append((piece._replace(name=values), source))
                 blocks = Piece(scales, (*shape[:-1], shape[-1] // block), start // block, count // block)

@@ -159,8 +159,10 @@ class Layout:
     def page_places(self) -> np.ndarray:
         """Each page's first element in the copy of all weights, where the pieces follow one another, and its end."""
         sizes = np.full(len(self.page_pieces), PAGE)
+        pages = np.diff(self.first_pages)
+        nonempty = pages > 0
         ends = np.array([piece.count for piece in self.pieces], np.int64)
-        sizes[self.first_pages[1:] - 1] = ends - (np.diff(self.first_pages) - 1) * PAGE
+        sizes[self.first_pages[1:][nonempty] - 1] = ends[nonempty] - (pages[nonempty] - 1) * PAGE
         return np.concatenate([[0], np.cumsum(sizes)])
 
     @cached_property
