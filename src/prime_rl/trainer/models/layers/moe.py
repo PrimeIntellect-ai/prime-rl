@@ -148,9 +148,12 @@ class GroupedExperts(nn.Module):
         return self.compute(self, x, *routing)
 
     def init_weights(self, init_std: float):
-        for weight in (self.gate_proj, self.up_proj, self.gate_up_proj, self.down_proj):
-            if weight is not None:
-                nn.init.trunc_normal_(weight, mean=0.0, std=init_std)
+        with torch.no_grad():
+            for weight in (self.gate_proj, self.up_proj, self.gate_up_proj, self.down_proj):
+                if weight is not None:
+                    # PyTorch's rejection-sampling trunc_normal_ evaluates mask.any(), which redistributes a 2D-sharded
+                    # DTensor to Replicate and allocates the full unsharded bool mask on every rank.
+                    weight.normal_(0.0, init_std).clamp_(-2.0, 2.0)
         for bias in (self.gate_proj_bias, self.up_proj_bias, self.down_proj_bias):
             if bias is not None:
                 nn.init.zeros_(bias)

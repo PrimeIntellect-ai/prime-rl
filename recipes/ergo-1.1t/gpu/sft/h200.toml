@@ -1,17 +1,16 @@
-# 8-node H200 overlay for sft.toml: 64 H200s at 128k context, ep=32, cp=8, Muon + full CPU offload,
-# FP8 blockwise dense linears + DeepGEMM FP8 routed experts.
-#
-# Memory per node: 32.2 GiB/GPU BF16 compute weights; 1.26 TiB/node host RAM (out of ~2.86 TiB usable).
+# 6-node H200 overlay for sft.toml: 48 H200s at 128k context, ep=16, cp=8, Muon + full CPU offload,
+# FP8 blockwise dense linears + DeepGEMM FP8 routed experts. Reuses the minimal 6-node Muon trainer
+# fitted for gpu/rl/h200.toml (19.7k tok/s, 108.6 GiB peak allocated, ~1.90 TiB/node host RAM).
 #
 #   uv run sft @ recipes/ergo-1.1t/sft.toml @ recipes/ergo-1.1t/gpu/sft/h200.toml @ recipes/data/sft/math.toml
 
 [deployment]
 type = "multi_node"
-num_train_nodes = 8
+num_train_nodes = 6
 
 [model]
 cp = 8
-ep = 32
+ep = 16
 offload = "full"
 ac_offloading = "None"
 
@@ -22,5 +21,5 @@ type = "fp8"
 type = "deepgemm_fp8"
 
 [data]
-batch_size = 8
+batch_size = 6
 micro_batch_size = 1
