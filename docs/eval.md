@@ -19,7 +19,7 @@ This page covers `uv run eval` — evaluating a model in one or more environment
 
 ## Launch
 
-By default the model is served by Prime Inference; authenticate with `PRIME_API_KEY` or `prime login`:
+Install the environments you evaluate first (see [Installation](overview.md#installation)). By default the model is served by Prime Inference; authenticate with `PRIME_API_KEY` or `prime login`:
 
 ```bash
 uv run eval gsm8k -n 32 -r 4 -c 8                                   # Prime Inference

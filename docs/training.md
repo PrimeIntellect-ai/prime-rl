@@ -113,9 +113,10 @@ the first pool, then counting up). Set another `env_worker_pool_port` to run two
 
 ### Launch
 
-The minimal RL run trains an SFT-warmed `Qwen3-0.6B` on the `reverse-text` task — the env is bundled with the [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) submodule, so nothing else needs to be installed:
+The minimal RL run trains an SFT-warmed `Qwen3-0.6B` on the `reverse-text` task — the env ships in the [`verifiers`](https://github.com/PrimeIntellect-ai/verifiers) submodule, and the first command installs it (see [Installation](overview.md#installation)):
 
 ```bash
+uv sync --all-extras --package prime-rl --package reverse-text
 uv run rl @ dev/examples/reverse-text/rl.toml
 ```
 
@@ -313,7 +314,7 @@ See [Algorithms § Multi-Turn Trajectories](algorithms.md#multi-turn-trajectorie
 
 ### Launch
 
-The minimal SFT run trains `Qwen3-0.6B` on the `reverse-text` SFT dataset:
+The minimal SFT run trains `Qwen3-0.6B` on the `reverse-text` SFT dataset. Its online evals use the same env as the [RL run](#launch):
 
 ```bash
 uv run sft @ dev/examples/reverse-text/sft.toml --monitors.wandb
