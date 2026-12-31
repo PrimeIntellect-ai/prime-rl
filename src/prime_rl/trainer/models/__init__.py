@@ -12,6 +12,7 @@ from prime_rl.trainer.models.afmoe import AfmoeConfig
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL
 from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
+from prime_rl.trainer.models.ergo import ErgoConfig
 from prime_rl.trainer.models.glm4_moe import Glm4MoeConfig
 from prime_rl.trainer.models.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from prime_rl.trainer.models.glm_moe_dsa import GlmMoeDsaConfig
@@ -48,6 +49,7 @@ AutoConfig.register("afmoe", AfmoeConfig, exist_ok=True)
 AutoConfig.register("deepseek_v4", DeepseekV4Config, exist_ok=True)
 AutoConfig.register("deepseek_v41", DeepseekV41Config, exist_ok=True)
 AutoConfig.register("deepseek_v41_text", DeepseekV41TextConfig, exist_ok=True)
+AutoConfig.register("ergo", ErgoConfig, exist_ok=True)
 AutoConfig.register("glm4_moe", Glm4MoeConfig, exist_ok=True)
 AutoConfig.register("glm5_next", Glm5NextConfig, exist_ok=True)
 AutoConfig.register("glm5_next_text", Glm5NextTextConfig, exist_ok=True)
@@ -85,6 +87,7 @@ _CUSTOM_CAUSAL_LM_MODELS: tuple[tuple[type[PretrainedConfig], str], ...] = (
     (DeepseekV4Config, "deepseek_v4.DeepseekV4ForCausalLM"),
     (DeepseekV41Config, "deepseek_v41.DeepseekV41ForCausalLM"),
     (DeepseekV41TextConfig, "deepseek_v41.DeepseekV41ForCausalLM"),
+    (ErgoConfig, "ergo.ErgoForCausalLM"),
     (Glm4MoeConfig, "glm4_moe.Glm4MoeForCausalLM"),
     (Glm5NextTextConfig, "glm5_next.Glm5NextForCausalLM"),
     (Glm5NextConfig, "glm5_next.Glm5NextForCausalLM"),

@@ -28,6 +28,8 @@ def apply_shared_vllm_patches():
     monkey_patch_lora_on_latent_moe_projections()
     _patch_qwen35_moe_lora_format()
     monkey_patch_minimax_m2_think_end_passthrough()
+    monkey_patch_disable_ergo_strict_thinking()
+    monkey_patch_ergo_fallback_experts_hook()
     monkey_patch_aux_output_deferred_head_rows()
     monkey_patch_clamp_kv_offload_loads_for_routed_experts()
     monkey_patch_kv_xfer_finished_tolerate_freed()
@@ -1535,3 +1537,72 @@ def monkey_patch_trtllm_bf16_swiglu_clamp():
         original_lora_init(self, moe_config, quant_config)
 
     TrtLlmBf16LoRAExperts.__init__ = lora_init
+
+
+def monkey_patch_disable_ergo_strict_thinking():
+    """Stop vLLM from auto-appending Ergo's strict-thinking logits processor.
+
+    ``ErgoForCausalLMConfig.verify_and_update_model_config`` appends
+    ``ErgoStrictThinkingLogitsProcessor`` whenever ``tokenizer_mode == "ergo"``.
+    That processor masks every special token except ``<ctrl2>`` (including
+    ``<eos>``) to ``-inf`` inside thinking spans, which skews processed logprobs
+    relative to the unmasked trainer policy and triggers a vLLM startup error
+    when ``return_sampling_mask = True``.
+
+    Stripping only the auto-appended processor preserves ``ErgoTokenizer`` (used
+    by vLLM's ``ergo`` renderer and tool parser), keeps any other updates from
+    the upstream hook, and still honors an explicitly configured processor.
+    """
+    try:
+        from vllm.model_executor.models.config import ERGO_STRICT_THINKING, ErgoForCausalLMConfig
+    except ImportError:
+        return
+
+    original = ErgoForCausalLMConfig.verify_and_update_model_config
+    if getattr(original, "_prime_rl_no_strict_thinking", False):
+        return
+
+    def _verify_and_update_model_config(model_config) -> None:
+        original_processors = model_config.logits_processors
+        had_explicit = ERGO_STRICT_THINKING in (original_processors or ())
+        original(model_config)
+        if not had_explicit and model_config.logits_processors:
+            filtered = [p for p in model_config.logits_processors if p != ERGO_STRICT_THINKING]
+            model_config.logits_processors = filtered if filtered else (None if original_processors is None else [])
+
+    _verify_and_update_model_config._prime_rl_no_strict_thinking = True
+    ErgoForCausalLMConfig.verify_and_update_model_config = staticmethod(_verify_and_update_model_config)
+
+
+def monkey_patch_ergo_fallback_experts_hook():
+    """Allow Ergo's post-GEMM2 RMSNorm hook on ``TritonOrDeepGemmExperts`` (Hopper FP8).
+
+    ``Fp8MoeBackend.DEEPGEMM`` wraps ``DeepGemmExperts`` and ``TritonExperts`` in
+    ``TritonOrDeepGemmExperts``. Both inner implementations already support
+    ``post_gemm2_hook`` and appear in ``ErgoMoE``'s hookable list, but
+    ``ErgoMoE.process_weights_after_loading`` checks ``isinstance`` on the outer
+    wrapper and raises ``NotImplementedError``. Forward the hook to both branches.
+    """
+    try:
+        from vllm.model_executor.layers.fused_moe.experts.triton_deep_gemm_moe import TritonOrDeepGemmExperts
+        from vllm.models.ergo.nvidia.moe import ErgoMoE
+    except ImportError:
+        return
+
+    original = ErgoMoE.process_weights_after_loading
+    if getattr(original, "_prime_rl_fallback_experts_hook", False):
+        return
+
+    def _process_weights_after_loading(self) -> None:
+        quant_method = self.experts.routed_experts.quant_method
+        moe_kernel = getattr(quant_method, "moe_kernel", None)
+        experts = None if moe_kernel is None else moe_kernel.fused_experts
+        if isinstance(experts, TritonOrDeepGemmExperts):
+            experts.post_gemm2_hook = self._finalize_routes
+            experts.experts.post_gemm2_hook = self._finalize_routes
+            experts.fallback_experts.post_gemm2_hook = self._finalize_routes
+            return
+        original(self)
+
+    _process_weights_after_loading._prime_rl_fallback_experts_hook = True
+    ErgoMoE.process_weights_after_loading = _process_weights_after_loading

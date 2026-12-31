@@ -25,6 +25,8 @@ class SonicMoEExpertCompute:
             )
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("SonicMoE requires bias-free experts.")
+        if experts.output_norm is not None:
+            raise ValueError("SonicMoE does not support expert output norms.")
 
     def __call__(
         self,

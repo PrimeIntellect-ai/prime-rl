@@ -177,6 +177,8 @@ def muon_param_groups(
     def muon_enabled(n: str, p: nn.Parameter) -> bool:
         if p.ndim < 2:
             return False
+        if n in norm_param_names:
+            return False
         if "lm_head" in n or "embed_tokens" in n or n in ngram_table_names:
             return False
         if _is_vision_param(n):

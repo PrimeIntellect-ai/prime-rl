@@ -42,6 +42,7 @@ from prime_rl.trainer.models.deepseek_v4 import DeepseekV4Config
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4HashRouter
 from prime_rl.trainer.models.deepseek_v41 import DeepseekV41Config, DeepseekV41TextConfig
 from prime_rl.trainer.models.dequantize import dequantize_weight
+from prime_rl.trainer.models.ergo import ErgoConfig
 from prime_rl.trainer.models.fusions import apply_model_fusions
 from prime_rl.trainer.models.glm4_moe import Glm4MoeConfig
 from prime_rl.trainer.models.glm5_next import Glm5NextTextConfig
@@ -178,6 +179,15 @@ def scale_latent_projections(model: torch.nn.Module) -> None:
     for name, param in model.named_parameters():
         if name.endswith(("fc1_latent_proj.weight", "fc2_latent_proj.weight")):
             param.normal_(0.0, param.shape[1] ** -0.5)
+
+
+@torch.no_grad()
+def scale_ergo_expert_output_norms(model: torch.nn.Module) -> None:
+    """`randomize` treats 2-D tensors as weight matrices (std 0.02), which would shrink Ergo's per-expert RMSNorm
+    scales 50x below the shared expert's. Draw them like the 1-D norms."""
+    for name, param in model.named_parameters():
+        if name.endswith("experts.output_norm.weight"):
+            param.uniform_(0.5, 1.5)
 
 
 @torch.no_grad()
@@ -712,6 +722,30 @@ CASES = [
         max_abs=0.02,
         mismatch_kl=1e-5,
         post_init=weigh_sinks,
+    ),
+    Case(
+        "ergo",
+        # Layer 0 is dense + sliding window, layers 1-2 MoE + sliding window, layer 3 MoE + full attention (no RoPE).
+        # Window 64 is shorter than the rows (175 and 201 tokens), so sliding-window clipping is exercised.
+        ErgoConfig(
+            **{k: v for k, v in TINY_DIMS.items() if k != "num_hidden_layers"},
+            num_hidden_layers=4,
+            global_attention_every_n_layers=4,
+            local_attention_window=64,
+            num_dense_blocks=1,
+            first_dense_intermediate_size=512,
+            num_experts=8,
+            num_experts_per_tok=2,
+            moe_intermediate_size=128,
+            shared_intermediate_size=256,
+            moe_routed_scaling_factor=2**0.5,
+            architectures=["ErgoForCausalLM"],
+        ),
+        max_abs=0.03,
+        mismatch_kl=1.5e-5,
+        # vLLM's Hopper BF16 default (FlashInferCuteDSLSm90Experts) has no post_gemm2_hook for Ergo's per-expert norm.
+        engine={"moe_backend": "triton"},
+        post_init=scale_ergo_expert_output_norms,
     ),
 ]
 

@@ -1,0 +1,27 @@
+# 2-node H200 overlay for infer.toml: 16 H200s running TP8 (intra-node NVLink) x DP2 (cross-node IB)
+# with EP=16 and online per-block FP8 quantization (~67 GiB/GPU weights, ~45+ GiB/GPU KV cache at 0.85 util).
+#
+#   uv run inference @ recipes/ergo-1.1t/infer.toml @ recipes/ergo-1.1t/gpu/infer/h200.toml
+
+use_deep_gemm = true
+
+[env_vars]
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+CUDA_HOME = "/usr/local/cuda"
+TRTLLM_DG_CACHE_DIR = "/tmp/trtllm-dg-cache"
+VLLM_DEEP_GEMM_WARMUP = "skip"
+
+[deployment]
+type = "multi_node"
+num_nodes = 2
+
+[vllm]
+dtype = "bfloat16"
+quantization = "fp8_per_block"
+tensor_parallel_size = 8
+data_parallel_size = 2
+enable_expert_parallel = true
+all2all_backend = "deepep_high_throughput"
+gpu_memory_utilization = 0.85
+enable_eplb = false
+safetensors_load_strategy = "prefetch"

@@ -107,6 +107,10 @@ EXPECTED_PARSERS: list[tuple[str, str | None, str | None]] = [
     ("Qwen/Qwen3.8-27B-FP8", "qwen3_coder", "qwen3"),
     ("Qwen/Qwen3.8-2.4T-A95B", "qwen3_coder", "qwen3"),
     ("Qwen/Qwen3.8-2.4T-A95B-FP8", "qwen3_coder", "qwen3"),
+    # Amazon Ergo
+    ("Amazon-FMR/Ergo", "ergo", "ergo"),
+    ("Amazon-FMR/Ergo-bf16", "ergo", "ergo"),
+    ("inference-optimization/Ergo-9B-A7B-small", "ergo", "ergo"),
     # Unknown model
     ("some/unknown-model", None, None),
 ]

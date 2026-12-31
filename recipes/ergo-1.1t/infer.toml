@@ -1,0 +1,12 @@
+# Standalone inference for Amazon Ergo 1.1T at 128k context. Model settings only: compose with a
+# compute overlay from `gpu/infer/`:
+#
+#   uv run inference @ recipes/ergo-1.1t/infer.toml @ recipes/ergo-1.1t/gpu/infer/h200.toml
+
+[slurm]
+
+[vllm]
+model = "Amazon-FMR/Ergo-bf16"
+max_model_len = 131072
+tool_call_parser = "ergo"
+reasoning_parser = "ergo"
