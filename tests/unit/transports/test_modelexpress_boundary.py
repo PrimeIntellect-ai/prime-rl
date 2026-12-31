@@ -264,6 +264,7 @@ def test_modelexpress_sender_publishes_current_values_of_state_dict_copies(tmp_p
     monkeypatch.setattr(sender_module, "FSDPTrainerContext", lambda **kwargs: kwargs)
     monkeypatch.setattr(sender_module, "all_gather_bytes", lambda payload: [payload])
     monkeypatch.setattr(sender_module, "broadcast_bytes", lambda payload: payload)
+    monkeypatch.setattr(sender_module, "wait_for_master", lambda key, timeout: None)
     monkeypatch.setattr(sender_module.dist, "barrier", lambda: None)
     monkeypatch.setattr(sender_module.atexit, "register", lambda *args: None)
     monkeypatch.delenv("MX_METADATA_PORT", raising=False)
@@ -316,15 +317,22 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
     from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 
     messages = []
+    waits = []
     calls = []
     rank = 0
 
+    def wait_for_master(key, timeout):
+        waits.append((rank, key, timeout))
+        calls.append((rank, "wait_for_master"))
+
     def broadcast_bytes(value):
+        calls.append((rank, "broadcast_bytes"))
         if rank == 0:
             messages.append(value)
             return value
         return messages[0]
 
+    monkeypatch.setattr(sender_module, "wait_for_master", wait_for_master)
     monkeypatch.setattr(sender_module, "broadcast_bytes", broadcast_bytes)
     monkeypatch.setattr(sender_module, "transfer_state_dict", lambda model: {})
     monkeypatch.setattr(sender_module, "dist", SimpleNamespace(barrier=lambda: calls.append((rank, "barrier"))))
@@ -350,7 +358,16 @@ def test_modelexpress_installation_outcome_reaches_non_master_without_shared_sto
                 sender._broadcast(None, 1, step_dir)
             errors.append(str(exc.value))
     assert len(messages) == 1
-    assert calls == ([(0, "release"), (0, "barrier"), (1, "release"), (1, "barrier")] if outcome == "success" else [])
+    assert waits == [(0, "weight_installed/version-a/1", 60), (1, "weight_installed/version-a/1", 60)]
+    expected_calls = [
+        (0, "wait_for_master"),
+        (0, "broadcast_bytes"),
+        *([(0, "release"), (0, "barrier")] if outcome == "success" else []),
+        (1, "wait_for_master"),
+        (1, "broadcast_bytes"),
+        *([(1, "release"), (1, "barrier")] if outcome == "success" else []),
+    ]
+    assert calls == expected_calls
     if errors:
         assert errors[1] == "Inference weight installation failed on trainer rank zero"
 

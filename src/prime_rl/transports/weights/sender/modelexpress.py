@@ -23,6 +23,7 @@ from torch import nn
 
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.trainer.lora import policy_state_dict
+from prime_rl.trainer.world import wait_for_master
 from prime_rl.transports.weights.base import INSTALLED_MARKER, MARKER_POLL_INTERVAL, VERSION_MARKER, modelexpress_host
 from prime_rl.transports.weights.sender.base import WeightSender
 from prime_rl.transports.weights.sender.shard_layouts import remember_shard_layouts
@@ -50,6 +51,7 @@ class ModelExpressWeightSender(WeightSender):
         self._control: ModelExpressControlClient | None = None
         self._mesh_id: str | None = None
         self._tensors: dict[str, torch.Tensor] = {}
+        self._install_waits = 0
 
     def _initialize(self, overrides: dict[str, torch.dtype]) -> None:
         host = modelexpress_host(self.config)
@@ -162,6 +164,9 @@ class ModelExpressWeightSender(WeightSender):
             except Exception as exc:
                 installation_failed = True
                 installation_error = exc
+        self._install_waits += 1
+        # Let rank 0 hit self.timeout and broadcast the error before non-master ranks time out on the store.
+        wait_for_master(f"weight_installed/{version.version_id}/{self._install_waits}", self.timeout + 60)
         installation_failed = broadcast_bytes(bytes([installation_failed]) if self.world.is_master else None) == b"\x01"
         if installation_failed:
             if installation_error is not None:
