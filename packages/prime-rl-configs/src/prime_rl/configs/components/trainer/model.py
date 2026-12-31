@@ -293,10 +293,6 @@ class TrainerModelConfig(BaseModelConfig):
     reduce_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for gradient/parameter reductions."""
 
-    mxfp8_forward_row_gather: bool = False
-    """All-gather only row-scaled Mega MoE expert weights in forward. Requires MXFP8 quantized
-    all-gather and resharding after forward. Backward gathers both layouts."""
-
     bf16_grad_transport: bool = False
     """Send BF16 gradients as BF16 in the FSDP reduce-scatters whose ranks are all on different nodes (e.g. the experts' with EP equal to the GPUs per node): an all-to-all of each rank's gradient chunks, summed in FP32 on the rank that owns them, instead of casting to FP32 before NCCL's reduce-scatter. The same values are added in the same precision, in a different order, with half the bytes on the network. Needs ``reduce_dtype = "float32"`` and a reduce-scatter every micro step: gradients that FSDP accumulates without syncing (``set_requires_gradient_sync(False)``) are FP32 sums, which the BF16 cast would round."""
 
@@ -400,14 +396,6 @@ class TrainerModelConfig(BaseModelConfig):
 
     @model_validator(mode="after")
     def validate_quantized_all_gather(self):
-        if self.mxfp8_forward_row_gather and not (
-            isinstance(self.moe.dispatch, MegaMoeMoEDispatchConfig)
-            and self.moe.dispatch.quantized_all_gather
-            and self.reshard_after_forward
-        ):
-            raise ValueError(
-                "mxfp8_forward_row_gather requires Mega MoE quantized_all_gather and reshard_after_forward"
-            )
         compute = self.moe.compute
         flags = []
         if (
@@ -434,17 +422,15 @@ class TrainerModelConfig(BaseModelConfig):
             flags.append("model.moe.dispatch.quantized_all_gather")
         if isinstance(self.quantization, QuantizedLinearConfig) and self.quantization.quantized_all_gather:
             flags.append("model.quantization.quantized_all_gather")
+        full_offload_flag = "model.moe.dispatch.quantized_all_gather" if self.reshard_after_forward else None
         for flag in flags:
             if self.lora is not None:
                 raise ValueError(
                     f"{flag} does not support LoRA: LoRA modules hold their adapters, not the base weights, as their "
                     "parameters."
                 )
-            # The Mega MoE row gather preserves its expert wrapper across the full-offload BF16 cast.
-            # Other quantized gather paths still require GPU masters.
-            if self.offload == "full" and not (
-                flag == "model.moe.dispatch.quantized_all_gather" and self.mxfp8_forward_row_gather
-            ):
+            # Only resharded Mega MoE masters support the full-offload cast.
+            if self.offload == "full" and flag != full_offload_flag:
                 raise ValueError(f'{flag} does not support model.offload = "full".')
         if self.cache_quantized_casts and not flags:
             raise ValueError("model.cache_quantized_casts needs a quantized all-gather flag.")
