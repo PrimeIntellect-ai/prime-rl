@@ -71,6 +71,23 @@ def test_window_counts_verdicts_not_rewards():
     assert reason_for(traces, window=(0.75, 1.0)) == "below min_pass_rate"
 
 
+def test_window_warns_once_when_zero_passes_hide_above_ceiling_binary_rewards(monkeypatch):
+    warnings = []
+    monkeypatch.setattr("prime_rl.orchestrator.train_sink._WARNED_ZERO_PASSES", set())
+    monkeypatch.setattr("prime_rl.orchestrator.train_sink.get_logger", lambda: SimpleNamespace(warning=warnings.append))
+    window = (0.0, 0.75)
+    rewards = (1.0,) * 13 + (0.0,) * 3
+    assert reason_for(group(*rewards), window=window) == "above max_pass_rate"
+    assert reason_for(group(*rewards[1:], 0.0, passed=(False,) * 16), window=window) is None
+    assert not warnings
+
+    traces = group(*rewards, passed=(False,) * 16)
+    for _ in range(2):
+        assert reason_for(traces, window=window) is None
+    assert len(warnings) == 1
+    assert "13/16" in warnings[0] and "Task.passed" in warnings[0]
+
+
 def test_without_a_verdict_the_window_counts_reward_at_least_one():
     # 1 of 3 rewards is >= 1: inside [0.2, 0.4], below [0.5, 1.0].
     traces = group(0.5, 0.25, 1.0)

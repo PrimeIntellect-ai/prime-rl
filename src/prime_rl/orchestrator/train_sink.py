@@ -158,6 +158,8 @@ SKIP_REASONS = ("uniform reward", "below min_pass_rate", "above max_pass_rate")
 """Why a finalized group with trainable traces is skipped: the uniform-reward skip of
 group-relative algorithms, then the source's pass-rate window."""
 
+_WARNED_ZERO_PASSES: set[str] = set()
+
 
 def skip_reason(
     survivors: list[TraceHead],
@@ -176,6 +178,16 @@ def skip_reason(
     if min_pass_rate <= 0.0 and max_pass_rate >= 1.0:
         return None
     rate = pass_rate(survivors, env_name)
+    if rate == 0 and min_pass_rate == 0 and env_name not in _WARNED_ZERO_PASSES:
+        # A task can legitimately define success differently from reward. Its verdict still wins.
+        rewards = [trace.reward for trace in survivors]
+        if set(rewards) == {0.0, 1.0} and sum(rewards) / len(rewards) > max_pass_rate:
+            _WARNED_ZERO_PASSES.add(env_name)
+            get_logger().warning(
+                f"Env {env_name!r} reported zero passes but {rewards.count(1.0)}/{len(rewards)} binary "
+                f"rewards were 1. The group clears max_pass_rate={max_pass_rate} using task verdicts. "
+                "Check Task.passed and the configured reward key if this is unexpected."
+            )
     return pass_rate_skip_reason(rate, min_pass_rate, max_pass_rate, skip_solved_all=False)
 
 
