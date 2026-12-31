@@ -869,8 +869,9 @@ class CheckpointManager:
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
         self._work = threading.RLock()
-        """Held by a save, wait, or close. A stop takes it to finish the checkpoint, and keeps it."""
+        """Held by a save, wait, flush, clean, or close. A stop takes it to finish the checkpoint, and keeps it."""
         self._stopping = False
+        self._signal_handled = False
         self._stop_deferred = False
         self._closed = False
         # The master deletes past checkpoints in its own thread
@@ -935,11 +936,12 @@ class CheckpointManager:
 
     def flush(self) -> None:
         """Wait for any pending local write and for queued remote sync commands to finish."""
-        self.wait()
-        if self.remote is None:
-            return
-        self._send("flush")
-        self._receive("flushed")
+        with self._finishing():
+            self._wait(None)
+            if self.remote is None:
+                return
+            self._send("flush")
+            self._receive("flushed")
         torch.distributed.barrier(group=get_dcp_group())
 
     def close(self) -> None:
@@ -949,18 +951,20 @@ class CheckpointManager:
             return
         with self._finishing():
             self._close()
+        if self.remote is not None:
+            # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
+            torch.distributed.barrier(group=get_dcp_group())
 
     def _close(self) -> None:
-        self.wait()
+        if self._closed:
+            return
+        self._wait(None)
         if self.deleter is not None:
             self.deleter.shutdown(wait=True)
             self.deleter = None
             self.deleting = None
         if self.sync is not None:
             self._stop_sync()
-        if self.remote is not None:
-            # Keep non-local-rank-0 ranks synchronized with rank 0's final upload before post-close collectives.
-            torch.distributed.barrier(group=get_dcp_group())
         self._closed = True
 
     def _stop_sync(self) -> None:
@@ -1460,6 +1464,7 @@ class CheckpointManager:
         A thread does it: Python runs signal handlers only between the main thread's bytecodes, and the main thread can
         be inside a collective, or waiting for the inference engines to join, that never returns. If the main thread does
         run the handler, it leaves the training loop and waits for the thread at its exit."""
+        self._signal_handled = False
         wakeup, on_signal = socket.socketpair()
         on_signal.setblocking(False)
         stop = threading.Thread(target=self._stop_on_sigterm, args=(wakeup, on_signal), daemon=True, name="stop")
@@ -1478,15 +1483,17 @@ class CheckpointManager:
         # Holds ``on_signal`` too: the wakeup fd is only its number, so it must not be collected.
         while signal.SIGTERM not in wakeup.recv(64):
             pass
-        try:
-            with self._finishing():
+        self._stopping = True
+        with self._work:
+            try:
                 self._stop()
-        finally:
-            exit_now(128 + signal.SIGTERM)
+            finally:
+                exit_now(128 + signal.SIGTERM)
 
     def _on_stop_signal(self, signum: int, frame: Any) -> None:
-        if self._stopping:
+        if self._signal_handled:
             return
+        self._signal_handled = True
         self._stopping = True
         if self._work._is_owned():
             self._stop_deferred = True
@@ -1499,7 +1506,8 @@ class CheckpointManager:
         if self.sync is not None:
             self.logger.warning("Stopping: finishing the checkpoint uploads first")
         try:
-            self.close()
+            # No post-close collectives run before exit_now(143), and the main thread may be blocked on get_dcp_group().
+            self._close()
         except Exception as error:
             self.logger.error(f"Stopping without a finished checkpoint: {error}")
         self.logger.warning("Stopping on SIGTERM")
@@ -1610,14 +1618,14 @@ class CheckpointManager:
         """The mutation fence of an async save: call before anything mutates the checkpointed state (the
         optimizer step). Blocks until a pending save has copied the state to host memory; its write may still run.
         Also registers a write that has finished, and raises if it failed."""
-        if self.pending is None:
+        if (pending := self.pending) is None:
             return
-        if self.pending.staging is not None:
+        if pending.staging is not None:
             start_time = time.perf_counter()
-            self.pending.staging.wait()
-            self.pending.staging = None
+            pending.staging.wait()
+            pending.staging = None
             self.logger.info(f"Waited {format_time(time.perf_counter() - start_time)} for checkpoint staging")
-        if self.pending.write.done():
+        if pending.write.done():
             self.wait()
 
     def wait(self, timeout: float | None = None) -> None:
@@ -1629,7 +1637,8 @@ class CheckpointManager:
             self._wait(timeout)
 
     def _wait(self, timeout: float | None) -> None:
-        pending = self.pending
+        if (pending := self.pending) is None:
+            return
         wait_start_time = time.perf_counter()
         try:
             try:
@@ -1657,9 +1666,9 @@ class CheckpointManager:
         Ctrl-C and SIGKILL end every rank without reaching this wait; SIGTERM goes to ``finish_on_sigterm``. The wait is bounded: a lost peer would otherwise hold the write's collectives for the gloo timeout. A
         failed or unfinished write is logged, not raised, so it does not replace the error the process exits with.
         Returns whether the write is still running, inside the write group's collectives."""
-        if self.pending is None:
+        if self._stopping or (pending := self.pending) is None:
             return False
-        step = self.pending.step
+        step = pending.step
         self.logger.info(
             f"Waiting up to {format_time(EXIT_WAIT_TIMEOUT_SECONDS)} for the checkpoint write of step {step} "
             "before exiting"
@@ -1668,7 +1677,7 @@ class CheckpointManager:
             self.wait(timeout=EXIT_WAIT_TIMEOUT_SECONDS)
         except Exception:
             # Decided by the write's state, so a write that itself failed with a TimeoutError is reported as failed
-            if self.pending is not None and not self.pending.write.done():
+            if not pending.write.done():
                 self.logger.error(f"The checkpoint of step {step} was not written in time; a resume skips it")
                 return True
             self.logger.opt(exception=True).error("The checkpoint write failed")
@@ -1696,6 +1705,15 @@ class CheckpointManager:
         """Delete past checkpoints by the disk's and the remote's keep_last and keep_interval policies. With a remote,
         the deletions are queued on node 0's sync process after the uploads, so a step never leaves the disk before it
         is in the remote."""
+        if self.world.is_master and (deleting := self.deleting) is not None and not deleting.done():
+            self.logger.warning(
+                "Past checkpoints are deleted slower than new ones are saved; waiting for the deletions"
+            )
+            deleting.result()
+        with self._finishing():
+            self._maybe_clean()
+
+    def _maybe_clean(self) -> None:
         remote = self.config.remote
         steps_to_keep = kept_ckpt_steps(self.ckpt_steps, self.config.keep_last, self.config.keep_interval)
         remote_steps_to_keep = kept_ckpt_steps(
@@ -1705,11 +1723,6 @@ class CheckpointManager:
         # can take minutes on a parallel FS, so it runs in the background; with one, node 0's sync process (the
         # master's) deletes it after its upload.
         if self.world.is_master:
-            if self.deleting is not None and not self.deleting.done():
-                self.logger.warning(
-                    "Past checkpoints are deleted slower than new ones are saved; waiting for the deletions"
-                )
-                self.deleting.result()
             for step in self.ckpt_steps:
                 if step in steps_to_keep:
                     continue
