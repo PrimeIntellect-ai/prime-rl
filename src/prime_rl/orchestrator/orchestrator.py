@@ -204,6 +204,7 @@ class Orchestrator:
             self.ckpt_manager.stale_remote_steps = {
                 s for s in self._startup_remote_steps.orchestrator_committed if s > config.resume.step
             }
+        self.elastic = config.weight_broadcast.type == "modelexpress" and config.weight_broadcast.elastic
         self._resume_ckpt_path = prepare_resume_path(config, self.ckpt_manager, self.resume_step)
         self._flush_tasks: set[asyncio.Task[None]] = set()
         # Components read the config when built, so a resumed run restores live updates first.
@@ -293,6 +294,9 @@ class Orchestrator:
             release_sessions=True,
         )
         self.admin_plane = AdminPlane(config.model.client)
+        self.admin_plane.elastic = self.elastic
+        if self.elastic and config.speculative_decoding is not None:
+            raise ValueError("Elastic inference does not support live draft updates")
         if config.speculative_decoding is not None:
             # A draft restored from live updates loads with the startup policy.
             self.draft_loader = DraftLoader(self.admin_plane, self.launch_draft, config.speculative_decoding.draft)
@@ -391,10 +395,11 @@ class Orchestrator:
                 shutil.rmtree(self._resume_ckpt_path, ignore_errors=True)
                 prune_empty_parents(self._resume_ckpt_path.parent, stop_at=self.ckpt_manager.ckpt_dir)
 
-        get_logger().info("Waiting for policy inference pool to be ready")
-        t0 = time.perf_counter()
-        await self.admin_plane.wait_for_ready(config.model.name)
-        get_logger().success(f"Policy inference pool ready after {format_time(time.perf_counter() - t0)}")
+        if not self.elastic:
+            get_logger().info("Waiting for policy inference pool to be ready")
+            t0 = time.perf_counter()
+            await self.admin_plane.wait_for_ready(config.model.name)
+            get_logger().success(f"Policy inference pool ready after {format_time(time.perf_counter() - t0)}")
         # Build + ready pools for each env's frozen generation source and the
         # algorithm's frozen reference model
         await asyncio.gather(*(env.setup() for env in self.train_envs))
@@ -480,13 +485,15 @@ class Orchestrator:
         # metrics fan out to every registered monitor when collection is on.
         self.inference_metrics = InferenceMetricsCollector(
             self.admin_plane,
-            on_load=self.concurrency.observe,
+            on_load=self.concurrency.observe_pool if self.elastic else self.concurrency.observe,
+            elastic=self.elastic,
             log_metrics=config.collect_inference_metrics,
         )
         await self.inference_metrics.start()
         # One awaited scrape so the concurrency controller derives (and logs) its
         # initial limit before the loop-start line; failures are tolerated.
-        await self.inference_metrics.probe()
+        if not self.elastic:
+            await self.inference_metrics.probe()
 
         if open_work is not None:
             self.resume_open_work(open_work)
@@ -521,6 +528,8 @@ class Orchestrator:
         get_logger().info(f"Syncing inference to the trainer's startup broadcast (v{sync_version})")
         t0 = time.perf_counter()
         await self.watcher.sync_startup(sync_version, timeout=config.weight_broadcast.timeout)
+        if self.elastic:
+            await self.inference_metrics.probe()
         get_logger().debug(f"Synced inference to policy v{sync_version} in {format_time(time.perf_counter() - t0)}")
 
     async def start(self) -> None:

@@ -191,6 +191,25 @@ The router has no settings of its own. The launcher derives its command line fro
 
 The router needs two open files per request in flight. It raises its own soft limit to the hard limit and warns at startup when that is below 65,536. Past the limit, requests fail with 502, so raise the hard limit (`ulimit -Hn`) on hosts and containers that set it low.
 
+### Elastic ModelExpress on Kubernetes
+
+Enable router-managed membership in an RL run with a compatible operator and router binary.
+
+```toml
+[weight_broadcast]
+type = "modelexpress"
+elastic = true
+staging_mode = "IN_PLACE"
+```
+
+The orchestrator sends the desired policy to the router and reasserts it after a router restart. The router discovers engines via DNS. On each policy change it pauses prefill before decode, installs the trainer publication, and resumes complete groups. The trainer releases its publication after acknowledgment.
+
+Between updates, each joining rank pulls the exact serving version from an inference GPU in the same role over MX. Donors drain active reads before updating. A new policy supersedes unfinished joins. The router admits a group only after every rank has installed the desired version.
+
+Keep at least one synchronized group per role throughout scaling. For disaggregated inference that means one prefill and one decode group. Set the HPA minimum accordingly. Losing the last donor in a role requires a run restart. In-flight requests can fail during replacement.
+
+Elastic mode requires one pod per group, identical parallelism and weight layouts within a role, contiguous GPU weights and MX peer metadata. It excludes live draft updates. The default elastic staging mode, `IN_PLACE`, reads stable trainer shards in their source dtype, which can increase wire traffic for FP32 weights. With FSDP and parameter fusions, elastic `IN_PLACE` defaults `trainer.model.fusions.shard_fused_on_dim1` to true so the split weights share stable storage. This requires the hidden size to be divisible by the shard count. Use `COPY_TO_HOST` for changing storage addresses, incompatible sharding or merged LoRA. This allocates reusable pinned buffers on the trainer. Leave `elastic` unset for static launchers including SLURM.
+
 ### Routing
 
 The router places requests with sticky least-loaded routing on the `x-session-id` header. The verifiers clients send one session ID per rollout.
@@ -221,9 +240,9 @@ A request to `/admin/<path>` goes to every engine at `<path>`, with the same met
 - `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
 - `x-prl-timeout-s: <seconds>`: how long each engine may take.
 
-The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries a ModelExpress weight transfer: a failed one leaves inference paused. A metrics scrape keeps the engines that answered.
+With static membership, the orchestrator retries transient failures on the affected engines. A failed ModelExpress transfer leaves inference paused. A metrics scrape keeps the engines that answered.
 
-The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
+With static membership, the orchestrator uses `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
 
 ### Routes
 

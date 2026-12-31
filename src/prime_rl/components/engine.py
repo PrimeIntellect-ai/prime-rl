@@ -77,6 +77,8 @@ def rank_servers(config: EngineConfig, wiring: Wiring, gpus: list[int]) -> list[
                 "data_parallel_address": head,
             }
         env = {"CUDA_VISIBLE_DEVICES": ",".join(map(str, server_gpus))}
+        # Each server numbers its visible GPUs from zero, but MX listeners share the pod network.
+        env["PRL_MX_PORT_OFFSET"] = str(k * gpus_per_server)
         if config.pd_kv_transfer is not None:
             base = int(os.environ.get("VLLM_NIXL_SIDE_CHANNEL_PORT", NIXL_SIDE_CHANNEL_BASE_PORT))
             env["VLLM_NIXL_SIDE_CHANNEL_PORT"] = str(base + k)

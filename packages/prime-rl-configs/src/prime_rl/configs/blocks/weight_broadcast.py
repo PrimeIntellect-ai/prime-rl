@@ -38,8 +38,13 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     """Base port of the trainer's gRPC server that describes its shards. Each local rank serves on this plus its device
     id."""
 
-    staging_mode: Literal["COPY_TO_HOST", "COPY_TO_DEVICE", "IN_PLACE"] = "COPY_TO_HOST"
-    """Trainer storage policy passed to ModelExpress."""
+    elastic: bool = False
+    """Let the router admit new replicas by pulling the serving weights from a live replica of the same role."""
+
+    staging_mode: Literal["COPY_TO_HOST", "COPY_TO_DEVICE", "IN_PLACE"] = Field(
+        default_factory=lambda data: "IN_PLACE" if data.get("elastic") else "COPY_TO_HOST"
+    )
+    """Elastic trainers publish stable shards in place. Use COPY_TO_HOST when storage changes across updates."""
 
     staging_buffer_bytes: int | None = Field(4 * 1024**3, gt=0)
     """Capacity of each buffer that an inference GPU stages an update in, at most the size of its shard. It must hold

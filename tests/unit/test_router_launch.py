@@ -137,3 +137,26 @@ def test_a_run_on_one_machine_dials_the_address_its_servers_bind():
 def test_router_metrics_port_follows_the_server_port(port: int, prometheus_port: int | None):
     config = InferenceConfig.model_validate({"server": {"port": port}})
     assert config.components()["router"].prometheus_port == prometheus_port
+
+
+@pytest.mark.parametrize("gpus", [1, 4])
+def test_elastic_router_has_one_address_per_rank(monkeypatch, gpus):
+    monkeypatch.setenv(router_module.ROUTER_BIN_VAR, "/opt/prl-router")
+    config = RLConfig.model_validate(
+        {
+            "trainer": {},
+            "orchestrator": {"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
+            "deployment": {"type": "single_node", "num_train_gpus": gpus, "num_infer_gpus": gpus, "gpus_per_node": 8},
+            "inference": {},
+            "weight_broadcast": {"type": "modelexpress", "elastic": True},
+        }
+    )
+    components = config.components()
+    router = components["router"]
+    assert components["trainer"].weight_broadcast.staging_mode == "IN_PLACE"
+    assert components["trainer"].model.fusions.shard_fused_on_dim1 is (gpus > 1)
+    assert components["engine"].vllm.data_parallel_size_local == gpus
+    assert router.admin_token_use().sends == "PRIME_RL_ADMIN_TOKEN"
+    command = router_command(router, Wiring({"engine": ["pool"], "router": ["router"]}, "router", 0))
+    assert "--elastic" in command
+    assert command[command.index("--worker-urls") + 1 :] == [f"http://pool:{8100 + k}" for k in range(gpus)]

@@ -362,6 +362,11 @@ class RLConfig(EntrypointConfig):
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
+    @property
+    def elastic_inference(self) -> bool:
+        config = self.weight_broadcast
+        return config is not None and config.type == "modelexpress" and config.elastic
+
     def resolved_inference(self) -> InferenceSection | None:
         """``[inference]`` with the engine settings that the rest of the run implies: the trainer's init, LoRA,
         router replay and NVFP4 experts, the orchestrator's sampling, and the engine layout of the deployment."""
@@ -392,7 +397,7 @@ class RLConfig(EntrypointConfig):
         if inference.deployment.type == "disaggregated":
             return inference
         if self.deployment.type == "single_node":
-            inference.fit_engines(self.deployment.num_infer_gpus, pin_local=False)
+            inference.fit_engines(self.deployment.num_infer_gpus, pin_local=self.elastic_inference)
         else:
             inference.fit_replica_engines(self.deployment.gpus_per_node)
         return inference
@@ -475,7 +480,9 @@ class RLConfig(EntrypointConfig):
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open. Each node
         # of a multi-node run starts its own engine, with a server per rank.
         return inference.engine_configs(
-            self.weight_broadcast.type, require_admin_token=True, server_per_rank=self.deployment.type == "multi_node"
+            self.weight_broadcast.type,
+            require_admin_token=True,
+            server_per_rank=self.deployment.type == "multi_node" or self.elastic_inference,
         )
 
     def router_config(self) -> RouterConfig | None:
@@ -483,7 +490,10 @@ class RLConfig(EntrypointConfig):
         inference = self.resolved_inference()
         if inference is None:
             return None
-        return inference.router_config(self.engine_configs())
+        router = inference.router_config(self.engine_configs())
+        if self.elastic_inference:
+            return router.model_copy(update={"elastic": True})
+        return router
 
     def env_worker_pool_configs(self) -> dict[str, EnvWorkerPoolConfig]:
         """The config of every env worker pool the run starts, keyed ``envs/<split>/<source name>``."""
@@ -797,6 +807,8 @@ class RLConfig(EntrypointConfig):
         self.weight_broadcast = resolve_weight_broadcast(
             self.weight_broadcast, sends_adapter, has_inference=self.inference is not None
         )
+        if self.elastic_inference and self.inference is None:
+            raise ValueError("Elastic MX requires managed inference")
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -811,6 +823,29 @@ class RLConfig(EntrypointConfig):
                 "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
                 "the HF model that its run started from.",
             )
+        return self
+
+    @model_validator(mode="after")
+    def resolve_elastic_fused_shards(self):
+        broadcast = self.weight_broadcast
+        if broadcast.type != "modelexpress" or not broadcast.elastic or broadcast.staging_mode != "IN_PLACE":
+            return self
+        deployment = self.deployment
+        ranks = (
+            deployment.num_train_gpus
+            if deployment.type == "single_node"
+            else deployment.num_train_nodes * deployment.gpus_per_node
+        )
+        fusions = self.trainer.model.fusions
+        if ranks <= self.trainer.model.dp_replicate or not fusions.enabled or fusions.shard_fused_on_dim1:
+            return self
+        # Splitting a fused parameter along the FSDP shard dimension creates new storage every step.
+        if "shard_fused_on_dim1" in fusions.model_fields_set:
+            raise ValueError(
+                "Elastic IN_PLACE requires stable fused shards. Set trainer.model.fusions.shard_fused_on_dim1 "
+                "to true, disable fusions, or use COPY_TO_HOST."
+            )
+        self.trainer.model.fusions = copy_validated(fusions, shard_fused_on_dim1=True)
         return self
 
     @model_validator(mode="after")

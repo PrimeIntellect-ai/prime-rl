@@ -43,7 +43,12 @@ class ModelExpressWeightReceiver(WeightReceiver):
         while not marker_exists(step_dir / FINISHED_MARKER):
             uid = self._announced(step)
             if uid is not None and uid != installed and await self._is_ready(uid):
-                await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
+                if self.config.elastic:
+                    if not await self.admin_plane.reconcile_elastic(uid, step):
+                        await poll.sleep()
+                        continue
+                else:
+                    await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
                 await asyncio.to_thread(self._control.delete_weight_version, uid)
                 installed = uid
                 with contextlib.suppress(FileNotFoundError):

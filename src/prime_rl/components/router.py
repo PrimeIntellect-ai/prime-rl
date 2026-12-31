@@ -38,6 +38,8 @@ def router_command(config: RouterConfig, wiring: Wiring) -> list[str]:
         "--intra-node-data-parallel-size",
         str(config.intra_node_data_parallel_size),
     ]
+    if config.elastic:
+        cmd.append("--elastic")
     if config.prometheus_port is not None:
         cmd += ["--prometheus-port", str(config.prometheus_port)]
     if config.pd_bidirectional_ttl_s is not None:

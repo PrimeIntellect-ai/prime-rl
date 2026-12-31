@@ -56,6 +56,9 @@ class ModelExpressWeightSender(WeightSender):
         tensors.update(transfer_state_dict(model))
         keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
         overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+        if self.config.elastic and self.config.staging_mode == "IN_PLACE":
+            # Direct reads cannot cast the source. MX converts to the engine dtype on install.
+            overrides = {name: tensor.dtype for name, tensor in tensors.items() if tensor.is_floating_point()}
         host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
@@ -70,6 +73,8 @@ class ModelExpressWeightSender(WeightSender):
                 device_id=self.world.local_rank,
                 server_url=server_url,
                 staging_mode=TrainerStagingMode[self.config.staging_mode],
+                # Shard retirement must outlast a lost inference worker's 60-second lease.
+                rpc_timeout_seconds=120 if self.config.elastic else 30,
                 payload_format=WeightPayloadFormat.FULL_TENSOR,
             )
         )

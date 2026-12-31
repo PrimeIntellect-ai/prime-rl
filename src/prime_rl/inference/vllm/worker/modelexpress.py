@@ -38,6 +38,8 @@ def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> i
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
+    _peers = None
+
     def liveness_probe(self) -> None:
         return None
 
@@ -49,6 +51,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         session_id,
         staging_buffer_bytes=None,
         staging_buffers_count=1,
+        peer_role: str | None = None,
     ):
         # The id names this worker's MX registration, version leases and NIXL agent, so it must be unique per worker.
         # vLLM's ranks and device indices are not: they restart in every data-parallel engine, every external-LB server
@@ -63,6 +66,9 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         if previous is not None and previous.worker_id == worker_id:
             return
         if previous is not None:
+            if self._peers is not None:
+                atexit.unregister(self._peers.close)
+                self._peers.close()
             previous.close()
 
         from transformers import AutoConfig
@@ -103,19 +109,49 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                 server_url=f"{host}:{port}",
                 source_order=(WeightSource.TRAINER,),
                 worker_id=worker_id,
+                lease_ttl_seconds=60 if peer_role is not None else None,
                 staging_buffer_bytes=staging_buffer_bytes,
                 staging_buffers_count=staging_buffers_count,
             )
         )
         atexit.register(self._generator.close)
+        self._peers = None
+        if peer_role is not None:
+            from prime_rl.inference.vllm.worker.mx_peers import PeerWeights
+
+            try:
+                self._peers = PeerWeights(model, self.vllm_config, f"{host}:{port}", peer_role)
+            except Exception as error:
+                logger.exception("Resetting worker after failed MX peer initialization")
+                raise SystemExit(1) from error
+            atexit.register(self._peers.close)
 
     @torch.no_grad()
-    def update_weights_from_modelexpress(self, version_uid: str) -> None:
+    def update_weights_from_modelexpress(self, version_uid: str, peer: bool = False) -> None:
         if not version_uid:
             raise ValueError("modelexpress requires version_uid")
         version = WeightVersionRef(version_uid)
+        if self._peers is not None:
+            self._peers.withdraw()
+        if peer:
+            if self._peers is None:
+                raise RuntimeError("Peer transfer requires elastic inference")
+            self._peers.pull(version)
+        else:
+            self._pull_trainer(version)
+        if self._peers is not None:
+            self._peers.publish(version)
+
+    def _pull_trainer(self, version: WeightVersionRef) -> None:
         staged = self._generator.stage_weight(version=version)
         try:
-            self._generator.apply_weight(staged)
-        finally:
-            staged.release()
+            try:
+                self._generator.apply_weight(staged)
+            finally:
+                staged.release()
+        except Exception as error:
+            if self._peers is None:
+                raise
+            # An interrupted streaming reload can leave meta or partially written parameters.
+            logger.exception("Resetting elastic worker after a failed MX installation")
+            raise SystemExit(1) from error

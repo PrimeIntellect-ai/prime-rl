@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import os
+import uuid
 from argparse import Namespace
 from typing import Literal
 
@@ -54,6 +55,48 @@ WORKER_EXTENSION_CLS = {
     "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
     "modelexpress": "prime_rl.inference.vllm.worker.modelexpress.ModelExpressWeightUpdateWorker",
 }
+
+
+@admin_router.get("/elastic/status")
+async def elastic_status(request: Request):
+    state = request.app.state
+    if not hasattr(state, "elastic_id"):
+        state.elastic_id = uuid.uuid4().hex
+        state.elastic_lock = asyncio.Lock()
+        state.elastic_version = None
+        state.elastic_paused = False
+    return {"id": state.elastic_id, "version": state.elastic_version, "paused": state.elastic_paused}
+
+
+@admin_router.post("/elastic/{action}")
+async def elastic_update(action: str, request: Request):
+    data = await request.json()
+    state = request.app.state
+    if getattr(state, "elastic_id", None) != data["id"]:
+        raise HTTPException(409, "Engine instance changed")
+    client = engine_client(request)
+    # A router may restart while an RPC is still running. Serialize retries with the original call.
+    async with state.elastic_lock:
+        if action == "pause":
+            if not state.elastic_paused:
+                await client.pause_generation(mode="keep", clear_cache=False)
+                state.elastic_paused = True
+        elif action == "install" and state.elastic_paused:
+            if state.elastic_version != data["version_uid"]:
+                state.elastic_version = None
+                await client.collective_rpc("init_broadcaster", kwargs={**data["init"], "peer_role": data["role"]})
+                await client.collective_rpc(
+                    "update_weights_from_modelexpress", args=(data["version_uid"], data["peer"])
+                )
+                await client.update_weight_version(str(data["weight_version"]))
+                state.elastic_version = data["version_uid"]
+        elif action == "resume" and state.elastic_version == data["version_uid"]:
+            if state.elastic_paused:
+                await client.resume_generation()
+                state.elastic_paused = False
+        else:
+            raise HTTPException(409, "Unexpected elastic transition")
+        return await elastic_status(request)
 
 
 @admin_router.post("/pause")

@@ -68,6 +68,9 @@ def trainer_defaults(config: TrainerConfig | SFTTrainerConfig | PretrainTrainerC
     env = trainer_env()
     if config.weight_broadcast is not None and config.weight_broadcast.type == "modelexpress":
         env["UCX_NET_DEVICES"] = rdma_net_devices()
+        if config.weight_broadcast.elastic and config.weight_broadcast.staging_mode == "IN_PLACE":
+            # MX registers each shard against one CUDA allocation. Expandable segments can split a shard.
+            env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:False"
     return env
 
 
