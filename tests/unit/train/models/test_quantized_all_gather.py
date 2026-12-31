@@ -17,6 +17,7 @@ from prime_rl.trainer.models.layers.fp8_linear import (
 from prime_rl.trainer.models.layers.quantized_weights import (
     QuantizedMaster,
     all_gather_expert_weights,
+    bind_forward_operands,
     cache_casts_per_optimizer_step,
     num_masters,
     state_dict_holds_masters,
@@ -193,6 +194,7 @@ def run_steps(
     assert (num_wrapped > 0) == gathered
     fully_shard(model.block, mesh=mesh, mp_policy=BF16_PARAMS)
     fully_shard(model, mesh=mesh, mp_policy=BF16_PARAMS)
+    bind_forward_operands(model)
     state_dict_holds_masters(model, num_wrapped)
     if cache_casts:
         cache_casts_per_optimizer_step(model)
@@ -263,6 +265,16 @@ def cast_once_per_step_worker(rank, world_size, init_file, block, wgrad_with_hp)
     mesh = init_device_mesh("cuda", (world_size,))
     # Building the model imports the format's masters
     num_wrapped = num_masters(Model(block, True, world_size, wgrad_with_hp, compiled=False))
+    # A full gather would give the same numerics. Check the operands actually sent to FSDP too.
+    gathers = set()
+    pre_gather = QuantizedMaster.fsdp_pre_all_gather
+
+    def record_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
+        inputs, metadata = pre_gather(self, mesh, outer_size, outer_stride, module, mp_policy)
+        gathers.add((type(self), len(inputs)))
+        return inputs, metadata
+
+    QuantizedMaster.fsdp_pre_all_gather = record_gather
     casts, subclasses = [], list(QuantizedMaster.__subclasses__())
     while subclasses:
         master_cls = subclasses.pop()
@@ -274,7 +286,13 @@ def cast_once_per_step_worker(rank, world_size, init_file, block, wgrad_with_hp)
     recast = run_steps(*args)
     num_recasts = len(casts)
     casts.clear()
+    gathers.clear()
     cached = run_steps(*args, cache_casts=True)
+    if block is MXFP8Block and world_size > 1:
+        from prime_rl.trainer.models.layers.mxfp8_weights import MXFP8ExpertMaster, MXFP8LinearMaster
+
+        for master in (MXFP8LinearMaster, MXFP8ExpertMaster):
+            assert (master, 2) in gathers and (master, 4) in gathers
     # One cast per weight per optimizer step (2 steps), against one per all-gather
     assert len(casts) == 2 * num_wrapped < num_recasts, (len(casts), num_recasts)
     for a, b in zip(
