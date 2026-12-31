@@ -328,7 +328,7 @@ ONE_GPU_CASES = [
     )
 ]
 SUITES = {"tiny": CASES, "full": FULL_SUITE_CASES, "one_gpu": ONE_GPU_CASES}
-TIMEOUTS = {"tiny": 5 * 60, "full": 20 * 60, "one_gpu": 5 * 60}
+TIMEOUTS = {"tiny": 5 * 60, "full": 20 * 60, "one_gpu": 10 * 60}
 
 
 class Env:

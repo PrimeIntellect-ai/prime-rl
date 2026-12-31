@@ -11,7 +11,7 @@ import pytest
 from prime_rl.utils.process import cleanup_process
 from tests.utils import REF_PORT
 
-REF_READY_TIMEOUT_S = 300
+REF_READY_TIMEOUT_S = 600
 
 
 @pytest.fixture(scope="module")

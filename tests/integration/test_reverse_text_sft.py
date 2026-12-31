@@ -27,8 +27,8 @@ def run_dir(output_dir: Path) -> Path:
     return output_dir / RUN_NAME
 
 
-TIMEOUT = 300  # 5 minutes
-RL_TIMEOUT = 600
+TIMEOUT = 600  # 10 minutes: on slow CI hosts the imports alone take 2
+RL_TIMEOUT = 900
 RL_FROM_CHECKPOINT_RUN_NAME = "reverse-text-rl-from-checkpoint"
 
 

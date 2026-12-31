@@ -3,6 +3,7 @@ import torch
 import torch.distributed as dist
 
 from prime_rl.trainer.utils import TensorStats
+from prime_rl.utils.utils import get_free_port
 
 pytestmark = [pytest.mark.gpu]
 
@@ -12,7 +13,7 @@ def process_group():
     if dist.is_initialized():
         yield
         return
-    dist.init_process_group("nccl", init_method="tcp://127.0.0.1:29512", world_size=1, rank=0)
+    dist.init_process_group("nccl", init_method=f"tcp://127.0.0.1:{get_free_port()}", world_size=1, rank=0)
     yield
     dist.destroy_process_group()
 

@@ -40,8 +40,9 @@ IGNORE = ["**/.git", "**/.venv", "**/__pycache__", "**/*.pyc"]
 # The packages that write the compile caches. Each cache keys its entries by what it compiles and the compiler's
 # version, so other dependency bumps keep the caches warm: cold caches slow the full suite from ~10 min to over 45 min.
 COMPILE_STACK = ("torch", "triton", "vllm", "tilelang", "nvidia-cuda-nvcc")
-# Jobs that run at once while the compile caches are cold
-COLD_MAX_RUNNING = 8
+# Jobs that run at once in a container. They share its CPUs, and more fit the memory of the H200s that Modal may give
+# for H100s, where the tests then reach their timeouts.
+MAX_RUNNING = 8
 
 
 def tracked_files(*paths: str) -> list[str]:
@@ -167,9 +168,9 @@ def jobs_of(suite: Suite, group: Group) -> list[Job]:
 
 
 def container_timeout(jobs: list[Job]) -> int:
-    """Seconds that cover a cold run of the jobs and its setup. A cold run starts at most `COLD_MAX_RUNNING` jobs at
-    once, and a greedy schedule on that many slots ends within sum / slots + max of the job timeouts."""
-    slots = min(len(jobs), COLD_MAX_RUNNING)
+    """Seconds that cover a cold run of the jobs and its setup. A run starts at most `MAX_RUNNING` jobs at once,
+    and a greedy schedule on that many slots ends within sum / slots + max of the job timeouts."""
+    slots = min(len(jobs), MAX_RUNNING)
     timeouts = [job.timeout for job in jobs]
     return int(sum(timeouts) / slots + max(timeouts)) + 15 * 60
 
@@ -217,8 +218,8 @@ def record_peaks(peaks: list[float], done: threading.Event) -> None:
         peaks[:] = map(max, peaks, gpu_memory("memory.used"))
 
 
-def run_jobs(jobs: list[Job], env: dict[str, str], max_running: int) -> list[float]:
-    """Run the jobs side by side, at most `max_running` at once, each as soon as its GPU memory is free: the memory the
+def run_jobs(jobs: list[Job], env: dict[str, str]) -> list[float]:
+    """Run the jobs side by side, at most `MAX_RUNNING` at once, each as soon as its GPU memory is free: the memory the
     running jobs did not reserve (`Group.vram`), and the memory the GPU reports free. The first jobs start first.
     Returns the peak GiB used on each GPU."""
     free = [gib - 4 for gib in gpu_memory("memory.free")]
@@ -238,7 +239,7 @@ def run_jobs(jobs: list[Job], env: dict[str, str], max_running: int) -> list[flo
         while waiting:
             reported = gpu_memory("memory.free")
             for job in list(waiting):
-                if sum(thread.is_alive() for thread in threads) >= max_running:
+                if sum(thread.is_alive() for thread in threads) >= MAX_RUNNING:
                     break
                 # The freest first: an RL run puts its inference, the larger part, on its first GPU
                 gpus = sorted(range(len(free)), key=lambda gpu: -min(free[gpu], reported[gpu]))[: job.gpus]
@@ -304,9 +305,7 @@ def run_groups(
     gpus = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
     region = os.environ.get("MODAL_REGION")
     print(f"{', '.join(gpus.stdout.splitlines())} in {region}; caches restored in {time.time() - started:.0f}s")
-    # Cold compile caches make every job compile on the CPU, and the jobs' own timeouts assume their share of it
-    warm = bool(restored[compile_cache])
-    peaks = run_jobs(jobs, env, max_running=len(jobs) if warm else COLD_MAX_RUNNING)
+    peaks = run_jobs(jobs, env)
     for target, archive in archives.items():
         save_cache(archive, target, restored[target])
     cache.commit()
