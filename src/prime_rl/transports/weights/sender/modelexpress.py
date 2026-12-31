@@ -25,6 +25,7 @@ from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.transports.weights.base import INSTALLED_MARKER, MARKER_POLL_INTERVAL, VERSION_MARKER, modelexpress_host
 from prime_rl.transports.weights.sender.base import WeightSender
+from prime_rl.transports.weights.sender.leases import release_once_unread
 from prime_rl.transports.weights.sender.shard_layouts import remember_shard_layouts
 from prime_rl.utils.distributed import all_gather_bytes, broadcast_bytes
 from prime_rl.utils.nixl import allow_transfers_without_network
@@ -50,6 +51,8 @@ class ModelExpressWeightSender(WeightSender):
         self._control: ModelExpressControlClient | None = None
         self._mesh_id: str | None = None
         self._tensors: dict[str, torch.Tensor] = {}
+        self._offered: WeightVersionRef | None = None
+        """The version that engines can read."""
 
     def _initialize(self, overrides: dict[str, torch.dtype]) -> None:
         host = modelexpress_host(self.config)
@@ -97,12 +100,10 @@ class ModelExpressWeightSender(WeightSender):
                 workers=workers,
             )
             self._mesh_id = mesh.mesh_id
-            if self.lockstep:
-                # Else the last version stays readable, and ModelExpress does not delete its mesh then
-                atexit.register(self._control.delete_trainer_mesh, self._mesh_id)
 
     @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
+        self._retire()
         # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
         # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
         # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
@@ -112,9 +113,12 @@ class ModelExpressWeightSender(WeightSender):
             keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
             overrides = {name: torch.float32 for name in self._tensors if keep_fp32 is not None and keep_fp32(name)}
             self._initialize(overrides)
-        version = self._offer(step, step_dir)
-        self._wait_for_installation(version, step_dir)
-        self._release(version)
+        self._offered = self._offer(step, step_dir)
+        self._wait_for_installation(self._offered, step_dir)
+        # A copy stays readable until the next version, for engines that restart meanwhile. The trainer's own storage
+        # changes with the next step.
+        if self.config.staging_mode == "IN_PLACE":
+            self._retire()
         # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
         # splits) would otherwise stay allocated through every training step.
         self._tensors.clear()
@@ -168,6 +172,15 @@ class ModelExpressWeightSender(WeightSender):
                 raise installation_error
             raise RuntimeError("Inference weight installation failed on trainer rank zero")
 
-    def _release(self, version: WeightVersionRef) -> None:
+    def _retire(self) -> None:
+        """Take back the last version, once no engine reads it. A lease protects the memory of all ranks, and nobody gets
+        a new one now, so once one rank may go on, all may."""
+        version, self._offered = self._offered, None
+        if version is None:
+            return
         assert self._trainer is not None
-        self._trainer.release_version(version=version)
+        if self.world.is_master:
+            assert self._control is not None
+            self._control.delete_weight_version(version.version_id)
+        dist.barrier()
+        release_once_unread(self._trainer, version, self.timeout)

@@ -174,6 +174,14 @@ class EngineConfig(EngineSection, ComponentConfig):
             ports.append(LaunchPort(name="mooncake-client", port=MOONCAKE_CLIENT_PORT, count=MOONCAKE_MAX_CLIENTS))
         return ports
 
+    def replaceable(self) -> bool:
+        # The orchestrator gives a paused engine the current policy.
+        return self.starts_paused
+
+    starts_paused: bool = False
+    """Queue requests until the first weight update. An engine of an RL run loads the launch checkpoint, also when it
+    restarts mid-run, and must not sample from it before the orchestrator has given it the current policy."""
+
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""

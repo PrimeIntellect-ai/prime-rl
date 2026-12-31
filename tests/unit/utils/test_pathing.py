@@ -1,3 +1,7 @@
+import errno
+import os
+from pathlib import Path
+
 import pytest
 
 from prime_rl.transports.weights.base import FINISHED_MARKER, SENDER_READY_MARKER, latest_finished_broadcast
@@ -7,6 +11,7 @@ from prime_rl.utils.pathing import (
     get_batch_dir,
     get_broadcast_dir,
     get_step_path,
+    marker_exists,
     resolve_latest_ckpt_step,
     resolve_latest_trainer_ckpt_step,
     validate_run_dir,
@@ -191,3 +196,29 @@ def test_a_run_id_that_is_not_one_path_component_deletes_nothing(tmp_path, monke
     with pytest.raises(ValueError, match="is not a run ID"):
         write_bundle(InferenceConfig(output_dir=run_dir), run_dir)
     assert keep.exists()
+
+
+@pytest.mark.parametrize(("owner", "name"), [(os, "open"), (Path, "stat")])
+def test_a_marker_in_a_directory_that_another_host_deleted_is_gone(tmp_path, monkeypatch, owner, name):
+    marker = tmp_path / "step_8" / SENDER_READY_MARKER
+    marker.parent.mkdir()
+    marker.touch()
+
+    def raise_stale(path, *args, **kwargs):
+        raise OSError(errno.ESTALE, os.strerror(errno.ESTALE), str(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(owner, name, raise_stale)
+        exists = marker_exists(marker)
+
+    assert not exists
+
+
+def test_a_marker_that_cannot_be_read_raises(tmp_path, monkeypatch):
+    def raise_io_error(path, *args, **kwargs):
+        raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", raise_io_error)
+        with pytest.raises(OSError, match=os.strerror(errno.EIO)):
+            marker_exists(tmp_path / "step_8" / SENDER_READY_MARKER)

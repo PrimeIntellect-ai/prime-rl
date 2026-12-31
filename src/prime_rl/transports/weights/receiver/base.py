@@ -66,6 +66,10 @@ class WeightReceiver(ABC):
     async def receive(self, step: int) -> None:
         """Acknowledge the offered v{step} and move the engines onto it."""
 
+    @abstractmethod
+    async def rejoin(self, step: int) -> None:
+        """Move the engines that do not serve the received v{step}, such as restarted ones, onto it."""
+
     async def sync_startup(self, step: int, timeout: float) -> None:
         """Rendezvous with the trainer's startup broadcast of v{step}."""
         await asyncio.wait_for(self.wait_published(step), timeout=timeout)

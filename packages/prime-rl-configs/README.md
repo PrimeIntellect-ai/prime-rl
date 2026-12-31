@@ -160,7 +160,7 @@ A launcher gives each process only these environment variables:
 | --- | --- |
 | `PRL_HOSTS` | JSON object from each key of `components()` to the hosts of its nodes, one per node, replica-major, as `placement()` sizes them. It can also name a component that the run talks to but does not start, such as the orchestrator of a trainer-only run. |
 | `PRL_COMPONENT` | The process's own key. |
-| `PRL_NODE_RANK` | The index of the process's node in `PRL_HOSTS[PRL_COMPONENT]`. |
+| `PRL_NODE_RANK` or `PRL_HOST` | The process's node in `PRL_HOSTS[PRL_COMPONENT]`: its index, or its host. |
 | `PRL_RUN_ID` | The run's ID. The launcher creates it, or takes the ID of the platform that registered the run. The init step uses it to tell a new submission from a restart. With the Prime monitor on, it is the run's Prime run id: components attach to it, and read no other run id. A SLURM job registers its Prime run after the init step, so there the init step sees the submission's ID and the processes see the Prime run id. |
 | `PRL_ADMIN_TOKEN` | The run's raw admin token, only to a component whose `admin_token.sends` is set. The process moves it to the variables its config names (the token where it sends it, its SHA-256 digest where it checks it) and drops it. A run on several nodes needs the token from its launcher; the node agent creates one only for a run on one node. |
 | `PRL_ADMIN_TOKEN_SHA256` | The SHA-256 hex digest of the run's admin token, to a component that only checks it (`admin_token.checks` set, `sends` not). A component that does neither gets no token. With `admin_token.optional`, a launcher makes no token just for this check: the component gets a digest only if the launcher's environment supplies a token or another component needs one. |

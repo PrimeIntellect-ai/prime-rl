@@ -1430,6 +1430,19 @@ def test_multi_node_auto_inference_parallelism():
     assert engine.vllm.data_parallel_size == 2
 
 
+@pytest.mark.parametrize(("vllm", "starts_paused"), [({}, True), ({"enable_lora": True}, False)])
+def test_only_rl_engines_that_start_paused_are_replaceable(vllm: dict, starts_paused: bool):
+    from prime_rl.configs.base import Launch, dump_launch
+
+    config = RLConfig.model_validate({"trainer": {}, "orchestrator": {}, "inference": {"vllm": vllm}})
+    launch = Launch.model_validate_json(dump_launch(config)["launch.json"])
+
+    assert config.engine_configs()["engine"].starts_paused is starts_paused
+    assert [key for key, component in launch.components.items() if component.replaceable] == (
+        ["engine"] if starts_paused else []
+    )
+
+
 def test_disaggregated_inference_inherits_deployment_gpus_per_node():
     config = {
         "trainer": {},
@@ -2740,7 +2753,7 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"pd_kv_transfer", "server_per_rank"},
+            {"starts_paused", "pd_kv_transfer", "server_per_rank"},
         ),
         (InferenceConfig, InferenceSection, {"slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),

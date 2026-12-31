@@ -34,7 +34,14 @@ struct MockEngine {
 async fn mock_engine(
     answer: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static,
 ) -> MockEngine {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    mock_engine_at("127.0.0.1:0", answer).await
+}
+
+async fn mock_engine_at(
+    address: &str,
+    answer: impl Fn(&str, &Value) -> Answer + Send + Sync + 'static,
+) -> MockEngine {
+    let listener = TcpListener::bind(address).await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
     let (answer, log) = (Arc::new(answer), requests.clone());
@@ -334,21 +341,47 @@ async fn sessions_stick_and_finish_with_their_sub_agents() {
     assert_eq!(pinned, 0);
 }
 
-#[tokio::test]
-async fn an_unreachable_engine_loses_its_sessions() {
+async fn assert_sessions_leave(dead: &str) {
     let live = mock_engine(|_, _| ok(json!({}))).await;
-    let dead = format!("http://127.0.0.1:{}", free_port());
-    let router = start_router(&["--worker-urls", &dead, &live.url]).await;
+    let router = start_router(&["--worker-urls", dead, &live.url]).await;
     let chat = format!("{router}/v1/chat/completions");
-    // Two sessions take one engine each. The one on the dead engine fails once and then moves.
-    let mut failures = 0;
-    for session in ["a", "b", "a", "b", "a", "b"] {
+    // Two sessions take one engine each. The one on the dead engine moves before its first request fails.
+    for session in ["a", "b", "a", "b"] {
         let headers = [("x-session-id", session)];
         let (status, _) = call(Method::POST, &chat, &headers, json!({})).await;
-        failures += u32::from(status == StatusCode::BAD_GATEWAY);
+        assert_eq!(status, StatusCode::OK);
     }
-    assert_eq!(failures, 1);
-    assert_eq!(live.requests.lock().unwrap().len(), 5);
+    assert_eq!(live.requests.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_request_waits_for_an_engine_that_restarts() {
+    let address = format!("127.0.0.1:{}", free_port());
+    let router = start_router(&["--worker-urls", &format!("http://{address}")]).await;
+    let chat = format!("{router}/v1/chat/completions");
+    let body = json!({"prompt": "kept"});
+    let request = {
+        let body = body.clone();
+        tokio::spawn(async move { call(Method::POST, &chat, &[], body).await.0 })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!request.is_finished());
+
+    let engine = mock_engine_at(&address, |_, _| ok(json!({}))).await;
+
+    assert_eq!(request.await.unwrap(), StatusCode::OK);
+    let requests = engine.requests.lock().unwrap().clone();
+    assert_eq!(requests, [("/v1/chat/completions".to_owned(), body)]);
+}
+
+#[tokio::test]
+async fn an_unreachable_engine_loses_its_sessions() {
+    assert_sessions_leave(&format!("http://127.0.0.1:{}", free_port())).await;
+}
+
+#[tokio::test]
+async fn an_engine_without_a_dns_record_loses_its_sessions() {
+    assert_sessions_leave("http://engine.invalid:8000").await;
 }
 
 #[tokio::test]
