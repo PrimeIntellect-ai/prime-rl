@@ -266,9 +266,11 @@ class OrchestratorSection(BaseConfig):
     @model_validator(mode="after")
     def resolve_batching(self):
         group_sizes = [source.group_size for source in self.train.source] or [self.train.group_size]
-        if any(self.batch_size % size for size in group_sizes):
+        trainable_sizes = [source.group_size for source in self.train.source if source.trainable] or group_sizes
+        if any(self.batch_size % size for size in trainable_sizes):
             raise ValueError(
-                f"Batch size {self.batch_size} must be divisible by every train source's group_size {sorted(set(group_sizes))}"
+                f"Batch size {self.batch_size} must be divisible by every trainable source's group_size "
+                f"{sorted(set(trainable_sizes))}"
             )
 
         for field in ("max_inflight", "initial_inflight"):
@@ -278,6 +280,16 @@ class OrchestratorSection(BaseConfig):
                     f"concurrency.{field} must be at least the largest train group_size ({max(group_sizes)})"
                 )
 
+        return self
+
+    @model_validator(mode="after")
+    def validate_eval_names(self):
+        """Untrainable train sources and scheduled eval sources both log under ``eval/{name}``."""
+        if self.eval is None:
+            return self
+        untrainable = {source.resolved_name for source in self.train.source if not source.trainable}
+        if shared := untrainable & {source.resolved_name for source in self.eval.source}:
+            raise ValueError(f"Untrainable train sources and eval sources share names {sorted(shared)}")
         return self
 
     @model_validator(mode="after")

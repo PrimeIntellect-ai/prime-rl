@@ -136,6 +136,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `trainer.model.freeze_moe_router` | Freeze MoE router gates (default `true` for RL, `false` for SFT). Router updates in RL shift the trainer's expert choices away from the ones inference sampled, amplifying the train-inference mismatch, so RL keeps the pretrained router. Set `false` to train it. |
 | `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Environments](configuration.md#environments). |
 | `[[orchestrator.eval.source]]` + `orchestrator.eval.interval` | Eval environments and cadence (default every 100 steps). |
+| `orchestrator.train.source[].trainable` | `false` makes a training source a continuous online eval: sampled by `ratio` alongside training, never trained on, logged every step under `eval/{name}`. See [Configuration § Environments](configuration.md#environments). |
 
 **Monitoring:**
 
@@ -192,7 +193,7 @@ Pulled from the console logs and mirrored to W&B.
 - `is_timeout/{all,env}/mean` — share of rollouts stopped by a stage deadline (`setup`/`agent`/`finalize`/`scoring` `_timeout`). Training counts a timed-out rollout as an error, so it stays out of the batch; eval scores it.
 - `num_turns/{all,env}/mean` — for multi-turn envs.
 - `empty_rollouts/{all,env}`, `errored_rollouts/{all,env}` — non-zero is fine in small numbers; sustained > 5% is a smell.
-- `eval/{env}/{avg@k,pass@k}` — eval scores when `[orchestrator.eval]` is set.
+- `eval/{env}/{avg@k,pass@k}` — eval scores when `[orchestrator.eval]` is set, or at every step for a training source with `trainable = false` (its window spans `eval/{env}/policy_version/{min,max}`).
 
 **Stability** (trainer):
 

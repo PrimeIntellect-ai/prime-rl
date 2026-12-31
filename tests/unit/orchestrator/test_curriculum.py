@@ -127,6 +127,7 @@ def test_train_source_composes_sampler_and_all_gates_with_state_and_metrics() ->
     tasks = [make_task(i) for i in range(3)]
     pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
     config = SimpleNamespace(
+        trainable=True,
         ratio=1.0,
         group_size=1,
         curriculum=CurriculumConfig(
@@ -180,6 +181,7 @@ def test_difficulty_pool_filters_new_draws_by_latest_trainable_pass_rate(custom_
     tasks = [make_task(i) for i in range(3)]
     pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)} if custom_pools else None
     config = SimpleNamespace(
+        trainable=True,
         resolved_name="test",
         ratio=1.0,
         group_size=4,
@@ -414,7 +416,7 @@ def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
 def make_env(name: str, tasks: list[vf.Task], *, curriculum=None, algorithm=None) -> SimpleNamespace:
     if curriculum is None:
         curriculum = CurriculumConfig(sampler=StandardSamplerConfig())
-    config = SimpleNamespace(ratio=1.0, group_size=1, curriculum=curriculum)
+    config = SimpleNamespace(trainable=True, ratio=1.0, group_size=1, curriculum=curriculum)
     return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=len(tasks), config=config, algorithm=algorithm)
 
 
@@ -423,7 +425,7 @@ def test_train_source_records_group_size_at_draw_time() -> None:
     env.config.group_size = 2
     source = TrainSource([env])
     old = source.next_task(step=1)
-    env.config = SimpleNamespace(ratio=1.0, group_size=4, curriculum=CurriculumConfig())
+    env.config = SimpleNamespace(trainable=True, ratio=1.0, group_size=4, curriculum=CurriculumConfig())
     new = source.next_task(step=2)
 
     assert (old.rollouts, new.rollouts) == (2, 4)
@@ -497,7 +499,7 @@ def test_train_source_drops_open_groups_it_cannot_reopen() -> None:
         name="stream",
         tasks=iter(tasks),
         num_tasks=None,
-        config=SimpleNamespace(ratio=1.0, curriculum=CurriculumConfig()),
+        config=SimpleNamespace(trainable=True, ratio=1.0, curriculum=CurriculumConfig()),
     )
     restored = TrainSource([make_env("a", tasks), stream])
     restored.load_state_dict(state)
@@ -556,7 +558,10 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             tasks=iter(tasks),
             num_tasks=len(tasks),
             config=SimpleNamespace(
-                ratio=1.0, group_size=2, curriculum=CurriculumConfig(gates={"zero_advantage": AdvRangeGateConfig()})
+                trainable=True,
+                ratio=1.0,
+                group_size=2,
+                curriculum=CurriculumConfig(gates={"zero_advantage": AdvRangeGateConfig()}),
             ),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
@@ -564,42 +569,42 @@ def test_train_source_default_sampler_by_algorithm_and_taskset() -> None:
             name="grpo_stream",
             tasks=iter(tasks),
             num_tasks=None,
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            config=SimpleNamespace(trainable=True, ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(GRPOAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="debug",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            config=SimpleNamespace(trainable=True, ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(DebugAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="opd",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            config=SimpleNamespace(trainable=True, ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(OPDAlgoConfig(teacher=teacher), None),
         ),
         SimpleNamespace(
             name="sft",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            config=SimpleNamespace(trainable=True, ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(SFTAlgoConfig(teacher=teacher), None),
         ),
         SimpleNamespace(
             name="echo",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            config=SimpleNamespace(trainable=True, ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(EchoAlgoConfig(), None),
         ),
         SimpleNamespace(
             name="rae",
             tasks=iter(tasks),
             num_tasks=len(tasks),
-            config=SimpleNamespace(ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
+            config=SimpleNamespace(trainable=True, ratio=1.0, group_size=2, curriculum=CurriculumConfig()),
             algorithm=build_algorithm(RAEAlgoConfig(), None),
         ),
     ]

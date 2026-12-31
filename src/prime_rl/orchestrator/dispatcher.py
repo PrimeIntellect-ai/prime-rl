@@ -584,7 +584,8 @@ class Dispatcher:
         Every KV of a group's episodes is at most as old as its dispatch
         version, so the group ships at earliest in the batch being collected,
         already past ``max_staleness``. The sink's queue sweep guarantees the
-        bound; this cut saves the inference the group would still spend."""
+        bound; this cut saves the inference the group would still spend. The
+        groups of an untrainable source never train, so none is stale."""
         min_version = self.min_version() if self.min_version is not None else None
         if min_version is None or self.train_envs is None:
             return
@@ -593,6 +594,7 @@ class Dispatcher:
             for group_id, group in self.groups.items()
             if group.kind == "train"
             and self.train_envs.get(group.env_name).uses_live_policy
+            and self.train_envs.get(group.env_name).config.trainable
             and group.policy_version_at_start < min_version
         ]
         cancelled = 0

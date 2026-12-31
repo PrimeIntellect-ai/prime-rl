@@ -209,6 +209,20 @@ The group `env` block holds only the knobs that every env and taskset has: `retr
 
 `ratio` is a training-source field: it defaults to `1` (equal weight per env), and values are relative weights normalized to probabilities across envs. Eval sources of a training run carry `interval` instead, the step interval at which they fire; a standalone eval has neither.
 
+A training source with `trainable = false` is a continuous online eval. It is drawn by `ratio` like the other training sources, so `ratio` sets its share of the groups drawn and so of rollout compute, and it runs with its own `group_size` and sampling on the policy that is live when each rollout runs. Its groups are never scored or trained on; its tasks cycle in order, one round after another (the `standard` sampler, unless its `curriculum.sampler` is set). It needs no step interval and no fixed checkpoint, and every step logs the groups that finished during it under `eval/{name}` (`avg@k`, `pass@k`), with the policy versions they started on in `eval/{name}/policy_version/{min,max}`. Its group size need not divide `batch_size`, and its name must differ from those of `[orchestrator.eval]` sources:
+
+```toml
+[[orchestrator.train.source]]
+name = "gsm8k-online"
+ratio = 1  # 20% of the groups drawn, next to the two sources above
+group_size = 8
+trainable = false
+env.taskset.id = "gsm8k"
+env.taskset.split = "test"
+env.agent.harness.id = "null"
+env.agent.runtime.type = "subprocess"
+```
+
 Everything environment lives under the `env` block (verifiers' `[env]` shape): `env.taskset` configures the v1 taskset, and each agent is a field on the env — `env.agent.harness` selects how the single-agent env's tasks are run, and per-run caps are per-agent (`env.agent.max_turns`, `env.agent.timeout`, `env.agent.max_output_tokens`). A multi-agent env declares its own seats (`env.<role>.*`).
 
 The same taskset can appear multiple times across train and eval (or with different settings) — useful for evaluating on a held-out split or comparing two configurations side by side. When it is reused, set a distinct `name` on each entry; `name` defaults to the taskset id and must be unique across all envs in the same group.

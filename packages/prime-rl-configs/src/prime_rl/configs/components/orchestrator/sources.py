@@ -94,6 +94,12 @@ class TrainSourceConfig(EnvConfig):
     ratio: Annotated[float, Live()] = Field(1.0, gt=0)
     """Sampling weight for this environment in the buffer. Relative weights are normalized to probabilities across envs (e.g. [1, 1] and [0.5, 0.5] are equivalent)."""
 
+    trainable: bool = True
+    """Whether this source's rollouts train. An untrainable source is a continuous online eval: it is drawn by
+    ``ratio`` like any training source, with its own ``group_size`` and sampling, on the policy that is live when
+    each rollout runs. Its groups are never scored or trained on, and its results log at every step under
+    ``eval/{name}``. Its tasks cycle in order (the standard sampler) unless its curriculum sets a sampler."""
+
     group_size: Annotated[int, Live()] = Field(1, ge=1)
     """Rollouts generated per example for GRPO group-relative advantages. Overrides the
     train group's ``group_size`` for this env, so envs can use different sizes. A live
@@ -108,6 +114,14 @@ class TrainSourceConfig(EnvConfig):
     curriculum: CurriculumConfig = CurriculumConfig()
     """Task sampler, admission gates and pass-rate window for this env. Setting only some
     fields keeps the group's curriculum for the rest."""
+
+    @model_validator(mode="after")
+    def validate_untrainable_policy(self):
+        if not self.trainable and self.algo.rollout_model != "policy":
+            raise ValueError(
+                f"Untrainable source '{self.resolved_name}' evaluates the policy: unset algo.rollout_model"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_policy_sampling(self):
@@ -231,6 +245,12 @@ class TrainConfig(SourceGroupConfig):
             raise ValueError(
                 f"Duplicate training environment names: {set(duplicates)}. Each env must have a unique name."
             )
+        return self
+
+    @model_validator(mode="after")
+    def validate_trainable_source(self):
+        if self.source and not any(source.trainable for source in self.source):
+            raise ValueError("At least one training source must be trainable")
         return self
 
 

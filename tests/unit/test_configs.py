@@ -1084,10 +1084,24 @@ def test_train_sources_can_use_their_own_group_sizes():
         )
 
     assert [source.group_size for source in orchestrator(64).train.source] == [16, 8]
-    with pytest.raises(ValidationError, match="divisible by every train source"):
+    with pytest.raises(ValidationError, match="divisible by every trainable source"):
         orchestrator(40)
     with pytest.raises(ValidationError, match="largest train group_size"):
         orchestrator(64, max_inflight=8)
+
+
+def test_untrainable_sources_fill_no_batch_and_cannot_train_alone():
+    def orchestrator(*sources: dict, **fields) -> OrchestratorConfig:
+        return OrchestratorConfig.model_validate({"batch_size": 16, "train": {"source": list(sources)}, **fields})
+
+    task = {"env": {"taskset": {"id": "reverse-text"}}}
+    held_out = {**task, "name": "held-out", "trainable": False}
+    # Its groups never fill a batch, so its group size need not divide one
+    assert not orchestrator(task, {**held_out, "group_size": 3}).train.source[1].trainable
+    with pytest.raises(ValidationError, match="must be trainable"):
+        orchestrator(held_out)
+    with pytest.raises(ValidationError, match="share names"):
+        orchestrator(task, held_out, eval={"source": [{**task, "name": "held-out"}]})
 
 
 @pytest.mark.parametrize(

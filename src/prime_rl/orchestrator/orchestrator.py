@@ -764,11 +764,15 @@ class Orchestrator:
         self.progress.total_tokens += window.tokens
         self.progress.total_samples += window.traces
         self.progress.total_problems += window.groups
-        metrics = {
-            "staleness/rollout/dropped": 0.0,
-            "rollout/queued/pruned": 0.0,
-            "rollout/queued/cancelled": 0.0,
-        } | window.metrics.to_dict()
+        metrics = (
+            {
+                "staleness/rollout/dropped": 0.0,
+                "rollout/queued/pruned": 0.0,
+                "rollout/queued/cancelled": 0.0,
+            }
+            | window.metrics.to_dict()
+            | window.eval_metrics()
+        )
         metrics |= {
             "rollout/attempts": window.attempts,
             "rollout/discarded": window.discarded,

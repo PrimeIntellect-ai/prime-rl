@@ -144,12 +144,14 @@ def sink(
     algorithm=None,
     on_result=None,
     pass_rate_window=(0.0, 1.0),
+    trainable=True,
 ):
     config = OrchestratorConfig(
         batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1, strict_staleness=strict
     )
     env = SimpleNamespace(
         config=SimpleNamespace(
+            trainable=trainable,
             group_size=1,
             curriculum=CurriculumConfig(min_pass_rate=pass_rate_window[0], max_pass_rate=pass_rate_window[1]),
         ),
@@ -391,6 +393,25 @@ def test_groups_close_when_they_finalize_without_shipping():
         pruned = sink(constant=False, batch_size=1, closed=closed)
         batch = await pruned.add(episode([trace(advantage=0)], group="pruned"))
         assert not batch.samples and closed == ["pruned"]
+
+    asyncio.run(run())
+
+
+def test_untrainable_groups_log_eval_metrics_and_never_train():
+    async def run():
+        closed, results = [], []
+        s = sink(batch_size=1, closed=closed, trainable=False, on_result=results.append)
+        assert await s.add(episode([trace(reward=1.0)], group="eval", version=3)) is None
+        assert not s.pending_batch and not results and closed == ["eval"]
+        # A shutdown drop re-runs on resume, so the group stays open and counts nothing.
+        await s.cancel(GroupCancellation("train", "test", "shutdown", 1, 1, "shutdown"))
+        assert closed == ["eval"]
+
+        window = s.take_rollout_window(force=True)
+        assert not any(key.startswith("train/") for key in window.metrics.to_dict())
+        metrics = window.eval_metrics()
+        assert metrics["eval/test/policy_version/min"] == metrics["eval/test/policy_version/max"] == 3.0
+        assert [value for key, value in metrics.items() if key.endswith("/all/agent/avg@1")] == [1.0]
 
     asyncio.run(run())
 
