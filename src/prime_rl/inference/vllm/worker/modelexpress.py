@@ -149,15 +149,25 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         with workers.together():
             is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(version_uid)
         if workers.anywhere(not is_current):
-            with workers.together():
-                if self._sparse is not None:
-                    self._sparse.close()
-                    self._sparse = None
-                model = cast(nn.Module, self.model_runner.get_model())
-                reader = SparseReader(TrainerMemory(server_url, self.device.index, version_uid), version_uid)
-            self._sparse = sparse_updater(model, reader, self.device)
-            with workers.together():
-                skipped_weights(model, set(self._sparse.weights.param_names), self.load_config.load_format)
+            memory = updater = None
+            try:
+                with workers.together():
+                    if self._sparse is not None:
+                        self._sparse.close()
+                        self._sparse = None
+                    model = cast(nn.Module, self.model_runner.get_model())
+                    memory = TrainerMemory(server_url, self.device.index, version_uid)
+                    reader = SparseReader(memory, version_uid)
+                updater = sparse_updater(model, reader, self.device)
+                with workers.together():
+                    skipped_weights(model, set(updater.weights.param_names), self.load_config.load_format)
+            except BaseException:
+                if updater is not None:
+                    updater.close()
+                elif memory is not None:
+                    memory.close()
+                raise
+            self._sparse = updater
         self._sparse.start_pull(version_uid, policy_version)
 
     def sparse_pull_done(self) -> bool:
