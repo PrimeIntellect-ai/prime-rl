@@ -15,6 +15,7 @@ from prime_rl.trainer.ckpt import AppState, CheckpointManager, ModelFiles, Pinne
 from prime_rl.trainer.optim.muon import Muon
 from prime_rl.trainer.optim.state_offload import CPUOffloadOptimizer
 from prime_rl.trainer.utils import get_dcp_group
+from prime_rl.utils.utils import get_free_port
 
 pytestmark = [pytest.mark.gpu]
 
@@ -161,7 +162,7 @@ def test_checkpoint_resume_restores_param_groups(tmp_path) -> None:
 def test_offloaded_async_save_writes_after_it_returned(tmp_path) -> None:
     """With an offload optimizer the async save finishes staging before it returns; a write that only starts
     afterwards must still get the staged state."""
-    dist.init_process_group("gloo", init_method="tcp://127.0.0.1:29515", world_size=1, rank=0)
+    dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{get_free_port()}", world_size=1, rank=0)
     try:
         model = make_model(0)
         optimizer = CPUOffloadOptimizer(torch.optim.AdamW(model.parameters(), lr=1e-2))
