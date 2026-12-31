@@ -4,7 +4,7 @@ from pydantic import Field, model_validator
 
 from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Placement
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, trainer_ports
+from prime_rl.configs.components.trainer.base import SupervisedTrainerSection, trainer_ports, validate_lora_broadcast
 from prime_rl.configs.components.trainer.data import PretrainDataConfig, ValConfig
 from prime_rl.configs.components.trainer.model import InitConfig, ScratchInit, TrainerModelConfig
 from prime_rl.configs.components.trainer.optim import (
@@ -108,3 +108,9 @@ class PretrainTrainerConfig(PretrainTrainerSection, ComponentConfig):
 
     weight_broadcast: WeightBroadcastConfig | None = None
     """Weight transport for online evals. None without online evals."""
+
+    @model_validator(mode="after")
+    def validate_lora_broadcast(self):
+        if self.weight_broadcast is not None:
+            validate_lora_broadcast(self.model.lora, self.weight_broadcast)
+        return self
