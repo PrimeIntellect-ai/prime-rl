@@ -11,6 +11,7 @@ from prime_rl.configs.components.trainer.model import ActivationCheckpointConfig
 from prime_rl.trainer.activation_checkpointing import (
     TokenChunkedCheckpointWrapper,
     _mandatory_checkpoint_policy,
+    _matches_name,
     _selective_checkpoint_policy,
     get_activation_checkpoint_wrapper,
 )
@@ -118,6 +119,31 @@ def test_module_qualified_targets_save_only_matching_call_sites(targets, saved_m
     assert matched_module_targets == {target for target in targets if "@" in target}
 
 
+def test_compiled_blocks_respect_different_selective_targets():
+    torch._dynamo.reset()
+    # All blocks share the same forward and compiler. Only their checkpoint targets differ.
+    saved_counts = []
+
+    def partition(joint_module, joint_inputs, *, num_fwd_outputs, **kwargs):
+        forward, backward = min_cut_rematerialization_partition(
+            joint_module, joint_inputs, num_fwd_outputs=num_fwd_outputs, **kwargs
+        )
+        saved = forward.graph.find_nodes(op="output")[0].args[0][num_fwd_outputs:]
+        saved_counts.append(sum(node.target is torch.ops.aten.mm.default for node in saved))
+        return forward, backward
+
+    backend = aot_autograd(fw_compiler=nop, partition_fn=partition)
+    for targets in (["aten::mm@first"], ["aten::mm"], ["aten::mm@second"]):
+        config = ActivationCheckpointConfig(mode="selective", targets=targets)
+        matched = set()
+        checkpointed = get_activation_checkpoint_wrapper(config, matched)(TwoProjections())
+        compiled = torch.compile(checkpointed, backend=backend, fullgraph=True)
+        compiled(torch.randn(1, 8, 8, requires_grad=True)).sum().backward()
+        assert matched == {target for target in targets if "@" in target}
+
+    assert saved_counts == [1, 2, 1]
+
+
 def test_module_qualified_targets_raise_without_compile():
     config = ActivationCheckpointConfig(mode="selective", targets=["aten::mm@first"])
     checkpointed = get_activation_checkpoint_wrapper(config)(TwoProjections())
@@ -211,3 +237,25 @@ def test_token_chunked_checkpoint_matches_whole_block(seq_len):
     torch.testing.assert_close(chunked_input_grad, input_grad)
     for chunked_grad, grad in zip(chunked_param_grads, param_grads, strict=True):
         torch.testing.assert_close(chunked_grad, grad)
+
+
+DISPATCH_TRANSFER = {"dispatch", "dispatch_routes", "up"}
+COMBINE_TRANSFER = {"down", "combine"}
+
+
+@pytest.mark.parametrize(
+    "targets,saved",
+    [
+        ({"prime_rl_moe::up"}, DISPATCH_TRANSFER),
+        ({"prime_rl_moe::dispatch"}, DISPATCH_TRANSFER),
+        ({"prime_rl_moe::combine"}, COMBINE_TRANSFER),
+        ({"prime_rl_moe::down"}, COMBINE_TRANSFER),
+        ({"prime_rl_moe"}, DISPATCH_TRANSFER | COMBINE_TRANSFER),
+        ({"prime_rl::grouped_mm"}, set()),
+    ],
+)
+def test_gathered_transfers_are_saved_with_their_takers(targets, saved):
+    """A gathered dispatch transfer's start and the operations that take it are saved together, so a replayed start
+    never leaves a transfer pending and a replayed taker never waits for a transfer the forward took."""
+    ops = DISPATCH_TRANSFER | COMBINE_TRANSFER
+    assert {op for op in ops if _matches_name(f"prime_rl_moe::{op}", frozenset(targets))} == saved

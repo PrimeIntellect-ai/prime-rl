@@ -9,9 +9,8 @@
 [deployment]
 type = "multi_node"
 num_train_nodes = 6
-num_infer_nodes = 1
 # As many inference nodes as trainer nodes.
-num_infer_replicas = 6
+num_infer_nodes = 6
 
 [trainer]
 dist_timeout_seconds = 1800

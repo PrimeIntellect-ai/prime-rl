@@ -20,9 +20,7 @@ def engine_layout(
     for an engine whose launcher starts it per node. Without ``gpus_per_node``, the engine runs the sizes of its
     config, and ``auto`` is one rank.
 
-    The API servers default to one per local rank. In-memory weight transfer waits for all
-    ``data_parallel_size * tensor_parallel_size`` workers, and vLLM starts only ``api_server_count *
-    tensor_parallel_size`` per node, so fewer servers deadlock the transfer. LoRA runs one API server, a vLLM limit.
+    The API servers default to one per local rank. LoRA runs one API server, a vLLM limit.
     """
     tp = vllm.tensor_parallel_size
     if gpus_per_node is None:

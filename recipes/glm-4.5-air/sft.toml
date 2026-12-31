@@ -17,3 +17,7 @@ name = "glm-4.5"
 thinking_retention = "all"
 
 [slurm]
+
+[ckpt]
+interval = 100
+keep_last = 3

@@ -17,3 +17,7 @@ decay_steps = 0
 name = "math"
 dataset = "PrimeIntellect/INTELLECT-3-SFT-10K"
 split = "math"
+
+[ckpt]
+interval = 100
+keep_last = 3

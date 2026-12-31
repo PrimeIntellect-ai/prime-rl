@@ -14,18 +14,15 @@ class NGramEmbeddingWeights(ChunkedConvOp):
     runtime_weight: str
     shard_count: int
 
+    def source_shard_keys(self) -> list[str]:
+        return [f"{self.checkpoint_prefix}.shard_{shard_index}.weight" for shard_index in range(self.shard_count)]
+
     def hf_to_prime(self, state_dict: dict[str, Tensor]) -> None:
-        first_shard = f"{self.checkpoint_prefix}.shard_0.weight"
-        if first_shard not in state_dict:
+        keys = self.source_shard_keys()
+        if not keys or keys[0] not in state_dict:
             return
 
-        state_dict[self.runtime_weight] = torch.cat(
-            [
-                state_dict.pop(f"{self.checkpoint_prefix}.shard_{shard_index}.weight")
-                for shard_index in range(self.shard_count)
-            ],
-            dim=0,
-        )
+        state_dict[self.runtime_weight] = torch.cat([state_dict.pop(key) for key in keys], dim=0)
 
     def iter_prime_to_hf(
         self, weight: Tensor, resolve_rows: Callable[[Tensor, int, int], Tensor | None]

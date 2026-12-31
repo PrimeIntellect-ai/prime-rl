@@ -9,8 +9,8 @@
 [deployment]
 type = "multi_node"
 num_train_nodes = 6
-# Inference nodes per replica come from inference.deployment (1 prefill + 2 decode).
-num_infer_replicas = 2
+# Two P/D replicas, 3 nodes each (1 prefill + 2 decode from [inference.deployment]).
+num_infer_nodes = 6
 # Trainer nodes peak near 3 TB host RAM with the optimizer offloaded; keep the orchestrator off them.
 orchestrator_on_inference = true
 

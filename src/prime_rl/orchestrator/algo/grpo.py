@@ -7,11 +7,11 @@ from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
-from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces
+from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces, shaping_passed
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
-    from prime_rl.env.heads import EpisodeHead
+    from prime_rl.env.heads import EpisodeHead, TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
 
 
@@ -59,6 +59,9 @@ class GRPOAlgorithm(Algorithm):
     policy per example; credit = reward minus the group mean (optionally
     length-shaped); action tokens feed the ``rl`` loss."""
 
+    skip_uniform_reward = True
+    pool_by_default = True
+
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
@@ -68,14 +71,20 @@ class GRPOAlgorithm(Algorithm):
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
 
+    def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:
+        """Whether a group pays the length penalty. Not when no rollout passed and none scored above
+        0: charging length there would teach the policy to give up early."""
+        return any(passed) or any(trace.reward > 0.0 for trace in traces)
+
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
 
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or not (rewards > 0).any():
-            # A group where every rollout failed has no success to keep, so it is not charged for length.
+        env = episodes[0].env
+        passed = shaping_passed(traces, env.name or env.id) if length_penalty is not None else []
+        if length_penalty is None or not self.charges_length(traces, passed):
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
@@ -114,7 +123,8 @@ class GRPOAlgorithm(Algorithm):
                 + length_penalty.num_input_tokens_weight * (input / input.max().clamp(min=1))
                 + length_penalty.num_turns_weight * (turns / turns.max().clamp(min=1))
             )
-            penalty = rewards.mean() * penalty_frac
+            pass_rate = sum(passed) / len(passed)
+            penalty = pass_rate * penalty_frac
             shaped_rewards = rewards - penalty
         baseline = shaped_rewards.mean()
         if self.length_weighted_baseline:

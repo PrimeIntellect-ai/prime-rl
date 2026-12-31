@@ -5,25 +5,70 @@ from typing import ClassVar, Literal
 
 from pydantic import Field, model_validator
 
-from prime_rl.configs.base import BaseConfig, default_output_dir
+from prime_rl.configs.base import DEFAULT_STOP_GRACE_S, BaseConfig, LaunchPort, Placement, default_output_dir
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.log import SupervisedLogConfig, TrainerLogConfig
 from prime_rl.configs.blocks.model import TokenizerConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.run import ControlConfig, EnvVars, GCConfig, HeartbeatConfig, RunConfig
-from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastSection
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig, WeightBroadcastSection
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
-from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.model import LoRAConfig, TrainerModelConfig
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
     ConstantSchedulerConfig,
+    MuonConfig,
     OptimizerConfig,
     SchedulerConfig,
+    SFTAdamWConfig,
+    SFTOptimizerConfig,
     validate_scheduler,
 )
+
+RENDEZVOUS_PORT = 29500
+"""Port of the torchrun rendezvous of a trainer on several nodes, on its first node."""
+
+
+def trainer_ports(
+    control: ControlConfig | None, weight_broadcast: WeightBroadcastConfig | None, placement: Placement
+) -> list[LaunchPort]:
+    """The ports a trainer at ``placement`` listens on."""
+    ports = []
+    if placement.nodes > 1:
+        ports.append(LaunchPort(name="rendezvous", port=RENDEZVOUS_PORT, nodes="first"))
+    if control is not None:
+        ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
+    if weight_broadcast is not None:
+        # Each local rank listens on both base ports plus its device id.
+        ports += [
+            LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node),
+            LaunchPort(name="mx-manifest", port=weight_broadcast.manifest_port, count=placement.gpus_per_node),
+        ]
+    return ports
+
+
+def validate_lora_broadcast(lora: LoRAConfig | None, broadcast: WeightBroadcastConfig) -> None:
+    """Reject the ways to send weights that do not work with LoRA."""
+    sends_adapter = lora is not None and not lora.merge_for_inference
+    if broadcast.adapter_only != sends_adapter:
+        raise ValueError(
+            f"weight_broadcast.adapter_only must be {str(sends_adapter).lower()}, here and in the config of the process "
+            "that receives the weights: only LoRA without model.lora.merge_for_inference sends just its adapter."
+        )
+    if lora is None:
+        return
+    if broadcast.sparse:
+        raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
+    if sends_adapter:
+        return
+    if broadcast.staging_mode == "IN_PLACE":
+        raise ValueError(
+            "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+            "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
+        )
 
 
 class BaseTrainerConfig(BaseConfig):
@@ -31,7 +76,6 @@ class BaseTrainerConfig(BaseConfig):
     (``SupervisedTrainerConfig``)."""
 
     auto_freeze_moe_router: ClassVar[bool]
-    auto_weight_decay: ClassVar[float]
 
     model: TrainerModelConfig = TrainerModelConfig()
     """The model to train, its parallelism, precision and kernels."""
@@ -77,19 +121,40 @@ class BaseTrainerConfig(BaseConfig):
     def resolve_auto_defaults(self):
         if self.model.freeze_moe_router == "auto":
             self.model.freeze_moe_router = self.auto_freeze_moe_router
-        if self.optim.weight_decay == "auto":
-            self.optim.weight_decay = self.auto_weight_decay
+        balance = self.model.moe_balance
+        if (
+            balance is not None
+            and self.model.freeze_moe_router
+            and (balance.seq_aux_coeff > 0 or balance.lei_coeff > 0)
+        ):
+            raise ValueError(
+                "model.moe_balance.seq_aux_coeff and lei_coeff require unfrozen MoE routers "
+                "(set model.freeze_moe_router = false)."
+            )
         return self
 
     @model_validator(mode="after")
-    def full_optimizer_offload_requires_supported_optimizer(self):
-        if self.model.offload == "full" and self.optim.type not in ("adamw", "sign_sgd"):
-            raise ValueError("Full optimizer offload only supports AdamW and SignSGD")
+    def validate_muon_options(self):
+        if not isinstance(self.optim, MuonConfig) or self.model.offload != "full":
+            return self
+        if self.optim.type == "dimuon":
+            raise ValueError("Full optimizer offload does not support Dimuon; use offload = 'optimizer' or 'none'")
+        if self.optim.sinkhorn_embeddings:
+            raise ValueError(
+                "Full optimizer offload does not support Sinkhorn embeddings; use offload = 'optimizer' or 'none'"
+            )
+        if self.optim.bf16_momentum:
+            raise ValueError(
+                "Full optimizer offload does not support bf16_momentum; use offload = 'optimizer' or 'none'"
+            )
+        if self.optim.newton_schulz.dtype != "bf16":
+            raise ValueError('Full optimizer offload requires optim.newton_schulz.dtype = "bf16"')
         return self
 
     @model_validator(mode="after")
     def full_optimizer_offload_disables_grad_clipping(self):
-        if self.model.offload == "full" and self.optim.max_norm is not None:
+        # Muon's offloaded step takes back and redoes clipped updates, so it keeps gradient clipping.
+        if self.model.offload == "full" and self.optim.type != "muon" and self.optim.max_norm is not None:
             warnings.warn(
                 "Gradient clipping prevents optimizer-in-backward overlap with CPU optimizer offload. "
                 "Automatically setting optim.max_norm to None (disabled).",
@@ -126,6 +191,10 @@ class TrainerRunConfig(BaseTrainerConfig):
     max_steps: int | None = None
     """Maximum number of training steps. If None, runs indefinitely."""
 
+    def stop_grace_s(self) -> int:
+        """A trainer that saves checkpoints may finish its checkpoint in flight before it exits."""
+        return self.ckpt.stop_grace_s if self.ckpt is not None else DEFAULT_STOP_GRACE_S
+
     @model_validator(mode="after")
     def dont_do_massive_traces(self):
         if self.trace_path:
@@ -148,8 +217,10 @@ class SupervisedTrainerSection(TrainerRunConfig):
     level of their entrypoints."""
 
     auto_freeze_moe_router = False
-    # Standard L2 regularization for supervised training.
-    auto_weight_decay = 0.01
+
+    optim: SFTOptimizerConfig = SFTAdamWConfig()
+    """Optimizer: the SFT trainer's own optimizer variants, the base defaults."""
+
     data: BaseDataConfig
     """Training data and its batching."""
 
@@ -163,10 +234,8 @@ class SupervisedTrainerSection(TrainerRunConfig):
     """Online evaluation configuration: rollout-based evals against a live inference
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
-    weight_broadcast: WeightBroadcastSection | None = None
-    """Trainer-to-inference weight transport for online evals. Defaults to NCCL; set
-    ``type = "modelexpress"`` to send weights through ModelExpress. LoRA and external
-    inference use filesystem broadcast."""
+    weight_broadcast: WeightBroadcastSection = WeightBroadcastSection()
+    """Trainer-to-inference weight transfer for online evals."""
 
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config. If None, does not resume."""
@@ -214,7 +283,7 @@ class SupervisedTrainerSection(TrainerRunConfig):
         longest = max(val_set.seq_len for val_set in self.val.set)
         if self.val.micro_batch_tokens is None:
             row_len = max(self.data.seq_len * self.data.micro_batch_size, longest)
-            self.val.micro_batch_tokens = -(-row_len // self.model.cp) * self.model.cp
+            self.val.micro_batch_tokens = -(-row_len // self.model.cp_chunks) * self.model.cp_chunks
         elif self.val.micro_batch_tokens < longest:
             raise ValueError(f"val.micro_batch_tokens must be at least the longest set seq_len ({longest})")
         return self
@@ -222,12 +291,14 @@ class SupervisedTrainerSection(TrainerRunConfig):
     @model_validator(mode="after")
     def validate_cp_seq_len(self):
         if self.model.cp > 1:
-            if self.data.seq_len % self.model.cp != 0:
-                raise ValueError("Sequence length must be divisible by CP degree")
-            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % self.model.cp != 0:
-                raise ValueError("val.micro_batch_tokens must be divisible by CP degree")
-            if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % self.model.cp != 0:
-                raise ValueError("Validation sequence length must be divisible by CP degree")
+            chunks = self.model.cp_chunks
+            what = "CP degree" if chunks == self.model.cp else "2 * CP degree (model.cp_layout = 'zigzag')"
+            if self.data.seq_len % chunks != 0:
+                raise ValueError(f"Sequence length must be divisible by {what}")
+            if isinstance(self.val, ValConfig) and self.val.micro_batch_tokens % chunks != 0:
+                raise ValueError(f"val.micro_batch_tokens must be divisible by {what}")
+            if isinstance(self.val, BaseValConfig) and self.val.data.seq_len % chunks != 0:
+                raise ValueError(f"Validation sequence length must be divisible by {what}")
         return self
 
     @model_validator(mode="after")

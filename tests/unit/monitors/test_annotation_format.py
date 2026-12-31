@@ -6,8 +6,8 @@ import asyncio
 from pathlib import Path
 from typing import Any
 
+import msgspec
 import numpy as np
-import orjson
 
 from prime_rl.configs.blocks.monitors import FileMonitorConfig
 from prime_rl.dashboard.server import trace_updates
@@ -28,8 +28,8 @@ def _write_records(stream: Path, records: list[dict[str, Any]]) -> None:
     jsonl = ChunkedJsonl(stream, 1 << 30, False)
     with open(get_index_path(stream), "ab") as index:
         for record in records:
-            chunk, offset = jsonl.append(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
-            index.write(orjson.dumps(update_index_row(record, chunk, offset), option=orjson.OPT_APPEND_NEWLINE))
+            chunk, offset = jsonl.append(msgspec.json.encode(record) + b"\n")
+            index.write(msgspec.json.encode(update_index_row(record, chunk, offset)) + b"\n")
         jsonl.flush()
 
 

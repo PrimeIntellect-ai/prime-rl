@@ -17,8 +17,8 @@ Per-token Python objects are what makes the API server slow under RL load:
 ~100+ concurrent 16k-token requests keep tens of millions of them alive, and
 every gen-2 GC pass walks all of them. So the handler also turns off
 detokenization (``/generate`` returns token ids only; requests with stop strings
-keep it) and asks for flat logprobs (a few lists per request instead of a dict
-and ``Logprob`` objects per token).
+keep it). Upstream already asks for flat logprobs (a few lists per request
+instead of a dict and ``Logprob`` objects per token).
 
 Everything else delegates to upstream so we track future vLLM changes for free.
 """
@@ -96,7 +96,7 @@ class _PackedOutputs:
         self._paired = extra_args.get("prl_paired_capture", False)
         self._sampler_rows = extra_args.get("prl_sampler_rows", 0)
         self._routed_experts_prompt_start = sampling_params.routed_experts_prompt_start
-        # ``serve_tokens`` asks for flat logprobs, so the engine returns FlatLogprobs here.
+        # Upstream asks for flat logprobs on non-streaming tokens requests, so the engine returns FlatLogprobs here.
         self._flat = (
             sampling_params.flat_logprobs
             and sampling_params.logprobs in (0, 1)
@@ -149,6 +149,9 @@ class _PackedOutputs:
                         "counts": encode_array(mask.counts),
                     }
                     output.sampling_mask = None
+                if fields and isinstance(output.logprobs, FlatLogprobs):
+                    # Upstream renders flat logprobs straight to JSON bytes, leaving no response to add `fields` to.
+                    output.logprobs = list(output.logprobs)
             yield request_output
 
     def post_process(self, response: GenerateTokensResponse) -> PrimeRlGenerateResponse:
@@ -188,11 +191,8 @@ class PrimeRlServingTokens(ServingTokens):
             elif rows := sampling_params.logprobs:
                 sampling_params.extra_args = {**extra_args, "prl_sampler_rows": rows}
                 sampling_params.logprobs = None
-        if not request.stream and request.output_mode == "tokens":
-            # Upstream's prompt-logprobs response path expects the per-token dicts.
-            sampling_params.flat_logprobs = sampling_params.prompt_logprobs is None
-            if not sampling_params.stop:
-                sampling_params.detokenize = False
+        if not request.stream and request.output_mode == "tokens" and not sampling_params.stop:
+            sampling_params.detokenize = False
         return await super().serve_tokens(request, raw_request)
 
     async def serve_tokens_full_generator(  # type: ignore[override]

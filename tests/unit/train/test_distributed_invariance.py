@@ -78,6 +78,13 @@ DEEPSEEK_V41_TOLERANCES = {"loss": 1e-4, "grad_norm": 3e-3, "grad": 1e-1}
 # newer archs' kernels take minutes (the cuDNN sparse-attention backward, DeepGEMM, TileLang, FLA's Triton autotuning)
 FULL_SUITE_CASES = [
     Case("qwen3_moe-ep2-compile", "qwen3_moe", ep=2, compile=True),
+    Case(
+        "qwen3_moe-ep2-per_rank-compile",
+        "qwen3_moe",
+        ep=2,
+        compile=True,
+        overrides={"moe": {"dispatch": {"type": "torch", "token_copies": "per_rank"}}},
+    ),
     Case("qwen3_5_moe-ep2", "qwen3_5_moe", ep=2),
     Case("qwen3_5_moe-cp2_ep2", "qwen3_5_moe", cp=2, ep=2, tolerances=GATED_DELTA_NET_CP_TOLERANCES),
     Case("qwen3_8_flash_next-ep2", "qwen3_8_flash_next", ep=2),

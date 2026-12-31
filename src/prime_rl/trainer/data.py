@@ -1,3 +1,4 @@
+import io
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, TypedDict
@@ -129,7 +130,12 @@ class CatDataset(StatefulIterableDataset):
             },
         }
         if self.pending_sample is not None:
-            state["pending_sample"] = self.pending_sample
+            pending = dict(self.pending_sample)
+            if pending.get("mm_kwargs") is not None:
+                # Copies: the queue of a dataloader worker moves the tensors it sends to shared memory in place, in a
+                # background thread, while `__iter__` already packs this sample.
+                pending["mm_kwargs"] = {key: value.clone() for key, value in pending["mm_kwargs"].items()}
+            state["pending_sample"] = pending
         return state
 
     def load_state_dict(self, state_dict: dict):
@@ -282,11 +288,11 @@ NUMPY_ARRAY_GLOBALS = [
 """What ``torch.load(weights_only=True)`` needs to rebuild numpy arrays of plain dtypes."""
 
 
-def load_dataloader_state(path: Path) -> dict:
+def load_dataloader_state(source: Path | io.BytesIO) -> dict:
     """A dataloader state file (``torch.save(dataloader.state_dict())``). It holds plain values, tensors and the
     numpy arrays of a sample drawn but not packed yet (``CatDataset.pending_sample``)."""
     with torch.serialization.safe_globals(NUMPY_ARRAY_GLOBALS):
-        return torch.load(path, weights_only=True)
+        return torch.load(source, weights_only=True)
 
 
 def get_dataset_state(dataloader: StatefulDataLoader) -> dict:

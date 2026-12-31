@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 
 from prime_rl.orchestrator.types import Policy, VersionObserver
-from prime_rl.transports.weights import WeightReceiver
+from prime_rl.transports.weights.receiver import WeightReceiver
 from prime_rl.utils.async_utils import safe_cancel
 from prime_rl.utils.logger import format_time, get_logger
 
@@ -25,16 +25,19 @@ class WeightWatcher:
         observers: list[VersionObserver],
         ckpt_step: int = 0,
         poll_interval: float = 0.1,
+        on_phase_change: Callable[[], None] | None = None,
     ) -> None:
         self.receiver = receiver
         self.policy = policy
         self.observers = observers
         self.ckpt_step = ckpt_step
         self.poll_interval = poll_interval
+        self._on_phase_change = on_phase_change
 
         self.last_update_weights_time: float = 0.0
         self.last_wait_for_ckpt_time: float = 0.0
         self.update_count: int = 0
+        self.updating_to: int | None = None
 
         self.task: asyncio.Task | None = None
         self.update_lock = asyncio.Lock()
@@ -55,9 +58,13 @@ class WeightWatcher:
     async def sync_startup(self, step: int, timeout: float) -> None:
         """Apply the startup policy and notify the registered update hooks."""
         async with self.update_lock:
-            await self.receiver.sync_startup(step, timeout)
-            self.ckpt_step = step
-            self.policy.version = step
+            self._set_updating(step)
+            try:
+                await self.receiver.sync_startup(step, timeout)
+                self.ckpt_step = step
+                self.policy.version = step
+            finally:
+                self._set_updating(None)
             await self._notify_update(step)
 
     async def start(self) -> None:
@@ -120,15 +127,24 @@ class WeightWatcher:
 
             get_logger().debug(f"Updating inference weights to policy v{next_step}")
             t1 = time.perf_counter()
-            await self.receiver.receive(next_step)
-            self.last_update_weights_time = time.perf_counter() - t1
-            self.update_count += 1
-            self.policy.version = next_step
+            self._set_updating(next_step)
+            try:
+                await self.receiver.receive(next_step)
+                self.last_update_weights_time = time.perf_counter() - t1
+                self.update_count += 1
+                self.policy.version = next_step
+            finally:
+                self._set_updating(None)
             get_logger().debug(
                 f"Updated inference weights to policy v{next_step} in {format_time(self.last_update_weights_time)}"
             )
 
             await self._notify_update(next_step)
+
+    def _set_updating(self, step: int | None) -> None:
+        self.updating_to = step
+        if self._on_phase_change is not None:
+            self._on_phase_change()
 
     async def _notify_update(self, step: int) -> None:
         for observer in self.observers:

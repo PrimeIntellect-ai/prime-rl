@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import os
+import time
 from argparse import Namespace
 from typing import Literal
 
@@ -20,6 +21,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.inference.server import setup_model_source
+from prime_rl.inference.vllm.worker.adapter import ADAPTER_PATH
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
 
@@ -50,11 +52,13 @@ def models(request: Request) -> OpenAIServingModels:
 
 API_SERVER_GC_THRESHOLDS = (50_000, 20, 100)
 
-WORKER_EXTENSION_CLS = {
-    "nccl": "prime_rl.inference.vllm.worker.nccl.NCCLWeightUpdateWorker",
-    "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
-    "modelexpress": "prime_rl.inference.vllm.worker.modelexpress.ModelExpressWeightUpdateWorker",
-}
+WORKER_EXTENSION_CLS = "prime_rl.inference.vllm.worker.modelexpress.ModelExpressWeightUpdateWorker"
+
+
+async def on_every_worker(client: EngineClient, method: str, *args, **kwargs) -> list:
+    # vLLM's public collective RPC discards all but the first DP engine's result.
+    results = await client.engine_core.call_utility_all_async("collective_rpc", method, None, args, kwargs)
+    return [worker for engine in results for worker in engine]
 
 
 @admin_router.post("/pause")
@@ -70,23 +74,56 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
-@admin_router.post("/update_weights")
-async def update_weights(request: Request):
-    data = await request.json()
-    client = engine_client(request)
-    await client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
-    # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
-    await client.update_weight_version(str(data["weight_version"]))
-    return {"status": "ok"}
-
-
 @admin_router.post("/update_weights_from_modelexpress")
 async def update_weights_from_modelexpress(request: Request):
     data = await request.json()
     client = engine_client(request)
     await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],))
+    # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
     await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
+
+
+@admin_router.post("/weight_formats")
+async def weight_formats(request: Request):
+    """In which format this engine keeps the given checkpoint tensors (name to dtype and shape), "" for as they are. The
+    ranks of a data parallel engine answer for themselves, without the experts that others hold."""
+    tensors = (await request.json())["tensors"]
+    formats = await on_every_worker(engine_client(request), "weight_formats", tensors)
+    return {"formats": {name: kept for worker in formats for name, kept in worker.items()}}
+
+
+@admin_router.post("/pull_sparse_weights")
+async def pull_sparse_weights(request: Request):
+    """Read what a version changed into this engine's memory, while it serves."""
+    data = await request.json()
+    client = engine_client(request)
+    await on_every_worker(client, "start_sparse_pull", data["server_url"], data["version_uid"], data["weight_version"])
+    while not all(await on_every_worker(client, "sparse_pull_done")):
+        await asyncio.sleep(0.02)
+    return {"status": "ok"}
+
+
+@admin_router.post("/apply_sparse_weights")
+async def apply_sparse_weights(request: Request):
+    """Bring the engine to the version that it pulled last, in a pause unless ``is_paused`` says that it is in one. If
+    this fails, the weights are wrong and the engine stays paused. Every server of a data parallel group must get the
+    request: vLLM pauses and resumes a group only as a whole."""
+    data = await request.json()
+    client = engine_client(request)
+    times = [time.perf_counter()]
+    if not data["is_paused"]:
+        # ``pause_generation`` would also sleep, only to return after the last outputs
+        await client.engine_core.pause_generation_async(mode="keep", clear_cache=False)
+    times.append(time.perf_counter())
+    await on_every_worker(client, "apply_sparse_weights")
+    await client.update_weight_version(str(data["weight_version"]))
+    times.append(time.perf_counter())
+    if not data["is_paused"]:
+        await client.resume_generation()
+    times.append(time.perf_counter())
+    pause, transfer, resume = (end - start for start, end in zip(times, times[1:]))
+    return {"pause": pause, "transfer": transfer, "resume": resume}
 
 
 @admin_router.post("/update_draft_weights")
@@ -107,35 +144,36 @@ async def update_draft_weights(request: Request):
 
 
 @admin_router.get("/weight_fingerprint/{target}")
-async def weight_fingerprint(request: Request, target: Literal["model", "draft"]):
-    # vLLM's public collective RPC discards all but the first DP engine's result.
-    results = await engine_client(request).engine_core.call_utility_all_async(
-        "collective_rpc", "get_weight_fingerprint", None, (), {"target": target}
-    )
-    return {"results": [worker for engine in results for worker in engine]}
+async def weight_fingerprint(request: Request, target: Literal["model", "draft"], buffers: bool = False):
+    return {
+        "results": await on_every_worker(
+            engine_client(request), "get_weight_fingerprint", target=target, buffers=buffers
+        )
+    }
 
 
 @admin_router.post("/load_lora_adapter")
-async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: Request, weight_version: str):
-    """Load a LoRA adapter through the handler behind vLLM's /v1/load_lora_adapter (which
-    ``drop_unused_routes`` removes).
+async def load_lora_adapter(request: Request):
+    """Load a version of the policy's LoRA adapter. The workers read it from the trainer's memory while they serve, and
+    vLLM then takes it from theirs, through the handler behind its /v1/load_lora_adapter (which ``drop_unused_routes``
+    removes).
 
-    prime-rl reloads a fixed-name adapter with fresh weights every step (the path
-    changes per policy version; the name is constant — the model name every client
-    sends. vLLM rejects an adapter named like a served base model, so with LoRA on
-    the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.)
-    vLLM's native loader rejects a same-name reload unless ``load_inplace=True``, so
-    we force it here — that makes the worker re-read the new weights during
-    ``add_lora``, reusing the existing ``lora_int_id``. vLLM resets the stored
-    request's flag to ``False`` before caching it (vllm-project/vllm#41482), so it
-    does not force a disk reload on every later generation request.
+    Every version has the same name, the model name every client sends. (vLLM rejects an adapter named like a served base
+    model, so with LoRA on the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.) vLLM
+    replaces an adapter only with ``load_inplace``. It drops the flag from the request that it keeps, so later
+    generation requests do not load the adapter again.
     """
-    handler = models(raw_request)
-    lora_request.load_inplace = True
-    response = await handler.load_lora_adapter(lora_request)
+    data = await request.json()
+    client = engine_client(request)
+    await on_every_worker(client, "start_adapter_pull", data["server_url"], data["version_uid"])
+    while not all(await on_every_worker(client, "adapter_pull_done")):
+        await asyncio.sleep(0.02)
+    path = f"{ADAPTER_PATH}{data['version_uid']}"
+    adapter = LoadLoRAAdapterRequest(lora_name=data["lora_name"], lora_path=path, load_inplace=True)
+    response = await models(request).load_lora_adapter(adapter)
     if isinstance(response, ErrorResponse):
         return JSONResponse(content=response.model_dump(), status_code=response.error.code)
-    await engine_client(raw_request).update_weight_version(weight_version)
+    await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
 
 
@@ -278,8 +316,7 @@ def server(config: EngineConfig):
     assert args is not None
     validate_parsed_serve_args(args)
 
-    # Set the worker extension class based on the broadcast backend
-    args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
+    args.worker_extension_cls = WORKER_EXTENSION_CLS
 
     if args.headless or args.api_server_count < 1:
         run_headless(args)

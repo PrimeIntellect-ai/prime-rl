@@ -12,7 +12,7 @@ class SFTConfig(SFTTrainerSection, SupervisedConfig):
     """Run kind of this config. ``uv run launch`` picks the entrypoint from it; ``uv run sft`` accepts only
     "sft" (or no mode)."""
 
+    entrypoint = "sft"
+
     def trainer_config(self) -> SFTTrainerConfig:
-        # Inference servers on other nodes connect to the trainer's rendezvous.
-        host = "0.0.0.0" if self.deployment.type == "multi_node" else "localhost"
-        return build_component_config(SFTTrainerConfig, self, weight_broadcast=self.weight_broadcast_config(host))
+        return build_component_config(SFTTrainerConfig, self, weight_broadcast=self.weight_broadcast_config())

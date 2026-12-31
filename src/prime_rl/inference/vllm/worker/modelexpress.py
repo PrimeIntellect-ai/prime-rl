@@ -14,50 +14,40 @@ from modelexpress_rl import (
     WeightVersionRef,
 )
 from torch import nn
+from vllm.logger import init_logger
 
+from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
+from prime_rl.inference.vllm.slice_reads import patch_slice_reads
+from prime_rl.inference.vllm.untrained_weights import (
+    drop_unbuilt_parameters,
+    patch_untrained_weight_capture,
+    skipped_weights,
+)
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
+
+    from prime_rl.inference.adapter_reader import AdapterReader
+    from prime_rl.inference.sparse_weights.updater import SparseUpdater
 else:
     Worker = object
 
+logger = init_logger("vllm.prime_rl.modelexpress")
 
-def keep_integer_parameters_as_buffers(model: nn.Module) -> list[str]:
-    """Re-register the engine's integer parameters as non-persistent buffers, keeping their loaded values.
+STAGING_HEADROOM_BYTES = 1024**3
+"""GPU memory to leave free next to the staging buffers, for the tensors that an install creates."""
 
-    ModelExpress publishes only floating-point trainer tensors, and a full refit must write every engine parameter,
-    so an integer parameter fails every update. Integer parameters are lookup tables the trainer never changes, such
-    as DeepSeek-V4's hash-routing table `tid2eid`, so they leave the refit's coverage as buffers.
 
-    The refit installs through vLLM's layerwise reload, which rebuilds each layer from the tensors recorded at load
-    and copies the rebuilt values back into the live ones. The table is dropped from that record, so the reload
-    neither rebuilds it nor waits for it, and it is non-persistent, so the copy-back skips it while unwritten: the
-    live table keeps the values loaded from the checkpoint.
-
-    Other modules may hold the same parameter as a plain attribute (DeepSeek-V4's routed experts keep the gate's table
-    as `hash_indices_table`). Those references move to the buffer too: the refit restores plain tensor attributes
-    with `setattr`, which would try to register a leftover `Parameter` as a new parameter of that module.
-    """
-    from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
-
-    moved, buffers = [], {}
-    for module_name, module in model.named_modules():
-        for name, param in list(module.named_parameters(recurse=False)):
-            if not param.is_floating_point():
-                del module._parameters[name]
-                module.register_buffer(name, param.data, persistent=False)
-                get_layerwise_info(module).restore_metadata[0].pop(name, None)
-                buffers[id(param)] = getattr(module, name)
-                moved.append(f"{module_name}.{name}" if module_name else name)
-    for module in model.modules():
-        for attribute, value in list(vars(module).items()):
-            if id(value) in buffers:
-                object.__setattr__(module, attribute, buffers[id(value)])
-    return moved
+def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> int:
+    """How many of ``count`` staging buffers to use. An update needs one, and more only make it faster."""
+    return max(1, min(count, (free_bytes - STAGING_HEADROOM_BYTES) // buffer_bytes))
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
+    _sparse: "SparseUpdater | None" = None
+    _adapters: "AdapterReader | None" = None
+
     def liveness_probe(self) -> None:
         return None
 
@@ -76,7 +66,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         # and a nonce the worker draws once together are, without any knowledge of the inference layout.
         if getattr(self, "_mx_nonce", None) is None:
             self._mx_nonce = uuid.uuid4().hex[:8]
-        gpu_uuid = torch.cuda.get_device_properties(self.device).uuid
+        gpu_uuid = getattr(torch, self.device.type).get_device_properties(self.device).uuid
         worker_id = f"{session_id}:{gpu_uuid}:{os.getpid()}:{self._mx_nonce}"
         # Admin planes that discover engines call this before every update; the client the engine runs stays.
         previous = getattr(self, "_generator", None)
@@ -90,13 +80,28 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         from prime_rl.trainer.models import get_custom_causal_lm_cls
         from prime_rl.trainer.models.conversion_ops import apply_prime_to_hf
 
+        patch_untrained_weight_capture()
+        patch_slice_reads()
         # The trainer publishes PrimeRL-native tensors, so the conversion chain must come from the
         # PrimeRL config class registered on import above, not vLLM's own config class.
         model_config = self.model_runner.model_config
         hf_config = AutoConfig.from_pretrained(model_config.model, trust_remote_code=model_config.trust_remote_code)
         chain = get_custom_causal_lm_cls(hf_config).conversion_chain(hf_config)
         model = cast(nn.Module, self.model_runner.get_model())
-        keep_integer_parameters_as_buffers(model)
+        drop_unbuilt_parameters(model)
+        install_host_tables_in_place(model)
+        if staging_buffer_bytes is not None:
+            # vLLM has allocated its KV cache by now, so this is the memory outside its budget.
+            free_bytes, _ = getattr(torch, self.device.type).mem_get_info(self.device)
+            requested_buffers = staging_buffers_count
+            staging_buffers_count = fitting_staging_buffers(requested_buffers, staging_buffer_bytes, free_bytes)
+            if staging_buffers_count < requested_buffers:
+                logger.info(
+                    "Staging weight updates in %d buffer(s) instead of %d: %.1f GiB of GPU memory are free",
+                    staging_buffers_count,
+                    requested_buffers,
+                    free_bytes / 1024**3,
+                )
         self._generator = ModelExpressGeneratorClient.initialize(
             ModelExpressGeneratorConfig(
                 engine_context=VllmGeneratorContext(
@@ -104,7 +109,7 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                     vllm_config=self.vllm_config,
                     convert_native_to_hf=(lambda tensors: apply_prime_to_hf(tensors, chain)) if chain else None,
                 ),
-                model_name=self.model_runner.model_config.model,
+                model_name=model_config.served_model_name,
                 server_url=f"{host}:{port}",
                 source_order=(WeightSource.TRAINER,),
                 worker_id=worker_id,
@@ -118,9 +123,61 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
     def update_weights_from_modelexpress(self, version_uid: str) -> None:
         if not version_uid:
             raise ValueError("modelexpress requires version_uid")
+        if self._sparse is not None:
+            self._sparse.forget_version()
         version = WeightVersionRef(version_uid)
         staged = self._generator.stage_weight(version=version)
         try:
             self._generator.apply_weight(staged)
         finally:
             staged.release()
+
+    def weight_formats(self, tensors: dict[str, tuple[str, list[int]]]) -> dict[str, str]:
+        """In which format this worker keeps each checkpoint tensor that it holds, "" for as it is."""
+        from prime_rl.inference.sparse_weights.reader import DTYPES
+        from prime_rl.inference.vllm.worker.sparse_weights import weight_formats
+
+        model = cast(nn.Module, self.model_runner.get_model())
+        return weight_formats(model, {name: (tuple(shape), DTYPES[dtype]) for name, (dtype, shape) in tensors.items()})
+
+    def start_sparse_pull(self, server_url: str, version_uid: str, policy_version: int) -> None:
+        """Start to read what a version changed, next to the engine."""
+        from prime_rl.inference.sparse_weights.reader import SparseReader, TrainerMemory
+        from prime_rl.inference.vllm.worker.sparse_weights import shard_workers, sparse_updater
+
+        workers = shard_workers(self.device)
+        with workers.together():
+            is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(version_uid)
+        if workers.anywhere(not is_current):
+            with workers.together():
+                if self._sparse is not None:
+                    self._sparse.close()
+                    self._sparse = None
+                model = cast(nn.Module, self.model_runner.get_model())
+                reader = SparseReader(TrainerMemory(server_url, self.device.index, version_uid), version_uid)
+            self._sparse = sparse_updater(model, reader, self.device)
+            with workers.together():
+                skipped_weights(model, set(self._sparse.weights.param_names), self.load_config.load_format)
+        self._sparse.start_pull(version_uid, policy_version)
+
+    def sparse_pull_done(self) -> bool:
+        """Whether the read has ended. Raises what it raised."""
+        return self._sparse.pull_done()
+
+    def apply_sparse_weights(self) -> None:
+        """Bring the live weights to the version that this worker read last."""
+        self._sparse.apply()
+
+    def start_adapter_pull(self, server_url: str, version_uid: str) -> None:
+        """Start to read the LoRA adapter of a version, next to the engine."""
+        if self._adapters is None:
+            from prime_rl.inference.adapter_reader import AdapterReader
+            from prime_rl.inference.vllm.worker.adapter import load_adapters_from_memory
+
+            self._adapters = AdapterReader(self.device.index)
+            load_adapters_from_memory(self.model_runner.lora_manager, self._adapters)
+        self._adapters.start_pull(server_url, version_uid)
+
+    def adapter_pull_done(self) -> bool:
+        """Whether the read has ended. Raises what it raised."""
+        return self._adapters.pull_done()

@@ -13,7 +13,6 @@ seq_len = 262144
 name = "zai-org/GLM-5.3-Flash-BF16"
 
 [weight_broadcast]
-type = "nccl"
 timeout = 12000
 
 [trainer.optim]
@@ -26,3 +25,7 @@ tool_call_parser = "glm47"
 reasoning_parser = "glm45"
 # vLLM's KDA decode kernel puts num_seqs * 64 on a grid axis capped at 65535.
 max_num_seqs = 512
+
+[ckpt]
+interval = 10
+keep_last = 3

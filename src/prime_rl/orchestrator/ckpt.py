@@ -17,7 +17,6 @@ import asyncio
 import contextlib
 import dataclasses
 import datetime
-import enum
 import gc
 import json
 import os
@@ -39,11 +38,17 @@ import msgspec
 import numpy as np
 import torch
 import verifiers.v1 as vf
-from pydantic import BaseModel
+from obstore.store import ObjectStore, from_url
 
 from prime_rl.configs.blocks.ckpt import ckpt_output_dir
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.env.heads import EpisodeHead, EpisodeRecord
+from prime_rl.env.types import RestoreRef
+from prime_rl.orchestrator.ckpt_sync import (
+    OrchestratorRemoteSync,
+    pull_orchestrator_step,
+    pull_snapshots_ledger,
+)
 from prime_rl.orchestrator.metrics import TrainEpisodes
 from prime_rl.orchestrator.train_sink import QueuedSample
 from prime_rl.orchestrator.train_source import TrainSource
@@ -58,8 +63,10 @@ from prime_rl.orchestrator.types import (
 )
 from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, SampleRef
 from prime_rl.transports.payload import ARRAYS_DIR, link_or_copy, persist_payloads
+from prime_rl.utils.ckpt_store import list_remote_steps
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir, get_step_path
+from prime_rl.utils.safe_pickle import AllowlistUnpickler
 
 ROLLOUTS_DIR = "rollouts"
 OPEN_WORK_FILE = "open_work.pkl"
@@ -75,12 +82,58 @@ class CheckpointManager:
     def __init__(self, output_dir: Path, config: OrchestratorCheckpointConfig) -> None:
         self.config = config
         self.ckpt_dir = get_ckpt_dir(output_dir)
+        self.remote: ObjectStore | None = from_url(config.remote.dir) if config.remote is not None else None
+        self.remote_sync: OrchestratorRemoteSync | None = (
+            OrchestratorRemoteSync(self.remote, self.ckpt_dir) if self.remote is not None else None
+        )
+        self.stale_remote_steps: set[int] = set()
         self.snapshots = SnapshotLedger(self.ckpt_dir / SNAPSHOTS_FILE)
         self.rollout_stats: dict[str, float] = {}
         """Counts, seconds and bytes of the last rollout checkpoint (``gauges``)."""
 
     def get_ckpt_path(self, step: int) -> Path:
         return get_step_path(self.ckpt_dir, step) / "orchestrator"
+
+    def remote_steps(self) -> set[int]:
+        """Committed orchestrator steps in the remote store, or empty when no remote is configured."""
+        if self.remote is None:
+            return set()
+        return set(list_remote_steps(self.remote).orchestrator_committed)
+
+    def ensure_local(self, step: int, *, remote_url: str | None = None, dest: Path | None = None) -> Path:
+        """Ensure ``step``'s orchestrator checkpoint is on disk, pulling from ``remote_url`` or ``self.remote`` if needed."""
+        orch_dir = dest if dest is not None else self.get_ckpt_path(step)
+        if (
+            remote_url is None
+            and self.remote is not None
+            and pull_snapshots_ledger(self.remote, self.ckpt_dir / SNAPSHOTS_FILE)
+        ):
+            self.snapshots = SnapshotLedger(self.ckpt_dir / SNAPSHOTS_FILE)
+        if (orch_dir / "progress.pt").exists():
+            return orch_dir
+        if remote_url is not None:
+            pull_orchestrator_step(from_url(remote_url), step, orch_dir)
+        elif self.remote is not None:
+            pull_orchestrator_step(self.remote, step, orch_dir, snapshots_dest=self.ckpt_dir / SNAPSHOTS_FILE)
+            self.snapshots = SnapshotLedger(self.ckpt_dir / SNAPSHOTS_FILE)
+        return orch_dir
+
+    def enqueue_snapshots_upload(self) -> None:
+        if self.remote_sync is not None:
+            self.remote_sync.enqueue_snapshots()
+
+    def enqueue_upload(self, step: int) -> None:
+        self.stale_remote_steps.discard(step)
+        if self.remote_sync is not None:
+            self.remote_sync.enqueue_step(step)
+
+    async def flush_remote(self) -> None:
+        if self.remote_sync is not None:
+            await self.remote_sync.flush()
+
+    async def close_remote(self) -> None:
+        if self.remote_sync is not None:
+            await self.remote_sync.close()
 
     def save(self, progress: Progress, train_source: TrainSource, config_state: dict, step: int) -> None:
         self.save_state(build_state(progress, train_source, config_state), step)
@@ -90,6 +143,7 @@ class CheckpointManager:
         ckpt_path = self.get_ckpt_path(step)
         start = time.perf_counter()
         write_state(state, ckpt_path)
+        self.enqueue_upload(step)
         get_logger().debug(
             f"Orchestrator checkpoint saved to {ckpt_path} in {format_time(time.perf_counter() - start)}"
         )
@@ -100,6 +154,10 @@ class CheckpointManager:
         ckpt_path = self.get_ckpt_path(step)
         (ckpt_path / "progress.pt").unlink(missing_ok=True)
         shutil.rmtree(ckpt_path / ROLLOUTS_DIR, ignore_errors=True)
+        if step in self.stale_remote_steps:
+            self.stale_remote_steps.discard(step)
+            if self.remote_sync is not None:
+                self.remote_sync.enqueue_clear(step)
 
     def fork_writer(self, state: dict, work: dict, step: int, freeze: bool) -> int:
         """Write the rollout checkpoint of ``step`` from a forked child and return its
@@ -150,6 +208,8 @@ class CheckpointManager:
     def read_config_state(self, step: int, path: Path | None = None) -> dict | None:
         """The checkpoint's ``{base, applied, revision}`` configs, None for checkpoints
         written before configs were checkpointed."""
+        # TODO(0.14.0): read `["config"]` and drop the None case in `Orchestrator.restore_live_config`. The default
+        # reads checkpoints saved before the config state.
         return self.read_state(step, path).get("config")
 
     def load(self, progress: Progress, train_source: TrainSource, step: int, path: Path | None = None) -> dict | None:
@@ -370,6 +430,11 @@ def _dump_episode(episode: EpisodeHead) -> dict:
     return dumped
 
 
+def _dump_group(group: GroupState) -> dict:
+    """A group's fields, its task as the wire data an env worker gets (``Env.build_task``)."""
+    return {**vars(group), "task": group.task.data.model_dump(mode="json")}
+
+
 def _dump_sample(sample: QueuedSample | SampleRef) -> QueuedSample | SampleRef:
     if isinstance(sample, QueuedSample):
         return dataclasses.replace(sample, ref=_dump_sample(sample.ref))
@@ -423,6 +488,7 @@ def write_open_work(work: dict, directory: Path) -> None:
         }
 
     dumped = _map_open_work(work, _dump_episode, _dump_sample, dump_batch)
+    dumped["groups"] = [_dump_group(group) for group in work["groups"]]
     directory.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=directory, prefix=f"{OPEN_WORK_FILE}.", suffix=".tmp")
     try:
@@ -435,18 +501,17 @@ def write_open_work(work: dict, directory: Path) -> None:
         raise
 
 
-class OpenWorkUnpickler(pickle.Unpickler):
-    """Reads ``open_work.pkl``, building only the types an open work holds: the
-    pipeline's records, tasks, pydantic models and msgspec structs (heads, references),
-    numpy arrays and plain values."""
-
-    GLOBALS = {
+_OPEN_WORK_GLOBALS = frozenset(
+    (found.__module__, found.__qualname__)
+    for found in (
         EpisodeRecord,
         QueuedSample,
+        SampleRef,
         DispatchFailure,
+        vf.Error,
         GroupCancellation,
-        GroupState,
         OpenEpisode,
+        RestoreRef,
         uuid.UUID,
         datetime.datetime,
         datetime.date,
@@ -457,22 +522,25 @@ class OpenWorkUnpickler(pickle.Unpickler):
         np._core.numeric._frombuffer,
         np._core.multiarray._reconstruct,
         np._core.multiarray.scalar,
-    }
-
-    def find_class(self, module: str, name: str) -> Any:
-        found = super().find_class(module, name)
-        if found in self.GLOBALS or (
-            isinstance(found, type) and issubclass(found, (BaseModel, msgspec.Struct, enum.Enum, vf.Task))
-        ):
-            return found
-        raise pickle.UnpicklingError(f"{OPEN_WORK_FILE} holds {module}.{name}, which no open work holds")
+    )
+)
+"""Every global in ``open_work.pkl``. Episode heads and groups are written as plain
+values, so no type that an env defines is among them."""
 
 
 def read_open_work(directory: Path, arrays_url: str) -> dict:
     """The open work ``write_open_work`` wrote to ``directory``, with its training
-    arrays read from ``arrays_url``."""
+    arrays read from ``arrays_url``. Its groups stay as ``_dump_group`` wrote them, since
+    only their env can build their tasks. The file can come from a remote store, so every
+    global that no open work holds is refused before it is imported."""
     with open(directory / OPEN_WORK_FILE, "rb") as f:
-        dumped = OpenWorkUnpickler(f).load()
+        dumped = AllowlistUnpickler(
+            f,
+            _OPEN_WORK_GLOBALS,
+            source=OPEN_WORK_FILE,
+            allowed_kind="a type open work holds. If an older prime-rl wrote this checkpoint, resume with "
+            "orchestrator.ckpt.rollouts off, which re-runs its open groups whole",
+        ).load()
 
     def load_batch(batch: dict) -> TrainBatch:
         episodes = [_load_episode(episode, arrays_url) for episode in batch["episodes"]]
@@ -527,16 +595,23 @@ class SnapshotLedger:
         ckpt_dir: Path,
         discard: Callable[[list[dict]], Awaitable[list[str]]],
         kept: Callable[[list[int]], set[int]] | None = None,
+        *,
+        remote_steps: set[int] | frozenset[int] = frozenset(),
     ) -> int:
         """Delete, through ``discard``, the snapshots nothing can restore from anymore:
         the orphans, and those of steps whose checkpoint directory is gone (the
         trainer's ``keep_last`` cleanup removes whole step directories), except the ones
         a remaining step also holds. ``kept`` names the steps of the ledger that a
-        cleanup still to come keeps; the others count as gone. ``discard`` returns the
-        ids it deleted; the rest stay for the next sweep. Returns how many were
-        deleted."""
+        cleanup still to come keeps; the others count as gone. ``remote_steps`` are steps
+        retained in the remote object store whose local directories may have been evicted.
+        ``discard`` returns the ids it deleted; the rest stay for the next sweep. Returns
+        how many were deleted."""
         keeps = set(self.steps) if kept is None else kept(sorted(self.steps))
-        gone = [step for step in self.steps if step not in keeps or not get_step_path(ckpt_dir, step).exists()]
+        gone = [
+            step
+            for step in self.steps
+            if step not in keeps or (step not in remote_steps and not get_step_path(ckpt_dir, step).exists())
+        ]
         held = {snapshot["id"] for step, snapshots in self.steps.items() if step not in gone for snapshot in snapshots}
         unheld = [
             snapshot

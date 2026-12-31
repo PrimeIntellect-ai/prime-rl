@@ -1,38 +1,18 @@
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Any, Literal
 
 from pydantic import Field
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
 
-class BaseWeightBroadcastConfig(BaseConfig):
-    """Weight transfer from the trainer to inference."""
+class WeightBroadcastSection(BaseConfig):
+    """Weight transfer from the trainer to the inference workers through ModelExpress (NIXL), as ``rl`` and ``sft`` take
+    it. LoRA that sends only its adapter does not use the staging and sparse settings."""
 
     timeout: int = 3600
     """Timeout in seconds for the broadcast handshake and transfer, including the orchestrator's wait
     for the trainer's startup broadcast. The trainer fails the run when no consumer acknowledges an
-    offered version in time. Raise it for large models on slow shared filesystems."""
-
-
-class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
-    """Send weights through a filesystem that the trainer and inference share."""
-
-    type: Literal["filesystem"] = "filesystem"
-
-
-class NCCLWeightBroadcastSection(BaseWeightBroadcastConfig):
-    """Broadcast weights from the trainer to the inference workers over NCCL."""
-
-    type: Literal["nccl"] = "nccl"
-
-    port: int = 29501
-    """Port for the NCCL broadcast rendezvous."""
-
-
-class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
-    """Transfer weights from the trainer to the inference workers through ModelExpress (NIXL)."""
-
-    type: Literal["modelexpress"] = "modelexpress"
+    offered version in time. Raise it for large models that start slowly."""
 
     host: str = "localhost"
     """ModelExpress server host. Set it only for a server that the run does not start."""
@@ -43,57 +23,68 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     metadata_port: int = 5655
     """Base port of the trainer's NIXL metadata listener. Each local rank listens on this plus its device id."""
 
+    manifest_port: int = 6555
+    """Base port of the trainer's gRPC server that describes its shards. Each local rank serves on this plus its device
+    id."""
+
     staging_mode: Literal["COPY_TO_HOST", "COPY_TO_DEVICE", "IN_PLACE"] = "COPY_TO_HOST"
     """Trainer storage policy passed to ModelExpress."""
 
-    staging_buffer_bytes: int | None = Field(None, gt=0)
-    """Receiver staging capacity per buffer. None stages a complete update."""
+    staging_buffer_bytes: int | None = Field(4 * 1024**3, gt=0)
+    """Capacity of each buffer that an inference GPU stages an update in, at most the size of its shard. It must hold
+    the largest tensor. None stages a complete update."""
 
-    staging_buffers_count: int = Field(1, ge=1)
-    """Number of receiver buffers. Two overlap the next read with installation."""
+    staging_buffers_count: int = Field(2, ge=1)
+    """Number of receiver buffers. Two overlap the next read with installation. An inference GPU uses fewer when its
+    free memory does not hold them all."""
 
+    sparse: bool = False
+    """Send only the weights that a step changed. The engines read them from the trainer's host memory while they serve,
+    and pause to write them. The trainer does not wait for that. An engine that missed versions catches up from the
+    last ones. One whose weights are older or unknown reads all weights while it is paused."""
 
-WeightBroadcastSection: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastSection | ModelExpressWeightBroadcastSection,
-    Field(discriminator="type"),
-]
-"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it."""
-
-
-class NCCLWeightBroadcastConfig(NCCLWeightBroadcastSection):
-    """``[weight_broadcast]`` over NCCL as a process takes it: the section plus the rendezvous host and the
-    transfer group size."""
-
-    host: str = "localhost"
-    """Rendezvous host: the address the trainer binds, and the trainer's address for the other processes."""
-
-    inference_world_size: int = Field(1, ge=1)
-    """Inference GPUs across all engines. Each one joins the transfer group."""
+    sparse_buffer_fraction: float = Field(0.05, gt=0, le=1)
+    """Size of the log with the last changes to bf16 weights, as a share of the bf16 weights that a trainer rank sends.
+    Each change takes 4 bytes of page-locked host memory. If an engine missed more changes than the
+    log holds, or a step changes more, the engine reads all weights from the trainer's copy. The trainer log says how much of it
+    each update needs. The log for fp32 weights has room to change all of them 8 times."""
 
 
-class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
-    """``[weight_broadcast]`` through ModelExpress as a process takes it: the section plus the transfer group
-    size."""
+class WeightBroadcastConfig(WeightBroadcastSection):
+    """``[weight_broadcast]`` as a process takes it: the section plus what the launcher knows about the run."""
+
+    host: str | None = None
+    """ModelExpress server host. None finds the run's own server, the ``modelexpress-server`` component, in
+    ``PRL_HOSTS``."""
 
     inference_world_size: int = Field(1, ge=1)
     """Inference GPUs across all engines. Each one pulls its shards from the server."""
 
+    adapter_only: bool = False
+    """The trainer sends only its LoRA adapter. It must be the same in the trainer and its consumer."""
 
-WeightBroadcastConfig: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | NCCLWeightBroadcastConfig | ModelExpressWeightBroadcastConfig,
-    Field(discriminator="type"),
-]
-"""Weight transfer from trainer to inference, as a process takes it."""
+
+def validate_adapter_broadcast(section: WeightBroadcastSection) -> None:
+    """Reject the settings that a run which sends only its LoRA adapter would ignore."""
+    ignored = [
+        name
+        for name, field in WeightBroadcastSection.model_fields.items()
+        if name.startswith(("staging_", "sparse")) and getattr(section, name) != field.default
+    ]
+    if ignored:
+        raise ValueError(
+            f"LoRA sends only its adapter and does not use weight_broadcast.{ignored[0]}. Remove it, or set "
+            "model.lora.merge_for_inference = true to send the merged weights."
+        )
 
 
 def weight_broadcast_config(
-    section: WeightBroadcastSection, inference_world_size: int, nccl_host: str = "localhost"
+    section: WeightBroadcastSection, inference_world_size: int, starts_modelexpress_server: bool, adapter_only: bool
 ) -> dict[str, Any]:
-    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size and the
-    NCCL rendezvous host."""
+    """The ``WeightBroadcastConfig`` fields of a process. They keep the section's server host only when the run does not
+    start its own server."""
     config = dump_resolved_config(section)
-    if section.type != "filesystem":
-        config["inference_world_size"] = inference_world_size
-    if section.type == "nccl":
-        config["host"] = nccl_host
+    config |= {"inference_world_size": inference_world_size, "adapter_only": adapter_only}
+    if starts_modelexpress_server:
+        config["host"] = None
     return config

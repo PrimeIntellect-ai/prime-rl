@@ -17,3 +17,7 @@ seq_len = 131072
 name = "glm-5.3"
 
 [slurm]
+
+[ckpt]
+interval = 100
+keep_last = 3

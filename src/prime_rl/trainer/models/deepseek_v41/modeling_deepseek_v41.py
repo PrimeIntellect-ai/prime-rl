@@ -18,7 +18,6 @@ import torch
 from torch import Tensor, nn
 
 from prime_rl.trainer.models.base import PreTrainedModelPrimeRL, TextModelOutput
-from prime_rl.trainer.models.deepseek_v4.dequantize import dequantize_weight
 from prime_rl.trainer.models.deepseek_v4.moe import DeepseekV4MoE
 from prime_rl.trainer.models.deepseek_v4.rotary import DeepseekV4RotaryEmbedding
 from prime_rl.trainer.models.deepseek_v41.attention import DeepseekV41Attention, PackedContext, SharedAttnState
@@ -38,6 +37,7 @@ from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.ngram import NGramEmbeddings, NGramTable
 from prime_rl.trainer.models.layers.norms import RMSNorm, RMSNormConfig
+from prime_rl.utils.cp import CPLayout
 
 
 class DeepseekV41DecoderLayer(nn.Module):
@@ -97,6 +97,9 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
     # Its conversion renames the engram tables without a chunked op, so a trainable table could not be broadcast,
     # and vLLM serves them in fp8, which a trained bf16 table would not match.
     requires_frozen_engram_tables = True
+    # Queries are sharded per token and every key, entry and index value is gathered into row order,
+    # so a rank may hold any chunks of the row.
+    supports_zigzag_cp = True
 
     @classmethod
     def cp_blocker(cls, config, cp: int) -> str | None:
@@ -135,22 +138,6 @@ class DeepseekV41PreTrainedModel(PreTrainedModelPrimeRL):
     def conversion_chain(cls, config):
         return conversion_chain(config)
 
-    def convert_to_prime(self, state_dict: dict[str, Tensor]) -> dict[str, Tensor]:
-        """Dequantize the fp8 engram tables to bf16, then rename.
-
-        Expects the bf16 checkpoint (`PrimeIntellect/DeepSeek-V4.1-Flash-bf16`), where everything
-        except the engram tables is already bf16. The tables stay fp8 there because vLLM serves them
-        only in fp8.
-        """
-        for key in [k for k in state_dict if k.endswith(".scale")]:
-            weight_key = key.removesuffix(".scale") + ".weight"
-            if not key.endswith(".engram.embed.scale"):
-                raise ValueError(
-                    f"{weight_key} is quantized; load the bf16 checkpoint PrimeIntellect/DeepSeek-V4.1-Flash-bf16"
-                )
-            state_dict[weight_key] = dequantize_weight(state_dict[weight_key], state_dict.pop(key))
-        return super().convert_to_prime(state_dict)
-
 
 class DeepseekV41Model(DeepseekV41PreTrainedModel):
     def __init__(self, config: DeepseekV41TextConfig, tokenizer_path: str | None = None):
@@ -184,6 +171,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         *,
         seq_lens: Tensor,
         seq_lens_are_pre_shard: bool = False,
+        cp_layout: CPLayout = "contiguous",
     ) -> TextModelOutput:
         """
         input_ids (`torch.LongTensor` of shape `(1, sequence_length)`):
@@ -201,6 +189,9 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             Whether `seq_lens` holds pre-CP-shard (global) document boundaries. V4.1 shards the
             queries alone and keeps every key, entry and index value global, so it needs the whole
             row's boundaries: this must be set exactly when context parallelism is on.
+        cp_layout (`str`, *optional*, defaults to `"contiguous"`):
+            How the trainer cut the row across the CP ranks (`cp_chunk_spans`): which of the row's tokens
+            `input_ids` holds, and so how the all-gathered keys are put back in row order.
         """
         cp_rank, cp_world_size = self.cp_context.cp_rank, self.cp_context.cp_world_size
         assert seq_lens_are_pre_shard == (cp_world_size > 1), (
@@ -213,6 +204,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
             device=inputs_embeds.device,
             cp_rank=cp_rank,
             cp_world_size=cp_world_size,
+            cp_layout=cp_layout,
         )
         assert packed.position_ids.shape[1] == inputs_embeds.shape[1], (
             f"seq_lens covers {packed.position_ids.shape[1]} tokens per CP rank, but this rank holds "
@@ -221,7 +213,7 @@ class DeepseekV41Model(DeepseekV41PreTrainedModel):
         if position_ids is not None:
             packed.check_position_ids(position_ids)
 
-        ngram_rows = self.ngram.start(self.ngram.hash(input_ids, packed.cu_seqlens))
+        ngram_rows = self.ngram.start(self.ngram.hash(input_ids, packed.cu_seqlens, packed.tok_idx, packed.cp_order))
 
         mhc_states = inputs_embeds.unsqueeze(2).expand(-1, -1, self.config.hc_mult, -1).contiguous()
         pre_mix = identity_pre_mix(mhc_states)
@@ -283,6 +275,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
         *,
         seq_lens: Tensor,
         seq_lens_are_pre_shard: bool = False,
+        cp_layout: CPLayout = "contiguous",
         **kwargs,
     ) -> PrimeLmOutput:
         """
@@ -300,6 +293,7 @@ class DeepseekV41ForCausalLM(DeepseekV41PreTrainedModel):
             routed_experts=routed_experts,
             seq_lens=seq_lens,
             seq_lens_are_pre_shard=seq_lens_are_pre_shard,
+            cp_layout=cp_layout,
         )
         hidden_states = outputs.last_hidden_state
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep

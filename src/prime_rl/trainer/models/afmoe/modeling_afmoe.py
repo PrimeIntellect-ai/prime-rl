@@ -10,6 +10,7 @@ from prime_rl.trainer.models.layers.attn import (
     flash_attn_2_varlen_op,
     flash_attn_3_varlen_op,
     flash_attn_4_varlen_op,
+    qkv_head_partitions,
     quadratic_attention_flops,
 )
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput
@@ -74,6 +75,11 @@ class AfmoeAttentionBase(nn.Module):
             seq_len=seq_len,
             attended_tokens=min(seq_len, self.sliding_window or seq_len),
         )
+
+    def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
+        return qkv_head_partitions(self, self.num_key_value_heads, self.head_dim) | {
+            self.gate_proj.weight: (self.head_dim,) * self.num_heads
+        }
 
 
 class AfmoeFlashAttention(AfmoeAttentionBase):
@@ -260,6 +266,8 @@ class AfmoeDecoderLayer(nn.Module):
 
 
 class AfmoePreTrainedModel(PreTrainedModelPrimeRL):
+    adapter_key_renames = {r"\.shared_expert\.": ".shared_experts."}
+
     @classmethod
     def is_hf_state_dict(cls, state_dict: dict[str, torch.Tensor]) -> bool:
         return any("mlp.experts.1.up_proj" in module_name for module_name in state_dict.keys())

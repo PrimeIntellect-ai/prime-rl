@@ -339,9 +339,8 @@ class Inkling2Model(nn.Module):
         messages = None
         if bank is not None:
             # All four streams' messages, then the fp32 attention mixes they blend into.
-            messages = attn_res(
-                bank[:-1], bank[-1], None, self.message_queries[i - self.loop_core.start], None, 0.0, True
-            )
+            message_queries = self.message_queries[i - self.loop_core.start] * self.attn_res.scale
+            messages = attn_res(bank[:-1], bank[-1], None, message_queries, None, 0.0, True)
             query = self.attn_res.attn_queries[i - 1]
             dests = attn_res(stack[:num_blocks], partial, None, query, None, 0.0, self.normalize_values)
             norm_weight = layer.attn_norm.weight
@@ -433,9 +432,10 @@ class Inkling2LoopModel(Inkling2Model):
         self.visits = [(i, 0) for i in range(core.start)]
         self.visits += [(i, pass_idx) for pass_idx in range(config.num_loop_passes) for i in core]
         self.visits += [(i, 0) for i in range(core.stop, config.num_hidden_layers)]
-        # Message pseudo-queries per core layer, in `LOOP_STREAMS` order and
-        # pre-scaled by `hidden_size**-0.5` at load time. The checkpoint holds
-        # two tables of two rows per core layer: attn/mlp and k/v.
+        # Message pseudo-queries per core layer, in `LOOP_STREAMS` order. The
+        # checkpoint holds two tables of two rows per core layer: attn/mlp and
+        # k/v. They are scaled in the forward pass, since a ModelExpress update
+        # can only replay plain copies into a part of a parameter.
         self.message_queries = nn.Parameter(
             torch.zeros(len(core), len(LOOP_STREAMS), config.hidden_size, dtype=torch.float32),
             requires_grad=False,
@@ -445,8 +445,8 @@ class Inkling2LoopModel(Inkling2Model):
     def _load_message_queries(self, param: nn.Parameter, loaded: torch.Tensor, shard_id: int) -> None:
         pairs = loaded.view(-1, 2, self.config.hidden_size)
         first, second = ((0, 3), (1, 2))[shard_id]
-        param.data[:, first].copy_(pairs[:, 0]).mul_(self.attn_res.scale)
-        param.data[:, second].copy_(pairs[:, 1]).mul_(self.attn_res.scale)
+        param.data[:, first].copy_(pairs[:, 0])
+        param.data[:, second].copy_(pairs[:, 1])
 
     def forward(
         self, positions: torch.Tensor, inputs_embeds: torch.Tensor
@@ -633,6 +633,18 @@ class Inkling2ForCausalLM(nn.Module):
             raise ValueError(f"Unexpected expert tensor: {name}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Listed before loading: experts that vLLM quantizes while it loads get scales, which no checkpoint has
+        params = dict(self.named_parameters())
+        loaded = self.load_some_weights(weights)
+        # The router bias is the gate's Parameter, aliased onto the routed experts; it is loaded through
+        # `mlp.gate.expert_bias`, so it never arrives under the experts name.
+        missing = {name for name in params.keys() - loaded if not name.endswith(".e_score_correction_bias")}
+        if missing:
+            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
+        return loaded
+
+    def load_some_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        """Load only a part of the checkpoint, as sparse weight updates do."""
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
         num_experts = self.text_config.n_routed_experts
@@ -701,12 +713,6 @@ class Inkling2ForCausalLM(nn.Module):
             fused = next(f for f in num_shards if f in name)
             if count == num_shards[fused]:
                 loaded.add(name)
-        # The router bias is the gate's Parameter, aliased onto the routed
-        # experts; it is loaded through `mlp.gate.expert_bias` and re-linked
-        # below, so it never arrives under the experts name.
-        missing = {name for name in params.keys() - loaded if not name.endswith(".e_score_correction_bias")}
-        if missing:
-            raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
         for moe in expert_modules.values():
             moe.refresh_router_bias()
         return loaded

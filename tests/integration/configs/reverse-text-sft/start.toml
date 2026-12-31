@@ -1,6 +1,8 @@
 max_steps = 5
 
 [ckpt]
+interval = 2
+async_save = true
 
 [model]
 name = "PrimeIntellect/Qwen3-0.6B"

@@ -13,13 +13,13 @@ import asyncio
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.utils.config import check_mode, cli
-from prime_rl.utils.process import set_proc_title
+from prime_rl.utils.startup import start_component
 
 
 def main():
-    set_proc_title("Orchestrator")
     check_mode("orchestrator")
     config = cli(OrchestratorConfig)
+    start_component("Orchestrator", config)
     from prime_rl.orchestrator.orchestrator import run_orchestrator
 
     asyncio.run(run_orchestrator(config))

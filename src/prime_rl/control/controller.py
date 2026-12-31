@@ -7,6 +7,7 @@ from typing import Any
 from pydantic import BaseModel, ValidationError
 
 from prime_rl.configs.base import dump_resolved_config
+from prime_rl.control.progress import Progress
 from prime_rl.control.types import (
     Action,
     ActionNotFoundError,
@@ -36,6 +37,8 @@ class Controller:
         self,
         *,
         requires_step: bool,
+        progress: Progress | None = None,
+        released_uploads: Callable[[], set[int]] = set,
         on_submit: Callable[[], None] = lambda: None,
         read_config: Callable[[], tuple[int, BaseModel]] | None = None,
         check_config: CheckConfig | None = None,
@@ -48,6 +51,7 @@ class Controller:
         self.on_submit = on_submit
         self.id_to_action: dict[str, Action] = {}
         self.pending: Action | None = None
+        self.pause: Action | None = None
         self.saved_steps: set[int] = set()
         self.step: int | None = None
         self.stop_step: int | None = None
@@ -56,6 +60,8 @@ class Controller:
         self.pending_update: tuple[Action, BaseModel] | None = None
         # The API serves from its own thread while the step loop applies actions.
         self.lock = threading.Lock()
+        self.progress = progress or Progress()
+        self.released_uploads = released_uploads
 
     def get(self, action_id: str) -> Action:
         action = self.id_to_action.get(action_id)
@@ -76,10 +82,15 @@ class Controller:
     def submit(self, action_type: StepActionType, step: int | None = None) -> Action:
         self._validate_step(step)
         with self.lock:
+            # A pause is terminal. A lost response can be retried even after the trainer chose its step.
+            if action_type == "pause" and self.pause is not None and (step is None or step == self.pause.step):
+                return self.pause
             self._validate_accepting(step)
             action = Action(id=uuid.uuid4().hex, type=action_type, state="pending", step=step)
             self.id_to_action[action.id] = action
             self.pending = action
+            if action_type == "pause":
+                self.pause = action
         self.on_submit()
         return action
 

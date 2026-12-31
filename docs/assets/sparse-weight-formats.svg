@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="t">The trainer asks once how engines keep the weights, then sends each the bytes it needs</title>
+<desc id="d">Once, before the first version, the trainer asks how the engines keep each weight. One answers: experts in MXFP8. Another: everything in bf16. After every step the trainer rounds the experts to MXFP8, compares with the last version and sends changed MXFP8 bytes to the first engine and changed bf16 values to the second. Both copy them as they are.</desc>
+<style>
+.bg{fill:#fff;stroke:#d5dcd8}.ink{fill:#0b0f0c}.dim{fill:#5b6660}.busy{fill:#e6ebe8}.wait{fill:#f5b94e}.stop{fill:#e5484d}.new{fill:#00a86b}.peer{fill:#cfe0fb}.all{fill:#fbe3b5}
+.on{fill:#fff}.onwait{fill:#0b0f0c}.stoptext{fill:#c92f36}.newtext{fill:#00804f}.line{stroke:#d5dcd8}.box{fill:none;stroke:#b9c3be}.arrow{fill:none;stroke:#00a86b}.ask{fill:none;stroke:#5b6660}
+@media (prefers-color-scheme:dark){
+.bg{fill:#0d1117;stroke:#30363d}.ink{fill:#e9eef2}.dim{fill:#9aa5ae}.busy{fill:#272e36}.wait{fill:#d79a34}.stop{fill:#f0585d}.new{fill:#1fbf82}.peer{fill:#23406e}.all{fill:#594318}
+.on,.onwait{fill:#0d1117}.stoptext{fill:#ff7b7f}.newtext{fill:#3fd69b}.line{stroke:#30363d}.box{stroke:#4a535c}.arrow{stroke:#1fbf82}.ask{stroke:#9aa5ae}}
+</style>
+<rect x=".5" y=".5" width="959" height="439" rx="10" class="bg"/>
+<text x="28" y="42" font-size="20" class="ink" font-weight="600">Once, before the first version</text>
+<rect x="28" y="60" width="302" height="112" rx="6" class="box"/>
+<text x="46" y="90" font-size="17" class="ink" font-weight="600">Trainer</text>
+<text x="46" y="118" font-size="16" class="dim">&#8220;In which format do</text>
+<text x="46" y="140" font-size="16" class="dim">you keep each weight?&#8221;</text>
+<rect x="612" y="60" width="320" height="50" rx="6" class="box"/>
+<text x="628" y="81" font-size="15" class="ink" font-weight="600">An engine in MXFP8</text>
+<text x="628" y="100" font-size="15" class="dim">&#8220;Experts in MXFP8, the rest in bf16&#8221;</text>
+<path d="M602 85L340 85" class="ask" stroke-width="2"/>
+<path d="M349 79L340 85L349 91" class="ask" stroke-width="2"/>
+<text x="471" y="76" font-size="15" class="dim" text-anchor="middle">answers</text>
+<rect x="612" y="122" width="320" height="50" rx="6" class="box"/>
+<text x="628" y="143" font-size="15" class="ink" font-weight="600">An engine in bf16</text>
+<text x="628" y="162" font-size="15" class="dim">&#8220;All in bf16&#8221;</text>
+<path d="M602 147L340 147" class="ask" stroke-width="2"/>
+<path d="M349 141L340 147L349 153" class="ask" stroke-width="2"/>
+<text x="471" y="138" font-size="15" class="dim" text-anchor="middle">answers</text>
+<path d="M28 200L932 200" class="line" stroke-width="1"/>
+<text x="28" y="238" font-size="20" class="ink" font-weight="600">After every step</text>
+<rect x="28" y="256" width="302" height="156" rx="6" class="box"/>
+<text x="46" y="286" font-size="17" class="ink" font-weight="600">Trainer</text>
+<text x="46" y="320" font-size="16" class="newtext" font-weight="600">1</text>
+<text x="68" y="320" font-size="16" class="ink">rounds the experts to MXFP8</text>
+<text x="46" y="351" font-size="16" class="newtext" font-weight="600">2</text>
+<text x="68" y="351" font-size="16" class="ink">compares with the last version</text>
+<text x="46" y="382" font-size="16" class="newtext" font-weight="600">3</text>
+<text x="68" y="382" font-size="16" class="ink">sends only what changed</text>
+<rect x="612" y="256" width="320" height="72" rx="6" class="box"/>
+<text x="628" y="287" font-size="17" class="ink" font-weight="600">An engine in MXFP8</text>
+<text x="628" y="310" font-size="15" class="dim">copies the bytes, no rounding</text>
+<path d="M340 296L602 296" class="arrow" stroke-width="2"/>
+<path d="M593 290L602 296L593 302" class="arrow" stroke-width="2"/>
+<text x="471" y="284" font-size="15" class="newtext" text-anchor="middle" font-weight="600">changes, experts in MXFP8</text>
+<rect x="612" y="340" width="320" height="72" rx="6" class="box"/>
+<text x="628" y="371" font-size="17" class="ink" font-weight="600">An engine in bf16</text>
+<text x="628" y="394" font-size="15" class="dim">copies the values</text>
+<path d="M340 380L602 380" class="arrow" stroke-width="2"/>
+<path d="M593 374L602 380L593 386" class="arrow" stroke-width="2"/>
+<text x="471" y="368" font-size="15" class="newtext" text-anchor="middle" font-weight="600">changes, all in bf16</text>
+</svg>

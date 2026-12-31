@@ -71,6 +71,14 @@ def pack(payload: object) -> bytes:
     return msgpack.packb(payload, default=msgpack_encoder, use_bin_type=True)
 
 
+def pack_buffer(payload: object) -> memoryview:
+    """A socket can send the packer's buffer directly. The view keeps it alive
+    until the send completes, without copying the packed record into bytes."""
+    packer = msgpack.Packer(default=msgpack_encoder, use_bin_type=True, autoreset=False, buf_size=8192)
+    packer.pack(payload)
+    return packer.getbuffer().toreadonly()
+
+
 def unpack(data: bytes | memoryview) -> object:
     # Env-defined dicts (`info`, `metrics`, task data) may be keyed by int.
     return msgpack.unpackb(data, raw=False, strict_map_key=False)

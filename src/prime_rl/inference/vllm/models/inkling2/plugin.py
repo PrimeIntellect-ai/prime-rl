@@ -58,6 +58,7 @@ def register() -> None:
     _register_parsers()
     from transformers import AutoConfig
     from vllm.model_executor.models.registry import ModelRegistry
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     from .configs import Inkling2LoopMMConfig, Inkling2MMConfig, Inkling2ModelConfig
     from .model import Inkling2ForCausalLM
@@ -68,6 +69,9 @@ def register() -> None:
         ("inkling2_model", Inkling2ModelConfig),
     ):
         AutoConfig.register(model_type, config_cls, exist_ok=True)
+        # vLLM registers its own Inkling 2 configs under these model types when it loads a checkpoint; they default
+        # differently (no expert softcaps, no local layers), so point vLLM at the ones this model reads.
+        _CONFIG_REGISTRY[model_type] = config_cls
     # One class serves both: it builds the looped model from the config's loop_config.
     ModelRegistry.register_model(ARCHITECTURE, Inkling2ForCausalLM)
     ModelRegistry.register_model(LOOP_ARCHITECTURE, Inkling2ForCausalLM)
