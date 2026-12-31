@@ -179,7 +179,11 @@ class MegaMoeMXFP8Master(QuantizedMaster):
         return (lambda t: cls(t, name == "gate_up_proj")) if num_shards > 1 else None
 
     def cast(self, shard: Tensor) -> tuple[Tensor, ...]:
+        from prime_rl.trainer.models.kernels import fused_weight
         from prime_rl.trainer.models.layers.mega_moe import mxfp8_down_operands, mxfp8_gate_up_operands
+
+        if fused_weight.supported(shard, self._gate_up):
+            return fused_weight.prepare(shard, self._gate_up)
 
         if self._gate_up:
             row, column = mxfp8_gate_up_operands(shard, transposed=True)
