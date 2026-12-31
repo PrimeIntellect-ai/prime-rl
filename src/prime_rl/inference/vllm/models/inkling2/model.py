@@ -633,10 +633,11 @@ class Inkling2ForCausalLM(nn.Module):
             raise ValueError(f"Unexpected expert tensor: {name}")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        # Listed before loading: experts that vLLM quantizes while it loads get scales, which no checkpoint has
+        params = dict(self.named_parameters())
         loaded = self.load_some_weights(weights)
         # The router bias is the gate's Parameter, aliased onto the routed experts; it is loaded through
         # `mlp.gate.expert_bias`, so it never arrives under the experts name.
-        params = dict(self.named_parameters())
         missing = {name for name in params.keys() - loaded if not name.endswith(".e_score_correction_bias")}
         if missing:
             raise ValueError(f"Missing checkpoint tensors: {sorted(missing)}")
