@@ -119,6 +119,7 @@ from prime_rl.utils.pathing import (
     get_all_ckpt_steps,
     get_broadcast_dir,
     get_config_dir,
+    get_draft_dir,
     get_step_path,
     is_checkpoint_step_dir,
     kept_ckpt_steps,
@@ -295,7 +296,10 @@ class Orchestrator:
         self.admin_plane = AdminPlane(config.model.client)
         if config.speculative_decoding is not None:
             # A draft restored from live updates loads with the startup policy.
-            self.draft_loader = DraftLoader(self.admin_plane, self.launch_draft, config.speculative_decoding.draft)
+            follow = get_draft_dir(config.output_dir) if config.speculative_decoding.follow_trainer else None
+            self.draft_loader = DraftLoader(
+                self.admin_plane, self.launch_draft, config.speculative_decoding.draft, follow=follow
+            )
             self.admin_plane.after_transfer = self.draft_loader.sync
 
         await monitors.setup(
@@ -1509,6 +1513,8 @@ class Orchestrator:
             self.draft_loader is not None
             and config.speculative_decoding.draft != self.config.speculative_decoding.draft
         ):
+            if config.speculative_decoding.follow_trainer:
+                raise InvalidConfigError("The engines follow the trainer's drafter, so the draft does not change live")
             try:
                 check_draft_swap(
                     local_draft_dir(str(self.launch_draft)), local_draft_dir(str(config.speculative_decoding.draft))

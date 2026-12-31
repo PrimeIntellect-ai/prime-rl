@@ -82,6 +82,12 @@ class SpeculativeDecodingConfig(BaseConfig):
     loads the new draft on every engine at the next policy weight sync. It must keep the served draft's
     architecture and tensor shapes. A failed load restores the previous draft and reverts this value."""
 
+    follow_trainer: bool = False
+    """Serve the drafter the trainer trains (``[trainer.draft]``, which starts from ``draft``): each policy weight
+    sync loads the newest drafter the trainer published since the last one, every ``trainer.draft.publish_interval``
+    steps. One that fails the swap check or the load is logged and skipped; the engines keep the draft they serve.
+    ``draft`` then does not change live."""
+
 
 class OrchestratorMonitorsSection(BaseConfig):
     """The monitor settings that only the orchestrator reads. The ``rl`` run's ``[monitors]`` turns the monitors

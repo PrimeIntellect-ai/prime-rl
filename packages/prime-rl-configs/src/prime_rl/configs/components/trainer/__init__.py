@@ -10,6 +10,7 @@ from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastCo
 from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig, trainer_ports
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
+from prime_rl.configs.components.trainer.draft import DraftConfig
 from prime_rl.configs.components.trainer.loss import IPOLossConfig, LossConfig
 from prime_rl.configs.components.trainer.model import rl_micro_batch_multiple
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
@@ -55,6 +56,27 @@ class TrainerSection(BaseTrainerConfig):
     ckpt: TrainerCheckpointSection | None = None
     """The checkpoint settings that only the trainer reads. They need the run's ``[ckpt]``, which turns
     checkpointing on and sets what the trainer and the orchestrator share."""
+
+    draft: DraftConfig | None = None
+    """Train a DFlash drafter next to the policy. None trains the policy alone."""
+
+    @model_validator(mode="after")
+    def validate_draft(self):
+        if self.draft is None:
+            return self
+        if self.model.cp > 1:
+            raise ValueError("draft does not support context parallelism: it reads each row's whole hidden states")
+        if self.model.offload != "none":
+            raise ValueError("draft needs model.offload = 'none': it keeps its own optimizer on the GPU")
+        if self.model.lora is not None:
+            raise ValueError("draft does not support LoRA")
+        if self.model.vlm is not None:
+            raise ValueError("draft does not support multimodal training")
+        if self.optim.type == "sign_sgd":
+            raise ValueError(
+                "draft trains with AdamW and its moments from optim, so optim.type must be adamw, muon or dimuon"
+            )
+        return self
 
     @model_validator(mode="after")
     def resolve_mega_moe_max_tokens_per_rank(self):

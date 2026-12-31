@@ -649,6 +649,24 @@ class RLConfig(EntrypointConfig):
             )
         return self
 
+    @model_validator(mode="after")
+    def validate_draft_follow(self):
+        """Following the trainer, the engines serve the drafter it trains, which starts from the draft they launch
+        with, so that every drafter it publishes keeps the served architecture."""
+        speculative = self.orchestrator.speculative_decoding
+        if speculative is None or not speculative.follow_trainer or self.inference is None:
+            return self
+        if self.trainer.draft is None:
+            raise ValueError(
+                "orchestrator.speculative_decoding.follow_trainer needs [trainer.draft] to train a drafter"
+            )
+        if self.launch_draft is None or self.trainer.draft.path != Path(self.launch_draft):
+            raise ValueError(
+                "With orchestrator.speculative_decoding.follow_trainer, trainer.draft.path must be the inference draft "
+                f"at launch (inference.vllm.speculative_config.model = {self.launch_draft})"
+            )
+        return self
+
     ### Validate configs (e.g. raise for unsupported (combinations of) configs)
 
     @model_validator(mode="after")

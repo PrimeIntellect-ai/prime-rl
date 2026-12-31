@@ -17,6 +17,7 @@ from prime_rl.utils.act_offloading import maybe_activation_offloading
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch.distributed.fsdp import MixedPrecisionPolicy
 from torch.profiler import profile, ProfilerActivity, record_function
 from prime_rl.trainer.ckpt import (
     Progress,
@@ -62,7 +63,9 @@ from prime_rl.trainer.rl.loss import (
 from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
 from prime_rl.trainer.rl.annotations import AnnotationWriter
 from prime_rl.trainer.rl.warmup import warmup
+from prime_rl.trainer.draft.runtime import DraftTraining
 from prime_rl.trainer.model import (
+    DTYPE_MAP,
     forward,
     get_full_offload_dtype_policy,
     get_expert_load_stats,
@@ -319,6 +322,29 @@ def train(config: TrainerConfig):
     if parallel_dims.cp_enabled:
         setup_context_parallel(model, config.model, parallel_dims)
 
+    draft = None
+    if config.draft is not None:
+        logger.info(f"Initializing draft ({config.draft})")
+        draft = DraftTraining(
+            config.draft,
+            model,
+            config.optim,
+            mesh=parallel_dims.get_mesh("hsdp"),
+            loss_group=parallel_dims.get_mesh("dp_cp").get_group(),
+            mp_policy=MixedPrecisionPolicy(
+                param_dtype=torch.bfloat16, reduce_dtype=DTYPE_MAP[config.model.reduce_dtype]
+            ),
+            device=torch.device("cuda", torch.cuda.current_device()),
+            make_scheduler=partial(
+                setup_scheduler,
+                scheduler_config=config.scheduler,
+                max_steps=config.max_steps,
+                lr=config.optim.lr,
+                checkpoint_step=checkpoint_step,
+            ),
+        )
+        ckpt_manager.extra_state["draft"] = draft.checkpoint_state(optimizer_state=not ckpt_manager.skip_optimizer)
+
     is_moe_model = is_tt_moe_model(model)
     staleness_bin_edges = torch.tensor(STALENESS_BIN_EDGES, dtype=torch.int16, device="cuda")
     ep_group = parallel_dims.get_mesh("ep").get_group() if parallel_dims.ep_enabled else None
@@ -463,6 +489,7 @@ def train(config: TrainerConfig):
         # Backward divides each component by its count relative to the largest count.
         rl_scale, ce_scale, ref_kl_scale = (scale / max_scale for scale in (rl_scale, ce_scale, ref_kl_scale))
         prepare_gradient_offload(gradient_manager, grad_scale, overlap_optimizer=overlap_optimizer)
+        draft_step = draft.begin_step(micro_batches, progress.step) if draft is not None else None
 
         logger.debug(f"Starting forward and backward pass (batch_size={len(micro_batches)})")
         tensor_stats = TensorStats()  # Accumulates metrics across micro-batches and ranks for logging
@@ -590,6 +617,8 @@ def train(config: TrainerConfig):
                     f"support rows {label_support.num_rows} are not aligned with labels shape {tuple(labels.shape)}"
                 )
 
+            if draft is not None:
+                draft.capture.arm()
             # Forward pass with per-token temperatures
             with maybe_record_function("forward"), maybe_activation_offloading(config.model.ac_offloading, model):
                 out = forward(
@@ -659,6 +688,10 @@ def train(config: TrainerConfig):
                 support=support,
                 trainer_support_logprobs=trainer_support,
             )
+            # The drafter's loss shares no graph with the policy's, so the sum leaves the policy's gradients as they are
+            backward_loss = loss
+            if draft_step is not None:
+                backward_loss = loss + draft_step.loss(micro_step, input_ids, position_ids, seq_lens)
 
             # Backward pass
             if parallel_dims.dp_replicate_enabled and gradient_manager is None:
@@ -667,7 +700,7 @@ def train(config: TrainerConfig):
                 model.set_requires_all_reduce(micro_step == len(micro_batches) - 1)
             with maybe_record_function("backward"):
                 begin_backward(gradient_manager, final_backward=micro_step == len(micro_batches) - 1)
-                loss.backward()
+                backward_loss.backward()
                 finish_backward(gradient_manager)
 
             mm_kwargs = None
@@ -863,6 +896,8 @@ def train(config: TrainerConfig):
         group_grad_norms: dict[str, torch.Tensor] = {}
         if config.optim.max_norm is not None:
             grad_norm, group_grad_norms = clip_grad_norm_(gradient_manager, model, config.optim.max_norm)
+        if draft is not None:
+            draft_grad_norm = draft.clip_grad_norm_(config.optim.max_norm)
 
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
@@ -870,6 +905,9 @@ def train(config: TrainerConfig):
         # Update the model parameters
         optimizer.step()
         optimizer.zero_grad()
+        if draft is not None:
+            draft.step()
+            draft.maybe_publish(progress.step, config.output_dir)
 
         # Update learning rate scheduler
         current_lr = optimizer.param_groups[0]["lr"]
@@ -998,6 +1036,9 @@ def train(config: TrainerConfig):
             values = torch.stack(list(group_grad_norms.values())).tolist()
             optim_metrics.update({f"optim/grad_norm/{group}": value for group, value in zip(group_grad_norms, values)})
         asyncio.run(monitors.log(optim_metrics, step=progress.step))
+        if draft is not None:
+            draft_metrics = draft.current_step.metrics(draft_grad_norm)
+            asyncio.run(monitors.log({**draft_metrics, "step": progress.step}, step=progress.step))
 
         # Compute derived metrics
         entropy_mean = tensor_metrics.get("entropy/all/mean", 0.0)
@@ -1055,6 +1096,8 @@ def train(config: TrainerConfig):
         ckpt_manager.close()
         if step_action is not None:
             controller.mark_saved(progress.step)
+    if draft is not None:
+        draft.publish(progress.step, config.output_dir)
 
     if gradient_manager is not None:
         gradient_manager.close()

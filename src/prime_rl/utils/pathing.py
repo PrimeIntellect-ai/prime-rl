@@ -344,6 +344,11 @@ def get_broadcast_dir(output_dir: Path) -> Path:
     return output_dir / "broadcasts"
 
 
+def get_draft_dir(output_dir: Path) -> Path:
+    """Drafters the trainer publishes, one ``step_N`` directory each, complete once it holds ``.finished``."""
+    return output_dir / "draft"
+
+
 def get_step_path(path: Path, step: int) -> Path:
     return path / f"step_{step}"
 
@@ -595,6 +600,7 @@ def clean_future_steps(output_dir: Path, resume_step: int) -> None:
     cleanup_rules = [
         (get_batch_dir(output_dir), lambda step: step > resume_step),
         (get_broadcast_dir(output_dir), lambda step: step >= resume_step),
+        (get_draft_dir(output_dir), lambda step: step > resume_step),
     ]
 
     for directory, should_delete in cleanup_rules:

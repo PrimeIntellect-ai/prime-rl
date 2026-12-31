@@ -21,6 +21,7 @@ This page covers the inference configuration and the supported features/deployme
     - [KV Cache Offload](#kv-cache-offload)
     - [HiSparse](#hisparse)
     - [Speculative Decoding](#speculative-decoding)
+        - [Co-training the drafter](#co-training-the-drafter)
     - [Optimized P/D disaggregation deployment](#optimized-pd-disaggregation-deployment)
     - [Other vLLM features](#other-vllm-features)
     - [Router Replay](#router-replay)
@@ -377,6 +378,31 @@ Sampling replay works with a draft: each accepted position carries its own captu
 The `rl` entrypoint fills `[orchestrator.speculative_decoding] draft` with the inference draft. Change it live with the control API's `update_config`: the orchestrator loads the new draft on every engine at the next policy weight sync, while the engines are paused, and requires every worker to report the same draft fingerprint. A draft must keep the served draft's architecture and tensor shapes; others are rejected when submitted. If a load fails, the engines go back to the previous draft, the orchestrator reverts the setting as a new config revision, and `speculator/draft_load_failures` counts it. Draft KV written before a swap stays with the episodes already running, including their later turns, which reuse their own prefix-cache blocks. A draft fine-tuned from the served one keeps its KV encoding; a draft trained from scratch cannot read that KV, so those episodes draft poorly wherever the output depends on earlier context, such as copying from it, until it leaves the draft's attention window. Episodes started after the swap never reuse it: swaps happen at a weight sync, and the orchestrator salts the prefix cache with the policy version (`cache_salt`). Outputs are unaffected, since the target verifies every token.
 
 The engine admin routes are `POST /update_draft_weights` with `{"weight_dir": "/path/to/draft"}` and `GET /weight_fingerprint/{model,draft}`. Acceptance is logged as `inference/{scope}/spec_decode_acceptance_rate` and `inference/{scope}/spec_decode_acceptance_length` (including the bonus token).
+
+#### Co-training the drafter
+
+The RL trainer can train a DFlash drafter next to the policy, so that it adapts to the text the policy generates. `[trainer.draft]` starts from the served drafter directory (z-lab's `config.json` and `model.safetensors`):
+
+```toml
+[trainer.model]
+offload = "none"
+
+[trainer.draft]
+path = "/path/to/draft"
+lr = 1e-4
+num_anchors = 32
+gamma = 4.0
+chunk_size = 8
+publish_interval = 5
+
+[orchestrator.speculative_decoding]
+draft = "/path/to/draft"
+follow_trainer = true
+```
+
+The drafter trains on the policy's detached layer outputs and shares its embedding and LM head, so the policy's gradients do not change. It has its own AdamW and gradient clipping, and its state is saved in the trainer checkpoint. It logs `draft/{loss,grad_norm,anchors,supervised_slots}`. Context parallelism, optimizer offload, LoRA and multimodal models are not supported.
+
+Every `publish_interval` steps, and at the last step, the trainer writes the drafter to `draft/step_N` in the run directory, which the orchestrator and the engines must be able to read. With `follow_trainer`, each policy weight sync loads the newest one. A drafter that fails the swap check or the load is logged and skipped. Published drafters are not deleted during the run.
 
 ### Optimized P/D disaggregation deployment
 
