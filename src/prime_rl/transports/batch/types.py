@@ -98,6 +98,8 @@ class SampleRef(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
     routed_dtype: str | None = None
     images: list[list[int]] | None = None
     """``[offset, length]`` of each image placeholder run within ``num_tokens``."""
+    keep_zero_advantages: bool = False
+    """Its zero-advantage tokens stay in the rl component (``orchestrator.prune_zero_advantages = false``)."""
 
 
 class StepBatch(msgspec.Struct, array_like=True, gc=False, omit_defaults=True):
