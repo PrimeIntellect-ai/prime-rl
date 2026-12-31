@@ -45,7 +45,7 @@ from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
-from prime_rl.control.progress import COUNTER_INTERVAL
+from prime_rl.control.progress import COUNTER_INTERVAL, InferenceProgress
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
@@ -497,6 +497,7 @@ class Orchestrator:
             policy=self.policy,
             observers=[self.dispatcher],
             ckpt_step=sync_version,
+            on_phase_change=lambda: self._report_progress(force=True),
         )
         if self.eval_source is not None:
             self.watcher.on_update(self.trigger_eval)
@@ -1590,11 +1591,26 @@ class Orchestrator:
             "revision": self.config_revision,
         }
 
-    def _report_progress(self) -> None:
+    def _inference_progress(self) -> InferenceProgress | None:
+        if self.admin_plane is None:
+            return None
+        updating_to = self.watcher.updating_to
+        snapshot: InferenceProgress = {
+            "phase": "updating_weights" if updating_to is not None else "serving",
+            "weightVersion": self.policy.version,
+            "enginesTotal": self.admin_plane.engine_count,
+        }
+        if updating_to is not None:
+            snapshot["updatingTo"] = updating_to
+        if self.watcher.update_count > 0:
+            snapshot["lastSyncSeconds"] = round(self.watcher.last_update_weights_time, 2)
+        return snapshot
+
+    def _report_progress(self, *, force: bool = False) -> None:
         if self.controller is None:
             return
         now = time.perf_counter()
-        if self.step_loop.since <= self._last_report and now - self._last_report < COUNTER_INTERVAL:
+        if not force and self.step_loop.since <= self._last_report and now - self._last_report < COUNTER_INTERVAL:
             return
 
         self._last_report = now
@@ -1605,6 +1621,7 @@ class Orchestrator:
             evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
             inflight_train=self.dispatcher.inflight_train_count,
             inflight_eval=self.dispatcher.inflight_eval_count,
+            inference=self._inference_progress(),
         )
 
     async def serve_control(self) -> None:

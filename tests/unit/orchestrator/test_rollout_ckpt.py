@@ -721,6 +721,7 @@ def test_progress_throttles_counters_but_reports_phase_changes_immediately(monke
 
     o = orchestrator()
     o.controller = Mock()
+    o.admin_plane = None
     o.progress = SimpleNamespace(step=4)
     o.dispatcher = SimpleNamespace(inflight_train_count=3, inflight_eval_count=0)
     o.train_sink = SimpleNamespace(batch_progress=lambda: (5, 8))
