@@ -103,7 +103,7 @@ def inject_fault(step: int, phase: str) -> None:
     for version, when, nodes, how in FAULTS:
         if step < version or when != phase or node not in nodes:
             continue
-        marker = Path(os.environ["PRL_FAULT_DIR"]) / f"v{version}-{phase}-node{node}"
+        marker = Path("/data/engine-faults") / f"v{version}-{phase}-node{node}"
         marker.parent.mkdir(parents=True, exist_ok=True)
         try:
             marker.touch(exist_ok=False)
