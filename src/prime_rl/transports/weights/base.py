@@ -23,6 +23,11 @@ FINISHED_MARKER = ".finished"
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
 
+# A sparse update adds a question, once per trainer: it lists the checkpoint's tensors in ``.tensors``, and the consumer
+# answers in ``.formats`` how the engines keep them.
+TENSORS_MARKER = ".tensors"
+FORMATS_MARKER = ".formats"
+
 # Seconds between two looks for a marker. The trainer is blocked during a broadcast, and an update waits for several
 # markers in a row.
 MARKER_POLL_INTERVAL = 0.01

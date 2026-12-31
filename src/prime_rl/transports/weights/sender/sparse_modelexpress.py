@@ -1,7 +1,10 @@
 """Weight updates that send only what changed, through ModelExpress. The changes and a copy of all weights sit at fixed
 addresses in the trainer's host memory, which engines read directly: ``docs/sparse-weight-updates.md``."""
 
+import json
 import time
+from collections import Counter
+from functools import partial
 from pathlib import Path
 
 import torch
@@ -9,8 +12,11 @@ import torch.distributed as dist
 from torch import nn
 
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
+from prime_rl.trainer.world import wait_for_master
+from prime_rl.transports.weights.base import FORMATS_MARKER, TENSORS_MARKER
 from prime_rl.transports.weights.sender.host_memory import HostMemorySender
 from prime_rl.transports.weights.sender.sparse_encoder import SparseEncoder
+from prime_rl.utils.distributed import broadcast_bytes
 
 
 class SparseModelExpressWeightSender(HostMemorySender):
@@ -27,11 +33,27 @@ class SparseModelExpressWeightSender(HostMemorySender):
 
     def _write(self, model: nn.Module, step: int) -> None:
         if self._encoder is None:
-            self._encoder = SparseEncoder(model, self.world.is_master, self.config.sparse_buffer_fraction)
+            ask_formats = partial(self._ask_formats, self.step_dir(step))
+            self._encoder = SparseEncoder(model, self.world.is_master, self.config.sparse_buffer_fraction, ask_formats)
             for index, part in enumerate(self._encoder.parts):
                 self._tensors[f"sparse.{self.world.rank}.{index}"] = part.memory
                 self._tensors[f"weights.{self.world.rank}.{index}"] = part.previous
         self._encode(self._encoder, step)
+
+    def _ask_formats(self, step_dir: Path, tensors: dict[str, tuple[str, tuple[int, ...]]]) -> dict[str, list[str]]:
+        """In which formats the engines keep the checkpoint's tensors. Waits for them to start."""
+        answer = None
+        if self.world.is_master:
+            pending = (step_dir / TENSORS_MARKER).with_suffix(".pending")
+            pending.write_text(json.dumps(tensors))
+            pending.replace(step_dir / TENSORS_MARKER)
+            self._wait_for_receiver(step_dir / FORMATS_MARKER)
+            answer = (step_dir / FORMATS_MARKER).read_bytes()
+        wait_for_master(f"weight_formats/{step_dir.name}", self.timeout)
+        formats = json.loads(broadcast_bytes(answer))
+        counts = Counter(kept or "their own dtype" for name in tensors for kept in formats.get(name, [""]))
+        self.logger.info(f"Sending {' and '.join(f'{count} tensors in {kept}' for kept, count in counts.items())}")
+        return formats
 
     def _encode(self, encoder: SparseEncoder, step: int) -> None:
         start = time.perf_counter()

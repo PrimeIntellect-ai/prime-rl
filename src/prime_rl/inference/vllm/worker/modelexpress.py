@@ -132,6 +132,14 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
         finally:
             staged.release()
 
+    def weight_formats(self, tensors: dict[str, tuple[str, list[int]]]) -> dict[str, str]:
+        """In which format this worker keeps each checkpoint tensor that it holds, "" for as it is."""
+        from prime_rl.inference.sparse_weights.reader import DTYPES
+        from prime_rl.inference.vllm.worker.sparse_weights import weight_formats
+
+        model = cast(nn.Module, self.model_runner.get_model())
+        return weight_formats(model, {name: (tuple(shape), DTYPES[dtype]) for name, (dtype, shape) in tensors.items()})
+
     def start_sparse_pull(self, server_url: str, version_uid: str, policy_version: int) -> None:
         """Start to read what a version changed, next to the engine."""
         from prime_rl.inference.sparse_weights.reader import SparseReader, TrainerMemory

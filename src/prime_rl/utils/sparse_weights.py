@@ -26,8 +26,20 @@ PAGE = 1 << 16
 """Elements per page: a change is its offset in its page, as u16."""
 
 CHECKSUM_BLOCK = 1 << 16
-ITEMSIZES = {"BF16": 2, "F32": 4, "I64": 8, "I32": 4}
+ITEMSIZES = {"BF16": 2, "F32": 4, "I64": 8, "I32": 4, "F8_E4M3": 1, "U8": 1}
 """Bytes per value of the dtypes that a part can have."""
+
+
+MXFP8 = "mxfp8"
+"""The format of weights that engines keep as E4M3 values and scales, instead of as the checkpoint has them."""
+
+MXFP8_BLOCK = 32
+"""MXFP8 values share a power of two as scale in every 32 of a row."""
+
+
+def mxfp8_names(name: str) -> tuple[str, str]:
+    """What the values and the scales of a checkpoint tensor in MXFP8 are called."""
+    return f"{name}:{MXFP8}", f"{name}:{MXFP8}_scale"
 
 
 class Piece(NamedTuple):

@@ -84,6 +84,15 @@ async def update_weights_from_modelexpress(request: Request):
     return {"status": "ok"}
 
 
+@admin_router.post("/weight_formats")
+async def weight_formats(request: Request):
+    """In which format this engine keeps the given checkpoint tensors (name to dtype and shape), "" for as they are. The
+    ranks of a data parallel engine answer for themselves, without the experts that others hold."""
+    tensors = (await request.json())["tensors"]
+    formats = await on_every_worker(engine_client(request), "weight_formats", tensors)
+    return {"formats": {name: kept for worker in formats for name, kept in worker.items()}}
+
+
 @admin_router.post("/pull_sparse_weights")
 async def pull_sparse_weights(request: Request):
     """Read what a version changed into this engine's memory, while it serves."""
