@@ -14,7 +14,7 @@ from prime_rl.configs.base import (
 )
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
-from prime_rl.configs.components.engine import EngineConfig, EngineSection, EngineWeightBroadcastConfig
+from prime_rl.configs.components.engine import EngineConfig, EngineSection
 from prime_rl.configs.components.engine.deployment import (
     DisaggregatedInferenceDeploymentConfig,
     InferenceDeploymentConfig,
@@ -44,7 +44,6 @@ class ServingSection(EngineSection):
 
     def engine_config(
         self,
-        weight_broadcast: str = "filesystem",
         require_admin_token: bool = False,
         server_per_rank: bool = False,
         **wired: Any,
@@ -60,7 +59,6 @@ class ServingSection(EngineSection):
         return build_component_config(
             EngineConfig,
             self,
-            weight_broadcast={"type": weight_broadcast},
             server=server,
             server_per_rank=server_per_rank,
             **wired,
@@ -162,7 +160,6 @@ class InferenceSection(ServingSection):
 
     def engine_config(
         self,
-        weight_broadcast: str = "filesystem",
         require_admin_token: bool = False,
         role: PDRole | None = None,
         server_per_rank: bool | None = None,
@@ -175,7 +172,7 @@ class InferenceSection(ServingSection):
                 raise ValueError(f"Only a disaggregated deployment has a {role} engine.")
             if server_per_rank is None:
                 server_per_rank = self.deployment.type == "multi_node"
-            return super().engine_config(weight_broadcast, require_admin_token, server_per_rank)
+            return super().engine_config(require_admin_token, server_per_rank)
         if role is None:
             raise ValueError("A disaggregated deployment runs a prefill and a decode engine: pass the role.")
         deployment = self.deployment
@@ -209,7 +206,6 @@ class InferenceSection(ServingSection):
             role_env = dict(deployment.decode_env_vars)
         vllm.update({key.replace("-", "_"): value for key, value in role_vllm.items()})
         return super().engine_config(
-            weight_broadcast,
             require_admin_token,
             server_per_rank=True,
             kv_cache_offload=self.kv_cache_offload_by_role[role],
@@ -225,17 +221,13 @@ class InferenceSection(ServingSection):
 
     def engine_configs(
         self,
-        weight_broadcast: str = "filesystem",
         require_admin_token: bool = False,
         server_per_rank: bool | None = None,
     ) -> dict[str, EngineConfig]:
         """The engine component configs: ``engine``, or ``engine-prefill`` and ``engine-decode``."""
         if isinstance(self.deployment, DisaggregatedInferenceDeploymentConfig):
-            return {
-                f"engine-{role}": self.engine_config(weight_broadcast, require_admin_token, role)
-                for role in ("prefill", "decode")
-            }
-        return {"engine": self.engine_config(weight_broadcast, require_admin_token, server_per_rank=server_per_rank)}
+            return {f"engine-{role}": self.engine_config(require_admin_token, role) for role in ("prefill", "decode")}
+        return {"engine": self.engine_config(require_admin_token, server_per_rank=server_per_rank)}
 
     def engine_placement(self, replicas: int, nodes: int, gpus_per_node: int) -> dict[str, Placement]:
         """Where the engines of ``engine_configs`` run: ``replicas`` copies of a deployment on ``nodes`` nodes.
@@ -277,9 +269,6 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
 
     entrypoint = "inference"
 
-    weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
-    """Weight transport the engines accept updates over."""
-
     slurm: SlurmConfig | None = None
     """SLURM configuration. When set, the run is submitted as a SLURM job instead of running locally."""
 
@@ -311,7 +300,7 @@ class InferenceConfig(InferenceSection, EntrypointConfig):
         return self
 
     def components(self) -> dict[str, ComponentConfig]:
-        engines = self.engine_configs(self.weight_broadcast.type)
+        engines = self.engine_configs()
         services: dict[str, ComponentConfig] = {"router": self.router_config(engines)}
         mooncake = self.mooncake_master_config()
         if mooncake is not None:

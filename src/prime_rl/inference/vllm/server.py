@@ -51,10 +51,7 @@ def models(request: Request) -> OpenAIServingModels:
 
 API_SERVER_GC_THRESHOLDS = (50_000, 20, 100)
 
-WORKER_EXTENSION_CLS = {
-    "filesystem": "prime_rl.inference.vllm.worker.filesystem.FileSystemWeightUpdateWorker",
-    "modelexpress": "prime_rl.inference.vllm.worker.modelexpress.ModelExpressWeightUpdateWorker",
-}
+WORKER_EXTENSION_CLS = "prime_rl.inference.vllm.worker.modelexpress.ModelExpressWeightUpdateWorker"
 
 
 async def on_every_worker(client: EngineClient, method: str, *args, **kwargs) -> list:
@@ -76,21 +73,12 @@ async def resume(request: Request):
     return {"status": "resumed"}
 
 
-@admin_router.post("/update_weights")
-async def update_weights(request: Request):
-    data = await request.json()
-    client = engine_client(request)
-    await client.collective_rpc("update_weights_from_path", args=(data.get("weight_dir"),))
-    # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
-    await client.update_weight_version(str(data["weight_version"]))
-    return {"status": "ok"}
-
-
 @admin_router.post("/update_weights_from_modelexpress")
 async def update_weights_from_modelexpress(request: Request):
     data = await request.json()
     client = engine_client(request)
     await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],))
+    # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
     await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
 
@@ -317,8 +305,7 @@ def server(config: EngineConfig):
     assert args is not None
     validate_parsed_serve_args(args)
 
-    # Set the worker extension class based on the broadcast backend
-    args.worker_extension_cls = WORKER_EXTENSION_CLS[config.weight_broadcast.type]
+    args.worker_extension_cls = WORKER_EXTENSION_CLS
 
     if args.headless or args.api_server_count < 1:
         run_headless(args)

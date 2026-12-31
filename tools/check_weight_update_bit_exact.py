@@ -264,7 +264,7 @@ def set_adapters(model, version: int) -> None:
 
 
 def export_version(model, model_dir: str, path: Path, frozen: str | None) -> None:
-    """Write the live weights as the filesystem transport sends them, for a cold load. It leaves out the tensors that
+    """Write the live weights as a Hugging Face checkpoint, for a cold load. It leaves out the tensors that
     match ``frozen``, so they come from the checkpoint in ``model_dir``."""
     import torch.distributed as dist
     from safetensors import safe_open
@@ -387,11 +387,10 @@ def train(plan: dict) -> None:
     if world.is_master:
         (output_dir / "trainer_checkpoint_check.json").write_text(json.dumps(check, indent=2))
 
-    if plan["transport"] == "modelexpress":
-        shards = [None] * world.world_size
-        dist.all_gather_object(shards, expected_wire_shards(model, plan["wire_fp32"]))
-        if world.is_master:
-            (output_dir / "expected_wire.json").write_text(json.dumps(shards))
+    shards = [None] * world.world_size
+    dist.all_gather_object(shards, expected_wire_shards(model, plan["wire_fp32"]))
+    if world.is_master:
+        (output_dir / "expected_wire.json").write_text(json.dumps(shards))
     if is_trained:
         optimizer = build_optimizer(model, {"type": "muon", "lr": 1e-6}, parallel_dims)
     sender = setup_weight_sender(output_dir, transport_config(plan), model_name=plan["served_model"])
@@ -415,22 +414,17 @@ def train(plan: dict) -> None:
 
 
 def transport_config(plan: dict):
-    from prime_rl.configs.blocks.weight_broadcast import (
-        FileSystemWeightBroadcastConfig,
-        ModelExpressWeightBroadcastConfig,
-    )
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 
-    if plan["transport"] == "modelexpress":
-        return ModelExpressWeightBroadcastConfig(
-            host=plan["modelexpress_host"],
-            port=plan["modelexpress_port"],
-            metadata_port=plan["metadata_port"],
-            manifest_port=plan["manifest_port"],
-            inference_world_size=plan["inference_world_size"],
-            timeout=plan["timeout"],
-            **plan["staging"],
-        )
-    return FileSystemWeightBroadcastConfig(timeout=plan["timeout"])
+    return WeightBroadcastConfig(
+        host=plan["modelexpress_host"],
+        port=plan["modelexpress_port"],
+        metadata_port=plan["metadata_port"],
+        manifest_port=plan["manifest_port"],
+        inference_world_size=plan["inference_world_size"],
+        timeout=plan["timeout"],
+        **plan["staging"],
+    )
 
 
 async def watched(awaitable, processes, timeout: float):
@@ -645,7 +639,7 @@ def storage_groups(tensors: dict) -> dict:
     return {name: sorted(group) for group in groups.values() for name in group if len(group) > 1}
 
 
-def compare_tensors(reference: dict, actual: dict, ignore: re.Pattern | None, *, mx: bool) -> dict:
+def compare_tensors(reference: dict, actual: dict, ignore: re.Pattern | None) -> dict:
     wanted = {name: entry for name, entry in reference.items() if ignore is None or not ignore.search(name)}
     got = {name: entry for name, entry in actual.items() if ignore is None or not ignore.search(name)}
     common = sorted(wanted.keys() & got.keys())
@@ -657,8 +651,7 @@ def compare_tensors(reference: dict, actual: dict, ignore: re.Pattern | None, *,
         before, after = wanted[name], got[name]
         # MX deliberately keeps non-floating checkpoint parameters as immutable buffers.
         if before["kind"] != after["kind"] and not (
-            mx
-            and before["kind"] == "parameter"
+            before["kind"] == "parameter"
             and after["kind"] == "buffer"
             and not before["dtype"].startswith(("torch.float", "torch.bfloat"))
         ):
@@ -700,9 +693,7 @@ def compare(plan: dict, references: dict, installed: dict, probes: dict, wire: d
         if step not in installed or version not in references:
             continue
         current = installed[step]
-        result = compare_tensors(
-            references[version]["tensors"], current, ignore, mx=plan["transport"] == "modelexpress"
-        )
+        result = compare_tensors(references[version]["tensors"], current, ignore)
         restart = plan["engine_restarts_at"]
         live = installed[-1 if restart is None or step < restart else restart]
         result["moved_parameters"] = sorted(
@@ -744,7 +735,7 @@ def failures(plan: dict, report: dict) -> list[str]:
         for key in ("missing", "added", "differ", "moved_parameters"):
             if result[key]:
                 found.append(f"Step {step} {key}: {result[key]}")
-        is_full = plan["transport"] == "modelexpress" and not plan["staging"]["sparse"]
+        is_full = not plan["staging"]["sparse"]
         if is_full and not (result["wire"] and result["wire"]["matches"]):
             found.append(f"Step {step} MX wire manifest differs: {result['wire']}")
         if plan["forward"]:
@@ -808,7 +799,6 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
         "model_dir": model_dir.as_posix(),
         "output_dir": output_dir.as_posix(),
         "checkpoints": [str(path) for path in checkpoints],
-        "transport": args.transport,
         "model": model,
         "base_model": model_dir.as_posix() if has_lora else None,
         "frozen": args.frozen,
@@ -848,7 +838,6 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
             config = {
                 **engine.get("config", {}),
                 "server": {"host": "0.0.0.0" if hosts[0] else "127.0.0.1", "port": port},
-                "weight_broadcast": {"type": args.transport},
                 "vllm": {**engine["vllm"], "model": str(path), "data_parallel_rpc_port": free_port_range()},
             }
             config_path = output_dir / f"{label}.json"
@@ -909,8 +898,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
 
     def live_run() -> None:
         with ProcessGroup() as processes:
-            if args.transport == "modelexpress":
-                start_modelexpress(processes, plan["modelexpress_port"], output_dir / "logs", base_env)
+            start_modelexpress(processes, plan["modelexpress_port"], output_dir / "logs", base_env)
             started = start_engines(processes, checkpoints[0], "inference")
 
             async def run() -> None:
@@ -966,7 +954,6 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
             full_reads[log.stem] = versions
     report = {
         "model_dir": plan["model_dir"],
-        "transport": args.transport,
         "error": error,
         "ignored": args.ignore,
         "trainer_checkpoint_check": json.loads(check_path.read_text()) if check_path.exists() else None,
@@ -1003,7 +990,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model_dir", type=Path, help="Local HF safetensors checkpoint holding W0")
     parser.add_argument("output_dir", type=Path, help="New directory for the run and its diagnostics")
-    parser.add_argument("--transport", choices=["modelexpress", "filesystem"], default="modelexpress")
     parser.add_argument("--vllm", default="{}", help="vLLM engine arguments, as JSON")
     parser.add_argument("--model", default="{}", help="Trainer model config fields, as JSON")
     parser.add_argument(

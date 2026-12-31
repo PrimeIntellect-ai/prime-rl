@@ -18,7 +18,7 @@ from prime_rl.configs.base import (
 )
 from prime_rl.configs.blocks.algorithm import FrozenModelConfig
 from prime_rl.configs.blocks.ckpt import BaseCheckpointConfig, ResumeConfig, ckpt_output_dir
-from prime_rl.configs.blocks.client import reject_derived_endpoints
+from prime_rl.configs.blocks.client import has_default_base_url, reject_derived_endpoints
 from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, BaseSingleNodeDeploymentConfig
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.model import TokenizerConfig, VLMConfig
@@ -28,7 +28,7 @@ from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
     WeightBroadcastSection,
-    resolve_weight_broadcast,
+    validate_adapter_broadcast,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -45,7 +45,7 @@ from prime_rl.configs.components.env_worker_pool import (
     env_worker_pool_placement,
     env_worker_pool_ports,
 )
-from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig, modelexpress_server_config
+from prime_rl.configs.components.modelexpress_server import ModelExpressServerConfig
 from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_master_config
 from prime_rl.configs.components.orchestrator import OrchestratorConfig, OrchestratorSection, SpeculativeDecodingConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
@@ -230,7 +230,7 @@ class RLMultiNodeDeploymentConfig(BaseMultiNodeDeploymentConfig):
     """Run the trainer and inference on separate nodes as one SLURM job."""
 
     num_infer_nodes: int | None = Field(None, ge=0)
-    """Total inference nodes. If unset, inferred from ``inference.deployment``. Set to 0 to skip inference and orchestrator (requires fake data)."""
+    """Total inference nodes. If unset, inferred from ``inference.deployment``. With 0 the orchestrator uses inference servers that the run does not start (``orchestrator.model.client.base_url``), or with fake data does not run."""
 
     orchestrator_on_inference: bool = False
     """Run the orchestrator on the last inference node instead of trainer rank 0 (frees host RAM on the trainer node)."""
@@ -329,12 +329,12 @@ class RLConfig(EntrypointConfig):
     @property
     def inference_world_size(self) -> int:
         """Inference GPUs across all engines. Each one is a worker of the in-memory weight transfer."""
-        if self.deployment.type == "multi_node":
-            # The launchers start gpus_per_node / tp servers per node, each sharded over tp GPUs.
-            return self.deployment.total_infer_nodes * self.deployment.gpus_per_node
         inference = self.resolved_inference()
         if inference is None:
             return 1
+        if self.deployment.type == "multi_node":
+            # The launchers start gpus_per_node / tp servers per node, each sharded over tp GPUs.
+            return self.deployment.total_infer_nodes * self.deployment.gpus_per_node
         return inference.vllm.data_parallel_size * inference.vllm.tensor_parallel_size
 
     @property
@@ -371,11 +371,10 @@ class RLConfig(EntrypointConfig):
         vllm = inference.vllm
         # A scratch init reaches the engines with the trainer's startup broadcast.
         setup_dummy_load(inference, self.trainer.model.init.type == "scratch")
-        lora = self.trainer.model.lora
         # A merged adapter reaches inference inside plain weights
-        if lora is not None and not lora.merge_for_inference:
+        if self.sends_adapter:
             vllm.enable_lora = True
-            set_max_lora_rank(vllm, lora.rank)
+            set_max_lora_rank(vllm, self.trainer.model.lora.rank)
         if self.trainer.enable_router_replay:
             vllm.enable_return_routed_experts = True
         compute = self.trainer.model.moe.compute
@@ -419,9 +418,16 @@ class RLConfig(EntrypointConfig):
             monitors["file"] |= dump_resolved_config(self.orchestrator.monitors.file)
         return monitors
 
+    @property
+    def sends_adapter(self) -> bool:
+        """Whether inference gets the bare LoRA adapter instead of full weights."""
+        lora = self.trainer.model.lora
+        return lora is not None and not lora.merge_for_inference
+
     def _weight_broadcast_config(self) -> dict[str, Any]:
+        starts_server = self.modelexpress_server_config() is not None
         return weight_broadcast_config(
-            self.weight_broadcast, self.inference_world_size, self.modelexpress_server_config() is not None
+            self.weight_broadcast, self.inference_world_size, starts_server, self.sends_adapter
         )
 
     def trainer_config(self) -> TrainerConfig:
@@ -468,15 +474,13 @@ class RLConfig(EntrypointConfig):
         )
 
     def engine_configs(self) -> dict[str, EngineConfig]:
-        """The engine process configs, keyed like ``components()``: ``[inference]`` plus the weight transport."""
+        """The engine process configs, keyed like ``components()``."""
         inference = self.resolved_inference()
         if inference is None:
             return {}
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open. Each node
         # of a multi-node run starts its own engine, with a server per rank.
-        return inference.engine_configs(
-            self.weight_broadcast.type, require_admin_token=True, server_per_rank=self.deployment.type == "multi_node"
-        )
+        return inference.engine_configs(require_admin_token=True, server_per_rank=self.deployment.type == "multi_node")
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config."""
@@ -509,14 +513,17 @@ class RLConfig(EntrypointConfig):
 
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
         """The config of the ModelExpress server that the run starts, or None if it starts none."""
+        if self.sends_adapter or not self.launches_orchestrator:
+            return None
         if self.slurm is not None and not self.slurm.launch_modelexpress:
             return None
-        return modelexpress_server_config(self.weight_broadcast, self.run_dir / "logs")
+        return ModelExpressServerConfig(port=self.weight_broadcast.port, log_dir=self.run_dir / "logs")
 
     @property
     def launches_orchestrator(self) -> bool:
-        """A multi-node run without inference nodes trains only: it starts no orchestrator."""
-        return not (self.deployment.type == "multi_node" and self.deployment.total_infer_nodes == 0)
+        """A multi-node run without inference nodes on fake data trains only: it starts no orchestrator."""
+        has_nodes = self.deployment.type == "single_node" or self.deployment.total_infer_nodes > 0
+        return has_nodes or self.trainer.data.fake is None
 
     def mooncake_master_config(self) -> MooncakeMasterConfig | None:
         """The config of the Mooncake master that the run starts, or None unless Mooncake KV offload is enabled."""
@@ -560,7 +567,7 @@ class RLConfig(EntrypointConfig):
             placement = {"trainer": Placement(nodes=deployment.num_train_nodes, gpus_per_node=deployment.gpus_per_node)}
         if self.modelexpress_server_config() is not None:
             placement["modelexpress-server"] = Placement(colocate=["trainer"])
-        if deployment.type == "multi_node" and deployment.total_infer_nodes == 0:
+        if not self.launches_orchestrator:
             return placement
         if self.inference is None:
             engines = {}
@@ -618,9 +625,8 @@ class RLConfig(EntrypointConfig):
     seq_len: int | None = None
     """Shared sequence length. Propagates to ``trainer.model.seq_len`` and ``orchestrator.seq_len``; a component value that differs is an error. Leave it unset to set the two separately."""
 
-    weight_broadcast: WeightBroadcastSection | None = None
-    """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses ModelExpress, or the filesystem for LoRA that sends only its adapter or a run without ``[inference]``."""
+    weight_broadcast: WeightBroadcastSection = WeightBroadcastSection()
+    """How the trainer sends weights to inference. Copied to the trainer and the orchestrator."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
@@ -684,11 +690,12 @@ class RLConfig(EntrypointConfig):
                     "Cannot configure inference with num_infer_nodes = 0. "
                     "Either set num_infer_nodes > 0 or remove the inference config."
                 )
-            if num_infer_nodes == 0 and not self.trainer.data.fake:
-                raise ValueError(
-                    "Must use fake data (trainer.data.fake) when num_infer_nodes = 0, "
-                    "since no orchestrator or inference server will be running."
-                )
+            if self.launches_orchestrator and num_infer_nodes == 0:
+                if has_default_base_url(self.orchestrator.model.client):
+                    raise ValueError(
+                        "A run without inference nodes needs orchestrator.model.client.base_url, the URL of inference "
+                        "servers that it does not start, or fake data (trainer.data.fake) to train only."
+                    )
             if num_infer_nodes > 0 and num_infer_nodes % self.infer_nodes_per_replica != 0:
                 raise ValueError(
                     f"deployment.num_infer_nodes ({num_infer_nodes}) must be divisible by "
@@ -787,23 +794,9 @@ class RLConfig(EntrypointConfig):
         return self
 
     @model_validator(mode="after")
-    def auto_setup_weight_broadcast(self):
-        """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
-
-        ``resolve_weight_broadcast`` picks the transport when ``weight_broadcast`` does not name one.
-        """
-        lora = self.trainer.model.lora
-        sends_adapter = lora is not None and not lora.merge_for_inference
-        self.weight_broadcast = resolve_weight_broadcast(
-            self.weight_broadcast, sends_adapter, has_inference=self.inference is not None
-        )
-        if self.weight_broadcast.type != "filesystem" and sends_adapter:
-            raise ValueError(
-                "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
-                "PEFT-shaped directory on disk (LoRAModel.from_local_checkpoint) - in-memory transports "
-                "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
-                "send merged weights instead."
-            )
+    def validate_weight_broadcast(self):
+        if self.sends_adapter:
+            validate_adapter_broadcast(self.weight_broadcast)
         if self.inference is not None:
             validate_frozen_engram_tables(
                 self.trainer.model,
@@ -857,8 +850,7 @@ class RLConfig(EntrypointConfig):
 
     @model_validator(mode="after")
     def warn_lora_without_inference(self):
-        lora = self.trainer.model.lora
-        if lora is not None and not lora.merge_for_inference and self.inference is None:
+        if self.sends_adapter and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",

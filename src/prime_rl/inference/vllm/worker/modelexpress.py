@@ -18,7 +18,11 @@ from vllm.logger import init_logger
 
 from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
 from prime_rl.inference.vllm.slice_reads import patch_slice_reads
-from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
+from prime_rl.inference.vllm.untrained_weights import (
+    drop_unbuilt_parameters,
+    patch_untrained_weight_capture,
+    skipped_weights,
+)
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
 if TYPE_CHECKING:
@@ -142,6 +146,8 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                 model = cast(nn.Module, self.model_runner.get_model())
                 reader = SparseReader(TrainerMemory(server_url, self.device.index, version_uid), version_uid)
             self._sparse = sparse_updater(model, reader, self.device)
+            with workers.together():
+                skipped_weights(model, set(self._sparse.weights.param_names), self.load_config.load_format)
         self._sparse.start_pull(version_uid, policy_version)
 
     def sparse_pull_done(self) -> bool:

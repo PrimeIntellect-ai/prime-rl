@@ -150,9 +150,7 @@ def serve_per_rank(config: EngineConfig) -> int:
 
 def node_env(config: EngineConfig, wiring: Wiring, run_dir: Path | None) -> dict[str, str]:
     """Env defaults of an engine node that depend on its hardware and on the run's shared storage."""
-    env: dict[str, str] = {}
-    if config.pd_kv_transfer is not None or config.weight_broadcast.type == "modelexpress":
-        env["UCX_NET_DEVICES"] = rdma_net_devices()
+    env = {"UCX_NET_DEVICES": rdma_net_devices()}
     if config.vllm.load_format == "modelexpress":
         # Without another engine to copy from, MX would load from disk with InstantTensor, which leaves parts of the
         # weights 0 when an engine has several ranks

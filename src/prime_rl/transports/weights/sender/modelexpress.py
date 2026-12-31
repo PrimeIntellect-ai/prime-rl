@@ -21,7 +21,7 @@ from modelexpress_rl import (
 )
 from torch import nn
 
-from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.trainer.lora import policy_state_dict
 from prime_rl.transports.weights.base import INSTALLED_MARKER, MARKER_POLL_INTERVAL, VERSION_MARKER, modelexpress_host
 from prime_rl.transports.weights.sender.base import WeightSender
@@ -42,7 +42,7 @@ def transfer_state_dict(model: nn.Module) -> dict[str, torch.Tensor]:
 
 
 class ModelExpressWeightSender(WeightSender):
-    def __init__(self, output_dir: Path, config: ModelExpressWeightBroadcastConfig, *, model_name: str):
+    def __init__(self, output_dir: Path, config: WeightBroadcastConfig, *, model_name: str):
         super().__init__(output_dir, config.timeout)
         self.config = config
         self.model_name = model_name

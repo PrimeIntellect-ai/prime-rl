@@ -1200,7 +1200,6 @@ def test_single_node_auto_inference_ports_follow_server_port():
             "trainer": {},
             "orchestrator": {},
             "inference": {"server": {"port": 8001}, "vllm": {"tensor_parallel_size": 1}},
-            "weight_broadcast": {"type": "modelexpress"},
             "deployment": {
                 "type": "single_node",
                 "gpus_per_node": 4,
@@ -1323,7 +1322,6 @@ def test_sft_online_evals_with_inference_require_inference_gpus():
 def test_sft_online_evals_size_the_in_memory_transfer_group():
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": "modelexpress"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"num_train_gpus": 1, "num_infer_gpus": 2},
@@ -1331,12 +1329,10 @@ def test_sft_online_evals_size_the_in_memory_transfer_group():
     )
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
-    assert config.engine_configs()["engine"].weight_broadcast.type == "modelexpress"
     assert config.online_eval_config().weight_broadcast == config.trainer_config().weight_broadcast
 
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": "modelexpress"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
@@ -1350,11 +1346,11 @@ def test_sft_online_evals_size_the_in_memory_transfer_group():
 
 
 def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills():
-    weight_broadcast = {"type": "modelexpress", "inference_world_size": 2}
-    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        rl_config(weight_broadcast=weight_broadcast)
-    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-        SFTConfig.model_validate({"weight_broadcast": weight_broadcast, "eval": SFT_ONLINE_EVAL, "inference": {}})
+    for weight_broadcast in ({"inference_world_size": 2}, {"adapter_only": True}):
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            rl_config(weight_broadcast=weight_broadcast)
+        with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+            SFTConfig.model_validate({"weight_broadcast": weight_broadcast, "eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
 @pytest.mark.parametrize("launch", [True, False])
@@ -1364,7 +1360,7 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, mon
 
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": "modelexpress", "host": "mx-host"},
+            "weight_broadcast": {"host": "mx-host"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 1},
@@ -1402,7 +1398,6 @@ def test_single_node_modelexpress_resolved_json_roundtrips(tmp_path):
             "trainer": {},
             "orchestrator": {},
             "inference": {"vllm": {"tensor_parallel_size": 1}},
-            "weight_broadcast": {"type": "modelexpress"},
             "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
         }
     )
@@ -1456,7 +1451,6 @@ def test_disaggregated_inference_inherits_deployment_gpus_per_node():
 def test_modelexpress_under_pd_transfers_to_every_prefill_and_decode_gpu():
     config = RLConfig.model_validate(
         {
-            "weight_broadcast": {"type": "modelexpress"},
             "trainer": {},
             "orchestrator": {},
             "inference": {"deployment": {"type": "disaggregated"}},
@@ -2131,7 +2125,7 @@ def test_merged_lora_rejects_modelexpress_options_that_need_the_trainers_own_wei
         config.model_validate(
             {
                 "model": {"lora": {"merge_for_inference": True}},
-                "weight_broadcast": {"type": "modelexpress", **option},
+                "weight_broadcast": option,
             }
         )
 
@@ -2201,7 +2195,6 @@ def test_inference_loads_dummy_weights_for_a_scratch_init(
 def test_modelexpress_serves_a_draft_and_swaps_it():
     config = RLConfig.model_validate(
         {
-            "weight_broadcast": {"type": "modelexpress"},
             "trainer": {},
             "orchestrator": {
                 "train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]},
@@ -2655,12 +2648,7 @@ MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes":
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"enable_lora": True}}, (4, None, 1), {}),
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {}, (4, None, 1), {"trainer": {"model": {"lora": {"rank": 8}}}}),
         # An explicit API server count stays.
-        (
-            {"num_train_gpus": 1, "num_infer_gpus": 4},
-            {"vllm": {"api_server_count": 2}},
-            (4, None, 2),
-            {"weight_broadcast": {"type": "filesystem"}},
-        ),
+        ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"api_server_count": 2}}, (4, None, 2), {}),
     ],
 )
 def test_rl_engine_layout(deployment, inference, layout, extra):
@@ -2668,16 +2656,6 @@ def test_rl_engine_layout(deployment, inference, layout, extra):
     config = rl_config(deployment=deployment, inference=inference, **extra, **slurm)
     for vllm in (config.resolved_inference().vllm, config.engine_configs()["engine"].vllm):
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
-
-
-def test_in_memory_weight_transfer_needs_an_api_server_per_rank():
-    deployment = {"num_train_gpus": 1, "num_infer_gpus": 4}
-    with pytest.raises(ValidationError, match=r"api_server_count \(2\) is below the engine's 4 local data parallel"):
-        rl_config(
-            deployment=deployment,
-            weight_broadcast={"type": "modelexpress"},
-            inference={"vllm": {"api_server_count": 2}},
-        )
 
 
 def test_engine_layout_rejects_a_local_size_that_does_not_fill_the_node():
@@ -2738,14 +2716,12 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
     [
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "env_worker_pool_replicas": 2}}),
         (RLConfig, {**RL_MINIMAL, "trainer": {"output_dir": "x"}}),
-        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "modelexpress"}}}),
+        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {}}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "output_dir": "x"}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "weight_broadcast": {}}}),
-        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
-        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
     ],
@@ -2764,9 +2740,9 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "pd_kv_transfer", "server_per_rank"},
+            {"pd_kv_transfer", "server_per_rank"},
         ),
-        (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
+        (InferenceConfig, InferenceSection, {"slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),
         (
             OrchestratorConfig,
@@ -2928,15 +2904,6 @@ def test_rl_places_an_env_worker_pool_replica_per_inference_node():
 
     components = dump_components(config)
     assert components["orchestrator"]["env_worker_pool_ports"] == {key: components[key]["port"] for key in pools}
-    assert components["engine"]["weight_broadcast"]["type"] == config.weight_broadcast.type
-
-
-@pytest.mark.parametrize("transport", ["filesystem", "modelexpress"])
-def test_launchers_give_inference_the_shared_weight_transport(transport):
-    rl = rl_config(weight_broadcast={"type": transport}, inference={})
-    assert rl.engine_configs()["engine"].weight_broadcast.type == transport
-    sft = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "weight_broadcast": {"type": transport}, "inference": {}})
-    assert sft.engine_configs()["engine"].weight_broadcast.type == transport
 
 
 def test_backend_port_follows_the_server_port_unless_set():
@@ -2984,7 +2951,7 @@ PD_INFERENCE = {"deployment": {"type": "disaggregated", "num_prefill_replicas": 
 
 RL_EVAL = {"eval": {"source": [{"name": "reverse-text", "env": {"taskset": {"id": "reverse-text"}}}]}}
 PRETRAIN_DATA = {"data": {"source": [{"name": "a", "path": "a"}]}}
-MODELEXPRESS = {"type": "modelexpress", "port": 9000}
+MODELEXPRESS = {"port": 9000}
 ENTRYPOINTS = {
     "rl": lambda: rl_config(),
     "rl-inference-eval": lambda: rl_config(inference={}, orchestrator=RL_EVAL),
@@ -3049,58 +3016,38 @@ def test_component_dumps_parse_back_into_their_configs(build):
         assert cls.model_validate(json.loads(json.dumps(data))) == components[name], name
 
 
-def test_weight_broadcast_defaults_to_modelexpress():
-    sections = [
-        rl_config(inference={}).weight_broadcast,
-        # A section without a type sets fields of the default transport.
-        rl_config(inference={}, weight_broadcast={"timeout": 99}).weight_broadcast,
-        rl_config(inference={}, trainer={"model": {"lora": {"merge_for_inference": True}}}).weight_broadcast,
-        rl_config(inference={}, ckpt={"interval": 1}, rollout_transport={"retain": True}).weight_broadcast,
-        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}).weight_broadcast,
-    ]
-    assert [section.type for section in sections] == ["modelexpress"] * 5
-    assert sections[1].timeout == 99
-    assert (sections[0].staging_buffer_bytes, sections[0].staging_buffers_count) == (4 * 1024**3, 2)
+ADAPTER = {"model": {"lora": {}}}
+MERGED = {"model": {"lora": {"merge_for_inference": True}}}
 
 
 @pytest.mark.parametrize(
-    "config",
+    ("config", "adapter_only"),
     [
-        lambda: rl_config(inference={}, trainer={"model": {"lora": {}}}),
-        lambda: rl_config(),
-        lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "model": {"lora": {}}}),
-        lambda: SFTConfig.model_validate(SFT_INFERENCE_RUN),
+        (lambda **run: rl_config(inference={}, **run), False),
+        (lambda **run: rl_config(**run), False),
+        (lambda **run: rl_config(inference={}, trainer=MERGED, **run), False),
+        (lambda **run: rl_config(inference={}, trainer=ADAPTER, **run), True),
+        (lambda **run: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, **run}), False),
+        (lambda **run: SFTConfig.model_validate({**SFT_INFERENCE_RUN, **run}), False),
+        (lambda **run: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, **ADAPTER, **run}), True),
     ],
-    ids=["rl-adapter", "rl-external-inference", "sft-adapter", "sft-external-inference"],
+    ids=["rl", "rl-external-inference", "rl-merged", "rl-adapter", "sft", "sft-external-inference", "sft-adapter"],
 )
-def test_weight_broadcast_defaults_to_the_filesystem_where_modelexpress_does_not_work(config):
-    assert config().weight_broadcast.type == "filesystem"
+def test_all_weights_but_bare_adapters_go_through_modelexpress(config, adapter_only):
+    components = config(weight_broadcast={"timeout": 99}).components()
+    assert ("modelexpress-server" in components) is not adapter_only
+    for name in {"trainer", "orchestrator", "online-eval"} & components.keys():
+        broadcast = components[name].weight_broadcast
+        assert (broadcast.adapter_only, broadcast.timeout) == (adapter_only, 99)
+    if adapter_only:
+        with pytest.raises(ValidationError, match="does not use weight_broadcast.port"):
+            config(weight_broadcast={"port": 9001})
 
 
-@pytest.mark.parametrize(
-    "build",
-    [
-        lambda **sections: rl_config(inference={}, trainer={"model": {"lora": {}}}, **sections),
-        lambda **sections: rl_config(**sections),
-        lambda **sections: SFTConfig.model_validate({**SFT_INFERENCE_RUN, **sections}),
-        lambda **sections: SFTConfig.model_validate(sections),
-    ],
-    ids=["rl-adapter", "rl-external-inference", "sft-external-inference", "sft-without-eval"],
-)
-def test_a_timeout_does_not_choose_the_weight_broadcast(build):
-    section = build(weight_broadcast={"timeout": 99}).weight_broadcast
-    assert (section.type, section.timeout) == ("filesystem", 99)
-
-
-def test_an_adapter_rejects_modelexpress_settings():
-    for section in ({"type": "modelexpress"}, {"port": 9001}):
-        with pytest.raises(ValidationError, match="LoRA requires weight_broadcast.type = 'filesystem'"):
-            rl_config(inference={}, trainer={"model": {"lora": {}}}, weight_broadcast=section)
-
-
-def test_sft_in_memory_weight_broadcast_requires_inference():
-    with pytest.raises(ValidationError, match="requires launcher-managed inference"):
-        SFTConfig.model_validate({"weight_broadcast": {"type": "modelexpress"}})
+def test_a_trainer_that_sends_its_adapter_says_so():
+    for lora, adapter_only in ((ADAPTER, False), (MERGED, True), ({}, True)):
+        with pytest.raises(ValidationError, match="weight_broadcast.adapter_only must be"):
+            TrainerConfig(**lora, weight_broadcast={"adapter_only": adapter_only})
 
 
 def test_every_engine_runs_behind_a_router_on_the_backend_port():
@@ -3243,6 +3190,15 @@ def test_num_infer_nodes_total_disaggregated_and_zero():
     z = rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 0}, trainer={"data": {"fake": {}}}, slurm={})
     assert (z.deployment.total_infer_nodes, z.infer_nodes_per_replica, z.num_infer_replicas) == (0, 0, 0)
     assert not z.launches_orchestrator and list(z.placement()) == ["trainer"]
+
+    no_nodes = {"deployment": {**MULTI_NODE_RL, "num_infer_nodes": 0}, "slurm": {}, "weight_broadcast": MODELEXPRESS}
+    with pytest.raises(ValidationError, match="orchestrator.model.client.base_url"):
+        rl_config(**no_nodes)
+    external = rl_config(**no_nodes, orchestrator={"model": {"client": {"base_url": "http://inference:8000/v1"}}})
+    components, placement = external.components(), external.placement()
+    assert components.keys() == placement.keys() and {"trainer", "orchestrator"} <= components.keys()
+    assert not {"router", "engine"} & components.keys()
+    assert placement["orchestrator"].colocate == placement["modelexpress-server"].colocate == ["trainer"]
 
 
 def launch_of(config):

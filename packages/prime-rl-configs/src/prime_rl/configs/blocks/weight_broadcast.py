@@ -1,29 +1,19 @@
-from typing import Annotated, Any, Literal, TypeAlias
+from typing import Any, Literal
 
-from pydantic import Field, ValidatorFunctionWrapHandler, WrapValidator
+from pydantic import Field
 
 from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
 
-class BaseWeightBroadcastConfig(BaseConfig):
-    """Weight transfer from the trainer to inference."""
+class WeightBroadcastSection(BaseConfig):
+    """Weight transfer from the trainer to the inference workers, as ``rl`` and ``sft`` take it. Full weights go through
+    ModelExpress (NIXL). LoRA that sends only its adapter writes it to the run directory, where only ``timeout``
+    applies."""
 
     timeout: int = 3600
     """Timeout in seconds for the broadcast handshake and transfer, including the orchestrator's wait
     for the trainer's startup broadcast. The trainer fails the run when no consumer acknowledges an
-    offered version in time. Raise it for large models on slow shared filesystems."""
-
-
-class FileSystemWeightBroadcastConfig(BaseWeightBroadcastConfig):
-    """Send weights through a filesystem that the trainer and inference share."""
-
-    type: Literal["filesystem"] = "filesystem"
-
-
-class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
-    """Transfer weights from the trainer to the inference workers through ModelExpress (NIXL)."""
-
-    type: Literal["modelexpress"] = "modelexpress"
+    offered version in time. Raise it for large models that start slowly."""
 
     host: str = "localhost"
     """ModelExpress server host. Set it only for a server that the run does not start."""
@@ -61,43 +51,8 @@ class ModelExpressWeightBroadcastSection(BaseWeightBroadcastConfig):
     each update needs. The log for fp32 weights has room to change all of them 8 times."""
 
 
-def default_to_modelexpress(section: Any, validate: ValidatorFunctionWrapHandler) -> Any:
-    if not isinstance(section, dict) or "type" in section:
-        return validate(section)
-    config = validate({"type": "modelexpress", **section})
-    # Keep a default type apart from one the user chose: ``resolve_weight_broadcast`` replaces only the former.
-    config.model_fields_set.discard("type")
-    return config
-
-
-WeightBroadcastSection: TypeAlias = Annotated[
-    Annotated[
-        FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastSection,
-        Field(discriminator="type"),
-    ],
-    WrapValidator(default_to_modelexpress),
-]
-"""Weight transfer from trainer to inference, as ``rl`` and ``sft`` take it. ``resolve_weight_broadcast`` settles the
-type of a section without one."""
-
-
-def resolve_weight_broadcast(
-    section: WeightBroadcastSection | None, sends_adapter: bool, has_inference: bool
-) -> WeightBroadcastSection:
-    """The ``weight_broadcast`` of a run: ``section``, with a default type unless the user chose the type or set a field
-    that only ModelExpress has. The default is ModelExpress, or the filesystem for LoRA that sends only its adapter (vLLM
-    loads adapters from disk) and for a run that starts no inference (untested over ModelExpress)."""
-    if section is not None and not section.model_fields_set <= {"timeout"}:
-        return section
-    fields = {} if section is None else section.model_dump(include={"timeout"})
-    if sends_adapter or not has_inference:
-        return FileSystemWeightBroadcastConfig(**fields)
-    return ModelExpressWeightBroadcastSection(**fields)
-
-
-class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
-    """``[weight_broadcast]`` through ModelExpress as a process takes it: the section plus the transfer group
-    size."""
+class WeightBroadcastConfig(WeightBroadcastSection):
+    """``[weight_broadcast]`` as a process takes it: the section plus what the launcher knows about the run."""
 
     host: str | None = None
     """ModelExpress server host. None finds the run's own server, the ``modelexpress-server`` component, in
@@ -106,22 +61,32 @@ class ModelExpressWeightBroadcastConfig(ModelExpressWeightBroadcastSection):
     inference_world_size: int = Field(1, ge=1)
     """Inference GPUs across all engines. Each one pulls its shards from the server."""
 
+    adapter_only: bool = False
+    """The trainer sends only its LoRA adapter, as files in the run directory, and ModelExpress takes no part. It
+    must be the same in the trainer and its consumer."""
 
-WeightBroadcastConfig: TypeAlias = Annotated[
-    FileSystemWeightBroadcastConfig | ModelExpressWeightBroadcastConfig,
-    Field(discriminator="type"),
-]
-"""Weight transfer from trainer to inference, as a process takes it."""
+
+def validate_adapter_broadcast(section: WeightBroadcastSection) -> None:
+    """Reject the settings that a run which sends only its LoRA adapter would ignore."""
+    ignored = [
+        name
+        for name, field in WeightBroadcastSection.model_fields.items()
+        if name != "timeout" and getattr(section, name) != field.default
+    ]
+    if ignored:
+        raise ValueError(
+            f"LoRA sends only its adapter, through the run directory, and does not use weight_broadcast.{ignored[0]}. "
+            "Remove it, or set model.lora.merge_for_inference = true to send the merged weights through ModelExpress."
+        )
 
 
 def weight_broadcast_config(
-    section: WeightBroadcastSection, inference_world_size: int, starts_modelexpress_server: bool
+    section: WeightBroadcastSection, inference_world_size: int, starts_modelexpress_server: bool, adapter_only: bool
 ) -> dict[str, Any]:
-    """The ``WeightBroadcastConfig`` fields of a process: ``section`` plus the transfer group size. A ModelExpress
-    broadcast keeps the section's server host only when the run does not start its own server."""
+    """The ``WeightBroadcastConfig`` fields of a process. They keep the section's server host only when the run does not
+    start its own server."""
     config = dump_resolved_config(section)
-    if section.type == "modelexpress":
-        config["inference_world_size"] = inference_world_size
-        if starts_modelexpress_server:
-            config["host"] = None
+    config |= {"inference_world_size": inference_world_size, "adapter_only": adapter_only}
+    if starts_modelexpress_server:
+        config["host"] = None
     return config

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
     INSTALLED_MARKER,
@@ -54,7 +54,7 @@ def broadcast(tmp_path):
 
     receiver = ModelExpressWeightReceiver(
         tmp_path,
-        ModelExpressWeightBroadcastConfig(),
+        WeightBroadcastConfig(),
         SimpleNamespace(
             update_modelexpress_weights=install,
             update_sparse_weights=lambda *, server_url, version_uid, step: install(version_uid=version_uid, step=step),

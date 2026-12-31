@@ -18,17 +18,19 @@ from prime_rl.transports.weights.base import (
 from prime_rl.transports.weights.receiver.base import WeightReceiver
 from prime_rl.utils.pathing import marker_exists
 from prime_rl.utils.process import wait_for_port
+from prime_rl.utils.wiring import LOCALHOST, local_ip
 
 
 class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
         host = modelexpress_host(self.config)
         await asyncio.to_thread(wait_for_port, host, self.config.port)
-        self._server_url = f"{host}:{self.config.port}"
-        self._control = ModelExpressControlClient.connect(server_url=self._server_url)
+        self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
         atexit.register(self._control.close)
+        # The engines connect to the server too, also ones on another machine
+        host = local_ip() if host == LOCALHOST else host
+        self._server_url = f"{host}:{self.config.port}"
         if self.config.sparse:
-            # Every update tells the engines where the server is
             return
         await self.admin_plane.initialize_modelexpress(
             host,

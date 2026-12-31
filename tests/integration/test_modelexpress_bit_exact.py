@@ -500,8 +500,6 @@ def run_check(
         TOOL.as_posix(),
         model_dir.as_posix(),
         run_dir.as_posix(),
-        "--transport",
-        "modelexpress",
         *(f"--engine={json.dumps(engine)}" for engine in engines),
         "--parallel-cold-loads",
         "--frozen",
