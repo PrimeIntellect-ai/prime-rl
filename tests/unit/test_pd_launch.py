@@ -354,6 +354,19 @@ def test_pd_servers_take_their_own_gpus_and_nixl_ports():
     assert {server.config.vllm.data_parallel_address for server in servers} == {wiring.own_ip}
 
 
+def test_servers_that_share_their_weights_listen_on_their_own_ports():
+    vllm = {
+        "data_parallel_size": 2,
+        "data_parallel_size_local": 2,
+        "tensor_parallel_size": 2,
+        "load_format": "modelexpress",
+    }
+    config = EngineConfig(server_per_rank=True, vllm=vllm)
+    servers = rank_servers(config, Wiring({"engine": ["node-0"]}, "engine", 0), [0, 1, 2, 3])
+    assert [server.env["MX_METADATA_PORT"] for server in servers] == ["5855", "5857"]
+    assert [server.env["MX_WORKER_GRPC_PORT"] for server in servers] == ["6855", "6857"]
+
+
 def test_mooncake_component_config_commands_and_validation(monkeypatch, tmp_path: Path):
     import json
     import socket

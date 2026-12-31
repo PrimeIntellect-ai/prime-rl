@@ -1,6 +1,7 @@
 import asyncio
 import gc
 import os
+import time
 from argparse import Namespace
 from typing import Literal
 
@@ -56,6 +57,12 @@ WORKER_EXTENSION_CLS = {
 }
 
 
+async def on_every_worker(client: EngineClient, method: str, *args, **kwargs) -> list:
+    # vLLM's public collective RPC discards all but the first DP engine's result.
+    results = await client.engine_core.call_utility_all_async("collective_rpc", method, None, args, kwargs)
+    return [worker for engine in results for worker in engine]
+
+
 @admin_router.post("/pause")
 async def pause(request: Request):
     logger.debug("Received /pause request (mode=keep, clear_cache=False)")
@@ -88,6 +95,39 @@ async def update_weights_from_modelexpress(request: Request):
     return {"status": "ok"}
 
 
+@admin_router.post("/pull_sparse_weights")
+async def pull_sparse_weights(request: Request):
+    """Read what a version changed into this engine's memory, while it serves."""
+    data = await request.json()
+    client = engine_client(request)
+    await on_every_worker(client, "start_sparse_pull", data["server_url"], data["version_uid"], data["weight_version"])
+    while not all(await on_every_worker(client, "sparse_pull_done")):
+        await asyncio.sleep(0.02)
+    return {"status": "ok"}
+
+
+@admin_router.post("/apply_sparse_weights")
+async def apply_sparse_weights(request: Request):
+    """Bring the engine to the version that it pulled last, in a pause unless ``is_paused`` says that it is in one. If
+    this fails, the weights are wrong and the engine stays paused. Every server of a data parallel group must get the
+    request: vLLM pauses and resumes a group only as a whole."""
+    data = await request.json()
+    client = engine_client(request)
+    times = [time.perf_counter()]
+    if not data["is_paused"]:
+        # ``pause_generation`` would also sleep, only to return after the last outputs
+        await client.engine_core.pause_generation_async(mode="keep", clear_cache=False)
+    times.append(time.perf_counter())
+    await on_every_worker(client, "apply_sparse_weights")
+    await client.update_weight_version(str(data["weight_version"]))
+    times.append(time.perf_counter())
+    if not data["is_paused"]:
+        await client.resume_generation()
+    times.append(time.perf_counter())
+    pause, transfer, resume = (end - start for start, end in zip(times, times[1:]))
+    return {"pause": pause, "transfer": transfer, "resume": resume}
+
+
 @admin_router.post("/update_draft_weights")
 async def update_draft_weights(request: Request):
     """Load a draft checkpoint from disk on every engine. Cached draft KV stays; the target verifies every token."""
@@ -107,11 +147,11 @@ async def update_draft_weights(request: Request):
 
 @admin_router.get("/weight_fingerprint/{target}")
 async def weight_fingerprint(request: Request, target: Literal["model", "draft"], buffers: bool = False):
-    # vLLM's public collective RPC discards all but the first DP engine's result.
-    results = await engine_client(request).engine_core.call_utility_all_async(
-        "collective_rpc", "get_weight_fingerprint", None, (), {"target": target, "buffers": buffers}
-    )
-    return {"results": [worker for engine in results for worker in engine]}
+    return {
+        "results": await on_every_worker(
+            engine_client(request), "get_weight_fingerprint", target=target, buffers=buffers
+        )
+    }
 
 
 @admin_router.post("/load_lora_adapter")

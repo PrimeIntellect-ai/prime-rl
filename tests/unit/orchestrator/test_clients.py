@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import inspect
 import json
 from pathlib import Path
@@ -54,21 +55,23 @@ def test_is_retryable_lora_error_returns_false_for_non_http_error():
 ENGINES = [{"url": "http://p0:8100", "role": "prefill"}, {"url": "http://d0:8200", "role": "decode"}]
 
 
-def fake_router(admin_plane: AdminPlane, status: int = 200, body=None, statuses=None) -> list[httpx.Request]:
-    """Answer the admin plane's requests like a prl-router fronting ``ENGINES``; return the requests it got.
+def fake_router(
+    admin_plane: AdminPlane, status: int = 200, body=None, statuses=None, engines=ENGINES
+) -> list[httpx.Request]:
+    """Answer the admin plane's requests like a prl-router fronting ``engines``; return the requests it got.
     ``statuses`` gives each fan-out's per-engine statuses in turn, else every engine answers ``status``."""
     requests: list[httpx.Request] = []
     statuses = list(statuses or [])
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/engines":
-            return httpx.Response(200, json={"engines": ENGINES})
+            return httpx.Response(200, json={"engines": engines})
         requests.append(request)
-        engine_status = statuses.pop(0) if statuses else [status] * len(ENGINES)
+        engine_status = statuses.pop(0) if statuses else [status] * len(engines)
         selected = request.headers.get("X-Prl-Engines")
-        indices = [int(i) for i in selected.split(",")] if selected else range(len(ENGINES))
+        indices = [int(i) for i in selected.split(",")] if selected else range(len(engines))
         results = [
-            {"index": i, **ENGINES[i], "status": engine_status[i], "elapsed_s": 0.5, "body": body} for i in indices
+            {"index": i, **engines[i], "status": engine_status[i], "elapsed_s": 0.5, "body": body} for i in indices
         ]
         failures = [result["status"] for result in results if result["status"] != 200]
         return httpx.Response(failures[0] if failures else 200, json={"results": results})
@@ -179,6 +182,36 @@ def test_update_weights_does_not_resume_when_draft_swap_fails():
     with pytest.raises(RuntimeError, match="draft swap failed"):
         asyncio.run(admin_plane.update_weights(Path("/w")))
     assert [request.url.path for request in requests] == ["/admin/pause", "/admin/update_weights"]
+
+
+APPLY_SECONDS = {"pause": 0.1, "transfer": 0.2, "resume": 0.3}
+
+
+@pytest.mark.parametrize("applies", [True, False])
+def test_a_sparse_update_of_disaggregated_engines_pauses_them_in_order_and_never_resumes_with_wrong_weights(applies):
+    admin_plane = AdminPlane(ClientConfig())
+    statuses = [[200, 200], [200, 200], [200, 200 if applies else 500], [200, 200]]
+    requests = fake_router(admin_plane, statuses=statuses, body=APPLY_SECONDS)
+
+    with contextlib.nullcontext() if applies else pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1))
+
+    paths = ["pull_sparse_weights", "pause", "apply_sparse_weights", *["resume"] * applies]
+    assert [request.url.path for request in requests] == [f"/admin/{path}" for path in paths]
+    assert json.loads(requests[0].content) == {"server_url": "mx:8001", "version_uid": "v1", "weight_version": 1}
+    assert json.loads(requests[2].content)["is_paused"] is True
+
+
+def test_a_sparse_update_lets_every_other_engine_pause_on_its_own():
+    admin_plane = AdminPlane(ClientConfig())
+    engines = [{"url": f"http://s{i}:8000", "role": "server"} for i in range(2)]
+    requests = fake_router(admin_plane, engines=engines, body=APPLY_SECONDS)
+
+    asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1))
+
+    assert [request.url.path for request in requests] == ["/admin/pull_sparse_weights", "/admin/apply_sparse_weights"]
+    assert json.loads(requests[1].content)["is_paused"] is False
+    assert admin_plane.update_times["pause"] == [0.1, 0.1]
 
 
 def test_wait_for_ready_checks_the_model_on_every_engine():

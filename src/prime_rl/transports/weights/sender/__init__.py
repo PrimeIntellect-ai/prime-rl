@@ -20,10 +20,14 @@ def setup_weight_sender(
         sends_adapter = lora_config is not None and not lora_config.merge_for_inference
         return FileSystemWeightSender(output_dir, config, lora_config if sends_adapter else None)
     elif config.type == "modelexpress":
-        from prime_rl.transports.weights.sender.modelexpress import ModelExpressWeightSender
-
         if model_name is None:
             raise ValueError("modelexpress requires model_name")
+        if config.sparse:
+            from prime_rl.transports.weights.sender.sparse_modelexpress import SparseModelExpressWeightSender
+
+            return SparseModelExpressWeightSender(output_dir, config, model_name=model_name)
+        from prime_rl.transports.weights.sender.modelexpress import ModelExpressWeightSender
+
         return ModelExpressWeightSender(output_dir, config, model_name=model_name)
     else:
         raise ValueError(f"Invalid weight broadcast type: {config.type}")

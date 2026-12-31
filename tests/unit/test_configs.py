@@ -2122,12 +2122,16 @@ def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
     assert config.resolved_inference().vllm.enable_lora is not merge
 
 
-def test_merged_lora_rejects_modelexpress_in_place_staging():
-    with pytest.raises(ValidationError, match="IN_PLACE"):
-        TrainerConfig.model_validate(
+@pytest.mark.parametrize(
+    ("option", "message"), [({"staging_mode": "IN_PLACE"}, "IN_PLACE"), ({"sparse": True}, "sparse")]
+)
+@pytest.mark.parametrize("config", [TrainerConfig, SFTTrainerConfig])
+def test_merged_lora_rejects_modelexpress_options_that_need_the_trainers_own_weights(config, option, message):
+    with pytest.raises(ValidationError, match=message):
+        config.model_validate(
             {
                 "model": {"lora": {"merge_for_inference": True}},
-                "weight_broadcast": {"type": "modelexpress", "staging_mode": "IN_PLACE"},
+                "weight_broadcast": {"type": "modelexpress", **option},
             }
         )
 
@@ -2991,6 +2995,7 @@ ENTRYPOINTS = {
     "rl-multi-node-modelexpress": lambda: rl_config(
         deployment=MULTI_NODE_RL, inference={}, slurm={}, weight_broadcast=MODELEXPRESS
     ),
+    "rl-engine-copies-weights": lambda: rl_config(inference={"vllm": {"load_format": "modelexpress"}}),
     "sft": lambda: SFTConfig(),
     "sft-online-eval": lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}),
     "sft-online-eval-modelexpress": lambda: SFTConfig.model_validate(

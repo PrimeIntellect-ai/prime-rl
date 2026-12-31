@@ -441,6 +441,32 @@ class AdminPlane:
             resume_times = await self._resume()
             self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
 
+    async def update_sparse_weights(self, *, server_url: str, version_uid: str, step: int) -> None:
+        """Install a version that the ModelExpress server at ``server_url`` knows and that holds what changed. The
+        engines read the changes while they serve. Then each pauses on its own to write them, so none waits for a
+        slower one, such as one that has to read all weights. All pause at once for a draft swap, and in a
+        disaggregated deployment, where the router has to pause prefill engines before decode engines."""
+        async with self._modelexpress_lock:
+            payload = {"server_url": server_url, "version_uid": version_uid, "weight_version": step}
+
+            async def on_engines(path: str, **options) -> list[dict]:
+                json = payload | options
+                return await self.fanout("POST", path, json=json, timeout_s=UPDATE_WEIGHTS_TIMEOUT_S, retry=None)
+
+            times = {"pull": _elapsed(await on_engines("/pull_sparse_weights"))}
+            at_once = self.after_transfer is not None or any(
+                engine["role"] in ("prefill", "decode") for engine in await self.engines()
+            )
+            if at_once:
+                times["pause"] = await self._pause(step)
+            results = await on_engines("/apply_sparse_weights", is_paused=at_once)
+            times = {phase: [x["body"][phase] for x in results] for phase in ("pause", "transfer", "resume")} | times
+            if self.after_transfer is not None:
+                await self.after_transfer()
+            if at_once:
+                times["resume"] = await self._resume()
+            self.update_times = times
+
     async def initialize_modelexpress(
         self,
         host: str,
