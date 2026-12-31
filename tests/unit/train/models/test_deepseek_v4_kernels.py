@@ -25,6 +25,7 @@ from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_mhc_pre import fused_mhc_p
 from prime_rl.trainer.models.kernels.deepseek_v4.dsv4_rope import (
     VLLM_INDEXER_FP8_AMAX_FLOOR,
     _unfused_indexer_q_rope_quant,
+    dsv4_grouped_o_rope,
     dsv4_indexer_q_rope_quant,
     dsv4_q_norm_rope,
     dsv4_rope,
@@ -696,6 +697,17 @@ def test_dsv4_rope_matches_vllm_bit_for_bit(inverse):
     actual = dsv4_rope(x.clone(), cos_sin, positions, inverse=inverse)
 
     assert torch.equal(actual, expected)
+
+
+def test_grouped_output_rope_matches_inverse_rope_and_backward():
+    x = torch.randn(2, 53, 64, 512, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    cache = torch.randn(128, 64, device="cuda")
+    positions = torch.randint(128, (2, 53), device="cuda")
+    grad = torch.randn(8, 2, 53, 4096, device="cuda", dtype=x.dtype).movedim(0, 2)
+    ref = dsv4_rope(x, cache, positions, inverse=True).view_as(grad)
+    grouped = dsv4_grouped_o_rope(x, cache, positions)
+    assert torch.equal(grouped, ref)
+    assert torch.equal(torch.autograd.grad(grouped, x, grad)[0], torch.autograd.grad(ref, x, grad)[0])
 
 
 def test_q_norm_rope_matches_vllm_fused_prefill_kernel():

@@ -351,3 +351,82 @@ def _dsv4_indexer_q_rope_quant_fake(
     q: torch.Tensor, cos_sin_cache: torch.Tensor, position_ids: torch.Tensor, w: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return q.new_empty(q.shape, dtype=torch.float8_e4m3fn), w.new_empty(w.shape, dtype=torch.float32)
+
+
+@triton.jit
+def _grouped_o_rope_backward_kernel(GRAD, OUT, COS_SIN, POS, TOKENS):
+    # Each program handles all eight heads of one output group. dX from
+    # GroupedLinear's BMM is physically [group, batch*token, head*dim].
+    pid = tl.program_id(0).to(tl.int64)
+    group, token = pid % 8, pid // 8
+    src = (group * TOKENS + token) * 4096
+    dst = (token * 8 + group) * 4096
+    table = COS_SIN + tl.load(POS + token).to(tl.int64) * 64
+    cos = tl.load(table + tl.arange(0, 32))
+    sin = tl.load(table + 32 + tl.arange(0, 32))
+    row = tl.arange(0, 8)[:, None] * 512
+    tail = row + 448 + tl.arange(0, 64)[None, :]
+    x = tl.load(GRAD + src + tail).to(tl.float32)
+    # Copy the leading channels without widening to fp32.
+    for block in tl.static_range(7):
+        off = row + block * 64 + tl.arange(0, 64)[None, :]
+        tl.store(OUT + dst + off, tl.load(GRAD + src + off))
+    x1, x2 = tl.split(tl.reshape(x, (8, 32, 2)))
+    # Backprop through inverse RoPE uses the positive angle. Keep the
+    # same explicit FP32 contraction order as _triton_rope_kernel.
+    y1 = tl.fma(x1, cos, -(x2 * sin))
+    y2 = tl.fma(x1, sin, x2 * cos)
+    y = tl.reshape(tl.join(y1, y2), (8, 64))
+    tl.store(OUT + dst + tail, y.to(OUT.dtype.element_ty))
+
+
+@torch.library.custom_op("prime_rl::dsv4_grouped_o_rope_backward", mutates_args=())
+def dsv4_grouped_o_rope_backward(
+    grad: torch.Tensor, cos_sin_cache: torch.Tensor, position_ids: torch.Tensor
+) -> torch.Tensor:
+    groups, batch, seq, width = grad.shape
+    assert (groups, width) == (8, 4096) and cos_sin_cache.shape[-1] == 64
+    assert position_ids.numel() == batch * seq
+    out = grad.new_empty((batch, seq, 64, 512))
+    if out.numel():
+        _grouped_o_rope_backward_kernel[(batch * seq * groups,)](
+            grad.contiguous(),
+            out,
+            cos_sin_cache,
+            position_ids.contiguous(),
+            batch * seq,
+            num_warps=4,
+        )
+    return out
+
+
+@dsv4_grouped_o_rope_backward.register_fake
+def _grouped_o_rope_backward_fake(grad, cos_sin_cache, position_ids):
+    return grad.new_empty((*grad.shape[1:3], 64, 512))
+
+
+@torch.library.custom_op("prime_rl::dsv4_grouped_o_rope", mutates_args=())
+def dsv4_grouped_o_rope(x: torch.Tensor, cos_sin_cache: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+    """Flash inverse RoPE with the group boundary visible to autograd."""
+    assert x.ndim == 4 and x.shape[2:] == (64, 512) and cos_sin_cache.shape[-1] == 64
+    return _triton_rope(x, cos_sin_cache, position_ids, True).view(*x.shape[:2], 8, 4096)
+
+
+@dsv4_grouped_o_rope.register_fake
+def _grouped_o_rope_fake(x, cos_sin_cache, position_ids):
+    return x.new_empty((*x.shape[:2], 8, 4096))
+
+
+def _grouped_o_setup(ctx, inputs, output):
+    _, cos_sin_cache, position_ids = inputs
+    ctx.save_for_backward(cos_sin_cache, position_ids)
+
+
+def _grouped_o_backward(ctx, grad):
+    cos_sin_cache, position_ids = ctx.saved_tensors
+    # The BMM returns contiguous [G, B*T, K]. Moving G to the front
+    # recovers that layout before any view merges the group/head axes.
+    return dsv4_grouped_o_rope_backward(grad.movedim(2, 0), cos_sin_cache, position_ids), None, None
+
+
+dsv4_grouped_o_rope.register_autograd(_grouped_o_backward, setup_context=_grouped_o_setup)
