@@ -6,6 +6,7 @@ import json
 import os
 import time
 import uuid
+from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
@@ -391,6 +392,19 @@ class AdminPlane:
                 await self.after_transfer()
             resume_times = await self._resume()
             self.update_times = {"pause": pause_times, "transfer": transfer_times, "resume": resume_times}
+
+    async def weight_formats(self, tensors: dict[str, list]) -> dict[str, list[str]]:
+        """All formats in which engines keep each of the checkpoint ``tensors`` (name to dtype and shape), "" for as it
+        is. Tensors that no engine holds are not in it."""
+        json = {"tensors": tensors}
+        results = await self.fanout(
+            "POST", "/weight_formats", json=json, timeout_s=UPDATE_WEIGHTS_TIMEOUT_S, retry=None
+        )
+        formats = defaultdict(set)
+        for result in results:
+            for name, kept in result["body"]["formats"].items():
+                formats[name].add(kept)
+        return {name: sorted(kept) for name, kept in formats.items()}
 
     async def update_sparse_weights(self, *, server_url: str, version_uid: str, step: int) -> None:
         """Install a version that the ModelExpress server at ``server_url`` knows and that holds what changed. The

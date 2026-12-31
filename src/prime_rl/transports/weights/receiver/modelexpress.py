@@ -3,14 +3,18 @@
 import asyncio
 import atexit
 import contextlib
+import json
+from pathlib import Path
 
 from modelexpress_rl import ModelExpressControlClient, WeightVersionState
 
 from prime_rl.transports.weights.base import (
     FINISHED_MARKER,
+    FORMATS_MARKER,
     INSTALLED_MARKER,
     RECEIVER_READY_MARKER,
     SENDER_READY_MARKER,
+    TENSORS_MARKER,
     VERSION_MARKER,
     MarkerPoll,
     modelexpress_host,
@@ -55,6 +59,8 @@ class ModelExpressWeightReceiver(WeightReceiver):
         while True:
             is_finished = marker_exists(step_dir / FINISHED_MARKER)
             uid = self._announced(step)
+            if uid is None and self.config.sparse:
+                await self._tell_formats(step_dir)
             if is_finished and (installed is not None or uid is None or not self._stays_readable):
                 break
             if uid is not None and uid != installed and await self._is_ready(uid):
@@ -70,16 +76,29 @@ class ModelExpressWeightReceiver(WeightReceiver):
                     await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
                     await asyncio.to_thread(self._control.delete_weight_version, uid)
                 installed = uid
-                with contextlib.suppress(FileNotFoundError):
-                    pending = (step_dir / INSTALLED_MARKER).with_suffix(".pending")
-                    pending.write_text(uid)
-                    pending.replace(step_dir / INSTALLED_MARKER)
+                self._reply(step_dir / INSTALLED_MARKER, uid)
                 poll.restart()
             await poll.sleep()
         if installed is None:
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"
             )
+
+    async def _tell_formats(self, step_dir: Path) -> None:
+        """Tell a trainer that asks in which formats the engines keep the checkpoint's tensors."""
+        if not marker_exists(step_dir / TENSORS_MARKER) or marker_exists(step_dir / FORMATS_MARKER):
+            return
+        with contextlib.suppress(FileNotFoundError):
+            tensors = json.loads((step_dir / TENSORS_MARKER).read_text())
+            self._reply(step_dir / FORMATS_MARKER, json.dumps(await self.admin_plane.weight_formats(tensors)))
+
+    @staticmethod
+    def _reply(marker: Path, text: str) -> None:
+        """Write a marker at once, unless the trainer has just reset the directory for a new offer."""
+        with contextlib.suppress(FileNotFoundError):
+            pending = marker.with_suffix(".pending")
+            pending.write_text(text)
+            pending.replace(marker)
 
     def _announced(self, step: int) -> str | None:
         """The id of the version that the trainer currently offers as v{step}, acknowledging the offer first."""

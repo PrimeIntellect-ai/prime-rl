@@ -265,6 +265,22 @@ def test_sparse_update_is_bit_exact_after_every_optimizer_step(name: str, tmp_pa
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse", "--forward"])
 
 
+IN_MXFP8 = {
+    "qwen3_moe": {"quantization": "online", "quantization_config": {"moe": "mxfp8"}},
+    "llama": {"quantization": "mxfp8"},
+    # Its linear layers have biases, which stay in bf16
+    "glm4_moe": {"quantization": "mxfp8"},
+}
+
+
+@pytest.mark.skipif(not on_sm100(), reason="needs a Blackwell GPU")
+@pytest.mark.parametrize("name", IN_MXFP8)
+def test_sparse_update_of_an_engine_in_mxfp8_is_bit_exact(name: str, tmp_path: Path):
+    case = next(case for case in CASES if case.name == name)
+    engines = [{"gpus": "1", "vllm": IN_MXFP8[name]}]
+    run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse"])
+
+
 @pytest.mark.skipif(torch.cuda.device_count() < 3, reason="needs one trainer GPU and two inference GPUs")
 def test_an_engine_that_restarted_catches_up_from_the_log_of_sparse_updates(tmp_path: Path):
     case = next(case for case in CASES if case.name == "qwen3_moe")
@@ -296,6 +312,9 @@ SPARSE_LAYOUTS = {
     "gpt_oss-ep2-tp2-dp2_ep": ({"ep": 2}, [TP2, DP2 | EP]),
     "inkling2-ep4-tp2-tp2_ep": ({"ep": 4}, [TP2, TP2 | EP]),
     "nemotron_h-ep2-tp2-tp2_ep": ({"ep": 2}, [TP2, TP2 | EP]),
+    # In the engines' own format
+    "qwen3_moe-ep4-dp4_ep_mxfp8": ({"ep": 4}, [{"data_parallel_size": 4} | EP | IN_MXFP8["qwen3_moe"]]),
+    "qwen3_moe-ep2-dp2_ep-dp2_ep_mxfp8": ({"ep": 2}, [DP2 | EP, DP2 | EP | IN_MXFP8["qwen3_moe"]]),
 }
 
 
@@ -303,7 +322,8 @@ def sparse_layout_params():
     """The layouts above, and every architecture from four trainer GPUs to a data parallel engine."""
     for layout, (model, engines) in SPARSE_LAYOUTS.items():
         case = next(case for case in CASES if case.name == layout.partition("-")[0])
-        yield pytest.param(case, model, engines, id=layout)
+        marks = pytest.mark.skipif("mxfp8" in layout and not on_sm100(), reason="needs a Blackwell GPU")
+        yield pytest.param(case, model, engines, id=layout, marks=marks)
     for case in CASES:
         # Those with a dash differ only in the KV cache
         if "-" in case.name:

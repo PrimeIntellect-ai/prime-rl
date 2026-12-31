@@ -13,7 +13,7 @@ import triton.language as tl
 from prime_rl.inference.sparse_weights.reader import PageChanges
 from prime_rl.utils.device_address import device_address
 
-_TL_BITS = {2: tl.int16, 4: tl.int32, 8: tl.int64}
+_TL_BITS = {1: tl.uint8, 2: tl.int16, 4: tl.int32, 8: tl.int64}
 
 NARROWED = {torch.float32: torch.bfloat16, torch.int64: torch.int32}
 """The narrower dtype in which an engine may keep the weights that the trainer sends in this one."""
@@ -41,13 +41,13 @@ def _places(write, r, c, mask):
     """Where a write (a row of ``HeldWeights.table``) keeps the elements at its rows ``r`` and columns ``c``."""
     is_transposed = tl.load(write + 13) != 0
     r, c = tl.where(is_transposed, c, r), tl.where(is_transposed, r, c)
-    order = tl.load(write + 11)
-    ordered = tl.load(order.to(tl.pointer_type(tl.int32)) + r, mask=mask & (order != 0), other=0)
-    r = tl.where(order == 0, r, ordered.to(tl.int64))
+    row_offsets = tl.load(write + 11)
+    arranged = tl.load(row_offsets.to(tl.pointer_type(tl.int64)) + r, mask=mask & (row_offsets != 0), other=0)
+    row_offset = tl.where(row_offsets == 0, r * tl.load(write + 6), arranged)
     c += tl.load(write + 8)
     block = tl.load(write + 9)
-    in_block = (c // block) * tl.load(write + 10) + (c % block) * tl.load(write + 7)
-    return tl.load(write + 5) + r * tl.load(write + 6) + in_block
+    in_row = (c // block) * tl.load(write + 10) + (c % block) * tl.load(write + 7)
+    return tl.load(write + 5) + row_offset + in_row
 
 
 @triton.jit
@@ -138,17 +138,17 @@ class Write(NamedTuple):
     offset: int
     row_stride: int
     col_stride: int
-    # For a matrix that is cut into blocks of columns, one after the other, and has its rows in another order
+    # For a matrix that is cut into blocks of columns, and has its rows in another order
     first_col: int = 0
     block: int = 1 << 62
     block_stride: int = 0
-    row_places: torch.Tensor | None = None
-    """Where each row is (int32), None if they are in order."""
+    row_offsets: torch.Tensor | None = None
+    """Where each row starts (int64), None if they are in order."""
     row_step: int = 1
     """From one row of the checkpoint tensor to the next one of this block."""
     is_transposed: bool = False
     """Whether the rows of the checkpoint tensor are the columns of the engine's matrix, which is what the fields from
-    ``row_stride`` to ``row_places`` are about."""
+    ``row_stride`` to ``row_offsets`` are about."""
 
 
 class Prepared(NamedTuple):
@@ -209,8 +209,8 @@ class HeldWeights:
         for number, name in enumerate(self.names):
             self.numbers[name] = range(len(rows), len(rows) + len(writes.get(name, ())))
             for write in writes.get(name, ()):
-                places = 0 if write.row_places is None else write.row_places.data_ptr()
-                rows.append((*write._replace(param=params_at[write.param], row_places=places), number))
+                offsets = 0 if write.row_offsets is None else write.row_offsets.data_ptr()
+                rows.append((*write._replace(param=params_at[write.param], row_offsets=offsets), number))
         # A stack of matrices, such as experts, may have writes for each of them. A change looks only at its matrix's
         self.is_stack = np.array([len(shape) > 2 for shape, _ in tensors.values()])
         shapes, by_matrix = [], []
@@ -225,7 +225,7 @@ class HeldWeights:
             by_matrix += matrices
         self.max_writes = max(map(len, by_matrix))
         # The last write has no elements
-        nothing = Write(0, 0, 0, 1, 0, 0, 0, 0, block=1, row_places=0)
+        nothing = Write(0, 0, 0, 1, 0, 0, 0, 0, block=1, row_offsets=0)
         candidates = np.full((len(by_matrix), self.max_writes), len(rows))
         for matrix, numbers in zip(candidates, by_matrix):
             matrix[: len(numbers)] = numbers

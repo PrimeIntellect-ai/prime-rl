@@ -50,7 +50,7 @@ class WeightSender(ABC):
             step_dir.mkdir(parents=True)
             (step_dir / SENDER_READY_MARKER).touch()
             if self.lockstep:
-                self._wait_for_receiver_ready(step_dir)
+                self._wait_for_receiver(step_dir / RECEIVER_READY_MARKER)
             (step_dir / STARTED_MARKER).touch()
         wait_for_master(f"weight_broadcast/{step}", self.timeout)
         self._broadcast(model, step, step_dir)
@@ -69,25 +69,24 @@ class WeightSender(ABC):
     def step_dir(self, step: int) -> Path:
         return get_step_path(get_broadcast_dir(self.output_dir), step)
 
-    def _wait_for_receiver_ready(self, step_dir: Path) -> None:
-        """Wait for the consumer to acknowledge the offered version. Bounded:
-        a consumer that dies mid-handshake must fail the run instead of
-        stranding the trainer forever."""
-        ready_file = step_dir / RECEIVER_READY_MARKER
-        self.logger.debug(f"Waiting for the receiver at {ready_file}")
+    def _wait_for_receiver(self, reply: Path) -> None:
+        """Wait for a marker of the consumer. Bounded: a consumer that dies
+        mid-handshake must fail the run instead of stranding the trainer
+        forever."""
+        self.logger.debug(f"Waiting for the receiver at {reply}")
         start = time.monotonic()
         last_log = start
-        while not marker_exists(ready_file):
+        while not marker_exists(reply):
             now = time.monotonic()
             if now - start > self.timeout:
-                raise TimeoutError(f"No receiver joined the broadcast within {self.timeout}s ({ready_file})")
+                raise TimeoutError(f"No receiver joined the broadcast within {self.timeout}s ({reply})")
             if now - last_log > 60:
                 # A busy consumer (e.g. an evals process mid-epoch) can lag legitimately;
                 # raise weight_broadcast.timeout if this trips on long eval epochs.
                 self.logger.warning(f"Still waiting for the broadcast receiver after {now - start:.0f}s")
                 last_log = now
             time.sleep(MARKER_POLL_INTERVAL)
-        self.logger.debug("Receiver ready, starting the transfer")
+        self.logger.debug("The receiver has replied")
 
     @abstractmethod
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:

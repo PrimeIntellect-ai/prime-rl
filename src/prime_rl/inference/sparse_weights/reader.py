@@ -25,6 +25,7 @@ from modelexpress_rl import refit_pb2_grpc as rpc
 from prime_rl.utils.sparse_weights import (
     HEADER_BYTES,
     ITEMSIZES,
+    MXFP8,
     PAGE,
     Header,
     Index,
@@ -35,7 +36,14 @@ from prime_rl.utils.sparse_weights import (
     runs,
 )
 
-DTYPES = {"BF16": torch.bfloat16, "F32": torch.float32, "I64": torch.int64, "I32": torch.int32}
+DTYPES = {
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "U8": torch.uint8,
+}
 
 READ_TIMEOUT_S = 60
 LEASE_S = 20
@@ -43,6 +51,16 @@ LEASE_S = 20
 
 BATCH_BYTES = 512 * 1024**2
 """How much a worker reads at once when it reads all weights. It pins two buffers of this size then."""
+
+
+def checkpoint_tensors(sent: dict[str, tuple[tuple[int, ...], torch.dtype]]) -> dict[str, tuple[tuple, torch.dtype]]:
+    """Shape and dtype in the checkpoint of the tensors that the trainer sends, whatever formats it sends them in."""
+    found = {}
+    for name, (shape, dtype) in sent.items():
+        name, _, kind = name.partition(":")
+        if kind in ("", MXFP8):
+            found[name] = shape, dtype if not kind else torch.bfloat16
+    return found
 
 
 class RemotePart(NamedTuple):
@@ -227,7 +245,7 @@ class SparseReader:
         self.tensors = {
             piece.name: (piece.shape, DTYPES[layout.dtype]) for layout in self.layouts for piece in layout.pieces
         }
-        """Shape and dtype of every checkpoint tensor, in the same order for every reader."""
+        """Shape and dtype of every tensor that the trainer sends, in the same order for every reader."""
 
         numbers = {name: number for number, name in enumerate(self.tensors)}
         self._piece_tensors = [np.array([numbers[piece.name] for piece in x.pieces]) for x in self.layouts]
