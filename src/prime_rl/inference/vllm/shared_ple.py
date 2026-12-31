@@ -69,8 +69,25 @@ def _unlink_if_last(fd: int, path: str) -> None:
         pass
 
 
+def remove_unheld_tables() -> None:
+    """Remove the tables that no process holds: those of engines that were killed before they could remove them."""
+    for path in glob.glob(os.path.join(SHM_DIR, FILE_PREFIX + "*")):
+        try:
+            fd = os.open(path, os.O_RDWR)
+        except FileNotFoundError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.unlink(path)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
 def shared_host_table(name: str, num_bytes: int) -> torch.Tensor:
     """A pinned uint8 view of the node's /dev/shm table ``name``, created on first use."""
+    remove_unheld_tables()
     path = os.path.join(SHM_DIR, FILE_PREFIX + name)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     fcntl.flock(fd, fcntl.LOCK_SH)

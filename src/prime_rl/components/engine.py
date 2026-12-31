@@ -146,8 +146,6 @@ def serve_per_rank(config: EngineConfig) -> int:
         try:
             stop_process_groups(processes, timeout=stop_timeout)
         finally:
-            if key := os.environ.get(SHARED_PLE_KEY_VAR):
-                remove_shared_tables(key)
             signal.signal(signal.SIGTERM, previous_handler)
 
 
@@ -213,10 +211,15 @@ def engine(config: EngineConfig) -> None:
     """Serve the engine of this node: its one API server, or a server per rank."""
     setup_logger(config.log.level, json_logging=config.log.json_logging)
     setup_engine_process(config)
-    with mooncake_client_context(config.kv_cache_offload):
-        if config.server_per_rank:
-            sys.exit(serve_per_rank(config))
-        serve(config)
+    try:
+        with mooncake_client_context(config.kv_cache_offload):
+            if config.server_per_rank:
+                sys.exit(serve_per_rank(config))
+            serve(config)
+    finally:
+        # Tables of servers that were killed before they could remove them
+        if key := os.environ.get(SHARED_PLE_KEY_VAR):
+            remove_shared_tables(key)
 
 
 def rank_server(config: EngineConfig) -> None:
