@@ -233,7 +233,13 @@ def train(config: TrainerConfig):
     model_files = setup_model_files(config.model, tokenizer, processor)
     adapter = setup_checkpoint_adapter(config.model.lora, config.ckpt, source_model_name)
     ckpt_manager = setup_ckpt_manager(
-        config.output_dir, config.ckpt, model_files, resume=config.resume, remote_steps=remote_steps, adapter=adapter
+        config.output_dir,
+        config.ckpt,
+        model_files,
+        resume=config.resume,
+        start_step=checkpoint_step or 0,
+        remote_steps=remote_steps,
+        adapter=adapter,
     )
     ckpt_manager.finish_on_sigterm()
 

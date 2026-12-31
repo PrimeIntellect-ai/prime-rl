@@ -561,17 +561,18 @@ def check_run_dir(config: BaseConfig, ckpt_output_dir: Path | None = None) -> No
     )
 
 
-def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None:
+def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> bool:
     """Prepare the run dir of ``config`` (``run_dir``, ``output_dir``, ``clean``, ``resume``) for a submission of
     the run: validate it (with ``clean``, unless ``$NEVER_CLEAN`` is set, empty it first) and create it and
     ``ckpt_output_dir``.
 
     The init step calls it for every attempt, and it acts on the first attempt of each submission only: a restarted
-    attempt finds its own ``$PRL_RUN_ID`` in the run dir's ``launcher/run_id``."""
+    attempt finds its own ``$PRL_RUN_ID`` in the run dir's ``launcher/run_id``. Returns whether the attempt is a
+    restarted one."""
     marker = get_launcher_dir(config.run_dir) / RUN_ID_FILE
     run_id = os.environ.get("PRL_RUN_ID")
     if run_id is not None and marker.is_file() and marker.read_text() == run_id:
-        return
+        return True
     validate_run_dir(
         config.run_dir,
         output_dir=config.output_dir,
@@ -585,6 +586,7 @@ def prepare_run(config: BaseConfig, ckpt_output_dir: Path | None = None) -> None
     if run_id is not None:
         marker.parent.mkdir(parents=True, exist_ok=True)
         marker.write_text(run_id)
+    return False
 
 
 def clean_future_steps(output_dir: Path, resume_step: int) -> None:
