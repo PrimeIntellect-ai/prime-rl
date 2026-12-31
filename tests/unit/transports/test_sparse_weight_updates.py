@@ -1,11 +1,12 @@
 """Sparse weight updates between a trainer model and an engine model on one GPU, without ModelExpress in between."""
 
 import ctypes
+import math
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import partial
-from threading import Barrier
+from threading import Barrier, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -19,6 +20,7 @@ pytest.importorskip("modelexpress_rl")
 
 from prime_rl.inference.sparse_weights import reader as sparse_reader  # noqa: E402
 from prime_rl.inference.sparse_weights.reader import RemotePart, TrainerMemory  # noqa: E402
+from prime_rl.utils.sparse_weights import FP8_BLOCKS, MXFP8, SCALE_BLOCKS  # noqa: E402
 
 ROWS, COLS = 300, 512
 # More fp32 values than any buffer has room for at least
@@ -651,6 +653,8 @@ def test_a_damaged_index_is_noticed_before_the_weights_change(pair, damage):
 KERNELS = {
     **{f"bf16 {name}": name for name in ("FLASHINFER_TRTLLM", "FLASHINFER_CUTLASS", "FLASHINFER_CUTEDSL", "TRITON")},
     "mxfp8 experts": "TrtLlmFp8ExpertsModular",
+    "fp8_128x128 experts": "TrtLlmFp8ExpertsModular",
+    "fp8_128x128 experts for Hopper": "FlashInferExperts",
     **{f"mxfp8 {name}": f"FlashInfer{name}Mxfp8LinearKernel" for name in ("Cutedsl", "Cutlass", "Trtllm")},
 }
 
@@ -658,64 +662,82 @@ KERNELS = {
 @pytest.mark.parametrize("kernel", KERNELS)
 def test_changes_find_the_weights_that_vllm_rearranged(kernel):
     import vllm.model_executor.kernels.linear.mxfp8.flashinfer as linear_kernels
-    import vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe as experts
+    from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutlass_moe import FlashInferExperts
+    from vllm.model_executor.layers.fused_moe.experts.trtllm_fp8_moe import TrtLlmFp8ExpertsModular
     from vllm.model_executor.layers.fused_moe.oracle.unquantized import UnquantizedMoeBackend
 
     from prime_rl.inference.sparse_weights.held import Write
     from prime_rl.inference.vllm.worker import sparse_weights as engine_side
 
-    name, count, shapes, dtype = KERNELS[kernel], 3, [(512, 384), (384, 256)], torch.float8_e4m3fn
+    name, count, shapes, kind = KERNELS[kernel], 3, [(512, 384), (384, 256)], kernel.partition(" ")[0]
     config = SimpleNamespace(is_act_and_mul=True, intermediate_size_per_partition=256, hidden_dim=384)
     if kernel.startswith("bf16"):
-        dtype, config.activation = torch.bfloat16, None
+        kind, config.activation = "", None
         transform = partial(engine_side.bf16_experts, UnquantizedMoeBackend[name], config)
-    elif kernel == "mxfp8 experts":
-        layer = SimpleNamespace(moe_config=config, activation=SimpleNamespace(is_gated=True), weight_block_size=[1, 32])
-        transform = partial(engine_side.mxfp8_experts, getattr(experts, name), layer)
+    elif "experts" in kernel:
+        layer = SimpleNamespace(moe_config=config, activation=SimpleNamespace(is_gated=True))
+        layer.weight_block_size = list(SCALE_BLOCKS[kind])
+        experts = {cls.__name__: cls for cls in (TrtLlmFp8ExpertsModular, FlashInferExperts)}[name]
+        transform = partial(engine_side.fp8_experts, experts, layer)
     else:
         # 300 rows, which the kernels pad
         count, shapes = 1, [(300, 512)]
         linear_kernel = object.__new__(getattr(linear_kernels, name))
-        transform = partial(engine_side.mxfp8_linear, linear_kernel)
+        transform = partial(engine_side.fp8_linear, linear_kernel, kind)
 
-    arrangements = engine_side.find_arrangements(transform, shapes, dtype, "cuda")
+    arrangements = engine_side.find_arrangements(transform, shapes, kind, "cuda")
     weights = [torch.randn(count, *shape, dtype=torch.bfloat16, device="cuda") for shape in shapes]
-    if dtype != torch.bfloat16:
-        weights = [torch.randint(1, 127, x.shape, dtype=torch.uint8, device="cuda").view(dtype) for x in weights]
-        weights += [x[..., ::32].contiguous().view(torch.uint8) for x in weights]
+    if kind:
+        height, width = SCALE_BLOCKS[kind]
+        weights = [torch.randint(1, 127, x.shape, dtype=torch.uint8, device="cuda") for x in weights]
+        scales = [x[:, ::height, ::width].contiguous() for x in weights]
+        weights = [x.view(torch.float8_e4m3fn) for x in weights] + [x.float() if height > 1 else x for x in scales]
     kernel_weights = transform(*(weight.clone() for weight in weights))
     for weight, kept, arrangement, (rows, cols) in zip(weights, kernel_weights, arrangements, shapes * 2):
-        # Rows 10 to 29 and columns 64 to 191 of the last matrix
-        shared = 32 if weight.dtype == torch.uint8 else 1
-        start = ((count - 1) * rows + 10) * cols + 64
-        write = arrangement.move(Write(0, 20, 0, 128, "", start, cols, 1), shared)
+        # The first 128 columns of a tensor of 44 rows, which are rows 128 to 171 and columns 128 to 255 here
+        height, width = arrangement.shared
+        start = ((count - 1) * rows + 128) * cols + 128
+        write = arrangement.move(Write(0, 44, 0, 128, "", start, cols, 1), (44, 256))
         columns = torch.arange(write.cols, device="cuda") + write.first_col
-        places = write.offset + arrangement.row_offsets[10:30, None] + columns // write.block * write.block_stride
+        places = write.offset + write.row_offsets[: write.rows, None] + columns // write.block * write.block_stride
         # The kernel's order in memory
         kept = (kept if kept.is_contiguous() else kept.mT).flatten()
-        assert torch.equal(kept[places + columns % write.block], weight[-1, 10:30, 64 // shared : 192 // shared])
+        wanted = weight[-1, 128 // height : 128 // height + write.rows, 128 // width : 256 // width]
+        assert torch.equal(kept[places + columns % write.block], wanted)
 
 
-class Mxfp8Engine(nn.Module):
-    """Keeps some columns of ``weight`` as a linear layer that vLLM quantized to MXFP8, for a kernel that wants the
-    rows padded and in blocks of columns."""
+class QuantizedEngine(nn.Module):
+    """Keeps some columns of ``weight`` as a linear layer that vLLM quantized. The kernel for MXFP8 wants the rows
+    padded and in blocks of columns."""
 
-    def __init__(self, cols, weights):
+    def __init__(self, kind, cols, weights):
         from vllm.model_executor.kernels.linear.mxfp8.flashinfer import FlashInferTrtllmMxfp8LinearKernel
+        from vllm.model_executor.kernels.linear.scaled_mm.flashinfer import FlashInferFp8BlockScaledMMKernel
+        from vllm.model_executor.layers.quantization.online.fp8 import Fp8PerBlockOnlineLinearMethod
         from vllm.model_executor.layers.quantization.online.mxfp8 import Mxfp8OnlineLinearMethod
         from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
         from vllm.model_executor.model_loader.reload.layerwise import record_metadata_for_reloading
+        from vllm.utils.deep_gemm import per_block_cast_to_fp8
 
         super().__init__()
         self.cols, self.layer = cols, nn.Module()
         self.layer.weight = nn.Parameter(torch.zeros(ROWS, cols[1], dtype=torch.bfloat16), requires_grad=False)
         self.layer.weight.weight_loader = lambda param, tensor: param.data.copy_(tensor.narrow(1, *cols))
-        self.layer.quant_method = object.__new__(Mxfp8OnlineLinearMethod)
-        self.layer.quant_method.kernel = kernel = object.__new__(FlashInferTrtllmMxfp8LinearKernel)
+        if kind == MXFP8:
+            method, kernel_type, quantize = (
+                Mxfp8OnlineLinearMethod,
+                FlashInferTrtllmMxfp8LinearKernel,
+                mxfp8_e4m3_quantize,
+            )
+        else:
+            method, kernel_type = Fp8PerBlockOnlineLinearMethod, FlashInferFp8BlockScaledMMKernel
+            quantize = per_block_cast_to_fp8
+        self.layer.quant_method, kernel = object.__new__(method), object.__new__(kernel_type)
+        setattr(self.layer.quant_method, "kernel" if kind == MXFP8 else "fp8_linear", kernel)
         record_metadata_for_reloading(self)
         self.cuda().load_weights(weights)
-        quantized = mxfp8_e4m3_quantize(self.layer.weight.data)
-        self.layer.weight, self.layer.weight_scale = (nn.Parameter(x, requires_grad=False) for x in quantized)
+        for name, tensor in zip(("", "_scale" if kind == MXFP8 else "_scale_inv"), quantize(self.layer.weight.data)):
+            setattr(self.layer, f"weight{name}", nn.Parameter(tensor, requires_grad=False))
         kernel.process_weights_after_loading(self.layer)
 
     def load_weights(self, weights):
@@ -724,15 +746,22 @@ class Mxfp8Engine(nn.Module):
                 self.layer.weight.weight_loader(self.layer.weight, tensor)
 
 
+def assert_same_as_loaded(trainer, engine, kind, cols):
+    wanted = QuantizedEngine(kind, cols, wire_weights(trainer))
+    for (name, live), tensor in zip(engine.named_parameters(), wanted.parameters()):
+        assert torch.equal(live.view(torch.uint8), tensor.view(torch.uint8)), name
+
+
 @pytest.mark.parametrize("cols", [(0, COLS), (128, 256)], ids=["whole", "columns"])
-def test_engines_in_bf16_and_in_mxfp8_take_the_same_updates(connect, cols):
-    """The trainer rounds as vLLM rounds the weights that it loads."""
+@pytest.mark.parametrize("kind", [MXFP8, FP8_BLOCKS])
+def test_engines_in_bf16_and_quantized_ones_take_the_same_updates(connect, kind, cols):
+    """The trainer rounds as vLLM rounds the weights that it loads, also in blocks of fewer than 128 rows."""
     trainer = Trainer().cuda()
     with torch.no_grad():
         # Blocks of every magnitude, and one of zeros
         trainer.weight.mul_(2.0 ** torch.randint(-20, 20, (ROWS, COLS // 32), device="cuda").repeat_interleave(32, 1))
         trainer.weight[3, 160:192] = 0
-    engine, other = Mxfp8Engine(cols, wire_weights(trainer)), Engine().cuda()
+    engine, other = QuantizedEngine(kind, cols, wire_weights(trainer)), Engine().cuda()
     encoder, sparse, in_bf16 = connect(trainer, engine, other)
     for version in range(8):
         if version:
@@ -745,14 +774,91 @@ def test_engines_in_bf16_and_in_mxfp8_take_the_same_updates(connect, cols):
                 updater.pull("", version)
                 updater.apply()
             assert_same(trainer, other)
-            wanted = Mxfp8Engine(cols, wire_weights(trainer))
-            for (name, live), tensor in zip(engine.named_parameters(), wanted.parameters()):
-                assert torch.equal(live.view(torch.uint8), tensor.view(torch.uint8)), (version, name)
+            assert_same_as_loaded(trainer, engine, kind, cols)
         if version == 0:
             # No checksum covers a part of a tensor
             assert bool(sparse.reader.memory.full_reads) == (cols[1] < COLS)
             sparse.reader.memory.full_reads = 0
             sparse.reader._weights_buffers.clear()
+    assert not sparse.reader.memory.full_reads
+
+
+def test_trainer_ranks_agree_on_the_scale_of_a_block_that_they_share(monkeypatch):
+    """Two threads are the ranks. Each has 150 of the 300 rows, so both have rows of the second block."""
+    from prime_rl.transports.weights.sender import sparse_encoder
+
+    ranks, given, barrier = {}, [None, None], Barrier(2, timeout=60)
+
+    def on_both(function):
+        def run(rank):
+            ranks[get_ident()] = rank
+            return function(rank)
+
+        with ThreadPoolExecutor(2) as threads:
+            return list(threads.map(run, range(2)))
+
+    def all_gather_object(target, value):
+        given[ranks[get_ident()]] = value
+        barrier.wait()
+        target[:] = given
+        barrier.wait()
+
+    def all_reduce(tensor, op):
+        both = [None, None]
+        all_gather_object(both, tensor.clone())
+        tensor.copy_(torch.maximum(*both))
+
+    def local_tensor(value):
+        half = -(-len(value) // 2)
+        return value.detach()[ranks[get_ident()] * half :][:half]
+
+    def local_shard(key, value, is_master):
+        first_row = ranks[get_ident()] * -(-len(value) // 2)
+        return local_tensor(value), first_row * math.prod(value.shape[1:])
+
+    calls = {"is_initialized": lambda: True, "get_world_size": lambda: 2, "ReduceOp": torch.distributed.ReduceOp}
+    fake = SimpleNamespace(**calls, all_gather_object=all_gather_object, all_reduce=all_reduce)
+    monkeypatch.setattr(sparse_encoder, "dist", fake)
+    monkeypatch.setattr(sparse_encoder, "local_shard", local_shard)
+    monkeypatch.setattr(sparse_encoder, "master_tensor", local_tensor)
+    set_workers(monkeypatch, 1)
+    torch.manual_seed(0)
+    trainer = Trainer().cuda()
+    engine = QuantizedEngine(FP8_BLOCKS, (0, COLS), wire_weights(trainer))
+    formats = {"weight": [FP8_BLOCKS]}
+    encoders = on_both(lambda rank: sparse_encoder.SparseEncoder(trainer, rank == 0, 0.1, lambda tensors: formats))
+    on_both(lambda rank: send(encoders[rank], 0, 0))
+    sparse = join(SimpleNamespace(parts=[part for encoder in encoders for part in encoder.parts]), engine)
+    for version in range(4):
+        if version:
+            train(trainer, share=0.002)
+            on_both(lambda rank: send(encoders[rank], version, version - 1))
+        sparse.pull("", version)
+        sparse.apply()
+        assert_same_as_loaded(trainer, engine, FP8_BLOCKS, (0, COLS))
+    assert not sparse.reader.memory.full_reads
+
+
+def test_weights_that_the_checkpoint_joins_share_the_scales_of_blocks(connect, monkeypatch):
+    """One rank has all three, which meet inside of blocks."""
+    from prime_rl.transports.weights.sender import sparse_encoder
+
+    monkeypatch.setattr(sparse_encoder, "convert_state_dict_to_hf", lambda _, x: {"weight": torch.cat([*x.values()])})
+    trainer = nn.ParameterList(torch.randn(rows, COLS, dtype=torch.bfloat16) * rows for rows in (40, 200, 60)).cuda()
+
+    def loaded():
+        return QuantizedEngine(FP8_BLOCKS, (0, COLS), [("weight", torch.cat([*trainer]).detach())])
+
+    engine = loaded()
+    encoder, sparse = connect(trainer, engine)
+    for version in range(4):
+        if version:
+            train(trainer, share=0.002)
+            send(encoder, version, version - 1)
+        sparse.pull("", version)
+        sparse.apply()
+        for (name, live), wanted in zip(engine.named_parameters(), loaded().parameters()):
+            assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
     assert not sparse.reader.memory.full_reads
 
 
@@ -763,7 +869,7 @@ def test_a_weight_that_an_engine_does_not_hold_goes_out_only_in_the_format_of_th
     holds_other.load_weights = lambda weights: [
         holds_other.other.data.copy_(x) for name, x in weights if name == "other"
     ]
-    encoder, *_ = connect(trainer, Mxfp8Engine((0, COLS), wire_weights(trainer)), holds_other)
+    encoder, *_ = connect(trainer, QuantizedEngine(MXFP8, (0, COLS), wire_weights(trainer)), holds_other)
     names = {piece.name for part in encoder.parts for piece in part.layout.pieces}
     assert {"weight:mxfp8", "weight:mxfp8_scale", "other", "norm"} <= names and "weight" not in names
 
@@ -771,7 +877,7 @@ def test_a_weight_that_an_engine_does_not_hold_goes_out_only_in_the_format_of_th
 def test_a_loader_that_computes_what_vllm_quantized_since_is_refused(connect):
     """vLLM would ignore it if the loader ran again."""
     trainer = Trainer().cuda()
-    engine = Mxfp8Engine((0, COLS), wire_weights(trainer))
+    engine = QuantizedEngine(MXFP8, (0, COLS), wire_weights(trainer))
     load = engine.load_weights
     engine.load_weights = lambda weights: load((name, tensor * 2) for name, tensor in weights)
     with pytest.raises(NotImplementedError, match="into layer.weight, in a layer that vLLM quantizes"):
@@ -782,4 +888,17 @@ def test_an_engine_that_joins_in_a_format_that_the_trainer_does_not_send_is_refu
     trainer = Trainer().cuda()
     encoder, _ = connect(trainer, Engine().cuda())
     with pytest.raises(NotImplementedError, match="format of this engine, such as weight:mxfp8"):
-        join(encoder, Mxfp8Engine((0, COLS), wire_weights(trainer)))
+        join(encoder, QuantizedEngine(MXFP8, (0, COLS), wire_weights(trainer)))
+
+
+def test_what_vllm_derives_from_a_weight_is_not_missed():
+    """GLM-5.3-Flash has its layers under two names."""
+    from prime_rl.inference.vllm.worker.sparse_weights import never_written
+
+    attention, model = nn.Module(), nn.Module()
+    attention.kv_b_proj = nn.Linear(4, 4, bias=False)
+    attention.W_UK_T = nn.Parameter(torch.zeros(4, 4))
+    attention.other = nn.Parameter(torch.zeros(4))
+    model.layers = model._active_layers = nn.ModuleList([attention])
+    missed = never_written(model, {"layers.0.kv_b_proj.weight"})
+    assert missed == {"layers.0.other", "_active_layers.0.other"}

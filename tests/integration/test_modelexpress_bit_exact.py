@@ -265,19 +265,21 @@ def test_sparse_update_is_bit_exact_after_every_optimizer_step(name: str, tmp_pa
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse", "--forward"])
 
 
-IN_MXFP8 = {
-    "qwen3_moe": {"quantization": "online", "quantization_config": {"moe": "mxfp8"}},
-    "llama": {"quantization": "mxfp8"},
+ONLINE_FP8 = "mxfp8" if on_sm100() else "fp8_per_block"
+QUANTIZED = {
+    "qwen3_moe": {"quantization": "online", "quantization_config": {"moe": ONLINE_FP8}},
+    "llama": {"quantization": ONLINE_FP8},
     # Its linear layers have biases, which stay in bf16
-    "glm4_moe": {"quantization": "mxfp8"},
+    "glm4_moe": {"quantization": ONLINE_FP8},
 }
 
 
-@pytest.mark.skipif(not on_sm100(), reason="needs a Blackwell GPU")
-@pytest.mark.parametrize("name", IN_MXFP8)
-def test_sparse_update_of_an_engine_in_mxfp8_is_bit_exact(name: str, tmp_path: Path):
+@pytest.mark.parametrize("name", QUANTIZED)
+def test_sparse_update_of_a_quantized_engine_is_bit_exact(name: str, tmp_path: Path, monkeypatch):
+    """On Hopper with DeepGEMM, as in the recipes. The layouts below use other kernels."""
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM_E8M0", "0")
     case = next(case for case in CASES if case.name == name)
-    engines = [{"gpus": "1", "vllm": IN_MXFP8[name]}]
+    engines = [{"gpus": "1", "vllm": QUANTIZED[name], "config": {"use_deep_gemm": not on_sm100()}}]
     run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse"])
 
 
@@ -313,8 +315,10 @@ SPARSE_LAYOUTS = {
     "inkling2-ep4-tp2-tp2_ep": ({"ep": 4}, [TP2, TP2 | EP]),
     "nemotron_h-ep2-tp2-tp2_ep": ({"ep": 2}, [TP2, TP2 | EP]),
     # In the engines' own format
-    "qwen3_moe-ep4-dp4_ep_mxfp8": ({"ep": 4}, [{"data_parallel_size": 4} | EP | IN_MXFP8["qwen3_moe"]]),
-    "qwen3_moe-ep2-dp2_ep-dp2_ep_mxfp8": ({"ep": 2}, [DP2 | EP, DP2 | EP | IN_MXFP8["qwen3_moe"]]),
+    "qwen3_moe-ep4-dp4_ep_quantized": ({"ep": 4}, [{"data_parallel_size": 4} | EP | QUANTIZED["qwen3_moe"]]),
+    "qwen3_moe-ep2-dp2_ep-dp2_ep_quantized": ({"ep": 2}, [DP2 | EP, DP2 | EP | QUANTIZED["qwen3_moe"]]),
+    # Each trainer rank has 64 rows of a matrix, half a block of the FP8 weights that share a scale
+    "llama-fsdp4-dp2-dp2_quantized": ({}, [DP2, DP2 | QUANTIZED["llama"]]),
 }
 
 
@@ -322,8 +326,7 @@ def sparse_layout_params():
     """The layouts above, and every architecture from four trainer GPUs to a data parallel engine."""
     for layout, (model, engines) in SPARSE_LAYOUTS.items():
         case = next(case for case in CASES if case.name == layout.partition("-")[0])
-        marks = pytest.mark.skipif("mxfp8" in layout and not on_sm100(), reason="needs a Blackwell GPU")
-        yield pytest.param(case, model, engines, id=layout, marks=marks)
+        yield pytest.param(case, model, engines, id=layout)
     for case in CASES:
         # Those with a dash differ only in the KV cache
         if "-" in case.name:
