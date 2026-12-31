@@ -434,8 +434,8 @@ class Dispatcher:
     @property
     def is_idle(self) -> bool:
         """True once nothing is in flight, no eval work remains (queued *or* a partly-scheduled eval
-        group), and ``out_q`` is empty — the pipeline has fully drained."""
-        return not self.inflight and not self.eval_has_work and self.out_q.empty()
+        group), and no result is queued or on its way — the pipeline has fully drained."""
+        return not self.inflight and not self.eval_has_work and self.out_q.empty() and not self.emitting
 
     def disable_train_scheduling(self) -> None:
         """Stop scheduling new train rollouts; in-flight train + any
@@ -897,6 +897,16 @@ class Dispatcher:
     async def emit(self, result: DispatchResult) -> None:
         """Queue ``result`` for the orchestrator; a full ``out_q`` waits."""
         self.emitting.append(result)
+        await self._put_emitting(result)
+
+    def emit_soon(self, result: DispatchResult) -> None:
+        """Queue ``result`` without making the caller wait on a full ``out_q``. The weight
+        watcher drops groups through here: the orchestrator takes no results while it waits
+        for the watcher's update, or for the trainer that waits in its broadcast."""
+        self.emitting.append(result)
+        asyncio.create_task(self._put_emitting(result))
+
+    async def _put_emitting(self, result: DispatchResult) -> None:
         try:
             await self.out_q.put(result)
         finally:
@@ -1085,7 +1095,7 @@ class Dispatcher:
                 f"Dropped {kind} group | group={str(group_id)[:8]} env={env_name} reason={reason} | "
                 f"cancelled={cancelled} (inflight={inflight_cancelled} unscheduled={unscheduled_cancelled})"
             )
-            await self.emit(
+            self.emit_soon(
                 GroupCancellation(
                     kind=kind,
                     env_name=env_name,
