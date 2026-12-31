@@ -1,0 +1,32 @@
+# Evaluates a policy trained by rl-one-block.toml or rl-more-blocks.toml on all 8 block tasks, at 32
+# starting positions that neither their training nor their evals use. It needs a server with the
+# chat template of the training runs:
+#
+#   uv run inference --vllm.model <weights dir> --vllm.max-model-len 32768 \
+#     --vllm.chat-template dev/examples/ocbench/chat-template.jinja
+#
+#   uv run eval @ dev/examples/ocbench/eval.toml -m <weights dir>
+[select]
+include.idx = ["48000:48256"]
+
+[client]
+base_url = "http://localhost:8000/v1"
+
+[concurrency]
+min_inflight = 64
+max_inflight = 64
+
+[sampling]
+temperature = 0.7
+max_completion_tokens = 256
+
+[sampling.chat_template_kwargs]
+enable_thinking = false
+
+[[source]]
+name = "all-blocks-unseen"
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.agent.max_total_tokens = 30000
+env.agent.max_turns = 200

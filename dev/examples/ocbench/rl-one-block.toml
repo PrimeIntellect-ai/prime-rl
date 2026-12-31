@@ -1,0 +1,112 @@
+# GRPO on OCBench's one-block task with thinking off, on 2 GPUs (1 trainer + 1 inference). The
+# untrained model solves about 4% of the episodes, so training adds partial credit for bringing the block
+# closer to its target. Evals count only solved episodes.
+#
+#   uv run rl @ dev/examples/ocbench/rl-one-block.toml
+max_steps = 60
+seq_len = 16384
+
+[deployment]
+num_train_gpus = 1
+num_infer_gpus = 1
+
+[model]
+name = "Qwen/Qwen3.5-4B"
+
+# Evals go through the chat endpoint. Qwen's own template drops the empty think block from past
+# replies, which training keeps, and a trained policy scores far lower on such a history.
+[tokenizer]
+chat_template = "dev/examples/ocbench/chat-template.jinja"
+
+[monitors.wandb]
+project = "ocbench"
+name = "ocbench-one-block"
+
+# Leaves the latest weights on disk in Hugging Face format.
+[weight_broadcast]
+type = "filesystem"
+
+# Short episodes leave room for the optimizer on the GPU.
+[trainer.model]
+offload = "none"
+ac_offloading = "None"
+
+[trainer.optim]
+type = "adamw"
+lr = 1e-6
+
+[inference.vllm]
+max_model_len = 16384
+enable_prefix_caching = true
+mamba_cache_dtype = "float32"
+
+# Most prompts are one short state after a cached conversation.
+[inference.vllm.compilation_config]
+max_prefill_cudagraph_capture_tokens = 4096
+
+[inference.vllm.limit_mm_per_prompt]
+image = 0
+video = 0
+
+[orchestrator.renderer]
+name = "qwen3.5"
+enable_thinking = false
+thinking_retention = "all"
+
+[orchestrator]
+batch_size = 128
+
+[orchestrator.concurrency]
+initial_inflight = 96
+max_inflight = 96
+
+[orchestrator.train]
+group_size = 16
+
+# Without a price on tokens, the policy stops ending its replies and repeats the same waypoint. A
+# normal episode writes about 1500 tokens.
+[orchestrator.train.algo]
+type = "grpo"
+
+[orchestrator.train.algo.length_penalty]
+type = "cost"
+weight = 2e-5
+num_input_tokens_weight = 0.0
+
+# At temperature 1, a reply cut off by the token limit leads the model into ever shorter replies.
+[orchestrator.train.sampling]
+temperature = 0.7
+max_completion_tokens = 256
+
+[[orchestrator.train.source]]
+name = "one-block"
+select.include.idx = ["0:4096"]
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block-single-task1"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.taskset.task.rewards.progress.weight = 0.5
+# Leaves room for one more full reply within the context.
+env.agent.max_total_tokens = 15000
+# A solution takes about 10 moves. The untrained model can get stuck in empty replies.
+env.agent.max_turns = 60
+
+[orchestrator.eval]
+interval = 10
+
+[orchestrator.eval.sampling]
+temperature = 0.7
+max_completion_tokens = 256
+
+# The renderer settings do not reach the chat endpoint.
+[orchestrator.eval.sampling.chat_template_kwargs]
+enable_thinking = false
+
+# Starting positions that training never sees.
+[[orchestrator.eval.source]]
+name = "one-block-unseen"
+select.include.idx = ["4096:4160"]
+env.taskset.id = "ocbench-env"
+env.taskset.tasks = ["block-single-task1"]
+env.taskset.system_prompt = "dev/examples/ocbench/short-replies.txt"
+env.agent.max_total_tokens = 15000
+env.agent.max_turns = 60
