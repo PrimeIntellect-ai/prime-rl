@@ -30,7 +30,6 @@ keep_last = 1
 keep_interval = 200
 
 [weight_broadcast]
-type = "nccl"
 timeout = 7200
 
 [trainer]
@@ -106,10 +105,6 @@ tool_call_parser = "qwen3_coder"
 reasoning_parser = "None"
 safetensors_load_strategy = "prefetch"
 enable_return_routed_experts = true
-
-[inference.router]
-type = "vllm-router"
-policy = "sticky_least_loaded"
 
 [inference.env_vars]
 VLLM_ENGINE_READY_TIMEOUT_S = "7200"

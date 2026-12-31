@@ -27,9 +27,8 @@ from prime_rl.configs.blocks.run import EnvVars, RunConfig
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import (
-    FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
     WeightBroadcastSection,
+    resolve_weight_broadcast,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -54,9 +53,9 @@ from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfi
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer import TrainerConfig, TrainerSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR, InitConfig
+from prime_rl.configs.components.trainer.model import InitConfig, validate_frozen_engram_tables
 from prime_rl.configs.components.trainer.moe import NVFP4MoEComputeConfig
-from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
+from prime_rl.configs.entrypoints.inference import InferenceSection
 
 
 def propagate_shared_fields(data: Any) -> Any:
@@ -359,8 +358,7 @@ class RLConfig(EntrypointConfig):
     @property
     def launch_draft(self) -> str | None:
         """The draft model that the engines launch with, when the orchestrator swaps drafts on them."""
-        dynamo = self.orchestrator.model.client.dynamo
-        if self.inference is None or (dynamo is not None and dynamo.enabled):
+        if self.inference is None:
             return None
         return (self.inference.vllm.speculative_config or {}).get("model")
 
@@ -449,13 +447,8 @@ class RLConfig(EntrypointConfig):
                     sampling, logprobs=max(sampling.logprobs or 0, self.score_centering_logprobs(sampling))
                 )
             )
-        engines = self.engine_configs()
         inference = (
-            InferenceEndpoints(
-                router_port=self.inference.server.port,
-                router_host=self.inference.server.host,
-                engines=engine_endpoints(engines),
-            )
+            InferenceEndpoints(router_port=self.inference.server.port, router_host=self.inference.server.host)
             if self.inference is not None
             else None
         )
@@ -627,8 +620,7 @@ class RLConfig(EntrypointConfig):
 
     weight_broadcast: WeightBroadcastSection | None = None
     """How the trainer sends weights to inference. Copied to the trainer, the orchestrator, and inference. If None,
-    uses NCCL with launcher-managed inference, and the filesystem without it, with LoRA, or with
-    ``rollout_transport.retain``."""
+    uses ModelExpress, or the filesystem for LoRA that sends only its adapter or a run without ``[inference]``."""
 
     rollout_transport: ZMQTransportConfig = ZMQTransportConfig()
     """How the orchestrator sends rollouts to the trainer."""
@@ -798,19 +790,13 @@ class RLConfig(EntrypointConfig):
     def auto_setup_weight_broadcast(self):
         """Auto-setup shared weight broadcast config for trainer, orchestrator, and inference.
 
-        Defaults to NCCL broadcast when no ``weight_broadcast`` is configured. Falls back to
-        filesystem when LoRA sends only its adapter (not supported by in-memory transfer), when no
-        inference server is configured, or with ``rollout_transport.retain`` (a restarted
-        trainer cannot rejoin an in-memory transfer group).
+        ``resolve_weight_broadcast`` picks the transport when ``weight_broadcast`` does not name one.
         """
-        retain = self.rollout_transport.retain
         lora = self.trainer.model.lora
         sends_adapter = lora is not None and not lora.merge_for_inference
-        if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None or retain:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = NCCLWeightBroadcastSection()
+        self.weight_broadcast = resolve_weight_broadcast(
+            self.weight_broadcast, sends_adapter, has_inference=self.inference is not None
+        )
         if self.weight_broadcast.type != "filesystem" and sends_adapter:
             raise ValueError(
                 "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
@@ -818,36 +804,20 @@ class RLConfig(EntrypointConfig):
                 "have no disk artifact to load from. Set trainer.model.lora.merge_for_inference = true to "
                 "send merged weights instead."
             )
-        if self.trainer.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
-            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
-        if self.weight_broadcast.type != "filesystem" and retain:
-            raise ValueError(
-                f"rollout_transport.retain is not yet supported with weight_broadcast.type = "
-                f"'{self.weight_broadcast.type}': a restarted trainer cannot rejoin its transfer group. "
-                "Use weight_broadcast.type = 'filesystem'."
+        if self.inference is not None:
+            validate_frozen_engram_tables(
+                self.trainer.model,
+                self.inference.vllm.model,
+                "Set trainer.model.name to the step directory, and inference.vllm.model and orchestrator.model.name to "
+                "the HF model that its run started from.",
             )
-        return self
-
-    @model_validator(mode="after")
-    def validate_enough_devices_for_nccl(self):
-        if self.deployment.type == "single_node":
-            if self.weight_broadcast.type == "nccl":
-                if self.deployment.num_train_gpus + self.deployment.num_infer_gpus < 2:
-                    raise ValueError(
-                        "NCCL weight broadcast requires at least 2 GPUs to build the broadcast process group."
-                    )
         return self
 
     @model_validator(mode="after")
     def validate_client_endpoints(self):
         if self.inference is not None:
             orchestrator = self.orchestrator
-            reject_derived_endpoints(
-                orchestrator.model.client,
-                orchestrator.inference_metrics_roles,
-                "orchestrator.model.client",
-                "orchestrator.inference_metrics_roles",
-            )
+            reject_derived_endpoints(orchestrator.model.client, "orchestrator.model.client")
         return self
 
     @model_validator(mode="after")

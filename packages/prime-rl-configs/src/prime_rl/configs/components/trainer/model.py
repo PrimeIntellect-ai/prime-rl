@@ -1,8 +1,10 @@
+from pathlib import Path
 from typing import Annotated, Literal, TypeAlias
 
 from pydantic import Field, field_validator, model_validator
 
 from prime_rl.configs.base import BaseConfig
+from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.blocks.model import BaseModelConfig, VLMConfig
 from prime_rl.configs.components.trainer.moe import (
     DeepGemmFP8MoEComputeConfig,
@@ -47,7 +49,7 @@ class ActivationCheckpointConfig(BaseConfig):
         return targets
 
     token_chunk_size: int | None = Field(None, ge=3)
-    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``. ``None`` checkpoints every block whole."""
+    """Experimental. Checkpoint token-local blocks in chunks of this many tokens per rank, so their recompute and backward hold one chunk's activations at a time. Only supported for Nemotron-H, whose MoE layers are the only blocks it chunks; it has no effect on other models. Requires ``ep == 1`` or ``ep == cp``, and ``model.moe_balance`` without ``seq_aux_coeff`` or ``lei_coeff``. ``None`` checkpoints every block whole."""
 
 
 class ActivationOffloadingConfig(BaseConfig):
@@ -209,11 +211,17 @@ class PretrainedInit(BaseConfig):
 InitConfig: TypeAlias = Annotated[ScratchInit | PretrainedInit, Field(discriminator="type")]
 
 
-FROZEN_ENGRAM_MODELEXPRESS_ERROR = (
-    "model.freeze_engram_tables is not yet supported with weight_broadcast.type = 'modelexpress': the trainer "
-    "leaves frozen n-gram tables out of every update, but a ModelExpress refit must write every vLLM parameter, "
-    "the tables included. Use weight_broadcast.type = 'nccl' or 'filesystem'."
-)
+def validate_frozen_engram_tables(model: "TrainerModelConfig", inference_model: str, fix: str) -> None:
+    """The trainer leaves frozen n-gram tables out of every update, so inference must load them from HF weights."""
+    if not model.freeze_engram_tables:
+        return
+    # Same rule as the inference server's, on the paths this host sees
+    if is_remote_url(inference_model) or (Path(inference_model) / "trainer").is_dir():
+        raise ValueError(
+            f"model.freeze_engram_tables needs inference to start from HF weights, but its model {inference_model} is a "
+            "checkpoint step directory: the server would start with random n-gram tables, and the trainer leaves "
+            f"frozen tables out of every weight update. {fix}"
+        )
 
 
 class TrainerModelConfig(BaseModelConfig):
@@ -271,6 +279,14 @@ class TrainerModelConfig(BaseModelConfig):
     cp: int = 1
     """Context parallelism degree. 1 disables CP."""
 
+    cp_layout: Literal["contiguous", "zigzag"] = "contiguous"
+    """How CP splits a row. `contiguous`: rank `r` holds chunk `r` of `cp`. `zigzag`: chunks `r` and `2 * cp - 1 - r`
+    of `2 * cp` (`cp_chunks`), evening out single-document rows. SFT and pretraining, for models that support it."""
+
+    @property
+    def cp_chunks(self) -> int:
+        return self.cp * (2 if self.cp_layout == "zigzag" and self.cp > 1 else 1)
+
     optimization_dtype: Literal["bfloat16", "float32"] = "float32"
     """dtype for model optimization."""
 
@@ -279,6 +295,9 @@ class TrainerModelConfig(BaseModelConfig):
 
     bf16_grad_transport: bool = False
     """Send BF16 gradients as BF16 in the FSDP reduce-scatters whose ranks are all on different nodes (e.g. the experts' with EP equal to the GPUs per node): an all-to-all of each rank's gradient chunks, summed in FP32 on the rank that owns them, instead of casting to FP32 before NCCL's reduce-scatter. The same values are added in the same precision, in a different order, with half the bytes on the network. Needs ``reduce_dtype = "float32"`` and a reduce-scatter every micro step: gradients that FSDP accumulates without syncing (``set_requires_gradient_sync(False)``) are FP32 sums, which the BF16 cast would round."""
+
+    ep_prefetch_layers: Literal[1, 2] = 1
+    """How many decoder layers to prefetch in each direction with expert parallelism. Two uses more GPU memory."""
 
     reduce_scatter_max_input_buffers: int = Field(1, ge=1)
     """Maximum number of FSDP gradient reduce-scatter input buffers kept in flight. Raising it trades memory (about one layer's gradients per extra buffer) for overlap when reduce-scatters are exposed, e.g. MoE without EP or full activation checkpointing."""
@@ -343,6 +362,21 @@ class TrainerModelConfig(BaseModelConfig):
         """Activation offloading requires activation checkpointing, so ``ac = None`` disables both."""
         if self.ac is None:
             self.ac_offloading = None
+        return self
+
+    @model_validator(mode="after")
+    def validate_token_chunk_size_with_moe_balance(self):
+        if (
+            self.ac is not None
+            and self.ac.token_chunk_size is not None
+            and self.moe_balance is not None
+            and (self.moe_balance.seq_aux_coeff > 0 or self.moe_balance.lei_coeff > 0)
+        ):
+            raise ValueError(
+                "model.ac.token_chunk_size does not support model.moe_balance.seq_aux_coeff or lei_coeff: "
+                "those losses couple tokens across the micro-batch, while token chunking runs each MoE layer per chunk. "
+                'Set both to 0 (seq_aux_coeff defaults to 1e-4 for model.moe_balance.type = "quantile").'
+            )
         return self
 
     @model_validator(mode="after")

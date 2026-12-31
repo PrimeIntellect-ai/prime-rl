@@ -33,6 +33,18 @@ def shared_gpu_args() -> list[str]:
     ]
 
 
+def modelexpress_args() -> list[str]:
+    """`rl` arguments that give a run its own ModelExpress ports. Only for runs that send their weights through it."""
+    return [
+        "--weight-broadcast.port",
+        str(8300 + PORT_OFFSET),
+        "--weight-broadcast.metadata-port",
+        str(5655 + PORT_OFFSET),
+        "--weight-broadcast.manifest-port",
+        str(6555 + PORT_OFFSET),
+    ]
+
+
 def strip_escape_codes(text: str) -> str:
     """Helper to strip escape codes from text"""
     return re.sub(r"\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])", "", text)

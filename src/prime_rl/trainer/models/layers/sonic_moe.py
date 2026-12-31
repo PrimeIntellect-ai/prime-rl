@@ -1,5 +1,6 @@
 from typing import TYPE_CHECKING
 
+import sonicmoe.functional
 import torch
 from sonicmoe import moe_general_routing_inputs
 from sonicmoe.enums import ActivationType
@@ -9,6 +10,30 @@ from prime_rl.trainer.models.layers.expert_compute import to_local
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
+
+assert hasattr(sonicmoe.functional, "_make_bucketized_key")
+
+
+def _make_bucketized_key(self, args, kwargs) -> tuple:
+    """SonicMoE's autotune key, also bucketing weight-gradient token dims; drop once Dao-AILab/sonic-moe#74 lands."""
+    all_args = {**dict(zip(self.arg_names, args)), **kwargs}
+    _args = {k: v for k, v in all_args.items() if k in self.arg_names}
+    key = [str(_args[k]) for k in self.keys if k in _args]
+    for name, arg in _args.items():
+        if isinstance(arg, torch.Tensor):
+            shape = list(arg.shape)
+            if shape:
+                shape[0] = sonicmoe.functional._bucketize_M(shape[0])
+            is_weight_grad_input = name == "A" and _args.get("cu_seqlens_k") is not None
+            if is_weight_grad_input:
+                shape[1] = sonicmoe.functional._bucketize_M(shape[1])
+            key.append(str(tuple(shape)))
+            key.append(str([s if s in {0, 1} else 2 for s in arg.stride()]))
+            key.append(str(arg.dtype))
+    return tuple(key)
+
+
+sonicmoe.functional._make_bucketized_key = _make_bucketized_key
 
 
 class SonicMoEExpertCompute:

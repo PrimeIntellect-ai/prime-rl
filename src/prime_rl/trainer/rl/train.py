@@ -75,7 +75,7 @@ from prime_rl.trainer.model import (
 )
 from prime_rl.trainer.moe_runtime import setup_moe_comm_env
 from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
-from prime_rl.trainer.vlm import setup_processor
+from prime_rl.trainer.vlm import materialize_images, setup_processor
 from prime_rl.trainer.perf import get_perf_counter
 from prime_rl.trainer.utils import (
     GarbageCollection,
@@ -272,18 +272,18 @@ def train(config: TrainerConfig):
     model = setup_model(config.model, parallel_dims, loading_from_ckpt_later)
     logger.debug(f"Initialized model in {format_time(time.perf_counter() - t0)}")
 
-    materialize_images = None
+    materialize = None
     if config.model.vlm is not None:
         if not getattr(model, "supports_packed_multimodal_training", False):
             raise ValueError("Packed multimodal training requires model support")
-        materialize_images = partial(model.materialize_images, processor=processor)
+        materialize = partial(materialize_images, process_images=partial(model.process_images, processor=processor))
     # A custom loss may put gradient on any token, so only the built-in losses take the sparse head backward
     sparse_backward_allowed = config.loss.type != "custom"
 
     prep_cp_rank = parallel_dims.world_mesh["cp"].get_local_rank() if parallel_dims.cp_enabled else 0
 
     def prepare(micro_batch: TensorMicroBatch) -> TensorMicroBatch:
-        micro_batch = prepare_micro_batch(micro_batch, materialize_images)
+        micro_batch = prepare_micro_batch(micro_batch, materialize)
         micro_batch["sparse_head_backward"] = sparse_backward_allowed and sparse_head_backward(
             micro_batch, prep_cp_rank, parallel_dims.cp
         )
@@ -352,8 +352,7 @@ def train(config: TrainerConfig):
     else:
         logger.info("Starting from scratch")
 
-    # Set up weight broadcast after the checkpoint load: the NCCL sender blocks until every inference
-    # engine joins, and the engines take longer to start than the load. Skip with fake data (no inference).
+    # Set up weight broadcast after the checkpoint load. Skip with fake data (no inference).
     if config.data.fake:
         weight_sender = None
         logger.info("Skipping weight broadcast setup (fake data mode)")
@@ -372,7 +371,17 @@ def train(config: TrainerConfig):
     logger.info(f"Initializing data loader ({config.data})")
     t0 = time.perf_counter()
     if config.data.fake:
-        dataloader = FakeDataLoader(config.data.fake, config.model.seq_len, parallel_dims.get_mesh("dp").size())
+        vocab_size = getattr(model.config, "vocab_size", None) or model.config.text_config.vocab_size
+        score_centering_topk = (
+            config.loss.score_centering_topk if config.loss.type == "icepop" and config.loss.score_centering else None
+        )
+        dataloader = FakeDataLoader(
+            config.data.fake,
+            config.model.seq_len,
+            parallel_dims.get_mesh("dp").size(),
+            score_centering_topk=score_centering_topk,
+            vocab_size=vocab_size,
+        )
     else:
         dataloader = DataLoader(
             config.output_dir,
@@ -724,13 +733,16 @@ def train(config: TrainerConfig):
 
         return ForwardBackwardResult(tensor_stats, routing_stats, step_local_num_tokens, step_local_flops, grad_scale)
 
+    # A resume can start past the end: from the final step's checkpoint, or with a lowered ``max_steps``
+    past_end = config.max_steps is not None and progress.step > config.max_steps
     while True:
         # Reset peak memory stats
         torch.cuda.reset_peak_memory_stats()
         if gc_handler is not None:
             gc_handler.run(progress.step)
         is_last_step = config.max_steps is not None and progress.step >= config.max_steps
-        step_action = broadcast_step_action(controller, progress.step) if config.control is not None else None
+        takes_action = config.control is not None and not past_end
+        step_action = broadcast_step_action(controller, progress.step) if takes_action else None
         paused = step_action == "pause"
         is_last_step = is_last_step or paused
 
@@ -752,6 +764,13 @@ def train(config: TrainerConfig):
             logger.debug(
                 f"Broadcast startup policy weights (v{startup_version}) in {format_time(time.perf_counter() - t0)}"
             )
+
+        # The orchestrator ships no batch past the end; it only waits for the startup broadcast
+        if past_end:
+            logger.warning(
+                f"Nothing left to train: resumed after step {start_step - 1} with max_steps={config.max_steps}"
+            )
+            break
 
         # Warm up while the first batch is still being generated
         if progress.step == start_step and config.warmup:
@@ -848,7 +867,9 @@ def train(config: TrainerConfig):
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
 
-        # Update the model parameters
+        # Update the model parameters. Full offload has already updated them in the last backward.
+        if weight_sender is not None and config.model.offload != "full":
+            weight_sender.before_optimizer_step()
         optimizer.step()
         optimizer.zero_grad()
 
@@ -867,9 +888,9 @@ def train(config: TrainerConfig):
             # Drain all pending work first (e.g. the optimizer step's tail), so
             # no running kernel holds a block that empty_cache frees under it.
             torch.cuda.synchronize()
-            # The filesystem and NCCL broadcasts gather and convert each layer
+            # The filesystem broadcast gathers and converts each layer
             # (fp8 included), peaking ~50 GiB above the resident weights:
-            # release cached blocks (incl. offload-stream pools) to give them
+            # release cached blocks (incl. offload-stream pools) to give it
             # the full headroom. ModelExpress publishes rank-local shards with
             # no gather, so it keeps the cache. With expandable segments the
             # release hands every segment back to the driver and the next step
@@ -1025,23 +1046,27 @@ def train(config: TrainerConfig):
 
     # Write final checkpoint
     if config.ckpt is not None or step_action is not None:
-        controller.progress.report("saving_checkpoint", step=progress.step)
-        logger.info(f"Saving final checkpoint at step {progress.step}")
-        ckpt_manager.save(progress.step, model, [optimizer], progress)
-        ckpt_manager.wait()
-        dataloader.commit(progress.step, release=is_data_master)
-        if not paused:
-            ckpt_manager.maybe_clean()
+        if not past_end:
+            controller.progress.report("saving_checkpoint", step=progress.step)
+            logger.info(f"Saving final checkpoint at step {progress.step}")
+            ckpt_manager.save(progress.step, model, [optimizer], progress)
+            ckpt_manager.wait()
+            dataloader.commit(progress.step, release=is_data_master)
+            if not paused:
+                ckpt_manager.maybe_clean()
         ckpt_manager.close()
         if step_action is not None:
             controller.mark_saved(progress.step)
 
+    if weight_sender is not None:
+        weight_sender.finish()
     if gradient_manager is not None:
         gradient_manager.close()
     micro_batch_workers.close()
 
     logger.info(f"Peak memory: {max_peak_memory:.1f} GiB")
-    logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {progress.step}")
+    last_step = progress.step - 1 if past_end else progress.step
+    logger.success(f"RL trainer {'paused' if paused else 'finished'} at step {last_step}")
     asyncio.run(monitors.finalize(paused=paused))
     if paused and world.is_master:
         # The run's owner reads the committed pause from the control API, then stops the run.

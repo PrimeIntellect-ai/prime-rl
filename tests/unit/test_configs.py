@@ -810,6 +810,25 @@ def test_mega_moe_buffer_defaults_to_a_cp_shard(cp, expected):
     assert sft.model.moe.dispatch.max_tokens_per_rank == expected
 
 
+def test_zigzag_cp_rows_split_into_twice_the_ranks():
+    config = SFTConfig.model_validate(
+        {"model": {"cp": 8, "cp_layout": "zigzag"}, "data": {"fake": {}, "seq_len": 4096}}
+    )
+    assert config.model.cp_chunks == 16
+    # Without CP nothing is split, so rows are not padded to a multiple of 2.
+    config = SFTConfig.model_validate(
+        {"model": {"cp": 1, "cp_layout": "zigzag"}, "data": {"fake": {}, "seq_len": 4095}}
+    )
+    assert config.model.cp_chunks == 1
+    with pytest.raises(ValidationError, match="2 \\* CP degree"):
+        SFTConfig.model_validate({"model": {"cp": 8, "cp_layout": "zigzag"}, "data": {"fake": {}, "seq_len": 4104}})
+
+
+def test_rl_refuses_zigzag_cp():
+    with pytest.raises(ValidationError, match="not RL"):
+        TrainerConfig.model_validate({"model": {"seq_len": 4096, "cp": 8, "cp_layout": "zigzag"}})
+
+
 def test_mega_moe_buffer_covers_mxfp8_padding():
     # A 10000-token pack pads to 10240 (a multiple of cp * 32), 1280 tokens per rank
     config = TrainerConfig.model_validate(
@@ -1181,6 +1200,7 @@ def test_single_node_auto_inference_ports_follow_server_port():
             "trainer": {},
             "orchestrator": {},
             "inference": {"server": {"port": 8001}, "vllm": {"tensor_parallel_size": 1}},
+            "weight_broadcast": {"type": "modelexpress"},
             "deployment": {
                 "type": "single_node",
                 "gpus_per_node": 4,
@@ -1195,21 +1215,14 @@ def test_single_node_auto_inference_ports_follow_server_port():
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 2
     assert config.inference.backend_port == 8101
-    client, _ = wire_inference_client(
-        config.orchestrator_config().model.client, None, config.orchestrator_config().inference, Wiring()
+    client = wire_inference_client(
+        config.orchestrator_config().model.client, config.orchestrator_config().inference, Wiring()
     )
-    assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
+    assert client.base_url == "http://localhost:8001/v1"
 
 
-@pytest.mark.parametrize(
-    "client",
-    [
-        {"model": {"client": {"base_url": "http://localhost:8001/v1"}}},
-        {"model": {"client": {"admin_base_url": ["http://localhost:8100/v1"]}}},
-        {"model": {"client": {"admin_base_url": ["http://localhost:8100/v1"]}}, "inference_metrics_roles": ["decode"]},
-    ],
-)
-def test_a_run_that_starts_inference_rejects_hand_set_endpoints(client):
+def test_a_run_that_starts_inference_rejects_hand_set_endpoints():
+    client = {"model": {"client": {"base_url": "http://localhost:8001/v1"}}}
     """The processes find the servers the run starts, so a hand-set URL can only disagree with them."""
     with pytest.raises(ValidationError, match=r"cannot be set with \[inference\]"):
         rl_config(inference={}, orchestrator=client)
@@ -1307,11 +1320,10 @@ def test_sft_online_evals_with_inference_require_inference_gpus():
         SFTConfig.model_validate({"eval": SFT_ONLINE_EVAL, "inference": {}})
 
 
-@pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
-def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
+def test_sft_online_evals_size_the_in_memory_transfer_group():
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": transport},
+            "weight_broadcast": {"type": "modelexpress"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"num_train_gpus": 1, "num_infer_gpus": 2},
@@ -1319,12 +1331,12 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     )
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 2
-    assert config.engine_configs()["engine"].weight_broadcast.type == transport
+    assert config.engine_configs()["engine"].weight_broadcast.type == "modelexpress"
     assert config.online_eval_config().weight_broadcast == config.trainer_config().weight_broadcast
 
     config = SFTConfig.model_validate(
         {
-            "weight_broadcast": {"type": transport},
+            "weight_broadcast": {"type": "modelexpress"},
             "eval": SFT_ONLINE_EVAL,
             "inference": {},
             "deployment": {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
@@ -1337,15 +1349,8 @@ def test_sft_online_evals_size_the_in_memory_transfer_group(transport):
     assert config.online_eval_config().weight_broadcast.inference_world_size == 16
 
 
-@pytest.mark.parametrize(
-    "weight_broadcast",
-    [
-        {"type": "nccl", "host": "trainer"},
-        {"type": "nccl", "inference_world_size": 2},
-        {"type": "modelexpress", "inference_world_size": 2},
-    ],
-)
-def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills(weight_broadcast):
+def test_weight_broadcast_section_rejects_the_fields_the_launcher_fills():
+    weight_broadcast = {"type": "modelexpress", "inference_world_size": 2}
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         rl_config(weight_broadcast=weight_broadcast)
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
@@ -1388,7 +1393,7 @@ def test_multi_node_sft_online_evals_reach_the_modelexpress_server(tmp_path, mon
     assert hosts == {None if launch else "mx-host"}
 
 
-def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
+def test_single_node_modelexpress_resolved_json_roundtrips(tmp_path):
     """The resolved rl.json re-parses (as a SLURM launch does) to the same config."""
     import json
 
@@ -1397,6 +1402,7 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
             "trainer": {},
             "orchestrator": {},
             "inference": {"vllm": {"tensor_parallel_size": 1}},
+            "weight_broadcast": {"type": "modelexpress"},
             "deployment": {"type": "single_node", "gpus_per_node": 4, "num_train_gpus": 2, "num_infer_gpus": 2},
         }
     )
@@ -1405,18 +1411,6 @@ def test_single_node_nccl_resolved_json_roundtrips(tmp_path):
     reloaded = cli(RLConfig, args=["@", str(path)])
     assert reloaded.trainer_config().weight_broadcast.inference_world_size == 2
     assert reloaded == config
-
-
-def test_rl_nccl_broadcast_needs_two_gpus():
-    with pytest.raises(ValidationError, match="at least 2 GPUs"):
-        RLConfig.model_validate(
-            {
-                "trainer": {"data": {"fake": {}}},
-                "orchestrator": {},
-                "weight_broadcast": {"type": "nccl"},
-                "deployment": {"type": "single_node", "gpus_per_node": 1, "num_train_gpus": 1, "num_infer_gpus": 0},
-            }
-        )
 
 
 def test_multi_node_auto_inference_parallelism():
@@ -1473,9 +1467,6 @@ def test_modelexpress_under_pd_transfers_to_every_prefill_and_decode_gpu():
 
     assert config.trainer_config().weight_broadcast.inference_world_size == 16
     assert config.orchestrator_config().weight_broadcast.inference_world_size == 16
-    orchestrator = config.orchestrator_config()
-    _, roles = wire_inference_client(orchestrator.model.client, None, orchestrator.inference, Wiring())
-    assert roles == ["prefill"] * 8 + ["decode"] * 8
 
 
 def test_ac_none_disables_ac_offloading():
@@ -1490,7 +1481,7 @@ def test_shared_model_name_propagates_to_subconfigs():
         {
             "model": {"name": model_name},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {},
         }
     )
@@ -1506,7 +1497,7 @@ def test_shared_tokenizer_propagates_when_subconfigs_unset():
             "model": {"name": "my-model"},
             "tokenizer": {"name": "my-tokenizer"},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.tokenizer.name == "my-tokenizer"
@@ -1522,7 +1513,7 @@ def test_shared_and_sub_tokenizer_name_conflict_raises():
                 "model": {"name": "my-model"},
                 "tokenizer": {"name": "shared-tok"},
                 "trainer": {"tokenizer": {"name": "trainer-tok"}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
             }
         )
 
@@ -1533,7 +1524,7 @@ def test_tokenizer_name_falls_back_to_model_name_when_unset():
             "model": {"name": "my-model"},
             "tokenizer": {"trust_remote_code": True},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.tokenizer.name == "my-model"
@@ -1547,7 +1538,7 @@ def test_explicit_subconfig_tokenizer_name_survives_shared_model_propagation():
         {
             "model": {"name": "M"},
             "trainer": {"tokenizer": {"name": "explicit-trainer-tok"}},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.model.name == "M"
@@ -1560,7 +1551,7 @@ def test_tokenizer_chat_template_mismatch_raises():
         RLConfig.model_validate(
             {
                 "trainer": {"tokenizer": {"chat_template": "A"}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
                 "inference": {"vllm": {"chat_template": "B"}},
             }
         )
@@ -1571,7 +1562,7 @@ def test_shared_seq_len_propagates_to_subconfigs():
         {
             "seq_len": 4096,
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.model.seq_len == 4096
@@ -1587,7 +1578,7 @@ def test_shared_and_sub_seq_len_conflict_raises():
             {
                 "seq_len": 4096,
                 "trainer": {"model": {"seq_len": 8192}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
             }
         )
 
@@ -1599,7 +1590,7 @@ def test_shared_and_sub_model_name_conflict_raises():
             {
                 "model": {"name": "X"},
                 "trainer": {"model": {"name": "Y"}},
-                "orchestrator": {"renderer": {"name": "default"}},
+                "orchestrator": {"renderer": {"name": "qwen3"}},
             }
         )
 
@@ -1617,7 +1608,7 @@ def test_shared_and_sub_model_name_conflict_raises():
 )
 def test_run_level_fields_are_set_once_for_the_run(component, field):
     """The trainer and the orchestrator always share these, so ``rl`` takes them only at the top level."""
-    sections = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+    sections = {"trainer": {}, "orchestrator": {"renderer": {"name": "qwen3"}}}
     sections[component] = {**sections[component], **field}
     with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
         RLConfig.model_validate(sections)
@@ -1631,7 +1622,7 @@ def test_run_level_fields_reach_trainer_and_orchestrator():
             "rollout_transport": {"port": 6000},
             "monitors": {"wandb": {"project": "p", "entity": "e", "group": "g", "tags": ["a"]}},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     for component in (config.trainer_config(), config.orchestrator_config()):
@@ -1651,7 +1642,7 @@ def test_trainer_chat_template_cascades_to_inference():
         {
             "model": {"name": "Qwen/Qwen3-0.6B"},
             "trainer": {"tokenizer": {"chat_template": "TPL"}},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {},
         }
     )
@@ -1666,7 +1657,7 @@ def test_rl_monitors_disable_and_name_both_components():
         {
             "monitors": {"wandb": "None", "file": "None", "prime": {"name": "shared-prime"}},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     for component in (config.trainer_config(), config.orchestrator_config()):
@@ -1679,7 +1670,7 @@ def test_an_explicit_wandb_name_also_names_the_prime_run():
         {
             "monitors": {"wandb": {"name": "w"}, "prime": {}},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.orchestrator_config().monitors.prime.name == "w"
@@ -1692,7 +1683,7 @@ def test_shared_and_subconfig_disjoint_fields_coexist():
         {
             "model": {"name": "Qwen/Qwen3-0.6B"},
             "trainer": {"model": {"attn": "flash_attention_3"}},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
         }
     )
     assert config.trainer.model.name == "Qwen/Qwen3-0.6B"
@@ -1726,7 +1717,7 @@ def test_run_dir_propagates_through_cli(tmp_path):
 
 def test_orchestrator_renderer_auto_rejects_unmapped_model():
     """Default ``renderer`` (AutoRendererConfig) must reject models not in MODEL_RENDERER_MAP."""
-    with pytest.raises(ValidationError, match="silently fall back to DefaultRenderer"):
+    with pytest.raises(ValidationError, match="no renderer is registered"):
         OrchestratorConfig.model_validate({"model": {"name": "not-a-real-org/not-a-real-model"}})
 
 
@@ -1742,19 +1733,14 @@ def test_sft_renderer_auto_accepts_prime_qwen_model():
     assert config.renderer.name == "auto"
 
 
-def test_sft_rejects_default_renderer_for_real_data():
+def test_sft_rejects_model_without_renderer_for_real_data():
     with pytest.raises(ValidationError, match="requires a typed renderer"):
-        SFTConfig.model_validate({"renderer": {"name": "default"}})
+        SFTConfig.model_validate({"model": {"name": "not-a-real-org/not-a-real-model"}})
 
 
-def test_sft_allows_unused_default_renderer_for_fake_data():
-    config = SFTConfig.model_validate(
-        {
-            "data": {"fake": {}},
-            "renderer": {"name": "default"},
-        }
-    )
-    assert config.renderer.name == "default"
+def test_sft_allows_model_without_renderer_for_fake_data():
+    config = SFTConfig.model_validate({"model": {"name": "not-a-real-org/not-a-real-model"}, "data": {"fake": {}}})
+    assert config.renderer.name == "auto"
 
 
 def test_sft_source_columns_override_data_columns():
@@ -1811,17 +1797,12 @@ def test_orchestrator_renderer_none_rejected():
         )
 
 
-def test_orchestrator_explicit_default_renderer_with_unmapped_model():
-    """renderer.name='default' is an explicit opt-in to DefaultRenderer and must pass."""
+def test_orchestrator_explicit_renderer_with_unmapped_model():
+    """An explicit renderer name is enough for a model that isn't registered."""
     config = OrchestratorConfig.model_validate(
-        {
-            "model": {"name": "not-a-real-org/not-a-real-model"},
-            "renderer": {"name": "default", "tool_parser": "qwen3"},
-        }
+        {"model": {"name": "not-a-real-org/not-a-real-model"}, "renderer": {"name": "qwen3"}}
     )
-    assert config.renderer is not None
-    assert config.renderer.name == "default"
-    assert config.renderer.tool_parser == "qwen3"
+    assert config.renderer.name == "qwen3"
 
 
 def test_shared_model_name_resolves_inference_parsers():
@@ -1833,7 +1814,7 @@ def test_shared_model_name_resolves_inference_parsers():
         {
             "model": {"name": "Qwen/Qwen3-Coder-30B-A3B-Instruct"},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {},
         }
     )
@@ -1849,7 +1830,7 @@ def test_explicit_inference_parser_wins_over_auto():
         {
             "model": {"name": "Qwen/Qwen3-Coder-30B-A3B-Instruct"},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}},
+            "orchestrator": {"renderer": {"name": "qwen3"}},
             "inference": {"vllm": {"tool_call_parser": "hermes"}},
         }
     )
@@ -1888,92 +1869,6 @@ def test_pd_role_connectors():
         InferenceConfig(
             kv_cache_offload={"type": "native", "cpu": {"num_bytes": 1000}}, hisparse={"host_pool_gib": 160}
         )
-
-
-def test_pd_bidirectional_kv_transfer():
-    deployment = {"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 600}}
-    config = InferenceConfig(deployment=deployment, slurm={})
-    assert config.deployment.bidirectional_kv_transfer.effective_router_ttl_s == 570
-
-    for role in ("prefill", "decode"):
-        connector = config.engine_config(role=role).build_kv_transfer_config()
-        assert connector["kv_connector"] == "NixlConnector"
-        assert connector["kv_connector_extra_config"] == {
-            "num_threads": 1,
-            "bidirectional_kv_xfer": True,
-            "decoder_kv_blocks_ttl": 600,
-        }
-
-    # The per-role engine configs drop `deployment`; bidirectional transfer survives through the persisted TTL.
-    role = EngineConfig(**dump_resolved_config(config.engine_config(role="decode")))
-    assert role.build_kv_transfer_config()["kv_connector_extra_config"]["decoder_kv_blocks_ttl"] == 600
-
-    with pytest.raises(ValidationError, match="shorter than decode_blocks_ttl_s"):
-        InferenceConfig(
-            deployment={**deployment, "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 60, "router_ttl_s": 60}},
-            slurm={},
-        )
-    with pytest.raises(ValidationError, match="requires the vllm-router"):
-        InferenceConfig(deployment=deployment, slurm={}, router={"type": "llm-d"})
-    with pytest.raises(ValidationError, match="HiSparse"):
-        InferenceConfig(deployment=deployment, slurm={}, hisparse={"host_pool_gib": 160})
-
-    # One-way P/D is unchanged: no bidirectional flags.
-    config = InferenceConfig(deployment={"type": "disaggregated"}, slurm={})
-    decode = config.engine_config(role="decode").build_kv_transfer_config()
-    assert decode["kv_connector_extra_config"] == {"num_threads": 1}
-
-
-def test_pd_spill_to_store_runs_the_store_connector_in_capacity_only_mode():
-    store = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
-    deployment = {
-        "type": "disaggregated",
-        "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 20, "spill_to_store": {}},
-    }
-    config = InferenceConfig(deployment=deployment, kv_cache_offload=store, slurm={})
-    # The router keeps handles past the lease, so a late turn reaches prefill and is fetched from the store.
-    assert config.deployment.bidirectional_kv_transfer.effective_router_ttl_s == 3600
-
-    for role in ("prefill", "decode"):
-        role_config = EngineConfig(**dump_resolved_config(config.engine_config(role=role)))
-        nixl, mooncake = role_config.build_kv_transfer_config()["kv_connector_extra_config"]["connectors"]
-        assert nixl["kv_connector_extra_config"] == {
-            "num_threads": 1,
-            "bidirectional_kv_xfer": True,
-            "decoder_kv_blocks_ttl": 20,
-            "prime_rl_spill_lead_s": 10.0,
-            "prime_rl_spill_fetch_wait_s": 6.0,
-        }
-        # vLLM's store connector only mounts the client: no lookups, no loads, no saves (not even decode's).
-        assert mooncake == {
-            "kv_connector": "MooncakeStoreConnector",
-            "kv_role": "kv_consumer",
-            "kv_connector_extra_config": {"lookup_async": True, "enable_lookup": False},
-        }
-
-    with pytest.raises(ValidationError, match="needs a Mooncake kv_cache_offload"):
-        InferenceConfig(deployment=deployment, slurm={})
-    with pytest.raises(ValidationError, match="longer than"):
-        InferenceConfig(
-            deployment={
-                **deployment,
-                "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 10, "spill_to_store": {}},
-            },
-            kv_cache_offload=store,
-            slurm={},
-        )
-
-    # Without the spill the store connector keeps its usual role under P/D.
-    plain = InferenceConfig(
-        deployment={"type": "disaggregated", "bidirectional_kv_transfer": {"decode_blocks_ttl_s": 480}},
-        kv_cache_offload=store,
-        slurm={},
-    )
-    mooncake = plain.engine_config(role="decode").build_kv_transfer_config()["kv_connector_extra_config"]["connectors"][
-        1
-    ]
-    assert mooncake["kv_role"] == "kv_both" and mooncake["kv_connector_extra_config"]["save_decode_cache"] is True
-    assert "enable_lookup" not in mooncake["kv_connector_extra_config"]
 
 
 def test_pd_role_engines_bake_in_their_role_vllm_and_env():
@@ -2032,14 +1927,12 @@ def test_rl_components_carry_the_router_and_one_engine_per_pd_role():
         deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8},
         inference={
             "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
-            "router": {"type": "vllm-router", "policy": "consistent_hash", "request_timeout_secs": 600},
             "vllm": {"tensor_parallel_size": 1},
         },
         slurm={},
     )
     components = dump_components(config)
-    assert components["router"]["router"]["policy"] == "consistent_hash"
-    assert components["router"]["router"]["request_timeout_secs"] == 600
+    assert [engine["role"] for engine in components["router"]["engines"]] == ["prefill", "decode"]
     assert {"engine-prefill", "engine-decode"} <= components.keys() and "engine" not in components
     assert components["engine-prefill"]["pd_kv_transfer"] == {"bidirectional": None, "nic_affinity": True}
     assert components["engine-prefill"]["server_per_rank"] and components["engine-decode"]["server_per_rank"]
@@ -2085,25 +1978,6 @@ def test_pd_role_engines_set_multi_node_dp_sizes():
         8,
         8,
     )
-
-
-def test_served_eval_accepts_uniform_per_rank_roles_for_internal_dp():
-    from prime_rl.configs.components.online_eval import ServedEvalConfig
-
-    source = [{"env": {"taskset": {"id": "harbor"}}}]
-    cfg = ServedEvalConfig(
-        source=source,
-        client={"admin_base_url": ["http://p0:8100/v1", "http://p1:8100/v1", "http://d0:8200/v1"]},
-        inference_metrics_roles=["prefill"] * 16 + ["decode"] * 8,
-    )
-    assert len(cfg.inference_metrics_roles) == 24
-
-    with pytest.raises(ValidationError, match="inference_metrics_roles"):
-        ServedEvalConfig(
-            source=source,
-            client={"admin_base_url": ["http://p0:8100/v1", "http://d0:8200/v1"]},
-            inference_metrics_roles=["prefill", "decode", "prefill", "decode"],
-        )
 
 
 CUSTOM_RENDERER_SOURCE = """
@@ -2245,16 +2119,19 @@ def test_rl_lora_serves_the_adapter_unless_merged_on_the_trainer(merge: bool):
         }
     )
 
-    assert config.weight_broadcast.type == ("nccl" if merge else "filesystem")
     assert config.resolved_inference().vllm.enable_lora is not merge
 
 
-def test_merged_lora_rejects_modelexpress_in_place_staging():
-    with pytest.raises(ValidationError, match="IN_PLACE"):
-        TrainerConfig.model_validate(
+@pytest.mark.parametrize(
+    ("option", "message"), [({"staging_mode": "IN_PLACE"}, "IN_PLACE"), ({"sparse": True}, "sparse")]
+)
+@pytest.mark.parametrize("config", [TrainerConfig, SFTTrainerConfig])
+def test_merged_lora_rejects_modelexpress_options_that_need_the_trainers_own_weights(config, option, message):
+    with pytest.raises(ValidationError, match=message):
+        config.model_validate(
             {
                 "model": {"lora": {"merge_for_inference": True}},
-                "weight_broadcast": {"type": "modelexpress", "staging_mode": "IN_PLACE"},
+                "weight_broadcast": {"type": "modelexpress", **option},
             }
         )
 
@@ -2422,7 +2299,7 @@ def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
         {
             "ckpt": {"interval": 5},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": rollouts}},
+            "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts": rollouts}},
         }
     )
     assert config.orchestrator_config().ckpt.rollouts is rollouts
@@ -2431,7 +2308,7 @@ def test_ckpt_rollouts_reaches_the_orchestrator(rollouts):
 
 
 def test_ckpt_rollouts_is_off_by_default():
-    config = RLConfig.model_validate({"ckpt": {}, "trainer": {}, "orchestrator": {"renderer": {"name": "default"}}})
+    config = RLConfig.model_validate({"ckpt": {}, "trainer": {}, "orchestrator": {"renderer": {"name": "qwen3"}}})
     assert config.orchestrator_config().ckpt.rollouts is False
     assert config.orchestrator_config().ckpt.rollouts_save_timeout == 120
 
@@ -2441,7 +2318,7 @@ def test_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
         {
             "ckpt": {},
             "trainer": {},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": True, "rollouts_save_timeout": 900}},
+            "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts": True, "rollouts_save_timeout": 900}},
         }
     )
     assert config.orchestrator_config().ckpt.rollouts_save_timeout == 900
@@ -2451,7 +2328,7 @@ def test_ckpt_rollouts_save_timeout_reaches_the_orchestrator():
             {
                 "ckpt": {},
                 "trainer": {},
-                "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts_save_timeout": 0}},
+                "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts_save_timeout": 0}},
             }
         )
 
@@ -2463,7 +2340,7 @@ def test_ckpt_takes_shared_settings_at_the_top_and_component_settings_in_the_sec
         {
             "ckpt": {"output_dir": "/ckpts", "keep_last": 3, "keep_interval": 100},
             "trainer": {"ckpt": {"skip_optimizer": True}},
-            "orchestrator": {"renderer": {"name": "default"}, "ckpt": {"rollouts": True}},
+            "orchestrator": {"renderer": {"name": "qwen3"}, "ckpt": {"rollouts": True}},
         }
     )
     trainer, orchestrator = config.trainer_config().ckpt, config.orchestrator_config().ckpt
@@ -2502,7 +2379,7 @@ def test_env_worker_pool_uses_ckpt_output_dir_as_save_root(tmp_path):
             "ckpt": {"output_dir": str(ckpt_dir)},
             "trainer": {},
             "orchestrator": {
-                "renderer": {"name": "default"},
+                "renderer": {"name": "qwen3"},
                 "ckpt": {"rollouts": True},
                 "train": {"source": [{"env": {"taskset": {"id": "harbor"}}}]},
             },
@@ -2522,7 +2399,7 @@ def _rl_config_with_env_sources(tmp_path) -> RLConfig:
             "output_dir": str(tmp_path / "run"),
             "trainer": {},
             "orchestrator": {
-                "renderer": {"name": "default"},
+                "renderer": {"name": "qwen3"},
                 "train": {
                     "source": [
                         {"env": {"taskset": {"id": "harbor"}}},
@@ -2632,43 +2509,7 @@ def test_env_worker_pool_config_keeps_paths_as_given_and_adds_only_what_is_set(t
     assert stored.store_dir == Path("/tmp/store")
 
 
-def _dynamo_orchestrator(sampling: dict, dynamo: bool = True) -> dict:
-    return {
-        "model": {"client": {"dynamo": {"enabled": dynamo, "discovery_url": "http://frontend:8001"}}},
-        "train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}, "sampling": sampling}]},
-        "renderer": {"name": "qwen3"},
-    }
-
-
-@pytest.mark.parametrize(
-    ("sampling", "match"),
-    [
-        ({"top_p": 0.9}, "truncated sampling"),
-        ({"top_k": 20}, "truncated sampling"),
-        ({"logprobs": 5}, "a logprob head"),
-    ],
-)
-def test_dynamo_rejects_sampling_its_sidecar_cannot_serve(sampling: dict, match: str):
-    with pytest.raises(ValidationError, match=f"Dynamo engines cannot serve {match}"):
-        OrchestratorConfig.model_validate(_dynamo_orchestrator(sampling))
-
-
-def test_dynamo_serves_plain_sampling_and_other_engines_serve_truncated_sampling():
-    OrchestratorConfig.model_validate(_dynamo_orchestrator({"temperature": 0.7}))
-    OrchestratorConfig.model_validate(_dynamo_orchestrator({"top_p": 0.9}, dynamo=False))
-
-
-def test_dynamo_rejects_score_centering_at_launch():
-    with pytest.raises(ValidationError, match="Dynamo engines cannot serve a logprob head"):
-        RLConfig.model_validate(
-            {
-                "trainer": {"loss": {"type": "icepop", "score_centering": True}},
-                "orchestrator": _dynamo_orchestrator({}),
-            }
-        )
-
-
-RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "default"}}}
+RL_MINIMAL = {"trainer": {}, "orchestrator": {"renderer": {"name": "qwen3"}}}
 
 
 def rl_config(**data) -> RLConfig:
@@ -2691,7 +2532,6 @@ def test_rl_sections_keep_the_values_the_user_wrote():
     )
     assert config.inference == InferenceSection.model_validate({"vllm": {"model": config.inference.vllm.model}})
     assert config.orchestrator.policy_samplings[0].logprobs is None
-    assert config.orchestrator.model.client.admin_base_url is None
 
     engine = config.engine_configs()["engine"]
     assert engine.vllm.enable_lora and engine.vllm.enable_return_routed_experts and engine.enable_return_sampling_mask
@@ -2712,12 +2552,12 @@ def test_sft_sections_keep_the_values_the_user_wrote():
             "deployment": {"num_train_gpus": 1, "num_infer_gpus": 2},
         }
     )
-    assert not config.inference.vllm.enable_lora and config.eval.client.admin_base_url is None
+    assert not config.inference.vllm.enable_lora
     engine = config.engine_configs()["engine"]
     assert (engine.vllm.enable_lora, engine.vllm.max_lora_rank, engine.vllm.data_parallel_size) == (True, 8, 2)
     online_eval = config.online_eval_config()
-    client, _ = wire_inference_client(online_eval.client, None, online_eval.inference, Wiring())
-    assert (client.base_url, client.admin_base_url) == ("http://localhost:8001/v1", ["http://localhost:8101/v1"])
+    client = wire_inference_client(online_eval.client, online_eval.inference, Wiring())
+    assert client.base_url == "http://localhost:8001/v1"
 
     scratch = SFTConfig.model_validate(
         {
@@ -2733,7 +2573,6 @@ def test_sft_sections_keep_the_values_the_user_wrote():
 
 PD_INFERENCE = {
     "deployment": {"type": "disaggregated", "num_prefill_replicas": 1, "num_decode_replicas": 1},
-    "router": {"type": "vllm-router"},
     "vllm": {"tensor_parallel_size": 1},
 }
 MULTI_NODE_PD = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2, "gpus_per_node": 8}
@@ -2770,17 +2609,7 @@ def test_rl_checks_settings_that_must_agree_on_the_built_configs():
     with pytest.raises(ValidationError, match="With speculative decoding, sampler logprobs"):
         rl_config(trainer=SCORE_CENTERING, inference=pd, deployment=MULTI_NODE_PD, slurm={})
 
-    with pytest.raises(ValidationError, match="llm-d router backend does not support routed-expert return"):
-        rl_config(
-            trainer={"enable_router_replay": True},
-            inference={
-                "router": {"type": "llm-d"},
-                "deployment": {"type": "multi_node", "num_nodes": 2},
-                "vllm": {"tensor_parallel_size": 2},
-            },
-            deployment=MULTI_NODE_TP2,
-            slurm={},
-        )
+    rl_config(trainer={"enable_router_replay": True}, inference=PD_INFERENCE, deployment=MULTI_NODE_PD, slurm={})
 
 
 def test_rl_keeps_a_larger_max_lora_rank_and_rejects_a_smaller_one():
@@ -2841,12 +2670,13 @@ def test_rl_engine_layout(deployment, inference, layout, extra):
         assert (vllm.data_parallel_size, vllm.data_parallel_size_local, vllm.api_server_count) == layout
 
 
-@pytest.mark.parametrize("broadcast", ["nccl", "modelexpress"])
-def test_in_memory_weight_transfer_needs_an_api_server_per_rank(broadcast):
+def test_in_memory_weight_transfer_needs_an_api_server_per_rank():
     deployment = {"num_train_gpus": 1, "num_infer_gpus": 4}
     with pytest.raises(ValidationError, match=r"api_server_count \(2\) is below the engine's 4 local data parallel"):
         rl_config(
-            deployment=deployment, weight_broadcast={"type": broadcast}, inference={"vllm": {"api_server_count": 2}}
+            deployment=deployment,
+            weight_broadcast={"type": "modelexpress"},
+            inference={"vllm": {"api_server_count": 2}},
         )
 
 
@@ -2908,14 +2738,14 @@ SFT_INFERENCE_RUN = {"eval": SFT_ONLINE_EVAL, "deployment": {"num_train_gpus": 1
     [
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "env_worker_pool_replicas": 2}}),
         (RLConfig, {**RL_MINIMAL, "trainer": {"output_dir": "x"}}),
-        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "trainer": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "output_dir": "x"}}),
         (RLConfig, {**RL_MINIMAL, "orchestrator": {**RL_MINIMAL["orchestrator"], "weight_broadcast": {}}}),
-        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (RLConfig, {**RL_MINIMAL, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"slurm": {}}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"dry_run": True}}),
         (RLConfig, {**RL_MINIMAL, "inference": {"pd_kv_transfer": {}}}),
-        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "nccl"}}}),
+        (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"weight_broadcast": {"type": "modelexpress"}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"slurm": {}}}),
         (SFTConfig, {**SFT_INFERENCE_RUN, "inference": {"dry_run": True}}),
     ],
@@ -2934,7 +2764,7 @@ RL_RUN_FIELDS = {"max_steps", "resume", "rollout_transport"}
         (
             EngineConfig,
             EngineSection,
-            {"weight_broadcast", "pd_kv_transfer", "pd_sidecar", "server_per_rank"},
+            {"weight_broadcast", "pd_kv_transfer", "server_per_rank"},
         ),
         (InferenceConfig, InferenceSection, {"weight_broadcast", "slurm", "output_dir", "dry_run"}),
         (InferenceSection, ServingSection, {"deployment"}),
@@ -2986,29 +2816,13 @@ def test_entrypoints_nest_no_component_configs(entrypoint):
                 todo.append(nested)
 
 
-def test_rl_nccl_rendezvous_takes_its_host_from_the_wiring():
-    config = rl_config(
-        deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
-        inference={},
-        slurm={},
-        weight_broadcast={"type": "nccl"},
-    )
-    assert "host" not in dump_resolved_config(config.trainer_config().weight_broadcast)
-    assert "host" not in dump_resolved_config(config.orchestrator_config().weight_broadcast)
-    assert config.trainer_config().weight_broadcast.inference_world_size == 16
-
-
 def test_sft_inference_takes_its_deployment_from_the_run():
-    """The sft launcher starts inference on the run's inference nodes, behind either router backend."""
-    inference = {"router": {"type": "llm-d"}}
+    """The sft launcher starts inference on the run's inference nodes, behind the router."""
     multi_node = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2}
-    config = SFTConfig.model_validate(
-        {**SFT_INFERENCE_RUN, "inference": inference, "slurm": {}, "deployment": multi_node}
-    )
+    config = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "slurm": {}, "deployment": multi_node})
     assert (config.placement()["engine"].replicas, config.placement()["engine"].nodes) == (2, 1)
-    assert config.components()["router"].router.type == "llm-d"
     assert [engine.servers_per_node for engine in config.components()["router"].engines] == [8]
-    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": inference})
+    local = SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}})
     assert [engine.servers_per_node for engine in local.components()["router"].engines] == [1]
 
 
@@ -3117,7 +2931,7 @@ def test_rl_places_an_env_worker_pool_replica_per_inference_node():
     assert components["engine"]["weight_broadcast"]["type"] == config.weight_broadcast.type
 
 
-@pytest.mark.parametrize("transport", ["filesystem", "nccl"])
+@pytest.mark.parametrize("transport", ["filesystem", "modelexpress"])
 def test_launchers_give_inference_the_shared_weight_transport(transport):
     rl = rl_config(weight_broadcast={"type": transport}, inference={})
     assert rl.engine_configs()["engine"].weight_broadcast.type == transport
@@ -3181,6 +2995,7 @@ ENTRYPOINTS = {
     "rl-multi-node-modelexpress": lambda: rl_config(
         deployment=MULTI_NODE_RL, inference={}, slurm={}, weight_broadcast=MODELEXPRESS
     ),
+    "rl-engine-copies-weights": lambda: rl_config(inference={"vllm": {"load_format": "modelexpress"}}),
     "sft": lambda: SFTConfig(),
     "sft-online-eval": lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}),
     "sft-online-eval-modelexpress": lambda: SFTConfig.model_validate(
@@ -3193,27 +3008,9 @@ ENTRYPOINTS = {
 }
 
 
-PD_BIDIRECTIONAL = {
-    "deployment": {
-        "type": "disaggregated",
-        "num_prefill_replicas": 1,
-        "num_decode_replicas": 1,
-        "bidirectional_kv_transfer": {},
-    }
-}
-
-
-@pytest.mark.parametrize("policy", [None, "fail"])
-def test_bidirectional_prefill_recomputes_unless_a_policy_is_set(policy):
-    inference = {**PD_BIDIRECTIONAL, "kv_load_failure_policy": policy}
-    config = rl_config(deployment=MULTI_NODE_RL, inference=inference, slurm={})
-    assert config.engine_configs()["engine-prefill"].kv_load_failure_policy == (policy or "recompute")
-    assert config.engine_configs()["engine-decode"].kv_load_failure_policy == policy
-
-
 ROUND_TRIPS = {
     **ENTRYPOINTS,
-    "rl-pd-bidirectional": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_BIDIRECTIONAL, slurm={}),
+    "rl-pd": lambda: rl_config(deployment=MULTI_NODE_RL, inference=PD_INFERENCE, slurm={}),
     "rl-llep": lambda: rl_config(trainer={"model": {"moe": {"dispatch": {"type": "mega_moe", "llep": {}}}}}),
     "rl-lora": lambda: rl_config(inference={}, trainer={"model": {"lora": {"rank": 8}}}),
     "rl-kv-offload": lambda: rl_config(inference={"kv_cache_offload": {"type": "native", "cpu": {"num_bytes": 1000}}}),
@@ -3252,10 +3049,58 @@ def test_component_dumps_parse_back_into_their_configs(build):
         assert cls.model_validate(json.loads(json.dumps(data))) == components[name], name
 
 
-@pytest.mark.parametrize("transport", ["nccl", "modelexpress"])
-def test_sft_in_memory_weight_broadcast_requires_inference(transport):
+def test_weight_broadcast_defaults_to_modelexpress():
+    sections = [
+        rl_config(inference={}).weight_broadcast,
+        # A section without a type sets fields of the default transport.
+        rl_config(inference={}, weight_broadcast={"timeout": 99}).weight_broadcast,
+        rl_config(inference={}, trainer={"model": {"lora": {"merge_for_inference": True}}}).weight_broadcast,
+        rl_config(inference={}, ckpt={"interval": 1}, rollout_transport={"retain": True}).weight_broadcast,
+        SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}}).weight_broadcast,
+    ]
+    assert [section.type for section in sections] == ["modelexpress"] * 5
+    assert sections[1].timeout == 99
+    assert (sections[0].staging_buffer_bytes, sections[0].staging_buffers_count) == (4 * 1024**3, 2)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        lambda: rl_config(inference={}, trainer={"model": {"lora": {}}}),
+        lambda: rl_config(),
+        lambda: SFTConfig.model_validate({**SFT_INFERENCE_RUN, "inference": {}, "model": {"lora": {}}}),
+        lambda: SFTConfig.model_validate(SFT_INFERENCE_RUN),
+    ],
+    ids=["rl-adapter", "rl-external-inference", "sft-adapter", "sft-external-inference"],
+)
+def test_weight_broadcast_defaults_to_the_filesystem_where_modelexpress_does_not_work(config):
+    assert config().weight_broadcast.type == "filesystem"
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda **sections: rl_config(inference={}, trainer={"model": {"lora": {}}}, **sections),
+        lambda **sections: rl_config(**sections),
+        lambda **sections: SFTConfig.model_validate({**SFT_INFERENCE_RUN, **sections}),
+        lambda **sections: SFTConfig.model_validate(sections),
+    ],
+    ids=["rl-adapter", "rl-external-inference", "sft-external-inference", "sft-without-eval"],
+)
+def test_a_timeout_does_not_choose_the_weight_broadcast(build):
+    section = build(weight_broadcast={"timeout": 99}).weight_broadcast
+    assert (section.type, section.timeout) == ("filesystem", 99)
+
+
+def test_an_adapter_rejects_modelexpress_settings():
+    for section in ({"type": "modelexpress"}, {"port": 9001}):
+        with pytest.raises(ValidationError, match="LoRA requires weight_broadcast.type = 'filesystem'"):
+            rl_config(inference={}, trainer={"model": {"lora": {}}}, weight_broadcast=section)
+
+
+def test_sft_in_memory_weight_broadcast_requires_inference():
     with pytest.raises(ValidationError, match="requires launcher-managed inference"):
-        SFTConfig.model_validate({"weight_broadcast": {"type": transport}})
+        SFTConfig.model_validate({"weight_broadcast": {"type": "modelexpress"}})
 
 
 def test_every_engine_runs_behind_a_router_on_the_backend_port():
@@ -3388,17 +3233,6 @@ def test_num_infer_nodes_total_disaggregated_and_zero():
     assert (cfg.infer_nodes_per_replica, cfg.num_infer_replicas) == (3, 2)
     assert cfg.placement()["engine-prefill"] == Placement(replicas=2, nodes=1, gpus_per_node=8)
     assert cfg.placement()["engine-decode"] == Placement(replicas=4, nodes=1, gpus_per_node=8)
-    from prime_rl.orchestrator.clients import wire_inference_client
-    from prime_rl.utils.wiring import Wiring
-
-    orchestrator = cfg.orchestrator_config()
-    _, roles = wire_inference_client(
-        orchestrator.model.client,
-        orchestrator.inference_metrics_roles,
-        orchestrator.inference,
-        Wiring.local(cfg.placement()),
-    )
-    assert (len(roles), roles.count("prefill"), roles.count("decode")) == (48, 16, 32)
 
     with pytest.raises(ValidationError, match="divisible"):
         rl_config(deployment={**MULTI_NODE_RL, "num_infer_nodes": 5}, inference=pd3, slurm={})
@@ -3452,7 +3286,7 @@ def test_launch_lists_the_ports_that_peers_reach():
         inference=PD_INFERENCE,
         trainer={"control": {}},
         orchestrator={"train": {"source": [{"env": {"taskset": {"id": "reverse-text"}}}]}},
-        weight_broadcast={"type": "nccl"},
+        weight_broadcast=MODELEXPRESS,
         slurm={},
     )
     launch = launch_of(config)
@@ -3465,7 +3299,9 @@ def test_launch_lists_the_ports_that_peers_reach():
         assert ports[engine.component]["nixl-side-channel"].count == engine.servers_per_node
     trainer = components["trainer"]
     assert ports["orchestrator"]["rollouts"].port == trainer.rollout_transport.port
-    assert ports["trainer"]["weight-broadcast"].port == trainer.weight_broadcast.port
+    assert ports["trainer"]["nixl-metadata"].port == trainer.weight_broadcast.metadata_port
+    assert ports["trainer"]["mx-manifest"].port == trainer.weight_broadcast.manifest_port
+    assert ports["modelexpress-server"]["grpc"].port == trainer.weight_broadcast.port
     assert ports["trainer"]["control"].port == trainer.control.port
     assert ports["trainer"]["rendezvous"].nodes == "first"
     pools = {key: ports[key]["broker"].port for key in components if key.startswith("envs/")}
@@ -3520,15 +3356,15 @@ def test_launch_lists_the_metrics_ports_of_the_services():
     from prime_rl.configs.base import Placement
 
     mooncake = {"type": "mooncake", "cpu": {"num_bytes": 1000}}
-    llmd = InferenceConfig(slurm={}, kv_cache_offload=mooncake, router={"type": "llm-d"})
-    launch = launch_of(llmd)
+    inference = InferenceConfig(slurm={}, kv_cache_offload=mooncake)
+    launch = launch_of(inference)
     metrics = {key: [port.port for port in where.ports if port.metrics] for key, where in launch.components.items()}
-    assert metrics["router"] == [llmd.components()["router"].prometheus_port]
+    assert metrics["router"] == [29000]
     assert metrics["mooncake"] == [9003]
-    assert metrics["engine"] == [llmd.engine_config().server.port]
+    assert metrics["engine"] == [inference.engine_config().server.port]
     # Peer engines reach the prefixes stored on a node through its Mooncake clients.
     client = next(port for port in launch.components["engine"].ports if port.name == "mooncake-client")
     assert (client.port, client.count) == (50052, 8)
-    # Without a configured port, the llm-d EPP serves its metrics on its default.
-    router = llmd.components()["router"].model_copy(update={"prometheus_port": None})
-    assert [port.port for port in router.ports(Placement()) if port.metrics] == [9090]
+    # A router without a metrics port lists only its client port.
+    router = inference.components()["router"].model_copy(update={"prometheus_port": None})
+    assert [port.port for port in router.ports(Placement()) if port.metrics] == []

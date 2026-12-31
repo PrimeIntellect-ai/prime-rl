@@ -4,7 +4,7 @@ from typing import Callable
 import pytest
 
 from tests.conftest import ProcessResult
-from tests.utils import check_no_error, shared_gpu_args
+from tests.utils import check_no_error, modelexpress_args, shared_gpu_args
 
 pytestmark = [pytest.mark.gpu, pytest.mark.slow]
 
@@ -47,6 +47,7 @@ def rl_process(
         "--run.name",
         RUN_NAME,
         *shared_gpu_args(),
+        *modelexpress_args(),
     ]
     return run_process(cmd, timeout=TIMEOUT)
 

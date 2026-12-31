@@ -79,6 +79,7 @@ from prime_rl.trainer.ngram_runtime import configure_ngram_runtime
 from prime_rl.trainer.parallel_dims import ParallelDims
 from prime_rl.trainer.utils import get_dcp_group
 from prime_rl.trainer.vlm import get_language_model, get_vision_encoder
+from prime_rl.utils.cp import CPLayout
 from prime_rl.utils.hf_loading import load_converted_state_dict, reject_quantized_weights
 from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import is_checkpoint_step_dir
@@ -459,6 +460,10 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         cp_blocker = model_cls.cp_blocker(model_config, config.cp)
         if cp_blocker is not None:
             raise ValueError(f"{model_config.model_type!r} cannot train with context parallelism: {cp_blocker}")
+        if config.cp_layout == "zigzag" and not model_cls.supports_zigzag_cp:
+            raise ValueError(
+                f"{model_config.model_type!r} does not support model.cp_layout = 'zigzag'; set it to 'contiguous'"
+            )
 
     if config.vlm is not None and custom_vlm_cls is None:
         raise ValueError(
@@ -716,6 +721,7 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
     if config.bf16_grad_transport:
         from prime_rl.trainer.distributed.bf16_grad_transport import use_bf16_grad_transport
+        from prime_rl.trainer.world import get_world
 
         groups = use_bf16_grad_transport(model, ranks_per_node=get_world().local_world_size)
         get_logger().info(f"FSDP reduce-scatters {len(groups)} parameter groups with BF16 gradient transport")
@@ -727,27 +733,30 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
     # the rest of the function handles only that
 
     transformer_blocks = list(language_model.layers)
-    next_transformer_blocks = transformer_blocks[1:] + [None]
+
+    def prefetch_targets(blocks: list[nn.Module], index: int) -> list[nn.Module]:
+        modules = []
+        for block in blocks[index + 1 : index + 1 + config.ep_prefetch_layers]:
+            modules.append(block)
+            mlp = getattr(block, "mlp", None)
+            if isinstance(mlp, MoE) and isinstance(mlp.router, FSDPModule):
+                modules.append(mlp.router)
+        return modules
 
     embed_module = getattr(language_model, "embed_tokens", None) or getattr(language_model, "embeddings", None)
     if embed_module is not None and len(language_model.layers) > 0:
         if shard_norm_and_lm_head:
             embed_module.set_modules_to_forward_prefetch([transformer_blocks[0]])
 
-    for transformer_block, next_transformer_block in zip(transformer_blocks, next_transformer_blocks):
-        if next_transformer_block is not None:
-            next_mlp = getattr(next_transformer_block, "mlp", None)
-            prefetch_modules = [next_transformer_block]
-            if isinstance(next_mlp, MoE) and isinstance(next_mlp.router, FSDPModule):
-                prefetch_modules.append(next_mlp.router)
-            transformer_block.set_modules_to_forward_prefetch(prefetch_modules)
+    for i, transformer_block in enumerate(transformer_blocks):
+        if targets := prefetch_targets(transformer_blocks, i):
+            transformer_block.set_modules_to_forward_prefetch(targets)
         elif final_module is not None and model.lm_head is not None:
             if shard_norm_and_lm_head:
                 transformer_block.set_modules_to_forward_prefetch([final_module, model.lm_head])
 
     # backward
     reversed_transformer_blocks = list(reversed(language_model.layers))
-    prev_transformer_blocks = reversed_transformer_blocks[1:] + [None]
 
     if final_module is not None and model.lm_head is not None and len(language_model.layers) > 0:
         last_transformer_block = reversed_transformer_blocks[0]
@@ -761,13 +770,9 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         else:
             model.set_modules_to_backward_prefetch(prefetch_modules)
 
-    for transformer_block, prev_transformer_block in zip(reversed_transformer_blocks, prev_transformer_blocks):
-        if prev_transformer_block is not None:
-            prev_mlp = getattr(prev_transformer_block, "mlp", None)
-            prefetch_modules = [prev_transformer_block]
-            if isinstance(prev_mlp, MoE) and isinstance(prev_mlp.router, FSDPModule):
-                prefetch_modules.append(prev_mlp.router)
-            transformer_block.set_modules_to_backward_prefetch(prefetch_modules)
+    for i, transformer_block in enumerate(reversed_transformer_blocks):
+        if targets := prefetch_targets(reversed_transformer_blocks, i):
+            transformer_block.set_modules_to_backward_prefetch(targets)
         elif embed_module is not None:
             if shard_norm_and_lm_head:
                 transformer_block.set_modules_to_backward_prefetch([embed_module])
@@ -804,13 +809,13 @@ def initialize_from_scratch(model: nn.Module, seed: int) -> None:
         )
 
 
-def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig):
-    device = "cuda"
-    model.to_empty(device=device)
-    torch.distributed.barrier()
+def load_dcp_from_hf(model: nn.Module, config: TrainerModelConfig, *, materialize: bool = True):
+    if materialize:
+        model.to_empty(device="cuda")
+        torch.distributed.barrier()
 
-    # Must run before any weight loading: reinit can zero persistent buffers that ship in checkpoints
-    model.init_buffers_post_meta()
+        # Must run before any weight loading: reinit can zero persistent buffers that ship in checkpoints
+        model.init_buffers_post_meta()
 
     logger = get_logger()
     if not Path(config.name).exists():
@@ -1235,6 +1240,9 @@ def forward(
     # True when seq_lens holds the full pre-CP-shard document boundaries
     # (kept global because documents can straddle the shard cut).
     seq_lens_are_pre_shard: bool = False,
+    # How the trainer cut the row across the CP ranks. Passed only when not contiguous: setup refuses any other
+    # layout for a model that does not take it.
+    cp_layout: CPLayout = "contiguous",
 ) -> PrimeLmOutput:
     kwargs = {
         "input_ids": input_ids,
@@ -1251,6 +1259,8 @@ def forward(
 
     kwargs["seq_lens"] = seq_lens
     kwargs["seq_lens_are_pre_shard"] = seq_lens_are_pre_shard
+    if cp_layout != "contiguous":
+        kwargs["cp_layout"] = cp_layout
 
     if routed_experts is not None:
         kwargs["routed_experts"] = routed_experts

@@ -71,6 +71,10 @@ def episode_kind(rec: dict) -> str:
     return (run.get("work") or {}).get("type") or run.get("type") or "eval"
 
 
+def trace_count(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
 def summarize_episode(line: int, rec: dict, offset: int | None = None, *, series: bool = True) -> dict:
     """One index row: what the table, the filters, the chart and the sort need.
 
@@ -90,7 +94,7 @@ def summarize_episode(line: int, rec: dict, offset: int | None = None, *, series
     metric_parts: dict[str, list[float]] = {}
     timing: dict[str, float] = {}
     for trace in traces:
-        branches += trace.get("num_branches") or 0
+        branches += trace_count(trace.get("num_branches")) or 0
         # skip reward-less seats (e.g. a judge) in the episode mean
         if trace.get("rewards") and isinstance(trace.get("reward"), (int, float)):
             rewards.append(trace["reward"])
@@ -130,7 +134,7 @@ def summarize_episode(line: int, rec: dict, offset: int | None = None, *, series
         "advantage": sum(advantages) / len(advantages) if advantages else None,
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,
-        "turns": rec.get("num_turns"),
+        "turns": trace_count(rec.get("num_turns")),
         "branches": branches,
         "stop_condition": stop_condition,
         "truncated": truncated,

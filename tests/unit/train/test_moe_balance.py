@@ -462,6 +462,13 @@ def test_moe_balance_config_parsing_and_validators():
     with pytest.raises(ValidationError, match="unfrozen MoE routers"):
         SFTTrainerConfig(model={"freeze_moe_router": True, "moe_balance": {"type": "quantile"}})
 
+    # Token-chunked checkpointing runs each MoE layer per chunk, which only pure bias updates allow
+    chunked = {"token_chunk_size": 8192}
+    SFTTrainerConfig(model={"ac": chunked, "moe_balance": {"type": "quantile", "seq_aux_coeff": 0.0}})
+    for balance in ({"type": "quantile"}, {"type": "smebu", "lei_coeff": 1e-3}):
+        with pytest.raises(ValidationError, match="token_chunk_size does not support"):
+            SFTTrainerConfig(model={"ac": chunked, "moe_balance": balance})
+
     # RL rejects model.moe_balance
     with pytest.raises(ValidationError, match="supervised training"):
         TrainerConfig(model={"moe_balance": {"type": "aux_loss_free"}})

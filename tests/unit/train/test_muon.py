@@ -18,6 +18,8 @@ from prime_rl.configs.components.trainer.optim import (
     DimuonConfig,
     MuonConfig,
     NewtonSchulzConfig,
+    RLDimuonConfig,
+    RLMuonConfig,
 )
 from prime_rl.configs.components.trainer.pretrain import PretrainDimuonConfig
 from prime_rl.trainer.models.fusions import apply_model_fusions
@@ -112,6 +114,9 @@ def test_newton_schulz_singular_values(name, tolerance):
 
 
 def test_config_validation():
+    assert MuonConfig().update_rms == 0.18
+    with pytest.raises(ValidationError, match="update_rms"):
+        MuonConfig(update_rms=0)
     # NewtonSchulzConfig rejects non-5 steps with method="default"
     with pytest.raises(ValidationError):
         NewtonSchulzConfig(method="default", steps=6)
@@ -119,31 +124,36 @@ def test_config_validation():
     dimuon = DimuonConfig()
     assert dimuon.type == "dimuon"
     assert dimuon.mu == 0.9
+    assert dimuon.update_rms == 0.18
     assert dimuon.newton_schulz == NewtonSchulzConfig(method="polar_express", steps=5, dtype="fp16")
     assert dimuon.bf16_momentum is False
     assert PretrainDimuonConfig().type == "dimuon"
 
     # Full offload rejects Dimuon, Sinkhorn embeddings, bf16_momentum, and fp16 Newton-Schulz
     with pytest.raises(ValidationError, match="Dimuon"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=DimuonConfig())
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=RLDimuonConfig())
     with pytest.raises(ValidationError, match="Sinkhorn"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(sinkhorn_embeddings=True))
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=RLMuonConfig(sinkhorn_embeddings=True))
     with pytest.raises(ValidationError, match="bf16_momentum"):
-        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=MuonConfig(bf16_momentum=True))
+        TrainerConfig(model=TrainerModelConfig(offload="full"), optim=RLMuonConfig(bf16_momentum=True))
     with pytest.raises(ValidationError, match="bf16"):
         TrainerConfig(
             model=TrainerModelConfig(offload="full"),
-            optim=MuonConfig(newton_schulz=NewtonSchulzConfig(method="polar_express", steps=6, dtype="fp16")),
+            optim=RLMuonConfig(newton_schulz=NewtonSchulzConfig(method="polar_express", steps=6, dtype="fp16")),
         )
     # Full offload accepts bf16 Muon with DeepSeek-V4.1 quintic schedule
     valid = TrainerConfig(
         model=TrainerModelConfig(offload="full"),
-        optim=MuonConfig(
+        optim=RLMuonConfig(
+            update_rms=0.20,
             decay_norms=False,
             newton_schulz=NewtonSchulzConfig(method="quintic", steps=8, refine_steps=2, dtype="bf16"),
         ),
     )
     assert valid.optim.type == "muon"
+    assert valid.optim.update_rms == 0.20
+    assert valid.optim.offload_defer_momentum is True
+    assert MuonConfig(offload_defer_momentum=False).offload_defer_momentum is False
 
 
 def test_lr_ratios_scale_each_packed_matrix_of_a_row_shard():

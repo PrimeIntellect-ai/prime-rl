@@ -1,3 +1,4 @@
+import atexit
 import bisect
 import copy
 import gc
@@ -7,6 +8,7 @@ import math
 import queue
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -105,7 +107,7 @@ from prime_rl.utils.pathing import (
     marker_exists,
     try_rmtree,
 )
-from prime_rl.utils.utils import register_exit_callback
+from prime_rl.utils.utils import exit_now, register_exit_callback
 from prime_rl.utils.weights import resolve_fqn
 
 EXIT_WAIT_TIMEOUT_SECONDS = 600
@@ -843,9 +845,6 @@ def _broadcast_from_master(fn: Callable[[], bytes | None], *, error_context: str
 class CheckpointManager:
     """Saves and loads trainer checkpoints. Every step directory also holds the ``ModelFiles``."""
 
-    _stopping = False
-    _closed = False
-
     def __init__(
         self,
         output_dir: Path,
@@ -869,10 +868,10 @@ class CheckpointManager:
         self.writer: ThreadPoolExecutor | None = None
         self.write_group: torch.distributed.ProcessGroup | None = None
         self.pending: PendingSave | None = None
-        self.busy = 0
-        """How many saves, waits, and closes are running; a stop signal waits for them."""
-        self.stop_signal: int | None = None
+        self._work = threading.RLock()
+        """Held by a save, wait, or close. A stop takes it to finish the checkpoint, and keeps it."""
         self._stopping = False
+        self._stop_deferred = False
         self._closed = False
         # The master deletes past checkpoints in its own thread
         self.deleter: ThreadPoolExecutor | None = None
@@ -1456,22 +1455,45 @@ class CheckpointManager:
 
     def finish_on_sigterm(self) -> None:
         """On SIGTERM, finish the checkpoint in flight (a save in progress or a background write) and its uploads to
-        ``ckpt.remote``, then exit with 143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it."""
+        ``ckpt.remote``, then exit with 143. A launcher gives the trainer ``ckpt.stop_grace_s`` for it.
+
+        A thread does it: Python runs signal handlers only between the main thread's bytecodes, and the main thread can
+        be inside a collective, or waiting for the inference engines to join, that never returns. If the main thread does
+        run the handler, it leaves the training loop and waits for the thread at its exit."""
+        wakeup, on_signal = socket.socketpair()
+        on_signal.setblocking(False)
+        stop = threading.Thread(target=self._stop_on_sigterm, args=(wakeup, on_signal), daemon=True, name="stop")
+        stop.start()
+
+        def wait_for_stop() -> bool:
+            if self._stopping:
+                stop.join()
+            return False
+
+        register_exit_callback(wait_for_stop)
         signal.signal(signal.SIGTERM, self._on_stop_signal)
+        signal.set_wakeup_fd(on_signal.fileno(), warn_on_full_buffer=False)
+
+    def _stop_on_sigterm(self, wakeup: socket.socket, on_signal: socket.socket) -> None:
+        # Holds ``on_signal`` too: the wakeup fd is only its number, so it must not be collected.
+        while signal.SIGTERM not in wakeup.recv(64):
+            pass
+        try:
+            with self._finishing():
+                self._stop()
+        finally:
+            exit_now(128 + signal.SIGTERM)
 
     def _on_stop_signal(self, signum: int, frame: Any) -> None:
         if self._stopping:
             return
-        if self.busy:
-            # The save, wait, or close that runs stops the process when it finishes
-            self.stop_signal = signum
-            return
-        self._stop(signum)
-
-    def _stop(self, signum: int) -> None:
         self._stopping = True
-        if signal.getsignal(signal.SIGTERM) == self._on_stop_signal:
-            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if self._work._is_owned():
+            self._stop_deferred = True
+            return
+        raise SystemExit(128 + signum)
+
+    def _stop(self) -> None:
         if self.pending is not None:
             self.logger.warning(f"Stopping: finishing the checkpoint of step {self.pending.step} first")
         if self.sync is not None:
@@ -1480,20 +1502,18 @@ class CheckpointManager:
             self.close()
         except Exception as error:
             self.logger.error(f"Stopping without a finished checkpoint: {error}")
-        self.logger.warning(f"Stopping on signal {signum}")
-        raise SystemExit(128 + signum)
+        self.logger.warning("Stopping on SIGTERM")
+        # The monitors deliver what they have queued in their exit hooks
+        atexit._run_exitfuncs()
 
     @contextmanager
     def _finishing(self):
         """Run a save, wait, or close to its end, even when a stop signal arrives during it."""
-        self.busy += 1
-        try:
+        with self._work:
             yield
-        finally:
-            self.busy -= 1
-        if not self.busy and self.stop_signal is not None:
-            signum, self.stop_signal = self.stop_signal, None
-            self._stop(signum)
+        if self._stop_deferred and not self._work._is_owned():
+            self._stop_deferred = False
+            raise SystemExit(128 + signal.SIGTERM)
 
     def _check_resumed_base(self, read_manifest: Callable[[], bytes | None], label: str) -> bool:
         """Whether a LoRA step resumes on the base loaded from ``model.name``, so the step's own copy of the base, if

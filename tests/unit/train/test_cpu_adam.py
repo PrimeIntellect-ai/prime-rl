@@ -249,7 +249,7 @@ def test_native_cpu_muon_kernels_match_python_reference():
     shapes = [(17,), (33, 65), (257, 129)]
     gradient_dtypes = [torch.bfloat16, torch.float32, torch.bfloat16]
     mus = [0.95, 0.9, 0.95]
-    for update_momentum in (True, False):
+    for update_momentum, defer in ((True, False), (True, True), (False, False)):
         momentums = [torch.randn(shape) for shape in shapes]
         expected_momentums = [momentum.clone() for momentum in momentums]
         sums = [torch.empty(shape, dtype=torch.bfloat16) for shape in shapes]
@@ -267,7 +267,8 @@ def test_native_cpu_muon_kernels_match_python_reference():
                 [micro_step == 0] * len(shapes),
                 mus,
                 gradient_scale=0.37,
-                update_momentum=update_momentum,
+                update_momentum=update_momentum and (not defer or micro_step == 2),
+                momentum_from_sum=defer and micro_step == 2,
                 squared_norms=squared_norms if micro_step == 2 else None,
                 write_updates=[dtype == torch.bfloat16 for dtype in gradient_dtypes] if write else None,
                 nesterov=[True, False, True] if write else None,
@@ -275,7 +276,11 @@ def test_native_cpu_muon_kernels_match_python_reference():
             for index, (grad, mu) in enumerate(zip(originals, mus)):
                 previous = expected_sums[index].float() if micro_step else torch.zeros(shapes[index])
                 expected_sums[index] = (previous + grad.float()).bfloat16()
-                if update_momentum:
+                if defer:
+                    if micro_step == 2:
+                        expected_momentums[index] = expected_momentums[index] * mu + expected_sums[index].float() * 0.37
+                    torch.testing.assert_close(momentums[index], expected_momentums[index], rtol=0, atol=0)
+                elif update_momentum:
                     # The momentum takes the BF16 sum's increment
                     decay = mu if micro_step == 0 else 1.0
                     increment = expected_sums[index].float() - previous

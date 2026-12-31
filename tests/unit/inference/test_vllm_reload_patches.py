@@ -36,11 +36,17 @@ def test_moe_runner_loads_score_correction_bias(monkeypatch):
     monkey_patch_moe_runner_loads_score_correction_bias()
     assert MoERunner.load_weights is patched
 
-    runner = SimpleNamespace(routed_experts=_RoutedExperts(with_bias=True))
+    runner = torch.nn.Module()
+    runner.router, runner.routed_experts = torch.nn.Module(), _RoutedExperts(with_bias=True)
+    runner.router.e_score_correction_bias = runner.routed_experts.e_score_correction_bias
     weights = [("w13_weight", torch.ones(2, 2)), ("e_score_correction_bias", torch.tensor([0.5, -0.5]))]
     loaded = list(MoERunner.load_weights(runner, iter(weights)))
 
-    assert loaded == ["routed_experts.w13_weight", "routed_experts.e_score_correction_bias"]
+    assert loaded == [
+        "routed_experts.w13_weight",
+        "router.e_score_correction_bias",
+        "routed_experts.e_score_correction_bias",
+    ]
     assert runner.routed_experts.seen == ["w13_weight"]
     torch.testing.assert_close(runner.routed_experts.e_score_correction_bias, torch.tensor([0.5, -0.5]))
 

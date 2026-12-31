@@ -112,21 +112,37 @@ class NGramHasher(nn.Module, ABC):
         multipliers: Int[Tensor, "tables max_ngram_size"],
         sizes: Int[Tensor, "tables heads"],
         offsets: Int[Tensor, "tables heads"],
+        tok_idx: Int[Tensor, "tokens"] | None = None,
+        cp_order: Int[Tensor, "sequence"] | None = None,
     ) -> Int[Tensor, "tokens tables heads"]:
-        sequence_tokens, local_positions = self.gather_sequence(input_ids)
+        sequence_tokens, local_positions = self.gather_sequence(input_ids, tok_idx, cp_order)
         ngram_tokens = self.ngram_tokens(sequence_tokens, local_positions, cu_seqlens)
         ngram_hashes = self.hash_ngrams(ngram_tokens, multipliers)
         return self.table_rows(ngram_hashes, sizes, offsets)
 
     def gather_sequence(
-        self, input_ids: Int[Tensor, "batch seq"]
+        self,
+        input_ids: Int[Tensor, "batch seq"],
+        tok_idx: Int[Tensor, "tokens"] | None = None,
+        cp_order: Int[Tensor, "sequence"] | None = None,
     ) -> tuple[Int[Tensor, "sequence"], Int[Tensor, "tokens"]]:
+        """The whole row's tokens in row order, and the row position of each token this rank holds.
+
+        `tok_idx` and `cp_order` come from a model that knows how the trainer cut the row (its packed context):
+        the row positions this rank holds, and the permutation that puts the CP all-gather back in row order
+        (None when it already is). Without them the rank holds one contiguous shard.
+        """
+        cp = self.cp_context
         local_token_count = input_ids.numel()
-        if self.cp_context.cp_enabled:
-            input_ids = gather_for_cp_wo_grad(input_ids, self.cp_context.cp_world_size, self.cp_context.cp_group)
-        local_start = self.cp_context.cp_rank * local_token_count
-        local_positions = torch.arange(local_start, local_start + local_token_count, device=input_ids.device)
-        return input_ids.reshape(-1).long(), local_positions
+        if cp.cp_enabled:
+            input_ids = gather_for_cp_wo_grad(input_ids, cp.cp_world_size, cp.cp_group)
+        sequence = input_ids.reshape(-1).long()
+        if cp_order is not None:
+            sequence = sequence[cp_order]
+        if tok_idx is None:
+            local_start = cp.cp_rank * local_token_count
+            tok_idx = torch.arange(local_start, local_start + local_token_count, device=sequence.device)
+        return sequence, tok_idx
 
     def ngram_tokens(
         self, sequence_tokens: Int[Tensor, "sequence"], local_positions: Int[Tensor, "tokens"], cu_seqlens: torch.Tensor
@@ -193,14 +209,20 @@ class NGramEmbeddings(nn.Module):
         for layer_index, table_index in self.table_indices.items():
             self.tables[str(layer_index)].set_layout(*self.hasher.build_layout(table_index))
 
-    def hash(self, input_ids: torch.Tensor, cu_seqlens: torch.Tensor) -> torch.Tensor | None:
+    def hash(
+        self,
+        input_ids: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        tok_idx: torch.Tensor | None = None,
+        cp_order: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
         if not self.tables:
             return None
         tables = [self.tables[str(layer_index)] for layer_index in self.hash_positions]
         multipliers, sizes, offsets = (
             torch.stack([getattr(table, name) for table in tables]) for name in LAYOUT_BUFFERS
         )
-        return self.hasher(input_ids, cu_seqlens, multipliers, sizes, offsets)
+        return self.hasher(input_ids, cu_seqlens, multipliers, sizes, offsets, tok_idx, cp_order)
 
     def start(self, ngram_ids: torch.Tensor | None) -> "NGramRows":
         """Start every table's lookup now, before the first layer; `NGramRows.embed` reads a layer's rows.

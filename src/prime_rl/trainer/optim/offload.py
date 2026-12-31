@@ -90,8 +90,8 @@ class GradientOffloadManager:
     """Full-offload gradient pipeline with pageable FP32 accumulators and bounded pinned transfer buffers.
 
     Parameters in ``momentum_targets`` (model parameter id -> CPU momentum and its factor mu, for Muon) have no FP32
-    accumulator: each gradient goes straight into the momentum (``mu * momentum`` with the step's first one), scaled
-    by the step's gradient scale, and a BF16 sum of the gradients is kept for the Nesterov term and clipping. A step
+    accumulator. The BF16 gradient sum serves both Nesterov and clipping. By default the complete sum updates
+    momentum once during the final backward. With ``defer_momentum=False`` each change in the sum updates momentum. A step
     begun without optimizer overlap (e.g. the warmup, which discards its gradients) leaves the momenta alone and keeps
     only the BF16 sums.
     """
@@ -100,6 +100,7 @@ class GradientOffloadManager:
         self,
         chunks: list[list[nn.Parameter]],
         dp_replicate: int,
+        grad_budget_bytes: int,
         buffer_count: int,
         max_inflight_backwards: int,
         timeout_seconds: float,
@@ -113,10 +114,12 @@ class GradientOffloadManager:
         progress_callback: Callable[[int | None], None] | None = None,
         input_stager: OffloadedMuon | None = None,
         num_threads: int | None = None,
+        defer_momentum: bool = True,
     ):
         momentum_targets = momentum_targets or {}
         self._chunks = chunks
         self._supports_overlap = supports_overlap
+        self._defer_momentum = defer_momentum and supports_overlap
         # Called with each parameter's id once its final-backward gradient is accumulated. The optimizer it serves
         # steps during backward but corrects for clipping afterwards, so clipping stays allowed.
         self._param_ready_callback = param_ready_callback
@@ -210,6 +213,8 @@ class GradientOffloadManager:
             )
 
         self._d2h_stream = torch.cuda.Stream()
+        self._grad_budget_bytes = grad_budget_bytes
+        self._pending_grad_bytes = 0
         self._transfer_requests: queue.SimpleQueue[_GradientTransferRequest | _BackwardBoundaryTask | None] = (
             queue.SimpleQueue()
         )
@@ -332,6 +337,7 @@ class GradientOffloadManager:
         return (
             f"step={self._step_generation}, backward={self._backward_generation}, "
             f"pending_gradients={len(pending)}, pending_sample={pending[:8]}, "
+            f"pending_grad_bytes={self._pending_grad_bytes}, grad_budget_bytes={self._grad_budget_bytes}, "
             f"completed_chunks={self._completed_chunks}/{len(self._chunks)}, "
             f"scheduled_chunks={len(self._scheduled_chunks)}, "
             f"free_d2h_slots={self._total_free_slot_count(self._free_input_slots)}/"
@@ -418,6 +424,10 @@ class GradientOffloadManager:
             if isinstance(task, _BackwardBoundaryTask):
                 if task.final_backward:
                     for param_id in task.missing_param_ids:
+                        # An earlier microbatch used this matrix but the last one may have skipped it.
+                        buffer = self._buffers[param_id]
+                        if self._defer_momentum and buffer.momentum is not None and buffer.initialized:
+                            buffer.momentum.mul_(buffer.mu).add_(buffer.accumulator, alpha=self._accumulation_scale)
                         self._mark_final_param_ready(param_id)
                 continue
             batch = [task]
@@ -452,7 +462,8 @@ class GradientOffloadManager:
             staged_slots: dict[int, torch.cuda.Event] = {}
             if momentum_indices:
                 # A final-backward gradient completes its sum: the clipping norm takes the sum's squares from here.
-                final = any(batch[index].request.final_backward for index in momentum_indices)
+                # Each backward ends with a boundary task, which also ends the batch.
+                final = task.request.final_backward
                 squared_norms = torch.zeros(len(momentum_indices), dtype=torch.float64) if final else None
                 write_updates = nesterov = None
                 if final and self._input_stager is not None and self._input_stager.active():
@@ -470,7 +481,8 @@ class GradientOffloadManager:
                     [not buffers[index].initialized for index in momentum_indices],
                     [buffers[index].mu for index in momentum_indices],
                     gradient_scale=self._accumulation_scale,
-                    update_momentum=self._momentum_in_backward,
+                    update_momentum=self._momentum_in_backward and (not self._defer_momentum or final),
+                    momentum_from_sum=self._defer_momentum and final,
                     squared_norms=squared_norms,
                     write_updates=write_updates,
                     nesterov=nesterov,
@@ -518,6 +530,7 @@ class GradientOffloadManager:
                         raise RuntimeError(
                             f"Gradient generation {generation} disappeared before its transfer completed"
                         )
+                    self._pending_grad_bytes -= request.local_grad.nbytes
                     buffer.pending_generations.remove(generation)
                     buffer.initialized = True
                     buffer.pending = bool(buffer.pending_generations)
@@ -649,6 +662,13 @@ class GradientOffloadManager:
                     raise RuntimeError(
                         f"Gradient event window exhausted before an older contribution drained ({self._diagnostics()})"
                     )
+                # The pinned slots only bound copies already scheduled. Queued requests still hold GPU gradients.
+                # Let one oversized gradient through when the queue is empty.
+                if self._grad_budget_bytes:
+                    available = max(0, self._grad_budget_bytes - local_grad.nbytes)
+                    if self._pending_grad_bytes > available:
+                        self._wait_for(lambda: self._pending_grad_bytes <= available, "gradient offload budget")
+                self._pending_grad_bytes += local_grad.nbytes
                 buffer.pending = True
                 buffer.pending_generations.add(generation)
                 buffer.pending_step, buffer.pending_backward = min(buffer.pending_generations)
@@ -848,8 +868,10 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self,
         optimizer: Optimizer,
         master_weights: dict[int, _MasterWeight],
+        grad_budget_bytes: int,
         dp_replicate: int = 1,
         matrix_partitions: dict[torch.Tensor, tuple[int, ...]] | None = None,
+        defer_momentum: bool = True,
     ):
         """``matrix_partitions`` maps each packed model parameter to the row counts of its matrices (Muon)."""
         self.optimizer = optimizer
@@ -898,6 +920,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self._gradient_manager = GradientOffloadManager(
             [[master_weights[id(param)].model_param for param in chunk] for chunk in self._chunks],
             dp_replicate,
+            grad_budget_bytes=grad_budget_bytes,
             buffer_count=self._TRANSFER_BUFFER_COUNT,
             max_inflight_backwards=self._MAX_INFLIGHT_BACKWARDS,
             timeout_seconds=self._TIMEOUT_SECONDS,
@@ -909,6 +932,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
             param_ready_callback=self._muon_param_ready if self._muon else None,
             progress_callback=self._muon_progress if self._muon else None,
             input_stager=self._offloaded_muon,
+            defer_momentum=defer_momentum,
             num_threads=num_threads,
         )
 
@@ -919,7 +943,7 @@ class FullCPUOffloadOptimizer(OffloadOptimizer):
         self._offloaded_muon.progress(param_id, self._gradient_manager)
 
     def _muon_momentum_targets(self) -> dict[int, tuple[torch.Tensor, float]]:
-        """Muon matrices accumulate their gradients straight into their momentum (see GradientOffloadManager)."""
+        """Map Muon matrices to the CPU momentum buffers used by GradientOffloadManager."""
         return {
             id(self._master_weights[id(param)].model_param): (self.optimizer.state[param]["momentum"], group["mu"])
             for group in self.optimizer.param_groups

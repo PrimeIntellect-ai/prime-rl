@@ -18,8 +18,8 @@ from prime_rl.configs.blocks.deployment import BaseMultiNodeDeploymentConfig, Ba
 from prime_rl.configs.blocks.endpoints import InferenceEndpoints
 from prime_rl.configs.blocks.slurm import SlurmConfig
 from prime_rl.configs.blocks.weight_broadcast import (
-    FileSystemWeightBroadcastConfig,
-    NCCLWeightBroadcastSection,
+    WeightBroadcastSection,
+    resolve_weight_broadcast,
     weight_broadcast_config,
 )
 from prime_rl.configs.components.engine import (
@@ -40,8 +40,8 @@ from prime_rl.configs.components.mooncake import MooncakeMasterConfig, mooncake_
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
 from prime_rl.configs.components.router import RouterConfig
 from prime_rl.configs.components.trainer.base import SupervisedTrainerSection
-from prime_rl.configs.components.trainer.model import FROZEN_ENGRAM_MODELEXPRESS_ERROR
-from prime_rl.configs.entrypoints.inference import InferenceSection, engine_endpoints
+from prime_rl.configs.components.trainer.model import validate_frozen_engram_tables
+from prime_rl.configs.entrypoints.inference import InferenceSection
 
 
 class SupervisedSingleNodeDeploymentConfig(BaseSingleNodeDeploymentConfig):
@@ -131,12 +131,25 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     @model_validator(mode="after")
     def validate_weight_broadcast_inference(self):
+        if self.weight_broadcast is not None:
+            self.weight_broadcast = self.resolve_weight_broadcast()
         if self.weight_broadcast is not None and self.weight_broadcast.type != "filesystem" and self.inference is None:
             raise ValueError(
                 f"{self.weight_broadcast.type} weight broadcast requires launcher-managed inference. "
                 "Add an [inference] block or set weight_broadcast.type = 'filesystem'."
             )
         return self
+
+    @property
+    def sends_adapter(self) -> bool:
+        """Whether inference gets the bare LoRA adapter instead of full weights."""
+        lora = self.model.lora
+        return lora is not None and not lora.merge_for_inference
+
+    def resolve_weight_broadcast(self) -> WeightBroadcastSection:
+        return resolve_weight_broadcast(
+            self.weight_broadcast, self.sends_adapter, has_inference=self.inference is not None
+        )
 
     @property
     def inference_world_size(self) -> int:
@@ -185,11 +198,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
         if self.eval is None:
             return None
         inference = (
-            InferenceEndpoints(
-                router_port=self.inference.server.port,
-                router_host=self.inference.server.host,
-                engines=engine_endpoints(self.engine_configs()),
-            )
+            InferenceEndpoints(router_port=self.inference.server.port, router_host=self.inference.server.host)
             if self.inference is not None
             else None
         )
@@ -325,32 +334,27 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 raise ValueError("[inference] is only used for online evals — add an [eval] block or remove it.")
             return self
 
-        lora = self.model.lora
-        sends_adapter = lora is not None and not lora.merge_for_inference
-        if sends_adapter and self.inference is None:
+        if self.sends_adapter and self.inference is None:
             warnings.warn(
                 "LoRA is enabled, but inference is not configured. When manually starting the inference server, "
                 "make sure to set --enable_lora and --max-lora-rank.",
                 stacklevel=2,
             )
 
-        if self.weight_broadcast is None:
-            if sends_adapter or self.inference is None:
-                self.weight_broadcast = FileSystemWeightBroadcastConfig()
-            else:
-                self.weight_broadcast = NCCLWeightBroadcastSection()
-        if self.weight_broadcast.type != "filesystem" and sends_adapter:
+        self.weight_broadcast = self.resolve_weight_broadcast()
+        if self.weight_broadcast.type != "filesystem" and self.sends_adapter:
             raise ValueError(
                 "LoRA training is not yet supported with in-memory weight broadcast. "
                 "Set weight_broadcast.type = 'filesystem', or model.lora.merge_for_inference = true."
             )
-        if self.model.freeze_engram_tables and self.weight_broadcast.type == "modelexpress":
-            raise ValueError(FROZEN_ENGRAM_MODELEXPRESS_ERROR)
 
         if self.inference is not None:
-            reject_derived_endpoints(
-                self.eval.client, self.eval.inference_metrics_roles, "eval.client", "eval.inference_metrics_roles"
+            validate_frozen_engram_tables(
+                self.model,
+                self.inference.vllm.model,
+                "Export the step with tools/convert_dcp_to_bf16.py and set model.name to the export.",
             )
+            reject_derived_endpoints(self.eval.client, "eval.client")
             self.inference.reject_num_replicas()
             if self.inference.deployment.type == "disaggregated":
                 raise ValueError("Online evals do not support a disaggregated inference.deployment.")
@@ -393,9 +397,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
                 "Online evals are configured without an [inference] block - the launcher will not "
                 f"start an inference server. Make sure one is running at eval.client.base_url "
                 f"({self.eval.client.base_url}) with weight_broadcast.type = 'filesystem', "
-                "otherwise the online-eval process will hang waiting for it. If a router fronts the "
-                "deployment, set eval.client.admin_base_url to the engine URLs - admin ops "
-                "(pause/update_weights/resume) must bypass the router.",
+                "behind a prl-router, otherwise the online-eval process will hang waiting for it.",
                 stacklevel=2,
             )
             return self

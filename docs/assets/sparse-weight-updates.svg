@@ -1,0 +1,60 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="t">A full and a sparse weight update on the same time axis</title>
+<desc id="d">INTELLECT-4. Full update: the trainer is blocked for 3.92 seconds and the engines are paused for 2.63 of them. Sparse update: the trainer is blocked for 1.08 seconds, the engines read the changes for 0.45 seconds while they serve, and are paused for 0.18 seconds.</desc>
+<style>
+.bg{fill:#fff;stroke:#d5dcd8}.ink{fill:#0b0f0c}.dim{fill:#5b6660}.busy{fill:#e6ebe8}.wait{fill:#f5b94e}.stop{fill:#e5484d}.new{fill:#00a86b}.peer{fill:#cfe0fb}.all{fill:#fbe3b5}
+.on{fill:#fff}.onwait{fill:#0b0f0c}.stoptext{fill:#c92f36}.newtext{fill:#00804f}.line{stroke:#d5dcd8}.box{fill:none;stroke:#b9c3be}.arrow{fill:none;stroke:#00a86b}.ask{fill:none;stroke:#5b6660}
+@media (prefers-color-scheme:dark){
+.bg{fill:#0d1117;stroke:#30363d}.ink{fill:#e9eef2}.dim{fill:#9aa5ae}.busy{fill:#272e36}.wait{fill:#d79a34}.stop{fill:#f0585d}.new{fill:#1fbf82}.peer{fill:#23406e}.all{fill:#594318}
+.on,.onwait{fill:#0d1117}.stoptext{fill:#ff7b7f}.newtext{fill:#3fd69b}.line{stroke:#30363d}.box{stroke:#4a535c}.arrow{stroke:#1fbf82}.ask{stroke:#9aa5ae}}
+</style>
+<rect x=".5" y=".5" width="959" height="399" rx="10" class="bg"/>
+<text x="28" y="42" font-size="20" class="ink" font-weight="600">Full update</text>
+<text x="932" y="42" font-size="17" class="stoptext" text-anchor="end" font-weight="600">Trainer blocked 3.92 s, engines paused 2.63 s</text>
+<text x="28" y="83" font-size="16" class="ink">Trainer</text>
+<text x="28" y="127" font-size="16" class="ink">Engines</text>
+<rect x="116" y="58" width="88" height="36" rx="4" class="busy"/>
+<text x="160" y="81.5" font-size="15" class="dim" text-anchor="middle">trains</text>
+<rect x="206" y="58" width="556.64" height="36" rx="4" class="wait"/>
+<text x="484.32" y="81.5" font-size="15" class="onwait" text-anchor="middle" font-weight="600">sends all weights</text>
+<rect x="764.64" y="58" width="167.36" height="36" rx="4" class="busy"/>
+<text x="848.32" y="81.5" font-size="15" class="dim" text-anchor="middle">trains the next step</text>
+<rect x="116" y="102" width="265.5" height="36" rx="4" class="busy"/>
+<text x="248.75" y="125.5" font-size="15" class="dim" text-anchor="middle">serve old weights</text>
+<rect x="383.5" y="102" width="373.46" height="36" rx="4" class="stop"/>
+<text x="570.23" y="125.5" font-size="15" class="on" text-anchor="middle" font-weight="600">paused</text>
+<rect x="758.96" y="102" width="173.04" height="36" rx="4" class="busy"/>
+<text x="845.48" y="125.5" font-size="15" class="dim" text-anchor="middle">serve new weights</text>
+<path d="M28 162L932 162" class="line" stroke-width="1"/>
+<text x="28" y="200" font-size="20" class="ink" font-weight="600">Sparse update</text>
+<text x="932" y="200" font-size="17" class="newtext" text-anchor="end" font-weight="600">Trainer blocked 1.08 s, engines paused 0.18 s</text>
+<text x="28" y="241" font-size="16" class="ink">Trainer</text>
+<text x="28" y="285" font-size="16" class="ink">Engines</text>
+<rect x="116" y="216" width="88" height="36" rx="4" class="busy"/>
+<text x="160" y="239.5" font-size="15" class="dim" text-anchor="middle">trains</text>
+<rect x="206" y="216" width="153.36" height="36" rx="4" class="wait"/>
+<text x="282.68" y="239.5" font-size="15" class="onwait" text-anchor="middle" font-weight="600">finds changes</text>
+<rect x="361.36" y="216" width="570.64" height="36" rx="4" class="busy"/>
+<text x="646.68" y="239.5" font-size="15" class="dim" text-anchor="middle">trains the next step</text>
+<rect x="116" y="260" width="305.26" height="36" rx="4" class="busy"/>
+<text x="268.63" y="283.5" font-size="15" class="dim" text-anchor="middle">serve old weights</text>
+<rect x="423.26" y="260" width="25.56" height="36" rx="4" class="stop"/>
+<rect x="450.82" y="260" width="481.18" height="36" rx="4" class="busy"/>
+<text x="691.41" y="283.5" font-size="15" class="dim" text-anchor="middle">serve new weights</text>
+<rect x="359.36" y="300" width="63.9" height="8" rx="2" class="new"/>
+<text x="359.36" y="327" font-size="15" class="newtext">read the changes while they serve</text>
+<path d="M206 346L932 346" class="line" stroke-width="1"/>
+<path d="M206 346L206 352" class="line" stroke-width="1"/>
+<text x="206" y="370" font-size="14" class="dim" text-anchor="middle">0 s</text>
+<path d="M348 346L348 352" class="line" stroke-width="1"/>
+<text x="348" y="370" font-size="14" class="dim" text-anchor="middle">1 s</text>
+<path d="M490 346L490 352" class="line" stroke-width="1"/>
+<text x="490" y="370" font-size="14" class="dim" text-anchor="middle">2 s</text>
+<path d="M632 346L632 352" class="line" stroke-width="1"/>
+<text x="632" y="370" font-size="14" class="dim" text-anchor="middle">3 s</text>
+<path d="M774 346L774 352" class="line" stroke-width="1"/>
+<text x="774" y="370" font-size="14" class="dim" text-anchor="middle">4 s</text>
+<path d="M916 346L916 352" class="line" stroke-width="1"/>
+<text x="916" y="370" font-size="14" class="dim" text-anchor="middle">5 s</text>
+<text x="28" y="370" font-size="14" class="dim">INTELLECT-4 in RL</text>
+</svg>

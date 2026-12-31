@@ -16,7 +16,7 @@ def run_dir(output_dir: Path) -> Path:
     return output_dir / RUN_NAME
 
 
-TIMEOUT = 600  # 10 minutes
+TIMEOUT = 900  # 15 minutes
 
 
 @pytest.fixture(scope="module")

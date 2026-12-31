@@ -133,10 +133,17 @@ def _quack_gemm_symmetric():
 
 
 @torch.compile(dynamic=True)
+def _divide(X: Tensor, divisor: Tensor) -> Tensor:
+    """X / divisor in X's dtype. Flat rows keep the compiled graphs few: one per device and batch size class."""
+    return (X / divisor).to(X.dtype)
+
+
 def _normalize(X: Tensor, safety: float, epsilon: float) -> Tensor:
-    """X / (safety·‖X‖ + epsilon) per row of X [B, m·n], as one fused reduction. Flat rows keep the compiled
-    graphs few: one per device and batch size class."""
-    return X / (X.norm(dim=-1, keepdim=True) * safety + epsilon)
+    """X / (safety·‖X‖ + epsilon) per row of X [B, m·n]."""
+    # The norm stays out of torch.compile, which may pick a different reduction kernel on every GPU. These round
+    # differently, and HSDP replicas must get the same bits
+    norms = X.norm(dim=-1, keepdim=True, dtype=torch.float32)
+    return _divide(X, norms * safety + epsilon)
 
 
 # Numerical floor for Newton-Schulz Frobenius normalization and Sinkhorn row/column L2 normalization, kept
@@ -686,7 +693,9 @@ class Muon(Optimizer):
     def _hyperparameters(self, group: dict) -> dict:
         algorithm = group["algorithm"]
         if algorithm == "adamw":
-            return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")}
+            return {key: group[key] for key in ("lr", "beta1", "beta2", "weight_decay", "epsilon", "step")} | {
+                "lr_scale": group.get("lr_scale", 1.0)
+            }
         bf16_momentum = group.get("bf16_momentum", self.bf16_momentum)
         if algorithm == "sinkhorn":
             return {key: group[key] for key in ("lr", "mu", "nesterov", "tau", "iters")} | {
@@ -958,7 +967,7 @@ class Muon(Optimizer):
             amsgrad=False,
             beta1=h["beta1"],
             beta2=h["beta2"],
-            lr=h["lr"],
+            lr=h["lr"] * h["lr_scale"],
             weight_decay=h["weight_decay"],
             eps=h["epsilon"],
             maximize=False,

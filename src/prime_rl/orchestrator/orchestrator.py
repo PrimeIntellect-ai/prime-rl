@@ -45,7 +45,7 @@ from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.ckpt import is_remote_url, split_remote_step_url
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.controller import Controller, validate_update
-from prime_rl.control.progress import COUNTER_INTERVAL
+from prime_rl.control.progress import COUNTER_INTERVAL, InferenceProgress
 from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
@@ -66,7 +66,7 @@ from prime_rl.orchestrator.ckpt import (
     wait_for_writer,
 )
 from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
-from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, setup_admin_plane, wire_inference_client
+from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, wire_inference_client
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
@@ -86,6 +86,7 @@ from prime_rl.orchestrator.types import (
     DispatchResult,
     EvalBatch,
     GroupCancellation,
+    GroupState,
     Policy,
     Progress,
     TrainBatch,
@@ -289,10 +290,9 @@ class Orchestrator:
             eval_client_type="openai_chat_completions",
             renderer_config=config.renderer,
             renderer_model_name=renderer_model_name,
+            release_sessions=True,
         )
-        self.admin_plane = setup_admin_plane(
-            config.model.client, config.model.name, roles=config.inference_metrics_roles
-        )
+        self.admin_plane = AdminPlane(config.model.client)
         if config.speculative_decoding is not None:
             # A draft restored from live updates loads with the startup policy.
             self.draft_loader = DraftLoader(self.admin_plane, self.launch_draft, config.speculative_decoding.draft)
@@ -479,8 +479,7 @@ class Orchestrator:
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor when collection is on.
         self.inference_metrics = InferenceMetricsCollector(
-            self.admin_plane.clients,
-            roles=config.inference_metrics_roles,
+            self.admin_plane,
             on_load=self.concurrency.observe,
             log_metrics=config.collect_inference_metrics,
         )
@@ -498,6 +497,7 @@ class Orchestrator:
             policy=self.policy,
             observers=[self.dispatcher],
             ckpt_step=sync_version,
+            on_phase_change=lambda: self._report_progress(force=True),
         )
         if self.eval_source is not None:
             self.watcher.on_update(self.trigger_eval)
@@ -1384,9 +1384,12 @@ class Orchestrator:
         names = set(self.train_envs.names)
         self.train_sink.load_state_dict(work["sink"])
         self.train_source.adopt_open_groups(work["open_groups"], work["reopened"])
-        self.dispatcher.resume_open_work(
-            [group for group in work["groups"] if group.env_name in names], work["episodes"]
-        )
+        groups = [
+            GroupState(**{**group, "task": self.train_envs.get(group["env_name"]).build_task(group["task"])})
+            for group in work["groups"]
+            if group["env_name"] in names
+        ]
+        self.dispatcher.resume_open_work(groups, work["episodes"])
         self.staged.extend(result for result in work["results"] if result_env_name(result) in names)
         batch: TrainBatch | None = work["batch"]
         if batch is not None:
@@ -1588,11 +1591,26 @@ class Orchestrator:
             "revision": self.config_revision,
         }
 
-    def _report_progress(self) -> None:
+    def _inference_progress(self) -> InferenceProgress | None:
+        if self.admin_plane is None:
+            return None
+        updating_to = self.watcher.updating_to
+        snapshot: InferenceProgress = {
+            "phase": "updating_weights" if updating_to is not None else "serving",
+            "weightVersion": self.policy.version,
+            "enginesTotal": self.admin_plane.engine_count,
+        }
+        if updating_to is not None:
+            snapshot["updatingTo"] = updating_to
+        if self.watcher.update_count > 0:
+            snapshot["lastSyncSeconds"] = round(self.watcher.last_update_weights_time, 2)
+        return snapshot
+
+    def _report_progress(self, *, force: bool = False) -> None:
         if self.controller is None:
             return
         now = time.perf_counter()
-        if self.step_loop.since <= self._last_report and now - self._last_report < COUNTER_INTERVAL:
+        if not force and self.step_loop.since <= self._last_report and now - self._last_report < COUNTER_INTERVAL:
             return
 
         self._last_report = now
@@ -1603,6 +1621,7 @@ class Orchestrator:
             evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
             inflight_train=self.dispatcher.inflight_train_count,
             inflight_eval=self.dispatcher.inflight_eval_count,
+            inference=self._inference_progress(),
         )
 
     async def serve_control(self) -> None:
@@ -1739,9 +1758,9 @@ def prepare_resume_path(
 
 def wire_orchestrator(config: OrchestratorConfig, wiring: Wiring) -> OrchestratorConfig:
     """``config`` with the policy client pointed at the run's inference on the hosts of ``wiring``."""
-    client, roles = wire_inference_client(config.model.client, config.inference_metrics_roles, config.inference, wiring)
+    client = wire_inference_client(config.model.client, config.inference, wiring)
     model = dump_resolved_config(config.model) | {"client": dump_resolved_config(client)}
-    return copy_validated(config, model=model, inference_metrics_roles=roles)
+    return copy_validated(config, model=model)
 
 
 @clean_exit

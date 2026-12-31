@@ -1,9 +1,10 @@
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from prime_rl.trainer.models.qwen3_5.vision import materialize_qwen_vl_images
+from prime_rl.trainer.vlm import materialize_images, process_qwen_vl_images
 from prime_rl.transports.batch import MMImageRef, MMRefs
 
 _IMAGE_URL = (
@@ -26,7 +27,7 @@ def test_qwen_images_materialize_and_validate_expansion():
                 "image_grid_thw": torch.tensor([[1, 1, 2]]),
             }
 
-    processor = SimpleNamespace(image_processor=ImageProcessor())
-    assert set(materialize_qwen_vl_images(_refs(2), processor)) == {"pixel_values", "image_grid_thw"}
+    process_images = partial(process_qwen_vl_images, processor=SimpleNamespace(image_processor=ImageProcessor()))
+    assert set(materialize_images(_refs(2), process_images)) == {"pixel_values", "image_grid_thw"}
     with pytest.raises(ValueError, match="placeholder lengths differ"):
-        materialize_qwen_vl_images(_refs(1), processor)
+        materialize_images(_refs(1), process_images)

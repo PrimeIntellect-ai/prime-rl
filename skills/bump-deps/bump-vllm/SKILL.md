@@ -65,14 +65,14 @@ See their entries in [bump-deps](../SKILL.md).
 | P/D KV transfer | `bidirectional_kv_transfer`, with and without `spill_to_store` |
 | KV cache offload | `kv_cache_offload.type`: `native` (CPU and disk tiers), `mooncake`; per P/D role too |
 | Sparse attention | `hisparse`, on a DSA model |
-| Weight broadcast | `weight_broadcast.type`: `filesystem`, `nccl`, `modelexpress` |
+| Weight broadcast | `weight_broadcast.type`: `filesystem`, `modelexpress` |
 | Sampling | `enable_return_sampling_mask` with truncated sampling, `vllm.speculative_config` |
 
 Start each config from a recipe under `recipes/` that uses the path. A run covers only the paths its
 config turns on. To find the request that fails, serve the config with `uv run inference` and send
 requests by hand. Send them as the orchestrator does:
 
-- Call `renderers.client.generate` with the production sampling. Pass the session in the
+- Call `verifiers.v1.clients.generate.generate` with the production sampling. Pass the session in the
   `x-session-id` header: the router pins the session by it.
 - Set `extra_args = {"prl_replay": True}` when `top_p` or `top_k` truncates. Without it, the response
   holds no replayed sampling support and the run skips that path.

@@ -9,7 +9,7 @@ deltas here:
     * ``post_process`` swaps in the compact routed_experts while preserving
       the rest of the upstream response (``usage`` included).
     * Numeric logprob buffers preserve sampled/head evidence and replay masks
-      through the real upstream response formatter and renderer decoder.
+      through the real upstream response formatter and verifiers' decoder.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ import pybase64
 import pytest
 import torch
 from fastapi.responses import JSONResponse
-from renderers.client import (
+from verifiers.v1.clients.generate import (
     _parse_compact_logprobs,
     _parse_completion_logprobs,
     _parse_completion_top_logprobs,

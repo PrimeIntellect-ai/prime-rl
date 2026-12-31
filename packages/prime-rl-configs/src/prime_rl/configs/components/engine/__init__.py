@@ -8,7 +8,7 @@ from prime_rl.configs.base import AdminTokenUse, BaseConfig, ComponentConfig, La
 from prime_rl.configs.blocks.endpoints import EngineEndpoints
 from prime_rl.configs.blocks.log import LogConfig
 from prime_rl.configs.blocks.run import EnvVars
-from prime_rl.configs.components.engine.deployment import PDKVTransferConfig, PDSidecarConfig
+from prime_rl.configs.components.engine.deployment import PDKVTransferConfig
 from prime_rl.configs.components.engine.kv_cache import (
     MOONCAKE_CLIENT_PORT,
     MOONCAKE_MAX_CLIENTS,
@@ -24,7 +24,7 @@ from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 class EngineWeightBroadcastConfig(BaseConfig):
     """Weight broadcast that an engine receives updated weights over."""
 
-    type: Literal["nccl", "filesystem", "modelexpress"] = "filesystem"
+    type: Literal["filesystem", "modelexpress"] = "filesystem"
     """Weight broadcast transport."""
 
 
@@ -135,6 +135,9 @@ class EngineSection(BaseConfig):
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 """NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
 ``k``."""
+MODELEXPRESS_BASE_PORTS = {"MX_METADATA_PORT": 5855, "MX_WORKER_GRPC_PORT": 6855}
+"""Where ModelExpress' loader listens for engines that copy the weights: on these ports, plus the index of the GPU. Its
+own defaults, 5555 and 6555, are those of the rollout transport and of the trainer's manifests."""
 
 
 class EngineConfig(EngineSection, ComponentConfig):
@@ -162,11 +165,14 @@ class EngineConfig(EngineSection, ComponentConfig):
     def ports(self, placement: Placement) -> list[LaunchPort]:
         servers = self.vllm.data_parallel_size_local if self.server_per_rank else 1
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
-        if self.pd_sidecar is not None:
-            port = self.server.port + self.pd_sidecar.port_offset
-            ports.append(LaunchPort(name="pd-sidecar", port=port, count=servers))
         if self.pd_kv_transfer is not None:
             ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
+        if self.vllm.load_format == "modelexpress":
+            vllm = self.vllm
+            ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
+            gpus = ranks * vllm.tensor_parallel_size * vllm.pipeline_parallel_size
+            for name, port in MODELEXPRESS_BASE_PORTS.items():
+                ports.append(LaunchPort(name=name.lower().replace("_", "-"), port=port, count=gpus))
         if self.group_spans_nodes:
             # The first node of the group runs its coordinator.
             ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
@@ -182,9 +188,6 @@ class EngineConfig(EngineSection, ComponentConfig):
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
     decode engines. None for an engine that is not part of a disaggregated deployment."""
 
-    pd_sidecar: PDSidecarConfig | None = None
-    """The llm-d pd-sidecar the engine starts in front of itself. The launcher sets it on the decode engines of a
-    disaggregated deployment behind llm-d."""
     server_per_rank: bool = False
     """Run one API server process per local data parallel rank, each on its own ``tensor_parallel_size`` GPUs and
     on ``server.port + k``, behind the router. The process of each node starts its node's servers and finds the
@@ -419,6 +422,9 @@ def setup_dummy_load(engine: EngineSection, dummy: bool) -> None:
         engine.vllm.load_format = "dummy"
     if engine.vllm.load_format != "dummy":
         return
+    # These settings are for reading a checkpoint; vLLM rejects them with placeholder weights
+    if "model_loader_extra_config" in (engine.vllm.model_extra or {}):
+        engine.vllm.model_loader_extra_config = None
     for draft in engine.speculative_configs:
         draft_keys = {key.replace("-", "_") for key in draft}
         # vLLM treats a draft with a model but no method as a draft_model draft

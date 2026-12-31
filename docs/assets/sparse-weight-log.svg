@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 392" width="960" height="392" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="t">What each engine reads</title>
+<desc id="d">The trainer's log holds the changes of versions 5 to 9. A running engine has version 8 and reads 9. An engine that missed updates has 6 and reads 7, 8 and 9. A new engine copies version 8 from a running engine, GPU to GPU, and reads 9. An engine that is too far behind reads all weights from the trainer's copy.</desc>
+<style>
+.bg{fill:#fff;stroke:#d5dcd8}.ink{fill:#0b0f0c}.dim{fill:#5b6660}.busy{fill:#e6ebe8}.wait{fill:#f5b94e}.stop{fill:#e5484d}.new{fill:#00a86b}.peer{fill:#cfe0fb}.all{fill:#fbe3b5}
+.on{fill:#fff}.onwait{fill:#0b0f0c}.stoptext{fill:#c92f36}.newtext{fill:#00804f}.line{stroke:#d5dcd8}.box{fill:none;stroke:#b9c3be}.arrow{fill:none;stroke:#00a86b}.ask{fill:none;stroke:#5b6660}
+@media (prefers-color-scheme:dark){
+.bg{fill:#0d1117;stroke:#30363d}.ink{fill:#e9eef2}.dim{fill:#9aa5ae}.busy{fill:#272e36}.wait{fill:#d79a34}.stop{fill:#f0585d}.new{fill:#1fbf82}.peer{fill:#23406e}.all{fill:#594318}
+.on,.onwait{fill:#0d1117}.stoptext{fill:#ff7b7f}.newtext{fill:#3fd69b}.line{stroke:#30363d}.box{stroke:#4a535c}.arrow{stroke:#1fbf82}.ask{stroke:#9aa5ae}}
+</style>
+<rect x=".5" y=".5" width="959" height="391" rx="10" class="bg"/>
+<text x="28" y="48" font-size="18" class="ink" font-weight="600">The trainer&#8217;s log</text>
+<text x="28" y="70" font-size="15" class="dim">what each step changed</text>
+<rect x="296" y="30" width="122" height="44" rx="4" class="busy"/>
+<text x="357" y="57.5" font-size="17" class="ink" text-anchor="middle" font-weight="600">v5</text>
+<rect x="424" y="30" width="122" height="44" rx="4" class="busy"/>
+<text x="485" y="57.5" font-size="17" class="ink" text-anchor="middle" font-weight="600">v6</text>
+<rect x="552" y="30" width="122" height="44" rx="4" class="busy"/>
+<text x="613" y="57.5" font-size="17" class="ink" text-anchor="middle" font-weight="600">v7</text>
+<rect x="680" y="30" width="122" height="44" rx="4" class="busy"/>
+<text x="741" y="57.5" font-size="17" class="ink" text-anchor="middle" font-weight="600">v8</text>
+<rect x="808" y="30" width="122" height="44" rx="4" class="new"/>
+<text x="869" y="57.5" font-size="17" class="on" text-anchor="middle" font-weight="600">v9</text>
+<path d="M28 96L932 96" class="line" stroke-width="1"/>
+<text x="28" y="133" font-size="17" class="ink" font-weight="600">Running engine</text>
+<text x="28" y="154" font-size="15" class="dim">reads the last step</text>
+<rect x="296" y="116" width="506" height="44" rx="4" class="busy"/>
+<text x="549" y="143.5" font-size="15" class="ink" text-anchor="middle">has v8</text>
+<rect x="808" y="116" width="122" height="44" rx="4" class="new"/>
+<text x="869" y="143.5" font-size="15" class="on" text-anchor="middle" font-weight="600">reads v9</text>
+<text x="28" y="201" font-size="17" class="ink" font-weight="600">Missed some updates</text>
+<text x="28" y="222" font-size="15" class="dim">catches up from the log</text>
+<rect x="296" y="184" width="250" height="44" rx="4" class="busy"/>
+<text x="421" y="211.5" font-size="15" class="ink" text-anchor="middle">has v6</text>
+<rect x="552" y="184" width="122" height="44" rx="4" class="new"/>
+<text x="613" y="211.5" font-size="15" class="on" text-anchor="middle" font-weight="600">reads v7</text>
+<rect x="680" y="184" width="122" height="44" rx="4" class="new"/>
+<text x="741" y="211.5" font-size="15" class="on" text-anchor="middle" font-weight="600">reads v8</text>
+<rect x="808" y="184" width="122" height="44" rx="4" class="new"/>
+<text x="869" y="211.5" font-size="15" class="on" text-anchor="middle" font-weight="600">reads v9</text>
+<text x="28" y="269" font-size="17" class="ink" font-weight="600">New engine</text>
+<text x="28" y="290" font-size="15" class="dim">starts from a running one</text>
+<rect x="296" y="252" width="506" height="44" rx="4" class="peer"/>
+<text x="549" y="279.5" font-size="15" class="ink" text-anchor="middle">copies v8, GPU to GPU</text>
+<rect x="808" y="252" width="122" height="44" rx="4" class="new"/>
+<text x="869" y="279.5" font-size="15" class="on" text-anchor="middle" font-weight="600">reads v9</text>
+<text x="28" y="337" font-size="17" class="ink" font-weight="600">Too far behind</text>
+<text x="28" y="358" font-size="15" class="dim">the log is not enough</text>
+<rect x="296" y="320" width="634" height="44" rx="4" class="all"/>
+<text x="613" y="347.5" font-size="15" class="ink" text-anchor="middle">reads all weights from the trainer&#8217;s copy</text>
+</svg>
