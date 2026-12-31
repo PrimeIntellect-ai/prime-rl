@@ -120,6 +120,7 @@ def test_module_qualified_targets_save_only_matching_call_sites(targets, saved_m
 
 
 def test_compiled_blocks_respect_different_selective_targets():
+    torch._dynamo.reset()
     # All blocks share the same forward and compiler. Only their checkpoint targets differ.
     saved_counts = []
 
