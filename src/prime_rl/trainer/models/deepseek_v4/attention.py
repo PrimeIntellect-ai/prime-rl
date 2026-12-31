@@ -124,7 +124,7 @@ with nothing to read holds `IGNORE_SLOT` (-1), which the kernel masks on, so a s
 surplus pick cost only their loads.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import accumulate
 
 import torch
@@ -414,6 +414,58 @@ class CPHalo:
 
 
 @dataclass(frozen=True)
+class HCAExchange:
+    """Give each CP rank a stripe of every shard. A stripe carries its own sliding-window
+    halo, while compressed entries already have the same global indices on every rank."""
+
+    query_rows: Tensor
+    kv_rows: Tensor
+    position_ids: Tensor
+    tok_doc_idx: Tensor
+    window_indices: Tensor
+    world_size: int
+
+    @classmethod
+    def build(cls, cu_seqlens: Tensor, n_queries: int, halo: CPHalo, window: int) -> "HCAExchange":
+        size = halo.cp_world_size
+        # Keep the 32-token scale groups of MXFP8 projections intact, including the last stripe.
+        width = -(-n_queries // (size * 32)) * 32
+        device = cu_seqlens.device
+        query_rows = torch.arange(size * width, device=device).clamp_max(n_queries - 1)
+        left = window - 1
+        # The first stripe reads the tail of the CP halo. Subsequent stripes overlap
+        # their predecessor by the same number of keys.
+        kv_rows = torch.arange(size * (width + left), device=device)
+        stripe = kv_rows // (width + left)
+        # Even a fully padded stripe starts with the last real query's complete window.
+        start = (stripe * width).clamp_max(n_queries - 1)
+        kv_rows = (start + kv_rows % (width + left) - left).clamp_max(n_queries - 1) + halo.rows
+
+        # Received stripes are in source rank order. Repeat the last token for padding
+        # so even a fully padded stripe has valid positions. Drop it on the way back.
+        row = torch.arange(size * width, device=device)
+        source = row // width
+        first = min(halo.cp_rank * width, n_queries - 1)
+        local = (first + row % width).clamp_max(n_queries - 1)
+        token = source * n_queries + local
+        doc = torch.searchsorted(cu_seqlens[1:].to(token.dtype), token, right=True)
+        pos = token - cu_seqlens[doc]
+        key = source * (width + left) + left + (local - first)
+        slots = (key - pos.clamp_max(left))[:, None] + torch.arange(window, device=device)
+        indices = torch.where(slots <= key[:, None], slots, IGNORE_SLOT).int()
+        for tensor in (query_rows, kv_rows, doc, pos, indices):
+            torch._dynamo.maybe_mark_dynamic(tensor, 0)
+        return cls(query_rows, kv_rows, pos, doc, indices, size)
+
+    def exchange(self, x: Tensor, group_name: str) -> Tensor:
+        # Transposing the source and stripe axes a second time restores the original order.
+        tokens = x.transpose(0, 1).contiguous()
+        splits = [tokens.shape[0] // self.world_size] * self.world_size
+        out = torch.ops._c10d_functional.all_to_all_single(tokens, splits, splits, group_name)
+        return funcol.wait_tensor(out).transpose(0, 1).contiguous()
+
+
+@dataclass(frozen=True)
 class PackedContext:
     """Everything an attention layer needs to know about the packed row it is running on.
 
@@ -438,6 +490,7 @@ class PackedContext:
     cp_halo: CPHalo | None = None  # set under context parallelism
     # CPU int32 (cp_world_size, n_queries): entries each CP rank's queries may read at the indexer's compress rate.
     index_row_lengths: Tensor | None = None
+    hca_exchange: HCAExchange | None = None
 
     @classmethod
     def build(
@@ -532,6 +585,15 @@ class PackedContext:
         torch._dynamo.maybe_mark_dynamic(tok_doc_idx, 0)
         torch._dynamo.maybe_mark_dynamic(window_indices, 0)
 
+        hca_exchange = None
+        threshold = getattr(config, "balance_hca_min_doc_tokens", None)
+        if (
+            cp_halo is not None
+            and threshold is not None
+            and "heavily_compressed_attention" in config.layer_types
+            and int(host_seq_lens.max()) >= threshold
+        ):
+            hca_exchange = HCAExchange.build(cu_seqlens, n_queries, cp_halo, config.sliding_window)
         return cls(
             position_ids=position_ids,
             tok_doc_idx=tok_doc_idx,
@@ -539,6 +601,7 @@ class PackedContext:
             window_indices=window_indices,
             cp_halo=cp_halo,
             index_row_lengths=index_row_lengths,
+            hca_exchange=hca_exchange,
         )
 
 
@@ -1046,8 +1109,6 @@ class DeepseekV4Attention(nn.Module):
         #
         # `hidden_states` is (b, t, hidden_size).
 
-        input_shape = hidden_states.shape[:-1]
-        hidden_shape = (*input_shape, -1, self.head_dim)  # (b, t, h, d), the query view
         cos_sin_cache = self.rotary_emb.cos_sin_cache(self.rope_layer_type)  # (max_position, qk_rope_head_dim)
 
         kv = self.kv_norm(self.kv_proj(hidden_states))  # (b, t, d)
@@ -1059,7 +1120,24 @@ class DeepseekV4Attention(nn.Module):
             kv = packed.cp_halo.prepend(kv, self.cp_context.cp_group.group_name)  # (b, halo + t, 1, d)
 
         q_residual = self.q_a_norm(self.q_a_proj(hidden_states))  # (b, t, r)
+        exchange = packed.hca_exchange if self.layer_type == "heavily_compressed_attention" else None
+        if exchange is not None:
+            # Exchange the low-rank queries before expanding the heads. The compressor
+            # still pools from the original contiguous hidden states.
+            group_name = self.cp_context.cp_group.group_name
+            q_residual = exchange.exchange(q_residual[:, exchange.query_rows], group_name)
+            kv = exchange.exchange(kv[:, exchange.kv_rows], group_name)
+            # Keep every query-indexed field in stripe order, including the output rotation.
+            packed = replace(
+                packed,
+                position_ids=exchange.position_ids[None],
+                tok_doc_idx=exchange.tok_doc_idx,
+                window_indices=exchange.window_indices,
+                index_row_lengths=None,
+            )
         # Keep the query in the sparse kernel's (batch, tokens, heads, dim) layout.
+        input_shape = q_residual.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
         q = dsv4_q_norm_rope(
             self.q_b_proj(q_residual).view(*hidden_shape), cos_sin_cache, packed.position_ids, self.q_b_norm.eps
         )  # (b, t, h, d)
@@ -1102,7 +1180,10 @@ class DeepseekV4Attention(nn.Module):
 
         # (b, t, g, h * d // g) -> (b, t, g, l) -> (b, t, g * l)
         grouped = self.o_a_proj(attn_output.reshape(*input_shape, self.config.o_groups, -1)).flatten(2)
-        return self.o_b_proj(grouped), None  # (b, t, hidden_size)
+        output = self.o_b_proj(grouped)
+        if exchange is not None:
+            output = exchange.exchange(output, group_name)[:, : hidden_states.shape[1]]
+        return output, None  # (b, t, hidden_size)
 
     def init_weights(self, init_std: float) -> None:
         # `init_std` is only passed through: the sinks are the only parameter this owns

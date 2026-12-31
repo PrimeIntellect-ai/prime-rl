@@ -96,10 +96,8 @@ class MXFP8MoEComputeConfig(MoEComputeConfigBase):
     """MXFP8 expert-compute recipe."""
 
     quantized_all_gather: bool = False
-    """FSDP all-gathers the routed experts' weights as their two MXFP8 casts (scaled along the input dim for the
-    forward and the recompute, along the output dim for the input gradient), cast on every all-gather, and the grouped
-    GEMMs read them instead of casting the weights themselves. About 2 bytes per element, as in bf16. The numerics do
-    not change. Needs each rank's experts to split evenly over the FSDP ranks that shard them, more than one."""
+    """FSDP gathers both MXFP8 layouts on the first call and for backward. Later resharded forwards
+    transfer only row data and scales. The local experts must split evenly across multiple FSDP ranks."""
 
 
 class NVFP4MoEComputeConfig(MoEComputeConfigBase):
@@ -259,11 +257,9 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
     quantized_all_gather: bool = False
-    """``mxfp8`` only: FSDP all-gathers the routed experts' weights as the MXFP8 operands the kernels read (scaled along
-    the input dim for the forward, along the output dim for the backward), cast on every all-gather, and the kernels
-    read them instead of casting the weights themselves. About 2 bytes per element, as in bf16. The numerics do not
-    change. Needs the ``gate_up`` fusion and each rank's experts to split evenly over the FSDP ranks that shard them,
-    more than one."""
+    """For ``mxfp8``, FSDP gathers both expert weight layouts on the first call and for backward. Later
+    resharded forwards transfer only row data and scales. Requires the ``gate_up`` fusion and an even split
+    of local experts across multiple FSDP ranks."""
 
     @model_validator(mode="after")
     def validate_llep_precision(self):
