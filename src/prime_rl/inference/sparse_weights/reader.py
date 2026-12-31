@@ -90,20 +90,26 @@ class TrainerMemory:
     """Finds the buffers of a version through ModelExpress, and reads ranges of them."""
 
     def __init__(self, server_url: str, device: int, version_uid: str):
-        self._service = rpc.RefitServiceStub(auth.with_auth(grpc.insecure_channel(server_url)))
-        self._trainer = self._trainer_of(version_uid)
-        self._worker_id = f"sparse-{uuid.uuid4().hex}"
-        self._manager = NixlTransferManager(agent_name=self._worker_id, device_id=device)
-        self._manager.initialize()
+        self._server_url = server_url
+        self._channel = grpc.insecure_channel(server_url)
+        try:
+            self._service = rpc.RefitServiceStub(auth.with_auth(self._channel))
+            self._trainer = self._trainer_of(version_uid)
+            self._worker_id = f"sparse-{uuid.uuid4().hex}"
+            self._manager = NixlTransferManager(agent_name=self._worker_id, device_id=device)
+            self._manager.initialize()
+        except Exception:
+            self._channel.close()
+            raise
         self._buffers_by_digest: dict[str, dict[str, RemoteBuffer]] = {}
 
     def _trainer_of(self, version_uid: str) -> tuple[str, int]:
         version = self._service.GetWeightVersion(pb.GetWeightVersionRequest(uid=version_uid)).version
         return version.trainer_mesh_id, version.trainer_mesh_generation
 
-    def is_from_trainer_of(self, version_uid: str) -> bool:
+    def is_from_trainer_of(self, server_url: str, version_uid: str) -> bool:
         """Whether this reads from the trainer that offers a version. One that restarted has other memory."""
-        return self._trainer == self._trainer_of(version_uid)
+        return self._server_url == server_url and self._trainer == self._trainer_of(version_uid)
 
     @contextmanager
     def open(self, version_uid: str) -> Iterator[list[RemotePart]]:
@@ -176,14 +182,14 @@ class TrainerMemory:
         memory = torch.empty(num_bytes, dtype=torch.uint8, pin_memory=True)
         return HostBuffer(memory, self._manager.register_dram_buffer(memory))
 
-    def larger(self, buffer: HostBuffer | None, num_bytes: int) -> HostBuffer:
+    def larger(self, buffer: HostBuffer | None, num_bytes: int, *, headroom: bool = True) -> HostBuffer:
         """``buffer`` if it holds ``num_bytes``, else a new one."""
         if buffer is not None:
             if buffer.memory.numel() >= num_bytes:
                 return buffer
             self._manager.deregister_memory(buffer.registration)
         # Room for a larger update: page-locking takes long
-        return self.buffer(num_bytes + num_bytes // 2)
+        return self.buffer(num_bytes + (num_bytes // 2 if headroom else 0))
 
     def post(self, ranges: list[tuple[str, int, int, torch.Tensor]]) -> list:
         """Start to fill each tensor (in a ``buffer``) from an address of a device of an agent. Ends in ``wait``."""
@@ -202,7 +208,10 @@ class TrainerMemory:
         self.wait(self.post(ranges))
 
     def close(self) -> None:
-        self._manager.shutdown()
+        try:
+            self._manager.shutdown()
+        finally:
+            self._channel.close()
 
 
 class PageChanges(NamedTuple):

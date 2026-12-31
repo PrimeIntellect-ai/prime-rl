@@ -30,14 +30,14 @@ class AdapterReader:
         return self._pull.done()
 
     def pull(self, server_url: str, version_uid: str) -> None:
-        if self._memory is not None and not self._memory.is_from_trainer_of(version_uid):
+        if self._memory is not None and not self._memory.is_from_trainer_of(server_url, version_uid):
             self._memory.close()
             self._memory = self._buffer = None
         if self._memory is None:
             self._memory = TrainerMemory(server_url, self.device, version_uid)
         with self._memory.buffers(version_uid) as buffers:
             remote = buffers[ADAPTER_BUFFER]
-            if self._buffer is None:
-                self._buffer = self._memory.buffer(remote.num_bytes)
-            self._memory.read([(remote.agent, remote.device, remote.address, self._buffer.memory)])
-        self.adapter = unpack_adapter(self._buffer.memory)
+            self._buffer = self._memory.larger(self._buffer, remote.num_bytes, headroom=False)
+            memory = self._buffer.memory[: remote.num_bytes]
+            self._memory.read([(remote.agent, remote.device, remote.address, memory)])
+        self.adapter = unpack_adapter(memory)

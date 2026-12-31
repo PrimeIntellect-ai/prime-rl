@@ -147,7 +147,9 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
 
         workers = shard_workers(self.device)
         with workers.together():
-            is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(version_uid)
+            is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(
+                server_url, version_uid
+            )
         if workers.anywhere(not is_current):
             with workers.together():
                 if self._sparse is not None:

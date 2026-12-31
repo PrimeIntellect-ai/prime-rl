@@ -92,7 +92,7 @@ class LocalMemory:
     def open(self, version_uid):
         yield [RemotePart("", part.memory.data_ptr(), part.previous.data_ptr(), 0) for part in self.encoder.parts]
 
-    def is_from_trainer_of(self, version_uid):
+    def is_from_trainer_of(self, server_url, version_uid):
         return True
 
     def buffer(self, num_bytes):
