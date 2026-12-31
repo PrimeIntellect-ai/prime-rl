@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import time
 import traceback
 import uuid
@@ -50,6 +51,12 @@ from prime_rl import monitors
 from prime_rl.env.heads import EpisodeHead
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import live
+from prime_rl.orchestrator.algo.base import (
+    in_pass_rate_window,
+    is_pass_rate_infeasible,
+    iter_trainable_traces,
+    outcomes_passed,
+)
 from prime_rl.orchestrator.clients import InferenceClient
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs
 from prime_rl.orchestrator.eval_source import EvalSource
@@ -981,6 +988,8 @@ class Dispatcher:
                     ),
                 )
             )
+            if meta.kind == "train":
+                await self._maybe_early_stop(meta.group_id)
             return
         episode: EpisodeHead = task.result()
 
@@ -1025,6 +1034,13 @@ class Dispatcher:
     ) -> None:
         """Stamp one completed episode with its dispatch provenance and emit it."""
         _validate_episode_task(episode, meta.task)
+        if meta.kind == "train" and group is not None:
+            ep_trainable = 0
+            for _, trace in iter_trainable_traces([episode]):
+                ep_trainable += 1
+                group.trace_outcomes.append((trace.reward, trace.passed))
+            if ep_trainable > group.max_traces_per_episode:
+                group.max_traces_per_episode = ep_trainable
         policy_version = self.complete_group_member(meta, group)
 
         episode.env.name = meta.env_name
@@ -1042,6 +1058,59 @@ class Dispatcher:
             self.queued_train_rollouts += len(episode.traces)
             self.finished_train_rollouts += len(episode.traces)
         await self.emit(episode)
+        if meta.kind == "train":
+            await self._maybe_early_stop(meta.group_id)
+
+    async def _maybe_early_stop(self, group_id: uuid.UUID) -> bool:
+        """Cancel a train group's remaining rollouts when either:
+        1. ``abort_infeasible`` is enabled and remaining rollouts can no longer bring the
+           group's pass rate into ``[min_pass_rate, max_pass_rate]``, or
+        2. At least ``min_done_fraction`` of the group has finished (on a ``check_every``
+           checkpoint) and the completed rollouts fall inside the trainable pass-rate window."""
+        if self.train_envs is None:
+            return False
+        group = self.groups.get(group_id)
+        if group is None or group.kind != "train":
+            return False
+        env = self.train_envs.get(group.env_name)
+        early_stop = getattr(env.config, "early_stop", None)
+        if early_stop is None:
+            return False
+        remaining = group.target_episodes - group.emitted
+        if remaining <= 0:
+            return False
+        curriculum = getattr(env.config, "curriculum", None)
+        min_pass_rate = curriculum.min_pass_rate if curriculum is not None else 0.0
+        max_pass_rate = curriculum.max_pass_rate if curriculum is not None else 1.0
+        if (
+            early_stop.abort_infeasible
+            and group.max_traces_per_episode <= 1
+            and group.trace_outcomes
+            and (min_pass_rate > 0.0 or max_pass_rate < 1.0)
+        ):
+            solved_traces = sum(outcomes_passed(group.trace_outcomes, group.env_name))
+            if is_pass_rate_infeasible(
+                trainable_traces=len(group.trace_outcomes),
+                solved_traces=solved_traces,
+                remaining_episodes=remaining,
+                min_pass_rate=min_pass_rate,
+                max_pass_rate=max_pass_rate,
+            ):
+                await self.drop_group(group_id, reason="infeasible")
+                return True
+        min_done = math.ceil(early_stop.min_done_fraction * group.target_episodes)
+        if group.emitted < min_done or (group.emitted - min_done) % early_stop.check_every != 0:
+            return False
+        if not in_pass_rate_window(
+            trace_outcomes=group.trace_outcomes,
+            min_pass_rate=min_pass_rate,
+            max_pass_rate=max_pass_rate,
+            skip_uniform_reward=env.algorithm.skip_uniform_reward,
+            env_name=group.env_name,
+        ):
+            return False
+        await self.drop_group(group_id, reason="early_stop")
+        return True
 
     async def get(self) -> DispatchResult:
         """Take the next terminal result off ``out_q``."""

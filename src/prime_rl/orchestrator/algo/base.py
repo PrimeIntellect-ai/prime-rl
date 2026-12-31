@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -49,13 +49,8 @@ def has_uniform_reward(traces: Iterable[TraceHead]) -> bool:
 _WARNED_NO_VERDICT: set[str] = set()
 
 
-def shaping_passed(traces: Iterable[TraceHead], env_name: str) -> list[bool]:
-    """Whether each trace passed, for the length penalty, the pass-rate window and the difficulty pool.
-
-    A group without a verdict (``group_passed`` is None) counts ``reward >= 1`` as passed for the traces
-    the env did not judge, the rule these used before ``Task.passed``, and warns once per env."""
-    traces = list(traces)
-    passed = group_passed([trace.passed for trace in traces], [trace.reward for trace in traces])
+def _passed_from_verdicts(verdicts: list[bool | None], rewards: list[float], env_name: str) -> list[bool]:
+    passed = group_passed(verdicts, rewards)
     if passed is not None:
         return passed
     if env_name not in _WARNED_NO_VERDICT:
@@ -65,7 +60,21 @@ def shaping_passed(traces: Iterable[TraceHead], env_name: str) -> list[bool]:
             "penalty, pass-rate window and difficulty pool count reward >= 1 as passed. Define Task.passed for "
             "its tasks."
         )
-    return [trace.reward >= 1.0 if trace.passed is None else trace.passed for trace in traces]
+    return [reward >= 1.0 if verdict is None else verdict for reward, verdict in zip(rewards, verdicts, strict=True)]
+
+
+def shaping_passed(traces: Iterable[TraceHead], env_name: str) -> list[bool]:
+    """Whether each trace passed, for the length penalty, the pass-rate window and the difficulty pool.
+
+    A group without a verdict (``group_passed`` is None) counts ``reward >= 1`` as passed for the traces
+    the env did not judge, the rule these used before ``Task.passed``, and warns once per env."""
+    traces = list(traces)
+    return _passed_from_verdicts([trace.passed for trace in traces], [trace.reward for trace in traces], env_name)
+
+
+def outcomes_passed(outcomes: Sequence[tuple[float, bool | None]], env_name: str) -> list[bool]:
+    """Like ``shaping_passed``, over compact ``(reward, passed)`` tuples stored in ``GroupState``."""
+    return _passed_from_verdicts([verdict for _, verdict in outcomes], [reward for reward, _ in outcomes], env_name)
 
 
 def pass_rate(traces: list[TraceHead], env_name: str) -> float:
@@ -85,6 +94,47 @@ def pass_rate_skip_reason(
     if rate > max_pass_rate:
         return "above max_pass_rate"
     return None
+
+
+def in_pass_rate_window(
+    *,
+    trace_outcomes: Sequence[tuple[float, bool | None]],
+    min_pass_rate: float,
+    max_pass_rate: float,
+    skip_uniform_reward: bool,
+    env_name: str,
+) -> bool:
+    """Whether a group's trainable traces satisfy uniform-reward skip rules and
+    ``[min_pass_rate, max_pass_rate]`` (matching ``TrainSink``'s ``skip_reason``)."""
+    if not trace_outcomes:
+        return False
+    if skip_uniform_reward and len({reward for reward, _ in trace_outcomes}) == 1:
+        return False
+    if min_pass_rate <= 0.0 and max_pass_rate >= 1.0:
+        return True
+    passed = outcomes_passed(trace_outcomes, env_name)
+    rate = sum(passed) / len(passed)
+    return pass_rate_skip_reason(rate, min_pass_rate, max_pass_rate, skip_solved_all=False) is None
+
+
+def is_pass_rate_infeasible(
+    *,
+    trainable_traces: int,
+    solved_traces: int,
+    remaining_episodes: int,
+    min_pass_rate: float,
+    max_pass_rate: float,
+) -> bool:
+    """Whether remaining single-trace episodes can no longer bring the group's pass rate
+    into ``[min_pass_rate, max_pass_rate]``."""
+    if trainable_traces <= 0 or remaining_episodes <= 0:
+        return False
+    if min_pass_rate <= 0.0 and max_pass_rate >= 1.0:
+        return False
+    total = trainable_traces + remaining_episodes
+    max_possible = (solved_traces + remaining_episodes) / total
+    min_possible = solved_traces / total
+    return max_possible < min_pass_rate or min_possible > max_pass_rate
 
 
 class Algorithm:
