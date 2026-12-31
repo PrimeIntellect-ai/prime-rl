@@ -144,9 +144,10 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
                     self._sparse.close()
                     self._sparse = None
                 model = cast(nn.Module, self.model_runner.get_model())
-            self._sparse = SparseWeights(model, server_url, self.device, version_uid)
-            with together(self.device):
-                skipped_weights(model, self._sparse.writes.written, self.load_config.load_format)
+                reader = SparseReader(TrainerMemory(server_url, self.device.index, version_uid), version_uid)
+            self._sparse = sparse_updater(model, reader, self.device)
+            with workers.together():
+                skipped_weights(model, set(self._sparse.weights.param_names), self.load_config.load_format)
         self._sparse.start_pull(version_uid, policy_version)
 
     def sparse_pull_done(self) -> bool:

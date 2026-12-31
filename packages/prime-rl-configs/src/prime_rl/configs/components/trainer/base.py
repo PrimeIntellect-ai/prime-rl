@@ -52,7 +52,7 @@ def trainer_ports(
 
 def validate_lora_broadcast(lora: LoRAConfig | None, broadcast: WeightBroadcastConfig) -> None:
     """Reject the ways to send weights that do not work with LoRA."""
-    sends_adapter = lora is not None and lora.sends_adapter
+    sends_adapter = lora is not None and not lora.merge_for_inference
     if broadcast.adapter_only != sends_adapter:
         raise ValueError(
             f"weight_broadcast.adapter_only must be {str(sends_adapter).lower()}, here and in the config of the process "

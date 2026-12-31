@@ -422,7 +422,7 @@ class RLConfig(EntrypointConfig):
     def sends_adapter(self) -> bool:
         """Whether inference gets the bare LoRA adapter instead of full weights."""
         lora = self.trainer.model.lora
-        return lora is not None and lora.sends_adapter
+        return lora is not None and not lora.merge_for_inference
 
     def _weight_broadcast_config(self) -> dict[str, Any]:
         starts_server = self.modelexpress_server_config() is not None

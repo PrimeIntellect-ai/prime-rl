@@ -131,7 +131,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
     @property
     def sends_adapter(self) -> bool:
         """Whether inference gets the bare LoRA adapter instead of full weights."""
-        return self.model.lora is not None and self.model.lora.sends_adapter
+        return self.model.lora is not None and not self.model.lora.merge_for_inference
 
     @property
     def inference_world_size(self) -> int:

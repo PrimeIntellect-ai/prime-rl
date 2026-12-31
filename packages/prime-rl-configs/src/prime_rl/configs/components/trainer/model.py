@@ -117,11 +117,6 @@ class LoRAConfig(BaseConfig):
     merge_for_inference: bool = False
     """Merge the adapter into the base weights on the trainer and send full weights, so inference serves a plain model without LoRA. Otherwise only the adapter is sent, as files in the run directory, which trainer and inference must share."""
 
-    @property
-    def sends_adapter(self) -> bool:
-        """Whether inference gets the bare adapter instead of full weights."""
-        return not self.merge_for_inference
-
 
 class DebugModelConfig(BaseConfig):
     """Debugging knobs for the model and distributed training."""
