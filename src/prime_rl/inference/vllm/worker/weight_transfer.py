@@ -10,6 +10,9 @@ from vllm.model_executor.model_loader import DefaultModelLoader, get_model_loade
 from vllm.model_executor.model_loader.reload import finalize_layerwise_reload, initialize_layerwise_reload
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 
+from prime_rl.inference.vllm.worker.sparse_weights import quantized_params
+from prime_rl.utils.sparse_weights import MXFP8
+
 logger = init_logger("vllm.inference.vllm.worker_weight_transfer")
 
 WeightTarget = Literal["model", "draft"]
@@ -64,7 +67,8 @@ class WeightRPCMixin:
     def get_weight_fingerprint(self, target: WeightTarget = "model", buffers: bool = False) -> dict:
         """Exact per-worker tensor digests for validating distributed reloads: parameters, and bare CUDA tensor
         attributes of modules named like weights or biases (fused or post-processed copies), as ``@module.name``.
-        With ``buffers``, also every materialized buffer and bare tensor attribute, except views of the KV cache.
+        With ``buffers``, also every materialized buffer and bare tensor attribute, except views of the KV cache, and
+        -0 counts as +0 in weights that vLLM quantized to MXFP8.
 
         Draft fingerprints skip target-owned shared weights, so they change only with the draft."""
         model = get_weight_model(self.model_runner, target)
@@ -102,6 +106,12 @@ class WeightRPCMixin:
                 for name, (kind, tensor) in tensors.items()
                 if kind == "parameter" or (tensor.device, tensor.untyped_storage().data_ptr()) not in kv_cache_storage
             }
+        # By their objects, because a layer can have two names
+        in_mxfp8 = (
+            {id(model.get_parameter(name)) for name, kind in quantized_params(model).items() if kind == MXFP8}
+            if buffers
+            else set()
+        )
         entries = {}
         for name, (kind, tensor) in tensors.items():
             logical = tensor.detach()
@@ -110,6 +120,10 @@ class WeightRPCMixin:
                 # The Qwen HC loader only writes the two logical projections, leaving trailing GEMM padding.
                 if padding := parent.pad_size:
                     logical = logical[:-padding]
+            if id(tensor) in in_mxfp8:
+                # vLLM keeps the sign of a value that rounds to zero, and sparse updates write +0
+                bits = logical.contiguous().view(torch.uint8)
+                logical = bits.masked_fill(bits == 0x80, 0)
             entries[name] = {
                 "kind": kind,
                 "shape": list(tensor.shape),
