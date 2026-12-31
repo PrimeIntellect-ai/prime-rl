@@ -13,10 +13,15 @@ A format implements a `QuantizedMaster` (``cast``, ``gathered``) and a `Quantize
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import torch
 import torch.utils._pytree as pytree
 from torch import Tensor, nn
+from torch.distributed.fsdp import FSDPModule
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+from torch.distributed.fsdp._fully_shard._fsdp_param import FSDPParam
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
 from torch.distributed.tensor import DTensor
 from torch.optim.optimizer import register_optimizer_step_pre_hook
 
@@ -134,11 +139,34 @@ class QuantizedWeight(torch.Tensor):
         return f"{type(self).__name__}(shape={tuple(self.shape)}, transposed={self._transposed})"
 
 
+@dataclass
+class _ForwardGather:
+    param: FSDPParam
+    outputs: list[Tensor]
+
+
+def bind_forward_operands(model: nn.Module) -> None:
+    """Look up the live FSDP phase by owner, even if loading or offload replaces a master shard."""
+    bindings: dict[nn.Module, list[tuple[FSDPParam, FSDPParamGroup]]] = {}
+    states = dict.fromkeys(m._get_fsdp_state() for m in model.modules() if isinstance(m, FSDPModule))
+    for state in states:
+        for group in state._fsdp_param_groups:
+            for param in group.fsdp_params:
+                weight = param._sharded_local_tensor
+                if isinstance(weight, QuantizedMaster) and weight.forward_operands is not None:
+                    bindings.setdefault(param._module_info.module, []).append((param, group))
+    for module, params in bindings.items():
+        module._quantized_fsdp_params = params
+
+
 class QuantizedMaster(torch.Tensor):
     """A weight's local master shard. Every op runs on the wrapped tensor; FSDP all-gathers it as its quantized cast
     (``fsdp_pre_all_gather``) into the format's `QuantizedWeight` (``fsdp_post_all_gather``). The cast is made from the
     master shard on every all-gather and lives only as long as the all-gather's input (no cached copy). A format
     implements ``cast`` and ``gathered``, and ``_state`` if it takes constructor arguments after the tensor."""
+
+    # Indices into cast() used by forward. None means all operands. Backward always gets the full tuple.
+    forward_operands: tuple[int, ...] | None = None
 
     @staticmethod
     def __new__(cls, tensor: Tensor, *state):
@@ -247,10 +275,37 @@ class QuantizedMaster(torch.Tensor):
                 "ranks"
             )
         dtype = mp_policy.param_dtype or self.dtype
-        return self.cast_once(("all_gather", mesh.size(), dtype), lambda: self._all_gather_inputs(mesh.size(), dtype))
+        operands, metadata = self.cast_once(
+            ("all_gather", mesh.size(), dtype), lambda: self._all_gather_inputs(mesh.size(), dtype)
+        )
+        # Select after caching so a backward unshard can reuse the full cast.
+        indices = self.forward_operands
+        if indices is None or metadata is not None:
+            return operands, metadata
+        for param, group in getattr(module, "_quantized_fsdp_params", ()):
+            if param._sharded_local_tensor is not self:
+                continue
+            outputs = param.all_gather_outputs
+            # The first gather creates the persistent views for every operand. A forward that
+            # keeps the weight unsharded must also supply everything backward will read.
+            if (
+                len(outputs) == len(operands)
+                and group._training_state == TrainingState.FORWARD
+                and group._reshard_after_forward
+                and not group._use_post_forward_mesh
+                and group.unshard_in_backward
+            ):
+                param.all_gather_outputs = [outputs[i] for i in indices]
+                return tuple(operands[i] for i in indices), _ForwardGather(param, outputs)
+            break
+        return operands, metadata
 
     def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
         _OPERANDS.clear()
+        if isinstance(metadata, _ForwardGather):
+            # Compiled graphs can receive every view as an argument, including unused operands.
+            metadata.param.all_gather_outputs = metadata.outputs
+            metadata.param.alloc_all_gather_outputs()
         if out is not None:  # FSDP refilled the same buffers that the weight views
             return
         if metadata is None:

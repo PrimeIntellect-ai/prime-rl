@@ -2,8 +2,8 @@
 
 MXFP8 scales cover 1 x 32 blocks, so a weight's cast along its rows (the forward GEMM operand, scaled along the input
 dim) is not the transpose of its cast along its columns (the input-gradient operand, scaled along the output dim), and
-cannot give it. By default an all-gather sends both casts, about as many bytes as bf16. The GEMMs it serves (the
-forward, the activation-checkpoint recompute, the input gradient) read them instead of casting the weight themselves.
+cannot give it. Resharded forwards need only the row data and scales once FSDP has initialized both layouts.
+Backward gathers both for recomputation and input gradients.
 
 The casts start from the master's rounding to the FSDP param dtype, with the casts the GEMMs make from a bf16 weight
 (`linear_rows`, `linear_columns`, `expert_rows`, `expert_columns`), so they are bitwise those of the bf16 all-gathered
@@ -23,7 +23,6 @@ from torchao.prototype.mx_formats.mx_tensor import MXTensor
 from torchao.prototype.mx_formats.utils import _to_mxfp8_dim1_kernel_wrapper
 from torchao.quantization.quantize_.common import KernelPreference
 
-from prime_rl.trainer.models.layers.phase_gather import ForwardRows
 from prime_rl.trainer.models.layers.quantized_weights import QuantizedMaster, QuantizedWeight, wrap_master
 
 BLOCK = 32
@@ -101,7 +100,12 @@ class MXFP8ExpertWeight(_MXFP8Weight):
     """An all-gathered expert weight ``[E, N, K]``: `expert_rows` and `expert_columns`."""
 
 
-class MXFP8LinearMaster(QuantizedMaster):
+class _MXFP8Master(QuantizedMaster):
+    # All three formats return row data and scales before the column operands.
+    forward_operands = (0, 1)
+
+
+class MXFP8LinearMaster(_MXFP8Master):
     """The master shard ``[rows, in]`` of an `MXFP8Linear` weight."""
 
     def __init__(self, tensor: Tensor, kernel_preference: KernelPreference, scaling_mode: ScaleCalculationMode):
@@ -123,7 +127,7 @@ class MXFP8LinearMaster(QuantizedMaster):
         return MXFP8LinearWeight(*operands, dtype)
 
 
-class MXFP8ExpertMaster(QuantizedMaster):
+class MXFP8ExpertMaster(_MXFP8Master):
     """The master shard ``[experts, N, K]`` of a routed-expert weight of `MXFP8ExpertCompute`."""
 
     @classmethod
@@ -162,7 +166,7 @@ class MegaMoeMXFP8Weight(_MXFP8Weight):
     ``[E, K / 128, MN]`` storage."""
 
 
-class MegaMoeMXFP8Master(QuantizedMaster):
+class MegaMoeMXFP8Master(_MXFP8Master):
     """The master shard of a Mega MoE expert weight: gate/up ``[experts, 2I, H]`` or down ``[experts, H, I]``."""
 
     def __init__(self, tensor: Tensor, gate_up: bool):
@@ -188,19 +192,6 @@ class MegaMoeMXFP8Master(QuantizedMaster):
             row, column = mxfp8_down_operands(shard, forward=True, transposed=True)
         # MN-major scales travel as their contiguous storage
         return row[0], row[1].transpose(1, 2), column[0], column[1].transpose(1, 2)
-
-    def fsdp_pre_all_gather(self, mesh, outer_size, outer_stride, module, mp_policy):
-        operands, metadata = super().fsdp_pre_all_gather(mesh, outer_size, outer_stride, module, mp_policy)
-        # Slice after the optional per-step cache so backward still gets both orientations.
-        if metadata is None and (rows := ForwardRows.select(module, self)) is not None:
-            return operands[:2], rows
-        return operands, metadata
-
-    def fsdp_post_all_gather(self, all_gather_outputs, metadata, param_dtype, *, out=None):
-        if isinstance(metadata, ForwardRows):
-            metadata.restore()
-            metadata = None
-        return super().fsdp_post_all_gather(all_gather_outputs, metadata, param_dtype, out=out)
 
     def gathered(self, operands, dtype: torch.dtype) -> MegaMoeMXFP8Weight:
         return MegaMoeMXFP8Weight(*operands, dtype)

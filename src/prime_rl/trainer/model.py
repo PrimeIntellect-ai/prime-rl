@@ -69,6 +69,7 @@ from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.layers.quantized_weights import (
+    bind_forward_operands,
     cache_casts_per_optimizer_step,
     num_masters,
     state_dict_holds_masters,
@@ -720,11 +721,6 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         ignored_params=ignored_params or None,
     )
     model.set_reduce_scatter_max_input_buffers(config.reduce_scatter_max_input_buffers)
-    if config.mxfp8_forward_row_gather:
-        from prime_rl.trainer.models.layers.phase_gather import use_forward_row_gather
-
-        count = use_forward_row_gather(model)
-        get_logger().info(f"FSDP gathers only forward MXFP8 rows for {count} expert groups")
     if config.bf16_grad_transport:
         from prime_rl.trainer.distributed.bf16_grad_transport import use_bf16_grad_transport
         from prime_rl.trainer.world import get_world
@@ -1209,6 +1205,8 @@ def setup_model(
         apply_compile(model, config.compile)
 
     setup_fsdp(model, config, parallel_dims)
+    if num_wrapped:
+        bind_forward_operands(model)
     state_dict_holds_masters(model, num_wrapped)
     if config.cache_quantized_casts:
         cache_casts_per_optimizer_step(model)
