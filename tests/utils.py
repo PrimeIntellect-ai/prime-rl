@@ -34,7 +34,7 @@ def shared_gpu_args() -> list[str]:
 
 
 def modelexpress_args() -> list[str]:
-    """`rl` arguments that give a run its own ModelExpress ports. Runs that send only a LoRA adapter reject them."""
+    """`rl` arguments that give a run its own ModelExpress ports."""
     return [
         "--weight-broadcast.port",
         str(8300 + PORT_OFFSET),
