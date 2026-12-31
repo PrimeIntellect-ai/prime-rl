@@ -5,7 +5,7 @@ description: How to prepare and publish GitHub releases for prime-rl. Use when d
 
 # Releases
 
-Releases are driven by [`.github/workflows/release.yml`](../../.github/workflows/release.yml). The flow:
+The [release workflow](../../.github/workflows/publish-release.yml) publishes a release in three steps.
 
 1. You create a **draft GitHub Release** with the notes inline (`gh release create --draft`).
 2. You open a **draft PR** that bumps `version` in `pyproject.toml`.
@@ -13,7 +13,7 @@ Releases are driven by [`.github/workflows/release.yml`](../../.github/workflows
    release's version, attaches them to the draft, publishes it, and triggers the image build
    (`image.yml`).
 
-Release notes live on the GitHub Release, not in the repo. Prime-rl is **not** on PyPI. `.dev` tags are handled separately by `prerelease.yml`; `release.yml` ignores them.
+Release notes live on the GitHub Release. Prime-rl is **not** on PyPI. `prerelease.yml` handles `.dev` tags, which `publish-release.yml` ignores.
 
 ## 1. Decide the version
 
@@ -87,4 +87,11 @@ Stop. Do not tag, push tags, or flip the draft to published — the workflow doe
 
 ## Recovery
 
-If the workflow tagged the commit but failed to publish the draft, re-run the failed workflow run, or run `release.yml` with `workflow_dispatch` and `tag: v{new}`. Either path publishes the draft and triggers the image build.
+If the workflow tagged the commit but failed to publish the draft, a maintainer or admin can rerun the failed jobs. This also retries any failed router wheel builds or uploads.
+
+If the draft already has its wheels, a maintainer or admin can request publication from `main` with the existing tag in `$NEW`. This skips the wheel build and triggers the image build after publication.
+
+```bash
+gh api repos/PrimeIntellect-ai/prime-rl/dispatches \
+  -f event_type=publish-release -f "client_payload[tag]=$NEW"
+```

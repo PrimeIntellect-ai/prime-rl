@@ -284,6 +284,11 @@ class AdminPlane:
                 raise RuntimeError(f"{self.client.base_url}/engines answered without an engine list")
         return self._engines
 
+    @property
+    def engine_count(self) -> int:
+        """How many engines the router listed, 0 before the first request to them."""
+        return len(self._engines or ())
+
     async def fanout(
         self,
         method: str,

@@ -5458,7 +5458,7 @@ requires-dist = [
     { name = "prime-rl", extras = ["sonic-moe"], marker = "extra == 'all'" },
     { name = "prime-rl", extras = ["train"], marker = "extra == 'gpu'" },
     { name = "prime-rl-configs", editable = "packages/prime-rl-configs" },
-    { name = "prime-runs", extras = ["train"], git = "https://github.com/PrimeIntellect-ai/prime?subdirectory=packages%2Fprime-runs&rev=2c3a7cb" },
+    { name = "prime-runs", extras = ["train"], specifier = ">=0.1.8" },
     { name = "prl-router", marker = "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'" },
     { name = "prl-router", marker = "platform_machine == 'aarch64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev59-py3-none-manylinux_2_28_aarch64.whl" },
     { name = "prl-router", marker = "platform_machine == 'x86_64' and sys_platform == 'linux'", url = "https://github.com/PrimeIntellect-ai/prime-rl/releases/download/prl-router-dev/prl_router-0.13.1.dev59-py3-none-manylinux_2_28_x86_64.whl" },
@@ -5532,11 +5532,15 @@ requires-dist = [
 
 [[package]]
 name = "prime-runs"
-version = "0.1.7"
-source = { git = "https://github.com/PrimeIntellect-ai/prime?subdirectory=packages%2Fprime-runs&rev=2c3a7cb#2c3a7cb254f17455039b48665a77e5c9d46289b8" }
+version = "0.1.8"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "prime-traces" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/77/cb/6fa7e0ee60f60593d9f6b1cf934a01ad301dac5655aff0b9fb2356f1d460/prime_runs-0.1.8.tar.gz", hash = "sha256:0b954ea243befbdd09075e65dd20ec2f19830b18ef2941fb38fe8b76dae19a60", size = 70813, upload-time = "2026-12-30T21:44:57.282Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/bd/a6b019a9c572c0f094634a779e86cd3a6b5cf3ae7d8bec23326df3852538/prime_runs-0.1.8-py3-none-any.whl", hash = "sha256:fb65b6986bcaa80636110082ea65fb8341c352211f6f9c58d4d90d4db6806e18", size = 46971, upload-time = "2026-12-30T21:44:56.194Z" },
 ]
 
 [package.optional-dependencies]
@@ -5567,11 +5571,15 @@ wheels = [
 [[package]]
 name = "prime-traces"
 version = "0.0.15"
-source = { git = "https://github.com/PrimeIntellect-ai/prime?subdirectory=packages%2Fprime-traces&rev=2c3a7cb#2c3a7cb254f17455039b48665a77e5c9d46289b8" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "msgspec" },
     { name = "pydantic" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/9c/06/c4ef23cd0f946fd7f24124a6f70d5df995a543dc42afa297310f893d3275/prime_traces-0.0.15.tar.gz", hash = "sha256:1ee3ab547d3a13d96141518d6f6c69f935ca077a912068239252db60019e7786", size = 66091, upload-time = "2026-12-17T01:36:35.611Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6a/b8/7bc9aa3dbffe1a9ec497fb62c2c60ac9540162b3882c6a98e68b5f50bdf6/prime_traces-0.0.15-py3-none-any.whl", hash = "sha256:49a80014ce5b71c8602f4572ee2038be38cd2587411a734a1b235ebb849ef26b", size = 46371, upload-time = "2026-12-17T01:36:34.286Z" },
 ]
 
 [[package]]

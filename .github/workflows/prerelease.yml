@@ -5,20 +5,21 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   create-dev-tag:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    # Serialize tag allocation without waiting for the image build.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
+      cancel-in-progress: false
+    outputs:
+      tag: ${{ steps.create.outputs.tag }}
     steps:
       - name: Create next .dev tag from latest release
+        id: create
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         with:
           script: |
@@ -89,19 +90,18 @@ jobs:
                 throw error;
               }
 
-              try {
-                await github.rest.actions.createWorkflowDispatch({
-                  owner,
-                  repo,
-                  workflow_id: "image.yml",
-                  ref: "main",
-                  inputs: { ref: tag, tag, platforms: "both" },
-                });
-                core.notice(`Dispatched image.yml for ${tag}`);
-              } catch (error) {
-                core.setFailed(`Failed to dispatch image.yml: ${error.message}`);
-              }
+              core.setOutput("tag", tag);
               return;
             }
 
             core.setFailed("Could not create a unique .dev tag after retries.");
+
+  build-dev-image:
+    needs: create-dev-tag
+    if: needs.create-dev-tag.outputs.tag != ''
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/image.yml
+    with:
+      dev_tag: ${{ needs.create-dev-tag.outputs.tag }}
