@@ -66,8 +66,17 @@ def _scale(op, world_size: int) -> float | None:
 
 
 class BF16TransportReduceScatter(DefaultReduceScatter):
-    """Reduce-scatter of an FP32 buffer that holds BF16 values (FSDP's copy of BF16 gradients): an all-to-all of the
-    BF16 chunks, then an FP32 sum on each rank of the chunks it owns."""
+    """Exchange BF16 chunks and sum in FP32. Optionally pack aligned inputs directly as BF16."""
+
+    def __init__(self, input_numel: int | None = None):
+        self.input_numel = input_numel
+
+    def allocate(self, size, *, dtype, device):
+        # FSDP allocates both the packed input and the local output here. Only
+        # the full input matches this size, since there are at least two shards.
+        if dtype == torch.float32 and len(size) == 1 and size[0] == self.input_numel:
+            dtype = torch.bfloat16
+        return super().allocate(size, dtype=dtype, device=device)
 
     def __call__(self, output_tensor, input_tensor, group, op, async_op=False):
         # NCCL's all-to-all loses most of its speed unless the BF16 chunks start 16-byte aligned
@@ -76,9 +85,13 @@ class BF16TransportReduceScatter(DefaultReduceScatter):
         if async_op:
             raise NotImplementedError("BF16 gradient transport runs synchronously on the reduce-scatter stream")
         world_size = group.size()
-        send = input_tensor.to(torch.bfloat16)
-        # FSDP keeps the FP32 input alive until the reduce-scatter finishes and does not read it again
-        received = input_tensor.view(torch.bfloat16)[: send.numel()]
+        if input_tensor.dtype == torch.bfloat16:
+            send = input_tensor
+            received = torch.empty_like(send)
+        else:
+            send = input_tensor.to(torch.bfloat16)
+            # FSDP keeps the FP32 input alive and does not read it again.
+            received = input_tensor.view(torch.bfloat16)[: send.numel()]
         dist.all_to_all_single(received, send, group=group)
         scaled_sum(received.view(world_size, -1), output_tensor, _scale(op, world_size), group.rank())
 
@@ -106,6 +119,21 @@ def use_bf16_grad_transport(model: nn.Module, ranks_per_node: int) -> list[FSDPP
                 continue
             if type(group._reduce_scatter_comm) is not DefaultReduceScatter:
                 raise ValueError(f"{type(group._reduce_scatter_comm).__name__} already replaces the reduce-scatter")
-            group._reduce_scatter_comm = BF16TransportReduceScatter()
+            # Limit direct packing to groups of whole expert matrices. Smaller or
+            # uneven groups keep the FP32 staging buffer and the NCCL fallback.
+            shards = [param._sharded_local_tensor for param in group.fsdp_params]
+            shard_numel = sum(t.numel() for t in shards)
+            direct = (
+                shard_numel > 0
+                and shard_numel % 8 == 0
+                and all(
+                    t.ndim == 3
+                    and p.fsdp_placement.dim == 0
+                    and p._orig_size[0] == t.size(0) * mesh_info.shard_mesh_size
+                    for p, t in zip(group.fsdp_params, shards, strict=True)
+                )
+            )
+            input_numel = shard_numel * mesh_info.shard_mesh_size if direct else None
+            group._reduce_scatter_comm = BF16TransportReduceScatter(input_numel)
             switched.append(group)
     return switched
