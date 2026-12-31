@@ -945,8 +945,11 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
             # The new trainer does not know the last version, so it cannot tell what changed
             expected.append(args.trainer_dies_at)
         versions = sorted({int(x) for x in re.findall(r"Read all weights of v(\d+)", text)})
-        if "in a narrower dtype than the trainer's" in text and 0 in versions:
-            # Rounding changed some of the values that it loaded
+        if (
+            re.search("in a narrower dtype than the trainer's|weights that the loader computes with", text)
+            and 0 in versions
+        ):
+            # Rounding changed some of the values that it loaded, or it holds copies that start empty
             expected.insert(0, 0)
         if expected:
             expected_full_reads[log.stem] = sorted(set(expected))
