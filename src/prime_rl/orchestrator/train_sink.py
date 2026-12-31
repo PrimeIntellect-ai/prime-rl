@@ -96,7 +96,13 @@ def _counts(counts: dict[str, int]) -> dict[int, int]:
 
 
 def queued_samples(
-    trace: TraceHead, *, env_name: str, temperature: float, policy_start: int | None, seq_len: int
+    trace: TraceHead,
+    *,
+    env_name: str,
+    temperature: float,
+    policy_start: int | None,
+    seq_len: int,
+    requires_sampling_masks: bool = False,
 ) -> list[QueuedSample]:
     """References to the samples an env worker kept for the trace, credited with its advantage
     and rl weight and cut to ``seq_len`` tokens. A trace credited per token has its advantages
@@ -110,6 +116,20 @@ def queued_samples(
     samples = []
     for index, summary in payload["branches"].items():
         num_tokens = mm_cut(summary.get("images") or [], summary["num_tokens"], seq_len)
+        if requires_sampling_masks:
+            # TODO(0.16.0): require sampling_replay_prefix; older rollout checkpoints only record whether any row replays.
+            replay_prefix = summary.get(
+                "sampling_replay_prefix",
+                summary["num_tokens"] if "sampler_support_replayed" in summary["fields"] else 0,
+            )
+            if replay_prefix < num_tokens:
+                raise RuntimeError(
+                    f"env '{env_name}' samples with truncation (top_p/top_k) but its rollout has missing or unusable "
+                    f"sampling masks for trainable tokens (first uncovered token index: {replay_prefix}). "
+                    "Set `enable_return_sampling_mask = true` on the inference server config "
+                    "(the rl entrypoint does this automatically) - it requires vLLM's native "
+                    f"sampling-mask capture (>= 0.28). {_KEEP_SAMPLES_HINT}"
+                )
         images = [image for image in summary.get("images") or [] if image[0] + image[1] <= num_tokens]
         loss = {component: _counts(counts) for component, counts in summary["loss"].items()}
         if advantage is None and token_values is None and any(loss.get("rl", {}).values()):
@@ -494,17 +514,9 @@ class TrainSink(Reconfigurable):
                 temperature=temperature,
                 policy_start=policy.start if policy is not None else None,
                 seq_len=self.config.seq_len,
+                requires_sampling_masks=env.requires_sampling_masks,
             )
             for sample in samples:
-                if env.requires_sampling_masks and "sampler_support_replayed" not in sample.ref.fields:
-                    # Rollout logprobs are mask-renormalized; training without the masks
-                    # silently biases every importance ratio.
-                    raise RuntimeError(
-                        f"env '{env_name}' samples with truncation (top_p/top_k) but its rollouts "
-                        "carry no sampling masks. Set `enable_return_sampling_mask = true` on "
-                        "the inference server config (the rl entrypoint does this automatically) - "
-                        f"it requires vLLM's native sampling-mask capture (>= 0.28). {_KEEP_SAMPLES_HINT}"
-                    )
                 if env.requires_sampler_logprobs and "sampler_support_logprobs" not in sample.ref.fields:
                     raise RuntimeError(
                         f"env {env_name!r} requested sampler logprobs but returned none. {_KEEP_SAMPLES_HINT}"

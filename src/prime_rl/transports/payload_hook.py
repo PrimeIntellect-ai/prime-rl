@@ -45,6 +45,8 @@ def _encode_sampler_support(support: vf.SamplerSupport | None, num_tokens: int) 
     if support is None:
         return None
     ids, counts, replayed, logprobs = support.ids, support.counts, support.replayed, support.logprobs
+    if len(counts) != len(replayed) or (counts < 0).any():
+        raise ValueError("Sampler support is not aligned to branch tokens")
     if len(counts) > num_tokens:
         counts, replayed = counts[:num_tokens], replayed[:num_tokens]
         size = int(counts.sum())
@@ -71,6 +73,24 @@ def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int
     """How many of the ``selected`` tokens each policy version (see ``SampleBody.versions``) sampled."""
     values, counts = np.unique(versions[selected], return_counts=True)
     return {str(int(value)): int(count) for value, count in zip(values, counts)}
+
+
+def _sampling_replay_prefix(body: SampleBody) -> int:
+    """Length of the longest prefix whose trainable tokens have a replay mask containing their token id."""
+    mask = np.frombuffer(body.mask, dtype=np.bool_)
+    support = body.sampler_support
+    if support is None:
+        return int(mask.argmax()) if mask.any() else len(mask)
+
+    replayed = np.frombuffer(support.replayed, dtype=np.bool_)
+    counts = np.frombuffer(support.counts, dtype=np.int32)
+    ids = np.frombuffer(support.ids, dtype=np.int32)
+    tokens = np.frombuffer(body.token_ids, dtype=np.int32)
+    offsets = np.concatenate(([0], counts.cumsum(dtype=np.int64)))
+    for i in np.flatnonzero(mask):
+        if not replayed[i] or tokens[i] not in ids[offsets[i] : offsets[i + 1]]:
+            return int(i)
+    return len(mask)
 
 
 def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
@@ -108,6 +128,7 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
     summary: dict[str, Any] = {
         "num_tokens": num_tokens,
         "fields": sorted(_fields(body)),
+        "sampling_replay_prefix": _sampling_replay_prefix(body),
         "trainable": _version_counts(sample.versions, sample.mask),
         "loss": loss,
     }
