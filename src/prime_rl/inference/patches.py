@@ -87,6 +87,7 @@ def apply_shared_vllm_patches():
     monkey_patch_fit_sliding_window_pages()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
+    monkey_patch_flashinfer_autotune_cache_hash_stable()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
     monkey_patch_trtllm_bf16_swiglu_clamp()
     monkey_patch_dspark_dp_compile_cache()
@@ -820,6 +821,94 @@ def monkey_patch_flashinfer_autotune_cache_per_environment():
 
     flashinfer_autotune_root._prime_rl_keyed_by_environment = True
     flashinfer_autotune_cache.flashinfer_autotune_root = flashinfer_autotune_root
+
+
+def monkey_patch_flashinfer_autotune_cache_hash_stable():
+    """Keep FlashInfer autotune cache keys stable across checkpoints and CUDA graph capture schedules.
+
+    vLLM hashes ``vllm_config.compile_factors(include_version=False)`` for the autotune directory name. That dict
+    includes ``model.model`` (the checkpoint path) and the CUDA graph capture schedule (``cudagraph_mode``,
+    ``cudagraph_capture_sizes``, ``prefill_cudagraph_capture_token_sizes``, ``decode_cudagraph_capture_request_sizes``,
+    ``max_cudagraph_capture_size``, etc.). None of those change FlashInfer's GEMM or MoE tactic selections — the
+    model architecture, dtype, quantization, EP/TP/DP sizes, and ``max_num_batched_tokens`` remain in the hash — so
+    stripping them lets every RL/SFT checkpoint and capture schedule reuse the same tuned tactics instead of spending
+    ~13+ min re-tuning on every boot.
+
+    Set ``PRIME_FLASHINFER_STABLE_AUTOTUNE_HASH=0`` to opt out.
+    """
+    from functools import wraps
+
+    from vllm.config.utils import hash_factors
+    from vllm.model_executor.warmup import flashinfer_autotune_cache
+
+    if os.environ.get("PRIME_FLASHINFER_STABLE_AUTOTUNE_HASH", "1") == "0":
+        return
+
+    original = flashinfer_autotune_cache.flashinfer_autotune_cache_hash
+    if getattr(original, "_prime_rl_stable_hash", False):
+        return
+
+    _MODEL_IGNORED = frozenset({"model", "model_weights", "revision", "code_revision", "original_arch"})
+    _COMPILATION_IGNORED = frozenset(
+        {
+            "cudagraph_mode",
+            "cudagraph_capture_sizes",
+            "max_cudagraph_capture_size",
+            "prefill_cudagraph_capture_token_sizes",
+            "max_prefill_cudagraph_capture_tokens",
+            "decode_cudagraph_capture_request_sizes",
+            "max_decode_cudagraph_capture_requests",
+            "max_decode_cudagraph_capture_tokens",
+            "decoder_replay_cudagraph_capture_sizes",
+        }
+    )
+
+    def _strip_name_or_path(val):
+        import json
+
+        if isinstance(val, str):
+            try:
+                parsed = json.loads(val)
+            except Exception:
+                return val
+            if isinstance(parsed, dict) and "_name_or_path" in parsed:
+                parsed.pop("_name_or_path", None)
+                return json.dumps(parsed, sort_keys=True)
+            return val
+        if isinstance(val, dict) and "_name_or_path" in val:
+            return {k: v for k, v in val.items() if k != "_name_or_path"}
+        return val
+
+    def _sanitize_model_factors(d: dict) -> dict:
+        out = {}
+        for k, v in d.items():
+            if k in _MODEL_IGNORED:
+                continue
+            if k in ("hf_config", "hf_text_config"):
+                v = _strip_name_or_path(v)
+            out[k] = v
+        return out
+
+    @wraps(original)
+    def flashinfer_autotune_cache_hash(runner):
+        vllm_config = runner.vllm_config
+        cache_config = flashinfer_autotune_cache._normalize_cache_config_for_hash(vllm_config.cache_config)
+        if cache_config is not vllm_config.cache_config:
+            vllm_config = replace(vllm_config, cache_config=cache_config)
+        factors = dict(vllm_config.compile_factors(include_version=False))
+        model_factors = factors.get("model")
+        if isinstance(model_factors, dict):
+            factors["model"] = _sanitize_model_factors(model_factors)
+        spec_factors = factors.get("speculative")
+        if isinstance(spec_factors, dict):
+            factors["speculative"] = _sanitize_model_factors(spec_factors)
+        comp_factors = factors.get("compilation")
+        if isinstance(comp_factors, dict):
+            factors["compilation"] = {k: v for k, v in comp_factors.items() if k not in _COMPILATION_IGNORED}
+        return hash_factors(factors)
+
+    flashinfer_autotune_cache_hash._prime_rl_stable_hash = True
+    flashinfer_autotune_cache.flashinfer_autotune_cache_hash = flashinfer_autotune_cache_hash
 
 
 def monkey_patch_dspark_dp_compile_cache():
