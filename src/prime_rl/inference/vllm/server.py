@@ -68,6 +68,52 @@ async def pause(request: Request):
     return {"status": "paused"}
 
 
+FAULTS = [
+    # policy version, phase, engine nodes, how. Two engines of two nodes each: 0+1 and 2+3.
+    (8, "serve", (3,), "server"),
+    (30, "install", (0,), "server"),
+    (55, "serve", (2,), "core"),
+    (80, "install", (1,), "core"),
+    (105, "serve", (0, 3), "server"),
+    (130, "serve", (0,), "term"),
+]
+
+
+def inject_fault(step: int, phase: str) -> None:
+    """TEST ONLY: end this server once per entry of ``FAULTS``, a moment into the phase."""
+    import signal
+    import threading
+    from pathlib import Path
+
+    import psutil
+
+    from prime_rl.utils.wiring import Wiring
+
+    node = Wiring.from_env().node_rank
+
+    def end(how: str) -> None:
+        if how == "server":
+            os._exit(137)
+        if how == "term":
+            os.kill(os.getpid(), signal.SIGTERM)
+        for child in psutil.Process().children(recursive=True):
+            if "EngineCore" in child.name() or "EngineCore" in " ".join(child.cmdline()):
+                child.kill()
+
+    for version, when, nodes, how in FAULTS:
+        if step < version or when != phase or node not in nodes:
+            continue
+        marker = Path("/data/engine-faults") / f"v{version}-{phase}-node{node}"
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            marker.touch(exist_ok=False)
+        except FileExistsError:
+            continue
+        logger.warning(f"FAULT: node {node} ends ({how}) at v{step} during {phase}")
+        threading.Timer(0.2 if phase == "install" else 3.0, end, (how,)).start()
+        return
+
+
 @admin_router.post("/resume")
 async def resume(request: Request):
     await engine_client(request).resume_generation()
@@ -91,9 +137,11 @@ async def weight_version(request: Request):
 async def update_weights_from_modelexpress(request: Request):
     data = await request.json()
     client = engine_client(request)
+    inject_fault(int(data["weight_version"]), "install")
     await client.collective_rpc("update_weights_from_modelexpress", args=(data["version_uid"],))
     # Label the tokens sampled from now on (``weight_versions`` spans on /inference/v1/generate).
     await client.update_weight_version(str(data["weight_version"]))
+    inject_fault(int(data["weight_version"]), "serve")
     return {"status": "ok"}
 
 
@@ -129,12 +177,14 @@ async def apply_sparse_weights(request: Request):
         # ``pause_generation`` would also sleep, only to return after the last outputs
         await client.engine_core.pause_generation_async(mode="keep", clear_cache=False)
     times.append(time.perf_counter())
+    inject_fault(int(data["weight_version"]), "install")
     await on_every_worker(client, "apply_sparse_weights")
     await client.update_weight_version(str(data["weight_version"]))
     times.append(time.perf_counter())
     if not data["is_paused"]:
         await client.resume_generation()
     times.append(time.perf_counter())
+    inject_fault(int(data["weight_version"]), "serve")
     pause, transfer, resume = (end - start for start, end in zip(times, times[1:]))
     return {"pause": pause, "transfer": transfer, "resume": resume}
 
