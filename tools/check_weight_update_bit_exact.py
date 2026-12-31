@@ -23,6 +23,8 @@ VERSIONS = (0, 1, 0, 2, 0)
 OPTIMIZER_STEPS = 4
 READY_TIMEOUT_S = 1800
 PUBLISH_TIMEOUT_S = 60
+ENGINE_IS_BACK = "engine_is_back"
+"""The trainer keeps the version of ``--engine-restarts-at`` until this file exists: it may replace it at any time."""
 TENSOR_FIELDS = ("dtype", "shape", "stride", "storage_offset", "hashed_shape", "device", "sha256")
 
 
@@ -409,7 +411,9 @@ def train(plan: dict) -> None:
             # The engine side has acknowledged the offer and knows the version, whose shards never come
             sender._trainer.publish_version = lambda version: os.kill(os.getpid(), signal.SIGKILL)
         sender.broadcast(model, step)
-    sender.finish()
+        while step == plan["engine_restarts_at"] and not (output_dir / ENGINE_IS_BACK).exists():
+            time.sleep(0.2)
+    sender.close()
     dist.barrier()
     dist.destroy_process_group()
 
@@ -564,8 +568,7 @@ async def restart_trainer(plan: dict, processes, env: dict) -> None:
     start_trainer({**plan, "first_step": plan["dies_at"], "dies_at": None}, processes, env)
 
 
-async def restart_engine(plan: dict, processes, engine: dict) -> None:
-    """Kill an engine with all its workers and start it again. It then holds W0."""
+async def kill_engine(processes, engine: dict) -> None:
     import psutil
 
     launcher = dict(zip(processes.stop_events, processes.processes))[engine["name"]]
@@ -573,9 +576,16 @@ async def restart_engine(plan: dict, processes, engine: dict) -> None:
         process.kill()
     while not processes.stop_events[engine["name"]].is_set():
         await asyncio.sleep(0.2)
+
+
+async def start_engine_again(plan: dict, processes, engine: dict, receiver, step: int) -> None:
+    """Start a killed engine, which then holds W0, and move it onto the version that the others have."""
     name = f"{engine['name']}_restarted"
     processes.start(name, engine["command"], engine["env"], Path(plan["output_dir"]) / "logs" / f"{name}.log")
     await wait_healthy(engine["url"])
+    await receiver.rejoin(step)
+    (Path(plan["output_dir"]) / ENGINE_IS_BACK).touch()
+    await probe(engine["url"], plan["served_model"], engine["dp"])
 
 
 async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict, probes: dict, wire: dict, env: dict):
@@ -625,11 +635,14 @@ async def consume(plan: dict, processes, engines: list[dict], fingerprints: dict
         fingerprints[-1] = await watched(fingerprint_all(engines), processes, timeout)
         for step in range(len(plan["steps"])):
             if step == plan["engine_restarts_at"]:
-                await watched(restart_engine(plan, processes, engines[0]), processes, READY_TIMEOUT_S)
+                await watched(kill_engine(processes, engines[0]), processes, timeout)
             install = receiver.sync_startup(step, timeout)
             if step == plan["dies_at"]:
                 install = asyncio.gather(install, restart_trainer(plan, processes, env))
             await watched(install, processes, timeout)
+            if step == plan["engine_restarts_at"]:
+                again = start_engine_again(plan, processes, engines[0], receiver, step)
+                await watched(again, processes, READY_TIMEOUT_S)
             fingerprints[step] = await watched(fingerprint_all(engines), processes, timeout)
             if plan["forward"]:
                 probes[step] = await watched(probe_all(engines, plan["served_model"]), processes, timeout)
@@ -864,7 +877,7 @@ def launch(args: argparse.Namespace, checkpoint_dir: Path) -> int:
                 command = on_host(plan, host, [str(bin_dir / "engine"), "@", str(config_path)], gpus, **env)
                 restarted = {"name": node_label, "command": command, "env": base_env}
                 if args.engine_restarts_at is not None and name == "inference" and index == 0:
-                    # ``restart_engine`` kills it; any other exit code would stop the check
+                    # ``kill_engine`` kills it; any other exit code would stop the check
                     command = ["/bin/sh", "-c", '"$@" || true', "sh", *command]
                 processes.start(node_label, command, env=base_env, log_path=output_dir / "logs" / f"{node_label}.log")
                 for server in range(servers):
@@ -1053,7 +1066,7 @@ def main() -> None:
     parser.add_argument(
         "--engine-restarts-at",
         type=int,
-        help="Kill the first engine before this step of a sparse run and start it again: it must catch up from the log",
+        help="Kill the first engine before this step, and start it again after the others have it: it must catch up",
     )
     parser.add_argument("--forward", action="store_true", help="Compare deterministic generation on every DP engine")
     parser.add_argument("--timeout", type=int, default=900, help="Seconds per handshake, install or fingerprint")

@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import inspect
 import json
+from functools import partial
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -76,16 +77,16 @@ def fake_router(
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/engines":
             return httpx.Response(200, json={"engines": engines})
+        selected = request.headers.get("X-Prl-Engines")
+        indices = [int(i) for i in selected.split(",")] if selected else range(len(engines))
         if request.url.path == "/admin/weight_version":
             results = [
                 {"index": i, **engines[i], "status": 200 if servers[i] else 502, "elapsed_s": 0.5, "body": servers[i]}
-                for i in range(len(engines))
+                for i in indices
             ]
-            return httpx.Response(200 if all(servers) else 502, json={"results": results})
+            return httpx.Response(200 if all(servers[i] for i in indices) else 502, json={"results": results})
         requests.append(request)
         engine_status = statuses.pop(0) if statuses else [status] * len(engines)
-        selected = request.headers.get("X-Prl-Engines")
-        indices = [int(i) for i in selected.split(",")] if selected else range(len(engines))
         results = [
             {"index": i, **engines[i], "status": engine_status[i], "elapsed_s": 0.5, "body": body} for i in indices
         ]
@@ -228,6 +229,30 @@ def test_a_sparse_update_lets_every_other_engine_pause_on_its_own():
     assert [request.url.path for request in requests] == ["/admin/pull_sparse_weights", "/admin/apply_sparse_weights"]
     assert json.loads(requests[1].content)["is_paused"] is False
     assert admin_plane.update_times["pause"] == [0.1, 0.1]
+
+
+def test_a_sparse_update_goes_on_without_lost_engines_and_can_reach_them_later():
+    admin_plane = AdminPlane(ClientConfig())
+    engines = [{"url": f"http://s{i}:8000", "role": "server"} for i in range(5)]
+    # The first engine is gone, and so is one of the two servers of the last
+    servers = [None, server(), server(), server(group_rank=0, group_size=2), None]
+    requests = fake_router(
+        admin_plane, engines=engines, servers=servers, statuses=[[None, 200, 502, None, None]], body=APPLY_SECONDS
+    )
+    update = partial(admin_plane.update_sparse_weights, server_url="mx:8001", version_uid="v1", step=1)
+
+    asyncio.run(update())
+    times = admin_plane.update_times
+    asyncio.run(update(engines=[2]))
+
+    pull, apply = "/admin/pull_sparse_weights", "/admin/apply_sparse_weights"
+    assert [(request.url.path, request.headers["X-Prl-Engines"]) for request in requests] == [
+        (pull, "1,2"),
+        (apply, "1"),
+        (pull, "2"),
+        (apply, "2"),
+    ]
+    assert times["pull"] == [0.5] and admin_plane.update_times is times
 
 
 def test_wait_for_ready_checks_the_model_on_every_engine():

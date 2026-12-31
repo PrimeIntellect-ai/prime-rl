@@ -17,7 +17,12 @@ from prime_rl.configs.components.engine.kv_cache import (
     MooncakeKVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
-from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
+from prime_rl.configs.components.engine.layout import (
+    MODELEXPRESS_BASE_PORTS,
+    NIXL_SIDE_CHANNEL_BASE_PORT,
+    engine_layout,
+    set_engine_layout,
+)
 from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
@@ -130,14 +135,6 @@ class EngineSection(BaseConfig):
     def speculative_configs(self) -> list[dict[str, Any]]:
         """The ``speculative_config`` of each engine this config starts."""
         return [self.vllm.speculative_config] if self.vllm.speculative_config else []
-
-
-NIXL_SIDE_CHANNEL_BASE_PORT = 5600
-"""NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
-``k``."""
-MODELEXPRESS_BASE_PORTS = {"MX_METADATA_PORT": 5855, "MX_WORKER_GRPC_PORT": 6855}
-"""Where ModelExpress' loader listens for engines that copy the weights: on these ports, plus the index of the GPU. Its
-own defaults, 5555 and 6555, are those of the rollout transport and of the trainer's manifests."""
 
 
 class EngineConfig(EngineSection, ComponentConfig):

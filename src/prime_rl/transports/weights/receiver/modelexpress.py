@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import contextlib
 
+import httpx
 from modelexpress_rl import ModelExpressControlClient, WeightVersionState
 
 from prime_rl.transports.weights.base import (
@@ -67,9 +68,17 @@ class ModelExpressWeightReceiver(WeightReceiver):
 
     async def _install(self, step: int, engines: list[int] | None = None) -> None:
         if self.config.sparse:
-            return await self.admin_plane.update_sparse_weights(
-                server_url=self._server_url, version_uid=self._version_uid, step=step
-            )
+            try:
+                await self.admin_plane.update_sparse_weights(
+                    server_url=self._server_url, version_uid=self._version_uid, step=step, engines=engines
+                )
+            except httpx.HTTPError as error:
+                if engines is None:
+                    raise
+                # The trainer does not wait for engines that restarted, so it may have replaced the version. They stay
+                # behind until a next try or the next update, and one that has the wrong weights stays paused.
+                self.logger.warning(f"Inference engines {engines} did not get policy v{step}: {error!r}")
+            return
         if engines is not None and self.config.staging_mode == "IN_PLACE":
             raise RuntimeError(
                 f"Inference engines {engines} restarted, and weight_broadcast.staging_mode = 'IN_PLACE' keeps no copy "

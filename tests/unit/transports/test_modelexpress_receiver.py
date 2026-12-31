@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
@@ -57,7 +58,7 @@ def broadcast(tmp_path):
         ModelExpressWeightBroadcastConfig(),
         SimpleNamespace(
             update_modelexpress_weights=install,
-            update_sparse_weights=lambda *, server_url, version_uid, step: install(version_uid=version_uid, step=step),
+            update_sparse_weights=lambda *, server_url, **options: install(**options),
         ),
         "model",
     )
@@ -142,6 +143,29 @@ def test_a_restarted_engine_gets_the_installed_version(broadcast, staging_mode):
     else:
         asyncio.run(receiver.rejoin(STEP))
         assert installs == [("current", STEP, [1])]
+
+
+def test_only_an_update_of_all_engines_fails_the_run_if_a_sparse_version_is_gone(broadcast):
+    """The trainer may replace a sparse version while engines that restarted still read it."""
+    receiver, _, _ = broadcast
+    receiver.config = ModelExpressWeightBroadcastConfig(sparse=True)
+    receiver._version_uid, receiver._server_url = "replaced", "mx:8001"
+    tried = []
+
+    async def engines_behind(step):
+        return [1]
+
+    async def update(*, engines, **options):
+        tried.append(engines)
+        request = httpx.Request("POST", "http://router:8000/admin/pull_sparse_weights")
+        raise httpx.HTTPStatusError("500", request=request, response=httpx.Response(500, request=request))
+
+    receiver.admin_plane = SimpleNamespace(engines_behind=engines_behind, update_sparse_weights=update)
+
+    asyncio.run(receiver.rejoin(STEP))
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(receiver._install(STEP))
+    assert tried == [[1], None]
 
 
 def test_a_long_wait_looks_for_markers_less_often(monkeypatch):
