@@ -392,6 +392,27 @@ def test_difficulty_pool_sampler_drops_observations_of_removed_tasks() -> None:
     assert restored.metrics()["sampler/pool/unseen"] == 1.0
 
 
+def test_difficulty_pool_exhaustion_distinguishes_filtered_zero_weight_and_unseen_tasks() -> None:
+    tasks = [make_task(i) for i in range(3)]
+    config = DifficultyPoolSamplerConfig(
+        unseen_weight=0.0,
+        pools={
+            "active": DifficultyPoolConfig(threshold=0.5, weight=1.0),
+            "retired": DifficultyPoolConfig(threshold=1.0, weight=0.0),
+        },
+    )
+    sampler = DifficultyPoolSampler(config, tasks)
+    sampler.pass_rate_window = (0.25, 1.0)
+    sampler.observe(make_rollout(tasks[0], reward=0.0, advantage=0.0))
+    sampler.observe(make_rollout(tasks[1], reward=1.0, advantage=0.0))
+
+    with pytest.raises(RuntimeError, match="no tasks with positive weight") as exc:
+        next(sampler)
+    assert "filtered=1" in str(exc.value)
+    assert "zero_weight_pools={'retired': 1}" in str(exc.value)
+    assert "unseen=1" in str(exc.value)
+
+
 def test_difficulty_pool_sampler_draws_read_no_task_keys() -> None:
     class CountingTask(vf.Task):
         key_reads = 0
@@ -539,8 +560,10 @@ def test_default_difficulty_pool_never_resamples_solved_and_errors_when_exhauste
     curriculum.reconfigure(CurriculumConfig())
     for task in tasks:
         curriculum.on_result([make_rollout(task, reward=1.0, advantage=0.0)[0] for _ in range(2)])
-    with pytest.raises(RuntimeError, match="no tasks with positive weight"):
+    with pytest.raises(RuntimeError, match="no tasks with positive weight") as exc:
         next(curriculum.sampler)
+    assert "filtered=4" in str(exc.value)
+    assert "unseen=0" in str(exc.value)
 
     # Same mean reward as [1, 1], but only half the traces passed.
     curriculum.on_result([make_rollout(tasks[0], reward=r, advantage=0.0)[0] for r in (2.0, 0.0)])
