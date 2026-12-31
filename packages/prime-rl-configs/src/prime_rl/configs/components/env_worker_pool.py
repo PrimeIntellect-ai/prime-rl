@@ -28,7 +28,7 @@ class StaticPoolConfig(BaseConfig):
 
 
 class ElasticPoolConfig(BaseConfig):
-    """Elastic env worker pool: start at one worker and scale up on demand."""
+    """Start with one worker, grow on demand and retire idle workers."""
 
     type: Literal["elastic"] = "elastic"
     max_workers: int | None = Field(None, ge=1)
@@ -36,6 +36,9 @@ class ElasticPoolConfig(BaseConfig):
     multiplex: int = Field(128, ge=1)
     """Episodes per worker for the scale-up trigger: add a worker once in-flight episodes
     reach 90% of `workers * multiplex`."""
+    idle_timeout_s: float = Field(180.0, ge=0, allow_inf_nan=False)
+    """Seconds an extra worker must be idle before it can retire. Zero disables retirement.
+    The pool always waits out the late-cancellation window and keeps one worker ready."""
 
     def should_grow(self, workers: int, in_flight: int) -> bool:
         return (self.max_workers is None or workers < self.max_workers) and in_flight >= 0.9 * workers * self.multiplex
@@ -60,8 +63,7 @@ class ServeConfig(BaseConfig):
     episode bound."""
 
     pool: PoolConfig = Field(default_factory=ElasticPoolConfig)
-    """Worker-pool sizing. `elastic` starts at one worker and scales up on
-    demand; `static` pre-spawns a fixed `num_workers`."""
+    """Worker-pool sizing. `elastic` adjusts to demand. `static` pre-spawns a fixed `num_workers`."""
     address: str | None = None
     """ZMQ address the pool's broker binds (and clients connect to): a pool that the run does
     not start. None starts the pool with the run."""

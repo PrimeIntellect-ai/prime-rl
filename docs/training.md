@@ -92,8 +92,16 @@ replicas. Run `env-worker-pool @ <config>` for each replica with the wiring env 
 
 The orchestrator selects the least-loaded replica; its broker dispatches to the least-busy
 worker. Each worker loads its own Verifiers env and can execute multiple episodes concurrently.
-The orchestrator loads the dataset and sends task data with each request. Even a one-worker
-pool has a broker and a separate worker process.
+The orchestrator loads the dataset and sends task data with each request. An eval pool
+limited to one worker can serve the client directly.
+
+Elastic pools start with one worker and add another when the number of in-flight requests
+reaches 90% of `workers * serve.pool.multiplex`, up to `serve.pool.max_workers`. When demand
+falls, the broker retires at most one idle worker per second. It keeps at least one worker
+ready and enough capacity to stay below the growth threshold. Set `serve.pool.idle_timeout_s`
+on the source to change the 180-second idle period, or set it to `0` to keep workers warm.
+The broker waits for checkpoint broadcasts and the late-cancellation window before retiring
+a worker. Static pools keep their configured worker count.
 
 Env workers keep the training samples of the train rollouts they run, and the orchestrator
 gets only a short record of each rollout, so its memory does not grow with rollout length.

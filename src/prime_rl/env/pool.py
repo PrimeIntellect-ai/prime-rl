@@ -12,12 +12,12 @@ holds the real client identity in `pending` and routes the reply back by `reques
 `health` is answered inline (no worker needed); a `BROADCAST` request goes to every
 worker and the client gets their merged reply; everything else goes to one worker.
 
-Scaling is elastic but upscale-only: a new worker is spawned when in-flight requests
-reach 90% of current capacity (`workers * multiplex`). Workers are spawned `spawn`-style
+Elastic pools grow when in-flight requests reach 90% of current capacity
+(`workers * multiplex`) and retire idle workers. Workers are spawned `spawn`-style
 (own env, own loop) and monitor a death pipe so an orphaned worker self-exits if the
 broker dies. The broker fails the requests of a worker that exits and starts another in
 its place; the pool stops with an error if a worker exits while starting up and no other
-one is ready. TODO: downscale idle workers, stats/lag monitors.
+one is ready.
 """
 
 import asyncio
@@ -44,7 +44,10 @@ from prime_rl.utils.process import set_proc_title
 _CANCEL_MISS = msgpack.packb(CancelResponse(cancelled=False).model_dump(mode="json"), use_bin_type=True)
 
 WORKER_CHECK_INTERVAL_S = 1.0
-"""Seconds between two checks for workers that exited."""
+"""Seconds between checks for exited and idle workers."""
+
+WORKER_STOP_TIMEOUT_S = 10.0
+"""Time for a worker to close its environment and tunnels after the broker closes its pipe."""
 
 DRAIN_TIMEOUT_MS = 100
 """How long an exited worker's socket must stay silent before the worker counts as drained."""
@@ -71,6 +74,17 @@ def merge_replies(replies: list[bytes]) -> bytes:
             else:
                 merged[key] = merged.get(key, 0) + value
     return msgpack.packb(merged, use_bin_type=True)
+
+
+def _idle_worker(pool: PoolConfig, workers: list[dict], in_flight: int, now: float) -> dict | None:
+    """Pick the longest-idle worker if the smaller pool could still serve the load without growing."""
+    if not isinstance(pool, ElasticPoolConfig) or not pool.idle_timeout_s or len(workers) <= 1:
+        return None
+    if pool.should_grow(len(workers) - 1, in_flight) or not all(w["ready"] for w in workers):
+        return None
+    cutoff = now - max(pool.idle_timeout_s, LATE_CANCEL_SECONDS)
+    idle = (w for w in workers if not w["active"] and w["last_reply"] <= cutoff)
+    return min(idle, key=lambda w: w["last_reply"], default=None)
 
 
 def _arm_teardown(death_pipe=None) -> None:
@@ -103,8 +117,7 @@ class EnvWorkerPool:
 
     An elastic pool starts with a single worker and spawns another whenever in-flight
     requests reach 90% of current capacity (`workers * multiplex`), up to `max_workers`.
-    Upscale-only for now — workers are never reclaimed. A static pool pre-spawns all
-    `num_workers` upfront."""
+    It retires idle workers as demand falls. A static pool keeps `num_workers` workers."""
 
     def __init__(
         self,
@@ -124,6 +137,7 @@ class EnvWorkerPool:
         self.worker_setup = worker_setup
         self._ipc_dir = tempfile.mkdtemp(prefix="prl-env-pool-", dir="/tmp")
         self.workers: list[dict] = []
+        self._retiring: list[tuple[float, mp.Process]] = []
         self._num_spawned = 0
         self._mpctx = mp.get_context("spawn")
         self._poller: zmq.asyncio.Poller | None = None
@@ -171,6 +185,7 @@ class EnvWorkerPool:
                 "active": 0,
                 "index": i,
                 "ready": False,
+                "last_reply": time.monotonic(),
             }
         )
         if self._poller is not None:
@@ -182,22 +197,50 @@ class EnvWorkerPool:
         A new worker starts at `active=0`, so least-busy dispatch funnels the backlog to
         it as it comes online (a few seconds to load the env) — fine, since we only scale
         up once already saturated. `max_workers=None` scales without a cap."""
+        if self.max_workers is not None and len(self.workers) + len(self._retiring) >= self.max_workers:
+            return
         if self.pool.should_grow(len(self.workers), in_flight):
             self._spawn_worker()
             get_logger().info(
                 f"Grew env worker pool to {len(self.workers)} worker(s) max_workers={self._cap_str} in_flight={in_flight}"
             )
 
-    def _replace_exited(self, worker: dict) -> str:
-        """Start a new worker in place of one that exited. Returns the error for the requests it held."""
-        index = worker["index"]
-        error = f"env worker {index} exited (exit code {worker['process'].exitcode})"
+    def _detach_worker(self, worker: dict) -> None:
         self.workers.remove(worker)
         self._poller.unregister(worker["dealer"])
         worker["dealer"].close()
         worker["pipe"].close()
         with contextlib.suppress(OSError):
-            os.unlink(self._worker_path(index))
+            os.unlink(self._worker_path(worker["index"]))
+
+    def _retire_worker(self, worker: dict, in_flight: int, now: float) -> None:
+        # Closing the pipe runs the worker's serving teardown. Keep it out of routing
+        # and crash replacement while it exits, without blocking other workers' replies.
+        self._detach_worker(worker)
+        self._retiring.append((now, worker["process"]))
+        get_logger().info(
+            f"Retired idle env worker {worker['index']} after {now - worker['last_reply']:.1f}s "
+            f"workers={len(self.workers)} in_flight={in_flight}"
+        )
+
+    def _reap_retired(self, now: float, in_flight: int) -> None:
+        for started, process in self._retiring.copy():
+            if not process.is_alive():
+                process.join()
+                self._retiring.remove((started, process))
+                # A burst during teardown may have hit max_workers. Recheck each
+                # freed slot against current demand even if no more requests arrive.
+                if self.max_workers is not None:
+                    self._maybe_scale_up(in_flight)
+            elif now - started >= WORKER_STOP_TIMEOUT_S:
+                get_logger().warning(f"Idle env worker pid={process.pid} did not exit in time, killing it")
+                process.kill()
+
+    def _replace_exited(self, worker: dict) -> str:
+        """Start a new worker in place of one that exited. Returns the error for the requests it held."""
+        index = worker["index"]
+        error = f"env worker {index} exited (exit code {worker['process'].exitcode})"
+        self._detach_worker(worker)
         self._spawn_worker()
         get_logger().error(f"{error}: failed its {worker['active']} request(s) and started another worker")
         return error
@@ -324,17 +367,14 @@ class EnvWorkerPool:
                         # `delta` is one of many for its request — only the `reply`
                         # closes the request out.
                         if kind.bytes == b"reply":
+                            now = time.monotonic()
+                            w["last_reply"] = now
                             entry = pending.pop(request_id.bytes, None)
                             if entry is None:
                                 continue
                             entry["worker"]["active"] -= 1
                             in_flight -= 1
-                            now = time.monotonic()
                             replied[request_id.bytes] = (now, entry["worker"])
-                            for old, (replied_at, _) in list(replied.items()):
-                                if now - replied_at < LATE_CANCEL_SECONDS:
-                                    break
-                                del replied[old]
                         else:
                             entry = pending.get(request_id.bytes)
                             if entry is None:
@@ -355,15 +395,23 @@ class EnvWorkerPool:
                                         ),
                                     ]
                                 )
-                if time.monotonic() < next_check:
+                now = time.monotonic()
+                if now < next_check:
                     continue
-                next_check = time.monotonic() + WORKER_CHECK_INTERVAL_S
+                next_check = now + WORKER_CHECK_INTERVAL_S
+                for old, (replied_at, _) in list(replied.items()):
+                    if now - replied_at < LATE_CANCEL_SECONDS:
+                        break
+                    del replied[old]
+                self._reap_retired(now, in_flight)
+                exited = [w for w in self.workers if not w["process"].is_alive()]
+                if not exited:
+                    # Save and release parts are tracked outside the workers' active counts.
+                    if not broadcasts and (idle := _idle_worker(self.pool, self.workers, in_flight, now)) is not None:
+                        self._retire_worker(idle, in_flight, now)
+                    continue
                 # A worker with a reply left to relay waits for a later check.
-                exited = [
-                    w
-                    for w in self.workers
-                    if not w["process"].is_alive() and not await w["dealer"].poll(DRAIN_TIMEOUT_MS)
-                ]
+                exited = [w for w in exited if not await w["dealer"].poll(DRAIN_TIMEOUT_MS)]
                 if exited and not any(w["ready"] for w in self.workers):
                     raise RuntimeError(
                         f"env worker {exited[0]['index']} exited (exit code {exited[0]['process'].exitcode}) while "
@@ -409,12 +457,14 @@ class EnvWorkerPool:
                 w["pipe"].close()
             with contextlib.suppress(Exception):
                 w["process"].terminate()
-        for w in self.workers:
+        for process in [w["process"] for w in self.workers] + [p for _, p in self._retiring]:
             with contextlib.suppress(Exception):
-                w["process"].join(timeout=10)
-            if w["process"].is_alive():
+                process.join(timeout=WORKER_STOP_TIMEOUT_S)
+            if process.is_alive():
                 with contextlib.suppress(Exception):
-                    w["process"].kill()
+                    process.kill()
+                    process.join(timeout=WORKER_STOP_TIMEOUT_S)
+        for w in self.workers:
             with contextlib.suppress(Exception):
                 w["dealer"].close()
             with contextlib.suppress(OSError):

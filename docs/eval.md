@@ -83,6 +83,10 @@ Each field a source sets in its `select` overrides the same field of the top-lev
 
 Every source's env worker pool is spawned by the eval process unless the source sets `serve.address`, in which case the pool is externally managed. Each pool binds a fixed port: `env_worker_pool_port` (7400) for the first source, then the next ports. To run two evals on one host, give the second one another range, e.g. `--env-worker-pool-port 7500`.
 
+For a long evaluation with a few rollouts left, [elastic worker pools](training.md#env-worker-pools)
+release idle processes after three minutes by default. Set `serve.pool.idle_timeout_s` under
+`[[source]]` to change the delay or use `0` to disable retirement. Running rollouts keep their workers.
+
 ## Live Concurrency
 
 With `--control`, a running eval serves a small API on port 8040 to read and change its episode concurrency, so a shared endpoint's capacity can move between evals without restarting them. `PUT` pins the cap at `target`, outside the configured band too, and `null` hands it back to the adaptive controller. Lowering it cancels nothing: new episodes wait until enough running ones finish. When `PRIME_RL_ADMIN_TOKEN` is set, every request must carry it in the `X-Prime-Admin-Token` header ([Admin Routes](inference.md#admin-routes)).
