@@ -193,16 +193,6 @@ ADMIN_TIMEOUT_S = 300.0
 # other admin ops.
 UPDATE_WEIGHTS_TIMEOUT_S = 720.0
 
-
-# Per-attempt and total bounds for `/load_lora_adapter`. A LoRA load is fast
-# (small adapter file + KV cache reset, single-digit seconds in practice).
-# `LORA_LOAD_READ_TIMEOUT_S` converts a hang into a TimeoutException so tenacity
-# retries; `LORA_LOAD_TOTAL_TIMEOUT_S` is the wall-clock budget across all retries — pick whichever
-# stop condition fires first.
-LORA_LOAD_READ_TIMEOUT_S = 30.0
-LORA_LOAD_TOTAL_TIMEOUT_S = 120.0
-
-
 # An engine-wide update must not stall on a stale connection from an earlier request.
 ADMIN_LIMITS = httpx.Limits(max_connections=4, max_keepalive_connections=0)
 ENGINES_HEADER = "X-Prl-Engines"
@@ -218,20 +208,6 @@ def _is_retryable_admin_error(exception: BaseException) -> bool:
     # Retry on transport-level failures (timeouts, connection resets, etc.) so the
     # per-attempt read timeout below turns a stuck server into a bounded retry loop
     # instead of hanging forever on the global timeout=None admin client.
-    if isinstance(exception, (httpx.TimeoutException, httpx.TransportError)):
-        return True
-    return False
-
-
-def _is_retryable_lora_error(exception: BaseException) -> bool:
-    """Check if an exception should trigger a retry for LoRA loading."""
-    if isinstance(exception, httpx.HTTPStatusError):
-        # 404: the adapter files have not propagated yet. 500: the engine failed while loading. 502, 503 and 504:
-        # the router did not reach the engine, reached it before an earlier phase failed, or timed out.
-        return exception.response.status_code in (404, 500, 502, 503, 504)
-    # Retry on transport-level failures (timeouts, connection resets, etc.) so
-    # the per-call read timeout below turns a stuck server into a bounded retry
-    # loop instead of propagating as a hard failure on the first hiccup.
     if isinstance(exception, (httpx.TimeoutException, httpx.TransportError)):
         return True
     return False
@@ -463,22 +439,14 @@ class AdminPlane:
             "POST", "/init_broadcaster", json=payload, timeout_s=max(ADMIN_TIMEOUT_S, timeout), retry=None
         )
 
-    async def load_lora_adapter(self, lora_name: str, lora_path: Path, step: int) -> None:
-        """Load a LoRA adapter on every engine through our wrapper around vLLM's /v1/load_lora_adapter.
+    async def load_lora_adapter(self, lora_name: str, *, server_url: str, version_uid: str, step: int) -> None:
+        """Install a version that the ModelExpress server at ``server_url`` knows and that holds a LoRA adapter. The
+        engines read it and swap it in while they serve.
 
         The prefix cache is not reset here; the orchestrator salts it per weight version (see
-        ``orchestrator/envs.py``) so KV computed under old weights is never reused. Retries while the adapter
-        files are missing, which can happen due to NFS propagation delays."""
-        get_logger().debug(f"Loading LoRA adapter {lora_name} from {lora_path}")
-        await self.fanout(
-            "POST",
-            "/load_lora_adapter",
-            json={"lora_name": lora_name, "lora_path": lora_path.as_posix()},
-            params={"weight_version": step},
-            timeout_s=LORA_LOAD_READ_TIMEOUT_S,
-            retry=_is_retryable_lora_error,
-            retry_for_s=LORA_LOAD_TOTAL_TIMEOUT_S,
-        )
+        ``orchestrator/envs.py``) so KV computed under old weights is never reused."""
+        payload = {"lora_name": lora_name, "server_url": server_url, "version_uid": version_uid, "weight_version": step}
+        await self.fanout("POST", "/load_lora_adapter", json=payload)
 
     async def _pause(self, step: int) -> list[float]:
         """Pause every engine, waiting for in-flight requests to drain. Returns each engine's pause time."""

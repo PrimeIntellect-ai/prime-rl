@@ -97,8 +97,8 @@ class ModelExpressWeightSender(WeightSender):
                 workers=workers,
             )
             self._mesh_id = mesh.mesh_id
-            if not self.config.sparse:
-                # The last version of a sparse run stays readable, and ModelExpress does not delete its mesh then
+            if self.lockstep:
+                # Else the last version stays readable, and ModelExpress does not delete its mesh then
                 atexit.register(self._control.delete_trainer_mesh, self._mesh_id)
 
     @torch.no_grad()

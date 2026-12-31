@@ -96,10 +96,7 @@ def test_modelexpress_uses_the_rdma_ports_ucx_can_open(tmp_path: Path, monkeypat
     local = Wiring({"engine": ["localhost"]}, "engine", 0)
     assert engine_module.node_env(EngineConfig(), local, tmp_path)["UCX_NET_DEVICES"] == "mlx5_0:1"
     for trainer in (TrainerConfig, SFTTrainerConfig):
-        for adapter_only, devices in ((False, "mlx5_0:1"), (True, None)):
-            lora = {"model": {"lora": {}}} if adapter_only else {}
-            config = trainer(weight_broadcast={"adapter_only": adapter_only}, **lora)
-            assert torchrun.trainer_defaults(config).get("UCX_NET_DEVICES") == devices
+        assert torchrun.trainer_defaults(trainer(weight_broadcast={}))["UCX_NET_DEVICES"] == "mlx5_0:1"
 
 
 def test_a_process_takes_its_env_from_its_config_then_its_launcher_then_the_defaults(monkeypatch):

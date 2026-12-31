@@ -249,7 +249,7 @@ class SupervisedConfig(SupervisedTrainerSection, EntrypointConfig):
 
     def modelexpress_server_config(self) -> ModelExpressServerConfig | None:
         """The config of the ModelExpress server that the online evals start, or None if they start none."""
-        if self.eval is None or self.sends_adapter or (self.slurm is not None and not self.slurm.launch_modelexpress):
+        if self.eval is None or (self.slurm is not None and not self.slurm.launch_modelexpress):
             return None
         return ModelExpressServerConfig(port=self.weight_broadcast.port, log_dir=self.run_dir / "logs")
 

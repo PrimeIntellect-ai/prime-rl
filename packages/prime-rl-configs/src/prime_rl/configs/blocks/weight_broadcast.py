@@ -6,9 +6,8 @@ from prime_rl.configs.base import BaseConfig, dump_resolved_config
 
 
 class WeightBroadcastSection(BaseConfig):
-    """Weight transfer from the trainer to the inference workers, as ``rl`` and ``sft`` take it. Full weights go through
-    ModelExpress (NIXL). LoRA that sends only its adapter writes it to the run directory, where only ``timeout``
-    applies."""
+    """Weight transfer from the trainer to the inference workers through ModelExpress (NIXL), as ``rl`` and ``sft`` take
+    it. LoRA that sends only its adapter does not use the staging and sparse settings."""
 
     timeout: int = 3600
     """Timeout in seconds for the broadcast handshake and transfer, including the orchestrator's wait
@@ -62,8 +61,7 @@ class WeightBroadcastConfig(WeightBroadcastSection):
     """Inference GPUs across all engines. Each one pulls its shards from the server."""
 
     adapter_only: bool = False
-    """The trainer sends only its LoRA adapter, as files in the run directory, and ModelExpress takes no part. It
-    must be the same in the trainer and its consumer."""
+    """The trainer sends only its LoRA adapter. It must be the same in the trainer and its consumer."""
 
 
 def validate_adapter_broadcast(section: WeightBroadcastSection) -> None:
@@ -71,12 +69,12 @@ def validate_adapter_broadcast(section: WeightBroadcastSection) -> None:
     ignored = [
         name
         for name, field in WeightBroadcastSection.model_fields.items()
-        if name != "timeout" and getattr(section, name) != field.default
+        if name.startswith(("staging_", "sparse")) and getattr(section, name) != field.default
     ]
     if ignored:
         raise ValueError(
-            f"LoRA sends only its adapter, through the run directory, and does not use weight_broadcast.{ignored[0]}. "
-            "Remove it, or set model.lora.merge_for_inference = true to send the merged weights through ModelExpress."
+            f"LoRA sends only its adapter and does not use weight_broadcast.{ignored[0]}. Remove it, or set "
+            "model.lora.merge_for_inference = true to send the merged weights."
         )
 
 

@@ -3033,15 +3033,16 @@ MERGED = {"model": {"lora": {"merge_for_inference": True}}}
     ],
     ids=["rl", "rl-external-inference", "rl-merged", "rl-adapter", "sft", "sft-external-inference", "sft-adapter"],
 )
-def test_all_weights_but_bare_adapters_go_through_modelexpress(config, adapter_only):
+def test_all_weights_go_through_modelexpress(config, adapter_only):
     components = config(weight_broadcast={"timeout": 99}).components()
-    assert ("modelexpress-server" in components) is not adapter_only
+    assert "modelexpress-server" in components
     for name in {"trainer", "orchestrator", "online-eval"} & components.keys():
         broadcast = components[name].weight_broadcast
         assert (broadcast.adapter_only, broadcast.timeout) == (adapter_only, 99)
     if adapter_only:
-        with pytest.raises(ValidationError, match="does not use weight_broadcast.port"):
-            config(weight_broadcast={"port": 9001})
+        for name, value in (("staging_mode", "IN_PLACE"), ("sparse", True)):
+            with pytest.raises(ValidationError, match=f"does not use weight_broadcast.{name}"):
+                config(weight_broadcast={name: value})
 
 
 def test_a_trainer_that_sends_its_adapter_says_so():

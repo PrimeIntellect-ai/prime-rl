@@ -28,6 +28,7 @@ from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
 
+    from prime_rl.inference.adapter_reader import AdapterReader
     from prime_rl.inference.sparse_weights.updater import SparseUpdater
 else:
     Worker = object
@@ -45,6 +46,7 @@ def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> i
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
     _sparse: "SparseUpdater | None" = None
+    _adapters: "AdapterReader | None" = None
 
     def liveness_probe(self) -> None:
         return None
@@ -157,3 +159,17 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
     def apply_sparse_weights(self) -> None:
         """Bring the live weights to the version that this worker read last."""
         self._sparse.apply()
+
+    def start_adapter_pull(self, server_url: str, version_uid: str) -> None:
+        """Start to read the LoRA adapter of a version, next to the engine."""
+        if self._adapters is None:
+            from prime_rl.inference.adapter_reader import AdapterReader
+            from prime_rl.inference.vllm.worker.adapter import load_adapters_from_memory
+
+            self._adapters = AdapterReader(self.device.index)
+            load_adapters_from_memory(self.model_runner.lora_manager, self._adapters)
+        self._adapters.start_pull(server_url, version_uid)
+
+    def adapter_pull_done(self) -> bool:
+        """Whether the read has ended. Raises what it raised."""
+        return self._adapters.pull_done()

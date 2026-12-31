@@ -21,6 +21,7 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 from prime_rl.configs.blocks.client import ADMIN_TOKEN_HEADER
 from prime_rl.configs.components.engine import EngineConfig
 from prime_rl.inference.server import setup_model_source
+from prime_rl.inference.vllm.worker.adapter import ADAPTER_PATH
 from prime_rl.utils.admin_token import admin_token_matches, digest_var, expected_admin_digest
 from prime_rl.utils.specdec import check_draft_swap, local_draft_dir
 
@@ -143,26 +144,27 @@ async def weight_fingerprint(request: Request, target: Literal["model", "draft"]
 
 
 @admin_router.post("/load_lora_adapter")
-async def load_lora_adapter(lora_request: LoadLoRAAdapterRequest, raw_request: Request, weight_version: str):
-    """Load a LoRA adapter through the handler behind vLLM's /v1/load_lora_adapter (which
-    ``drop_unused_routes`` removes).
+async def load_lora_adapter(request: Request):
+    """Load a version of the policy's LoRA adapter. The workers read it from the trainer's memory while they serve, and
+    vLLM then takes it from theirs, through the handler behind its /v1/load_lora_adapter (which ``drop_unused_routes``
+    removes).
 
-    prime-rl reloads a fixed-name adapter with fresh weights every step (the path
-    changes per policy version; the name is constant — the model name every client
-    sends. vLLM rejects an adapter named like a served base model, so with LoRA on
-    the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.)
-    vLLM's native loader rejects a same-name reload unless ``load_inplace=True``, so
-    we force it here — that makes the worker re-read the new weights during
-    ``add_lora``, reusing the existing ``lora_int_id``. vLLM resets the stored
-    request's flag to ``False`` before caching it (vllm-project/vllm#41482), so it
-    does not force a disk reload on every later generation request.
+    Every version has the same name, the model name every client sends. (vLLM rejects an adapter named like a served base
+    model, so with LoRA on the base model is served as ``<model>-base``; see ``EngineConfig.to_namespace``.) vLLM
+    replaces an adapter only with ``load_inplace``. It drops the flag from the request that it keeps, so later
+    generation requests do not load the adapter again.
     """
-    handler = models(raw_request)
-    lora_request.load_inplace = True
-    response = await handler.load_lora_adapter(lora_request)
+    data = await request.json()
+    client = engine_client(request)
+    await on_every_worker(client, "start_adapter_pull", data["server_url"], data["version_uid"])
+    while not all(await on_every_worker(client, "adapter_pull_done")):
+        await asyncio.sleep(0.02)
+    path = f"{ADAPTER_PATH}{data['version_uid']}"
+    adapter = LoadLoRAAdapterRequest(lora_name=data["lora_name"], lora_path=path, load_inplace=True)
+    response = await models(request).load_lora_adapter(adapter)
     if isinstance(response, ErrorResponse):
         return JSONResponse(content=response.model_dump(), status_code=response.error.code)
-    await engine_client(raw_request).update_weight_version(weight_version)
+    await client.update_weight_version(str(data["weight_version"]))
     return {"status": "ok"}
 
 

@@ -235,19 +235,18 @@ def lora_target_modules(model: nn.Module) -> list[str]:
     return sorted({name.split(".")[-1] for name, module in model.named_modules() if isinstance(module, LoRAModule)})
 
 
-def save_lora_config(model: nn.Module, save_path, rank: int, alpha: float, dropout: float) -> None:
-    """Save the PEFT ``adapter_config.json`` of the model's adapters to ``save_path``."""
-    adapter_config = {
+def peft_config(model: nn.Module, config: LoRAConfig) -> dict:
+    """The PEFT config of the model's adapters."""
+    return {
         "peft_type": "LORA",
         "task_type": "CAUSAL_LM",
         "base_model_name_or_path": model.config._name_or_path,
-        "r": rank,
-        "lora_alpha": alpha,
-        "lora_dropout": dropout,
+        "r": config.rank,
+        "lora_alpha": config.alpha,
+        "lora_dropout": config.dropout,
         "bias": "none",
         "target_modules": lora_target_modules(model),
     }
-    (Path(save_path) / "adapter_config.json").write_text(json.dumps(adapter_config, indent=2))
 
 
 ADAPTER_MANIFEST = "manifest.json"
@@ -255,15 +254,15 @@ ADAPTER_FORMAT_VERSION = 1
 
 
 def gather_adapter_state_dict() -> dict[str, torch.Tensor] | None:
-    """The PEFT adapter, whole and on the CPU, on the master; None on the other ranks. Every rank must call it, since
-    it gathers sharded adapter tensors."""
+    """The PEFT adapter, whole, on the master; None on the other ranks. Every rank must call it, since it gathers
+    sharded adapter tensors."""
     is_master = get_world().is_master
     state_dict = {}
     for key, value in get_lora_state().adapter_state_dict().items():
         if isinstance(value, DTensor):
             value = value.full_tensor()
         if is_master:
-            state_dict[key] = value.to("cpu")
+            state_dict[key] = value
     return state_dict if is_master else None
 
 
@@ -273,7 +272,7 @@ def write_peft_adapter(
     """Write a PEFT adapter directory: ``adapter_model.safetensors`` and ``adapter_config.json``. Empties
     ``state_dict``."""
     save_state_dict(state_dict, directory, save_sharded=False, adapter=True)
-    save_lora_config(model, directory, rank=config.rank, alpha=config.alpha, dropout=config.dropout)
+    (directory / "adapter_config.json").write_text(json.dumps(peft_config(model, config), indent=2))
 
 
 @dataclass(frozen=True)

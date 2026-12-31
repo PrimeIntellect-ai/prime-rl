@@ -12,8 +12,7 @@ from prime_rl.utils.wiring import Wiring
 # Broadcast-dir sentinels. Every broadcast goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
 # joins the transfer and replies ``.receiver_ready``, the trainer raises
-# ``.started`` and moves the weights, then raises ``.finished`` — for a LoRA
-# adapter, it is fully on disk.
+# ``.started`` and moves the weights, then raises ``.finished``.
 SENDER_READY_MARKER = ".sender_ready"
 RECEIVER_READY_MARKER = ".receiver_ready"
 STARTED_MARKER = ".started"

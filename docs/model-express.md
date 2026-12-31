@@ -53,10 +53,18 @@ For engines that differ, such as prefill and decode, repeat `--engine '{"gpus": 
 
 The `modelexpress` and `b200-modelexpress` groups of the full GPU suite run every architecture from one trainer GPU to one engine GPU, on H100 and B200. The nightly `modelexpress` suite in `regression.yml` runs them from four trainer GPUs to four engine GPUs in several layouts.
 
+## LoRA adapters
+
+<img src="assets/lora-adapter-updates.svg" width="830" alt="Before: the trainer writes the adapter to a shared filesystem, and every engine loads the files. Now: the trainer copies the adapter to its page-locked memory, and every engine reads it from there over RDMA while it serves." />
+
+A LoRA run sends only its adapter, unless `model.lora.merge_for_inference` is set. The first trainer rank gathers the adapter in page-locked host memory and offers it as a ModelExpress version. The engines read it over RDMA while they serve, compare its checksum, and give it to vLLM from memory, so the engines need no filesystem that the trainer writes to. The trainer does not wait for them: the adapter stays readable until the next one, and only then does the trainer wait for engines that still read.
+
+The `staging_*` and `sparse*` settings of `[weight_broadcast]` do not apply, and a run that sets them is rejected. The [admin route](inference.md#admin-routes) is `/load_lora_adapter`.
+
 ## Trainer restarts
 
 With `rollout_transport.retain`, a restarted trainer registers new shards, and the engines plan their updates again from them. If the trainer dies in a broadcast before it has published the version, the new one offers the version again. If it dies while the engines read its memory, the update fails and leaves inference paused, so the run stops and must be resumed. `--trainer-dies-at 2` makes the checker kill the trainer in its third broadcast and start another one.
 
 ## Limitations
 
-MX does not send bare LoRA adapters, because vLLM loads adapters only from disk: the trainer writes them to the [run directory](advanced.md#lora-training), which the engines must share. With `model.lora.merge_for_inference = true` and a copying `staging_mode`, MX sends the merged weights. Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
+Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
