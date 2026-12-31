@@ -8,6 +8,8 @@ from typing import TypedDict
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import Tensor
 
 from prime_rl.trainer.models.kernels.segment_reduce import csr_matmul, segment_logsumexp, segment_sum
@@ -228,6 +230,16 @@ def _support_flat_index(
     in_range = (ids >= vocab_start) & (ids < vocab_end)
     flat = rows.long() * (vocab_end - vocab_start) + (ids.long() - vocab_start)
     return torch.where(in_range, flat, 0), in_range
+
+
+@triton.jit
+def _add_support_grad(grad_logits, grad_head, flat, in_range, n, BLOCK: tl.constexpr):
+    # Entries outside this vocab tile have flat index zero. Skip their atomics entirely.
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    valid = tl.load(in_range + i, mask=i < n, other=False)
+    index = tl.load(flat + i, mask=valid, other=0)
+    grad = tl.load(grad_head + i, mask=valid, other=0.0)
+    tl.atomic_add(grad_logits + index, grad, mask=valid, sem="relaxed")
 
 
 def _sparse_logit_backward(
@@ -493,7 +505,12 @@ class _SequenceChunkedLogProbEntropyFn(torch.autograd.Function):
                 local_idx = (labels_chunk - vocab_start).clamp(0, vocab_end - vocab_start - 1).to(torch.int64)
                 grad_logits.scatter_add_(1, local_idx.unsqueeze(1), (grad_chunk * in_range_label).unsqueeze(1))
                 if grad_head is not None:
-                    grad_logits.view(-1).index_add_(0, flat, grad_head * in_range)
+                    if grad_logits.is_cuda and grad_head.is_contiguous() and grad_head.numel():
+                        _add_support_grad[(triton.cdiv(grad_head.numel(), 256),)](
+                            grad_logits.view(-1), grad_head, flat, in_range, grad_head.numel(), 256
+                        )
+                    else:
+                        grad_logits.view(-1).index_add_(0, flat, grad_head * in_range)
                 grad_logits = grad_logits * inv_t_chunk
                 if softcap is not None:
                     grad_logits = grad_logits * (1 - tanh_logits.square())
