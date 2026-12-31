@@ -115,8 +115,8 @@ def _load_bits(
         if FORMAT == "mxfp8":
             factors = ((254 - scales) << 23).to(tl.float32, bitcast=True)
             rounded = (values.to(tl.float32) * factors[:, None]).to(WIRE).to(BITS, bitcast=True)
-            zeros = ((value_bits >> 8) & 128).to(BITS)
-            bits = tl.reshape(tl.where(scales[:, None] == 0, zeros, rounded), (4096,))
+            is_zero = (scales[:, None] == 0) | ((rounded & 127) == 0)
+            bits = tl.reshape(tl.where(is_zero, 0, rounded).to(BITS), (4096,))
         else:
             bits = scales.to(BITS)
     return pid, piece, offsets, mask, bits

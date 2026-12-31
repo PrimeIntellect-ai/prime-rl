@@ -521,6 +521,13 @@ def held_weights(model: Module, tensors: dict[str, tuple[tuple[int, ...], torch.
     written = loader.filled | {write.param for blocks in writes.values() for write in blocks}
     if kept := never_written(model, written):
         raise NotImplementedError(f"The trainer does not send {len(kept)} of the engine's weights: {min(kept)}")
+    for name, kind in quantized.items():
+        if kind == MXFP8:
+            # vLLM keeps the sign of a value that rounds to zero, and the trainer sends every zero as +0.
+            # In parts for less memory, and as views, because some kernels keep a weight transposed
+            bits = model.get_parameter(name).data.view(torch.uint8)
+            for part in bits.chunk(bits.numel() // (1 << 28) + 1):
+                part.masked_fill_(part == 0x80, 0)
     copies = {}
     for name in sizes:
         shape, dtype = tensors[name]

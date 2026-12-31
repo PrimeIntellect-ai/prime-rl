@@ -100,10 +100,10 @@ The bytes that an engine starts from must come from the same rounding, of the bf
 **`mxfp8`** is defined on bits. The largest magnitude of a block has exponent field `k` and mantissa field `m`:
 
 - the scale byte is `k - 8`, plus 1 if `m > 96`, clamped to 0..254. That is the smallest power of two with which the block fits below 448, the largest E4M3 value.
-- each value is divided by `2^(scale - 127)`, and rounded to the nearest E4M3 value, ties to even. A value that rounds to zero keeps its sign (0x80), also -0.0.
-- if the scale byte is 0, all values of the block are zeros with their signs.
+- each value is divided by `2^(scale - 127)`, and rounded to the nearest E4M3 value, ties to even.
+- a value that rounds to zero is +0 (0x00) whatever its sign, also -0.0, and if the scale byte is 0, all values of the block are. A step flips the signs of many weights that round to zero, which changes no result and would be sent as changes.
 
-vLLM's `mxfp8_e4m3_quantize` gives the same bytes when FlashInfer is installed. Its PyTorch fallback differs at scale 0, where it writes values other than zero; that takes a block whose largest magnitude is above 0 and at most 2.6e-36.
+vLLM's `mxfp8_e4m3_quantize` gives the same bytes but for the zeros' signs when FlashInfer is installed, and the vLLM worker clears those. Its PyTorch fallback differs at scale 0, where it writes values other than zero; that takes a block whose largest magnitude is above 0 and at most 2.6e-36.
 
 **`fp8_128x128`** is defined in fp32 arithmetic:
 
