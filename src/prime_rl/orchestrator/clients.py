@@ -422,13 +422,7 @@ class AdminPlane:
     ) -> None:
         """Resume only after the engines have installed the policy and any draft swap has succeeded. An engine that is
         gone misses the update."""
-        get_logger().debug(f"Pausing inference engines to update weights to policy v{step}")
-        present = engines
-        if present is None:
-            present = _indices(_whole_groups(await self.fanout("GET", "/weight_version", skip_lost=True)))
-        paused = await self.fanout(
-            "POST", "/pause", params={"mode": "keep", "clear_cache": "false"}, engines=present, skip_lost=True
-        )
+        paused = await self._pause(step, await self._present() if engines is None else engines)
         if on_paused is not None:
             on_paused()
         ready = _indices(paused)
@@ -446,16 +440,30 @@ class AdminPlane:
         )
         if self.after_transfer is not None and engines is None:
             await self.after_transfer()
-        # Resuming is idempotent, so retrying transient failures is safe; a dropped /resume would leave engines paused
-        # indefinitely.
-        resumed = await self.fanout("POST", "/resume", engines=_indices(transferred), skip_lost=True)
-        get_logger().debug(f"{len(resumed)} inference engines resumed on policy v{step}")
+        resumed = await self._resume(step, _indices(transferred))
         if engines is None:
             self.update_times = {
                 "pause": _elapsed(paused),
                 "transfer": _elapsed(transferred),
                 "resume": _elapsed(resumed),
             }
+
+    async def _present(self, engines: list[int] | None = None) -> list[int]:
+        """Those of ``engines``, or of all, that are not gone and whose group is whole."""
+        return _indices(_whole_groups(await self.fanout("GET", "/weight_version", engines=engines, skip_lost=True)))
+
+    async def _pause(self, step: int, engines: list[int]) -> list[dict]:
+        """Pause engines, waiting for their steps in flight. Returns the results of those that are not gone."""
+        get_logger().debug(f"Pausing inference engines to update weights to policy v{step}")
+        params = {"mode": "keep", "clear_cache": "false"}
+        return await self.fanout("POST", "/pause", params=params, engines=engines, skip_lost=True)
+
+    async def _resume(self, step: int, engines: list[int]) -> list[dict]:
+        """Resume engines. Resuming is idempotent, so retrying transient failures is safe; a dropped /resume would leave
+        engines paused indefinitely."""
+        resumed = await self.fanout("POST", "/resume", engines=engines, skip_lost=True)
+        get_logger().debug(f"{len(resumed)} inference engines resumed on policy v{step}")
+        return resumed
 
     async def update_draft_weights(self, weight_dir: Path) -> None:
         """Load a draft checkpoint from disk on every engine. Call while the engines are paused."""
@@ -497,6 +505,41 @@ class AdminPlane:
                 engines,
                 retry=None,
             )
+
+    async def update_sparse_weights(
+        self, *, server_url: str, version_uid: str, step: int, engines: list[int] | None = None
+    ) -> None:
+        """Install a version that the ModelExpress server at ``server_url`` knows and that holds what changed, on every
+        engine, or on ``engines`` only. The engines read the changes while they serve. Then each pauses on its own to
+        write them, so none waits for a slower one, such as one that has to read all weights. All pause at once for a
+        draft swap, and in a disaggregated deployment, where the router has to pause prefill engines before decode
+        engines. An engine that is gone misses the update."""
+        async with self._modelexpress_lock:
+            payload = {"server_url": server_url, "version_uid": version_uid, "weight_version": step}
+
+            async def on_engines(path: str, engines: list[int], **options) -> list[dict]:
+                json, timeout_s = payload | options, UPDATE_WEIGHTS_TIMEOUT_S
+                return await self.fanout(
+                    "POST", path, json=json, timeout_s=timeout_s, retry=None, engines=engines, skip_lost=True
+                )
+
+            swaps_draft = self.after_transfer is not None and engines is None
+            pulled = await on_engines("/pull_sparse_weights", await self._present(engines))
+            times = {"pull": _elapsed(pulled)}
+            # The read can take long, and a group that lost a server meanwhile cannot pause anymore
+            ready = await self._present(_indices(pulled))
+            at_once = swaps_draft or any(engine["role"] in ("prefill", "decode") for engine in await self.engines())
+            if at_once:
+                paused = await self._pause(step, ready)
+                times["pause"], ready = _elapsed(paused), _indices(paused)
+            applied = await on_engines("/apply_sparse_weights", ready, is_paused=at_once)
+            times = {phase: [x["body"][phase] for x in applied] for phase in ("pause", "transfer", "resume")} | times
+            if swaps_draft:
+                await self.after_transfer()
+            if at_once:
+                times["resume"] = _elapsed(await self._resume(step, _indices(applied)))
+            if engines is None:
+                self.update_times = times
 
     async def initialize_modelexpress(
         self,

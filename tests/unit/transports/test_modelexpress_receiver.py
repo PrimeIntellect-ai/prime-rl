@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
@@ -55,7 +56,10 @@ def broadcast(tmp_path):
     receiver = ModelExpressWeightReceiver(
         tmp_path,
         ModelExpressWeightBroadcastConfig(),
-        SimpleNamespace(update_modelexpress_weights=install),
+        SimpleNamespace(
+            update_modelexpress_weights=install,
+            update_sparse_weights=lambda *, server_url, **options: install(**options),
+        ),
         "model",
     )
     receiver._control = SimpleNamespace(get_weight_version=lambda uid: SimpleNamespace(state=states[uid]))
@@ -90,8 +94,25 @@ def test_receiver_serves_the_offer_of_a_restarted_trainer(broadcast, dies):
     assert installed == [("first", STEP)] * (dies == "installed") + [("second", STEP)]
 
 
-def test_receiver_rejects_a_broadcast_that_another_run_finished(broadcast):
+def test_receiver_installs_a_sparse_version_that_the_trainer_has_already_finished(broadcast):
+    from modelexpress_rl import WeightVersionState
+
     receiver, trainer, installed = broadcast
+    receiver.config.sparse, receiver._server_url = True, ""
+    trainer.step_dir.mkdir(parents=True)
+    (trainer.step_dir / SENDER_READY_MARKER).touch()
+    (trainer.step_dir / VERSION_MARKER).write_text("first")
+    (trainer.step_dir / FINISHED_MARKER).touch()
+    trainer.states["first"] = WeightVersionState.READY
+    asyncio.run(asyncio.wait_for(receiver.receive(STEP), timeout=10))
+    assert installed == [("first", STEP)]
+    assert (trainer.step_dir / INSTALLED_MARKER).read_text() == "first"
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_receiver_rejects_a_broadcast_that_another_run_finished(broadcast, sparse):
+    receiver, trainer, installed = broadcast
+    receiver.config.sparse = sparse
     trainer.step_dir.mkdir(parents=True)
     for marker in (SENDER_READY_MARKER, RECEIVER_READY_MARKER, FINISHED_MARKER):
         (trainer.step_dir / marker).touch()
@@ -122,6 +143,29 @@ def test_a_restarted_engine_gets_the_installed_version(broadcast, staging_mode):
     else:
         asyncio.run(receiver.rejoin(STEP))
         assert installs == [("current", STEP, [1])]
+
+
+def test_only_an_update_of_all_engines_fails_the_run_if_a_sparse_version_is_gone(broadcast):
+    """The trainer may replace a sparse version while engines that restarted still read it."""
+    receiver, _, _ = broadcast
+    receiver.config = ModelExpressWeightBroadcastConfig(sparse=True)
+    receiver._version_uid, receiver._server_url = "replaced", "mx:8001"
+    tried = []
+
+    async def engines_behind(step):
+        return [1]
+
+    async def update(*, engines, **options):
+        tried.append(engines)
+        request = httpx.Request("POST", "http://router:8000/admin/pull_sparse_weights")
+        raise httpx.HTTPStatusError("500", request=request, response=httpx.Response(500, request=request))
+
+    receiver.admin_plane = SimpleNamespace(engines_behind=engines_behind, update_sparse_weights=update)
+
+    asyncio.run(receiver.rejoin(STEP))
+    with pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(receiver._install(STEP))
+    assert tried == [[1], None]
 
 
 def test_a_long_wait_looks_for_markers_less_often(monkeypatch):

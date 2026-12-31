@@ -867,7 +867,9 @@ def train(config: TrainerConfig):
         # An async checkpoint must finish copying the state before the optimizer step mutates it
         ckpt_manager.wait_for_staging()
 
-        # Update the model parameters
+        # Update the model parameters. Full offload has already updated them in the last backward.
+        if weight_sender is not None and config.model.offload != "full":
+            weight_sender.before_optimizer_step()
         optimizer.step()
         optimizer.zero_grad()
 

@@ -17,7 +17,12 @@ from prime_rl.configs.components.engine.kv_cache import (
     MooncakeKVCacheOffloadConfig,
     NativeKVCacheOffloadConfig,
 )
-from prime_rl.configs.components.engine.layout import engine_layout, set_engine_layout
+from prime_rl.configs.components.engine.layout import (
+    MODELEXPRESS_BASE_PORTS,
+    NIXL_SIDE_CHANNEL_BASE_PORT,
+    engine_layout,
+    set_engine_layout,
+)
 from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
@@ -132,11 +137,6 @@ class EngineSection(BaseConfig):
         return [self.vllm.speculative_config] if self.vllm.speculative_config else []
 
 
-NIXL_SIDE_CHANNEL_BASE_PORT = 5600
-"""NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
-``k``."""
-
-
 class EngineConfig(EngineSection, ComponentConfig):
     """Config of one inference engine process. The launchers fill the fields it adds to ``EngineSection``."""
 
@@ -164,6 +164,12 @@ class EngineConfig(EngineSection, ComponentConfig):
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
         if self.pd_kv_transfer is not None:
             ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
+        if self.vllm.load_format == "modelexpress":
+            vllm = self.vllm
+            ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
+            gpus = ranks * vllm.tensor_parallel_size * vllm.pipeline_parallel_size
+            for name, port in MODELEXPRESS_BASE_PORTS.items():
+                ports.append(LaunchPort(name=name.lower().replace("_", "-"), port=port, count=gpus))
         if self.group_spans_nodes:
             # The first node of the group runs its coordinator.
             ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))

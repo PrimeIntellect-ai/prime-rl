@@ -56,6 +56,16 @@ The trainer runs custom model implementations with expert parallelism (EP) and c
 | <img src="docs/assets/logos/openai.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;OpenAI | `gpt-oss-20b`, `gpt-oss-120b` | ✅ | ✅ |
 | <img src="docs/assets/logos/prime-intellect.png" width="16" height="16" alt="" align="absmiddle">&nbsp;&nbsp;Prime&nbsp;Intellect | [`INTELLECT-3.1`](recipes/intellect-3.1/), [`INTELLECT-4`](recipes/intellect-4/) | ✅ | ✅ |
 
+## Weight Updates
+
+With [sparse weight updates](docs/sparse-weight-updates.md), the trainer sends the inference engines only the weights that a step changed. Engines read them over RDMA while they serve and pause only to write them, and the trainer goes on with its next step meanwhile.
+
+<p align="center">
+  <img src="docs/assets/sparse-weight-updates.svg" width="830" alt="A full and a sparse weight update of INTELLECT-4 on the same time axis. Full: the trainer is blocked for 3.92 s and the engines are paused for 2.63 s. Sparse: 1.08 s and 0.18 s, and the engines read the changes while they serve.">
+</p>
+
+They are off by default and meant for full fine-tuning at small learning rates. Turn them on with `sparse = true` under `[weight_broadcast]`.
+
 ## Setup
 
 > *We develop and test on NVIDIA GPUs. If your setup fails, please create an [issue](https://github.com/PrimeIntellect-ai/prime-rl/issues).*
