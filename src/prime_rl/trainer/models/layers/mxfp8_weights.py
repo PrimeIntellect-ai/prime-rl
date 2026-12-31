@@ -2,8 +2,8 @@
 
 MXFP8 scales cover 1 x 32 blocks, so a weight's cast along its rows (the forward GEMM operand, scaled along the input
 dim) is not the transpose of its cast along its columns (the input-gradient operand, scaled along the output dim), and
-cannot give it. Each all-gather sends both casts, about as many bytes as bf16, and the GEMMs one all-gather serves (the
-forward, the activation-checkpoint recompute, the input gradient) read them instead of casting the weight themselves.
+cannot give it. Resharded forwards need only the row data and scales once FSDP has initialized both layouts.
+Backward gathers both for recomputation and input gradients.
 
 The casts start from the master's rounding to the FSDP param dtype, with the casts the GEMMs make from a bf16 weight
 (`linear_rows`, `linear_columns`, `expert_rows`, `expert_columns`), so they are bitwise those of the bf16 all-gathered
@@ -100,7 +100,12 @@ class MXFP8ExpertWeight(_MXFP8Weight):
     """An all-gathered expert weight ``[E, N, K]``: `expert_rows` and `expert_columns`."""
 
 
-class MXFP8LinearMaster(QuantizedMaster):
+class _MXFP8Master(QuantizedMaster):
+    # All three formats return row data and scales before the column operands.
+    forward_operands = (0, 1)
+
+
+class MXFP8LinearMaster(_MXFP8Master):
     """The master shard ``[rows, in]`` of an `MXFP8Linear` weight."""
 
     def __init__(self, tensor: Tensor, kernel_preference: KernelPreference, scaling_mode: ScaleCalculationMode):
@@ -122,7 +127,7 @@ class MXFP8LinearMaster(QuantizedMaster):
         return MXFP8LinearWeight(*operands, dtype)
 
 
-class MXFP8ExpertMaster(QuantizedMaster):
+class MXFP8ExpertMaster(_MXFP8Master):
     """The master shard ``[experts, N, K]`` of a routed-expert weight of `MXFP8ExpertCompute`."""
 
     @classmethod
@@ -161,7 +166,7 @@ class MegaMoeMXFP8Weight(_MXFP8Weight):
     ``[E, K / 128, MN]`` storage."""
 
 
-class MegaMoeMXFP8Master(QuantizedMaster):
+class MegaMoeMXFP8Master(_MXFP8Master):
     """The master shard of a Mega MoE expert weight: gate/up ``[experts, 2I, H]`` or down ``[experts, H, I]``."""
 
     def __init__(self, tensor: Tensor, gate_up: bool):
