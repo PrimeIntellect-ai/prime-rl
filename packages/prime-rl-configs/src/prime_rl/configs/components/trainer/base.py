@@ -15,7 +15,7 @@ from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig, Weig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
-from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.model import LoRAConfig, TrainerModelConfig
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
@@ -48,6 +48,25 @@ def trainer_ports(
             LaunchPort(name="mx-manifest", port=weight_broadcast.manifest_port, count=placement.gpus_per_node),
         ]
     return ports
+
+
+def validate_lora_broadcast(lora: LoRAConfig | None, broadcast: WeightBroadcastConfig) -> None:
+    """Reject the ways to send weights that do not work with LoRA."""
+    if lora is None or broadcast.type != "modelexpress":
+        return
+    if not lora.merge_for_inference:
+        raise ValueError(
+            "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
+            "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
+            "Set model.lora.merge_for_inference = true to send merged weights instead."
+        )
+    if broadcast.staging_mode == "IN_PLACE":
+        raise ValueError(
+            "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+            "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
+        )
+    if broadcast.sparse:
+        raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
 
 
 class BaseTrainerConfig(BaseConfig):

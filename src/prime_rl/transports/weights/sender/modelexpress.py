@@ -52,11 +52,7 @@ class ModelExpressWeightSender(WeightSender):
         self._tensors: dict[str, torch.Tensor] = {}
         self._published: WeightVersionRef | None = None
 
-    def _initialize(self, model: nn.Module) -> None:
-        tensors = self._tensors
-        tensors.update(transfer_state_dict(model))
-        keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
-        overrides = {name: torch.float32 for name in tensors if keep_fp32 is not None and keep_fp32(name)}
+    def _initialize(self, overrides: dict[str, torch.dtype]) -> None:
         host = modelexpress_host(self.config)
         server_url = f"{host}:{self.config.port}"
         os.environ["MX_METADATA_PORT"] = str(self.config.metadata_port)
@@ -77,7 +73,7 @@ class ModelExpressWeightSender(WeightSender):
             )
         )
         atexit.register(self._trainer.close)
-        metadata = self._trainer.bind_tensors(tensors)
+        metadata = self._trainer.bind_tensors(self._tensors)
         local_worker = json.dumps(
             [self._trainer.worker_id, metadata.logical_shard_id, metadata.metadata_endpoint],
             separators=(",", ":"),
@@ -109,14 +105,27 @@ class ModelExpressWeightSender(WeightSender):
     @torch.no_grad()
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:
         self._retire()
+        # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
+        # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
+        # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
+        # broadcast.
+        self._tensors.update(transfer_state_dict(model))
         if self._trainer is None:
-            self._initialize(model)
-        else:
-            # The trainer client keeps the dict bound at initialization and re-reads its values on every publish.
-            # A state dict entry can be a fresh copy on each call (a packed parameter split across FSDP shards, or a
-            # merged LoRA weight), so refresh the values in place instead of publishing the copies from the first
-            # broadcast.
-            self._tensors.update(transfer_state_dict(model))
+            keep_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", None)
+            overrides = {name: torch.float32 for name in self._tensors if keep_fp32 is not None and keep_fp32(name)}
+            self._initialize(overrides)
+        self._wait_for_installation(self._offer(step, step_dir), step_dir)
+        # A copied version stays up until the next one, for engines that restart meanwhile. The trainer's own storage
+        # changes with the next step.
+        if self.config.staging_mode == "IN_PLACE":
+            self._retire()
+        # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
+        # splits) would otherwise stay allocated through every training step.
+        self._tensors.clear()
+        dist.barrier()
+
+    def _offer(self, step: int, step_dir: Path) -> WeightVersionRef:
+        """Publish the bound tensors as a new version and tell the receiver its id."""
         assert self._trainer is not None
         offered = None
         if self.world.is_master:
@@ -137,7 +146,9 @@ class ModelExpressWeightSender(WeightSender):
         version = WeightVersionRef(offered)
         self._trainer.publish_version(version=version)
         self._published = version
+        return version
 
+    def _wait_for_installation(self, version: WeightVersionRef, step_dir: Path) -> None:
         # Installation acknowledgment is a PrimeRL outcome, not MX retirement.
         installation_failed = False
         installation_error = None
@@ -161,16 +172,9 @@ class ModelExpressWeightSender(WeightSender):
             if installation_error is not None:
                 raise installation_error
             raise RuntimeError("Inference weight installation failed on trainer rank zero")
-        # A copied version stays up until the next one, for engines that restart meanwhile. The trainer's own storage
-        # changes with the next step.
-        if self.config.staging_mode == "IN_PLACE":
-            self._retire()
-        # Drop the state dict until the next broadcast refreshes it. Its copied entries (the packed parameters'
-        # splits) would otherwise stay allocated through every training step.
-        self._tensors.clear()
-        dist.barrier()
 
     def close(self) -> None:
+        super().close()
         self._retire()
 
     def _retire(self) -> None:

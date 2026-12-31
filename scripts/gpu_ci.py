@@ -105,14 +105,16 @@ MODELEXPRESS_FULL = tuple(
     for name in ("is_bit_exact", "keeps_the_vision_weights", "is_bit_exact_from_a_restarted_trainer")
 )
 MODELEXPRESS_LAYOUTS = tuple(
-    f"{MODELEXPRESS}::test_modelexpress_{name}"
+    f"{MODELEXPRESS}::test_{name}"
     for name in (
-        "update_is_bit_exact_across_layouts",
-        "merged_lora_update_is_bit_exact_across_layouts",
-        "update_is_bit_exact_from_a_restarted_trainer_across_layouts",
-        "update_is_bit_exact_on_prefill_and_decode",
-        "update_is_bit_exact_with_a_shared_host_table",
-        "distributed_quantized_update_is_bit_exact",
+        "modelexpress_update_is_bit_exact_across_layouts",
+        "modelexpress_merged_lora_update_is_bit_exact_across_layouts",
+        "modelexpress_update_is_bit_exact_from_a_restarted_trainer_across_layouts",
+        "modelexpress_update_is_bit_exact_on_prefill_and_decode",
+        "modelexpress_update_is_bit_exact_with_a_shared_host_table",
+        "modelexpress_distributed_quantized_update_is_bit_exact",
+        "sparse_update_is_bit_exact_across_layouts",
+        "an_engine_that_restarted_catches_up_from_the_log_of_sparse_updates",
     )
 )
 MULTI_GPU = dict(gpus=8, timeout=120, shards=24, containers=4, paths=MODELEXPRESS_LAYOUTS)

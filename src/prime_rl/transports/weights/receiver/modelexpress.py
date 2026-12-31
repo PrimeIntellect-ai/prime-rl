@@ -24,8 +24,12 @@ class ModelExpressWeightReceiver(WeightReceiver):
     async def initialize(self) -> None:
         host = modelexpress_host(self.config)
         await asyncio.to_thread(wait_for_port, host, self.config.port)
-        self._control = ModelExpressControlClient.connect(server_url=f"{host}:{self.config.port}")
+        self._server_url = f"{host}:{self.config.port}"
+        self._control = ModelExpressControlClient.connect(server_url=self._server_url)
         atexit.register(self._control.close)
+        if self.config.sparse:
+            # Every update tells the engines where the server is
+            return
         await self.admin_plane.initialize_modelexpress(
             host,
             self.config.port,
@@ -39,9 +43,13 @@ class ModelExpressWeightReceiver(WeightReceiver):
         installed = None
         poll = MarkerPoll()
         # A trainer restarted mid-broadcast offers the version again under a new id: serve every offer. Only a trainer
-        # that outlived the transfer finishes it, so weights read from a dying one never count as installed.
-        while not marker_exists(step_dir / FINISHED_MARKER):
+        # that outlived the transfer finishes it, so weights read from a dying one never count as installed. A sparse
+        # version is finished once it can be read, and its checksums say whether the weights are right.
+        while True:
+            is_finished = marker_exists(step_dir / FINISHED_MARKER)
             uid = self._announced(step)
+            if is_finished and (installed is not None or uid is None or not self.config.sparse):
+                break
             if uid is not None and uid != installed and await self._is_ready(uid):
                 self._version_uid = uid
                 await self._install(step)
@@ -58,6 +66,10 @@ class ModelExpressWeightReceiver(WeightReceiver):
             )
 
     async def _install(self, step: int, engines: list[int] | None = None) -> None:
+        if self.config.sparse:
+            return await self.admin_plane.update_sparse_weights(
+                server_url=self._server_url, version_uid=self._version_uid, step=step
+            )
         if engines is not None and self.config.staging_mode == "IN_PLACE":
             raise RuntimeError(
                 f"Inference engines {engines} restarted, and weight_broadcast.staging_mode = 'IN_PLACE' keeps no copy "
