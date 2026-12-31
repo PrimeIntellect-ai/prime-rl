@@ -71,9 +71,15 @@ def _send_buffer_rows(sends: Tensor) -> tuple[Tensor, Tensor]:
     """The pairs per destination rank (``[ranks]``) and every token's row in the send buffer per destination rank, -1
     where it is not sent (int32, ``[tokens, ranks]``). The send buffer is rank-major, with the tokens in order within a
     rank."""
-    pairs = sends.sum(dim=0)
-    first_row = torch.cumsum(pairs, dim=0) - pairs
-    return pairs, torch.where(sends, torch.cumsum(sends, dim=0) - 1 + first_row, -1).to(torch.int32)
+    # Scan in send-buffer order. The last position of each peer already includes
+    # all preceding peers' counts, and a 1D scan exposes parallelism across tokens.
+    tokens, ranks = sends.shape
+    if tokens * ranks > 2**31 - 1:
+        raise ValueError("Home rows must fit int32")
+    rank_major = sends.T.contiguous()
+    pairs = rank_major.sum(dim=1)
+    inclusive = rank_major.flatten().cumsum(0, dtype=torch.int32).view(ranks, tokens)
+    return pairs, torch.where(rank_major, inclusive - 1, -1).T.contiguous()
 
 
 def _rank_by_key(keys: Tensor, num_keys: int) -> tuple[Tensor, Tensor]:

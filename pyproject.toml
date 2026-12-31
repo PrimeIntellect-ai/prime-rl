@@ -16,7 +16,7 @@ dependencies = [
     "transformers==5.22.2",
     "wandb>=0.26.1",
     "wandb-workspaces>=0.4.3",
-    "prime-runs[train]>=0.1.6",
+    "prime-runs[train]>=0.1.8",
     "pyzmq>=27.1.0",
     "msgpack>=1.2.3",
     "aiolimiter>=1.2.1",
@@ -275,8 +275,6 @@ prl-router = false
 deep-select = false
 
 [tool.uv.sources]
-# Use the msgspec-based SDK until prime-runs 0.1.8 is published.
-prime-runs = { git = "https://github.com/PrimeIntellect-ai/prime", subdirectory = "packages/prime-runs", rev = "2c3a7cb" }
 prime-rl-configs = { path = "packages/prime-rl-configs", editable = true }
 # prime-rl consumes `verifiers.v1` (incl. the built-in harnesses/tasksets); env tasksets
 # live under deps/{verifiers,prime-envs}/environments.
