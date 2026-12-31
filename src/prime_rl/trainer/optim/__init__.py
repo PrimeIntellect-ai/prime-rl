@@ -101,6 +101,30 @@ def setup_optimizer(
     return optimizer, None
 
 
+def _scaled_param_groups(
+    config: OptimizerConfig,
+    named_params: list[tuple[str, nn.Parameter]],
+    lr: float,
+) -> list:
+    """Split trainable params into per-LR groups when ``embed_lr_scale`` or ``lm_head_lr_scale`` differs from 1.0."""
+    scaled = {
+        key: scale
+        for key, scale in (("embed_tokens", config.embed_lr_scale), ("lm_head", config.lm_head_lr_scale))
+        if scale != 1.0
+    }
+    if not scaled:
+        return [p for _, p in named_params if p.requires_grad]
+    buckets: dict[str, list[nn.Parameter]] = defaultdict(list)
+    for n, p in named_params:
+        if not p.requires_grad:
+            continue
+        tag = next((k for k in scaled if p.ndim == 2 and k in n), "default")
+        buckets[tag].append(p)
+    return [dict(params=buckets["default"], lr=lr)] + [
+        dict(params=buckets[k], lr=lr * scale) for k, scale in scaled.items() if buckets[k]
+    ]
+
+
 def _create_optimizer(
     config: OptimizerConfig,
     named_params: list[tuple[str, nn.Parameter]],
@@ -117,28 +141,10 @@ def _create_optimizer(
     # indexer, which runs under no_grad) carry no optimizer state, and including them
     # breaks strict checkpoint resume (DCP materializes state for every requires_grad
     # param at load time, mismatching the saved state). Muon filters internally below.
-    trainable_params = [p for _, p in named_params if p.requires_grad]
     match config.type:
         case "adamw":
-            scaled = {
-                key: scale
-                for key, scale in (("embed_tokens", config.embed_lr_scale), ("lm_head", config.lm_head_lr_scale))
-                if scale != 1.0
-            }
-            if not scaled:
-                adamw_groups: list = trainable_params
-            else:
-                buckets: dict[str, list[nn.Parameter]] = defaultdict(list)
-                for n, p in named_params:
-                    if not p.requires_grad:
-                        continue
-                    tag = next((k for k in scaled if p.ndim == 2 and k in n), "default")
-                    buckets[tag].append(p)
-                adamw_groups = [dict(params=buckets["default"], lr=lr)] + [
-                    dict(params=buckets[k], lr=lr * scale) for k, scale in scaled.items() if buckets[k]
-                ]
             return AdamW(
-                params=adamw_groups,
+                params=_scaled_param_groups(config, named_params, lr),
                 lr=lr,
                 weight_decay=config.weight_decay,
                 betas=(config.betas1, config.betas2),
@@ -149,7 +155,7 @@ def _create_optimizer(
             return _create_muon_optimizer(config, named_params, model, lr, cpu_masters)
         case "sign_sgd":
             return SignSGD(
-                params=trainable_params,
+                params=_scaled_param_groups(config, named_params, lr),
                 lr=lr,
                 weight_decay=config.weight_decay,
             )
