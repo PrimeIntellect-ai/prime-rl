@@ -14,23 +14,36 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
+from pathlib import Path
 
 from prime_rl import monitors
 from prime_rl.configs.base import copy_validated, dump_resolved_config
 from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalConfig
-from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner
+from prime_rl.eval.gatekeeper import TaskBaseline
+from prime_rl.eval.runner import POLL_INTERVAL_S, EvalRunner, load_champion_baselines
 from prime_rl.orchestrator.clients import wire_inference_client
+from prime_rl.orchestrator.types import EvalBatch
 from prime_rl.scripts.resume_cleanup import resolve_online_eval_resume_step
 from prime_rl.transports.weights.receiver import WeightReceiver, setup_weight_receiver
 from prime_rl.utils.logger import get_logger, setup_logger
-from prime_rl.utils.pathing import get_all_ckpt_steps, pinned_attempt_dirs
+from prime_rl.utils.pathing import get_all_ckpt_steps, get_file_monitor_dir, pinned_attempt_dirs
 from prime_rl.utils.utils import clean_exit
 from prime_rl.utils.wiring import Wiring
 
 # Budget for the trainer's startup broadcast: it is always coming, but only
 # after the trainer has finished loading the model.
 STARTUP_BROADCAST_TIMEOUT_S = 1200
+
+
+@dataclass
+class ChampionState:
+    """In-session full-population Champion tracked per eval environment across weight broadcasts."""
+
+    step: int | None
+    mean_reward: float
+    task_scores: dict[str, TaskBaseline]
 
 
 class OnlineEval:
@@ -41,6 +54,9 @@ class OnlineEval:
         # The last weight-broadcast step already handled (evaluated or skipped).
         self.last_step = config.resume_step or 0
         self.receiver: WeightReceiver | None = None
+        self.champions: dict[str, ChampionState] = {}
+        self._champion_history: dict[str, list[ChampionState]] = {}
+        self._deferred_pruned: dict[str, list[ChampionState]] = {}
 
     async def run(self) -> None:
         config = self.config
@@ -56,6 +72,7 @@ class OnlineEval:
             overview_flavor="sft",
         )
         await self.runner.setup(skip_first_step=config.skip_first_step, is_resumed=config.resume_step is not None)
+        await self._seed_champions()
 
         assert config.broadcasts_dir is not None  # resolved by the config validator
         # A hand-written config may omit the transport; broadcasts are then plain
@@ -163,6 +180,175 @@ class OnlineEval:
         }
         return due - set(steps)
 
+    def _champions_path(self) -> Path:
+        return get_file_monitor_dir(self.config.output_dir) / "champions.json"
+
+    def _record_champion(self, env_name: str, champion: ChampionState) -> None:
+        self.champions[env_name] = champion
+        history = [entry for entry in self._champion_history.get(env_name, []) if entry.step != champion.step]
+        history.append(champion)
+        self._champion_history[env_name] = history
+
+    @staticmethod
+    def _serialize_champion(champ: ChampionState) -> dict:
+        return {
+            "step": champ.step,
+            "mean_reward": champ.mean_reward,
+            "task_scores": {
+                task_hash: {
+                    "mean_reward": tb.mean_reward,
+                    "durations": list(tb.durations),
+                }
+                for task_hash, tb in champ.task_scores.items()
+            },
+        }
+
+    @staticmethod
+    def _deserialize_champion(entry: dict) -> ChampionState | None:
+        scores = {
+            task_hash: TaskBaseline(
+                mean_reward=float(tb["mean_reward"]),
+                durations=tuple(float(d) for d in tb.get("durations", ())),
+            )
+            for task_hash, tb in entry.get("task_scores", {}).items()
+        }
+        if not scores:
+            return None
+        return ChampionState(step=entry.get("step"), mean_reward=float(entry["mean_reward"]), task_scores=scores)
+
+    def _save_champions(self) -> None:
+        """Persist in-session Champion history so resumed ``OnlineEval`` runs can restore
+        the exact Champion active before ``resume_step`` (even when ``retrigger_on_resume``
+        re-evaluates ``resume_step``)."""
+        path = self._champions_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, list[dict]] = {}
+        for env_name in dict.fromkeys((*self._champion_history, *self._deferred_pruned)):
+            entries = [
+                *self._champion_history.get(env_name, ()),
+                *self._deferred_pruned.get(env_name, ()),
+            ]
+            if entries:
+                payload[env_name] = [self._serialize_champion(entry) for entry in entries]
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2) + "\n")
+        tmp.replace(path)
+
+    def _load_saved_champions(self) -> None:
+        path = self._champions_path()
+        if not path.is_file():
+            return
+        raw = json.loads(path.read_text())
+        resume_step = self.config.resume_step
+        retrigger = self.config.retrigger_on_resume
+        for env_name, raw_entries in raw.items():
+            entries = raw_entries if isinstance(raw_entries, list) else [raw_entries]
+            eligible: list[ChampionState] = []
+            deferred: list[ChampionState] = []
+            for raw_entry in entries:
+                parsed = self._deserialize_champion(raw_entry)
+                if parsed is None:
+                    continue
+                if resume_step is not None and parsed.step is not None:
+                    if parsed.step > resume_step or (retrigger and parsed.step == resume_step):
+                        deferred.append(parsed)
+                        continue
+                eligible.append(parsed)
+            if deferred:
+                self._deferred_pruned[env_name] = deferred
+            if not eligible:
+                continue
+            self._champion_history[env_name] = eligible
+            restored = eligible[-1]
+            self.champions[env_name] = restored
+            step_label = f"step {restored.step}" if restored.step is not None else "baseline_dir"
+            get_logger().info(
+                f"Restored Champion for {env_name} ({step_label}, "
+                f"mean_reward={restored.mean_reward:.4f}, tasks={len(restored.task_scores)}) from {path}"
+            )
+
+    async def _seed_champions(self) -> None:
+        """Restore persisted in-session Champions on resume, and seed any remaining envs from
+        ``early_stop_baseline`` when configured."""
+        if not self.config.early_stop:
+            return
+        if self.config.resume_step is not None:
+            await asyncio.to_thread(self._load_saved_champions)
+        baseline_dir = self.config.early_stop_baseline
+        if baseline_dir is None:
+            return
+        all_names = self.runner.eval_envs.names
+        if all(name in self.champions for name in all_names):
+            return
+        loaded = await asyncio.to_thread(load_champion_baselines, baseline_dir, all_names)
+        seeded = False
+        for env_name, scores in loaded.items():
+            if env_name in self.champions or not scores:
+                continue
+            mean_reward = sum(tb.mean_reward for tb in scores.values()) / len(scores)
+            self._record_champion(env_name, ChampionState(step=None, mean_reward=mean_reward, task_scores=scores))
+            seeded = True
+            get_logger().info(
+                f"Seeded initial Champion for {env_name} from {baseline_dir} "
+                f"(mean_reward={mean_reward:.4f}, tasks={len(scores)}, posterior_eol)"
+            )
+        if seeded:
+            await asyncio.to_thread(self._save_champions)
+
+    def champion_baselines_for(self, fired: list[str]) -> dict[str, dict[str, TaskBaseline]] | None:
+        """Return current Champion per-task baselines for the fired environments."""
+        if not self.config.early_stop:
+            return None
+        return {env_name: self.champions[env_name].task_scores for env_name in fired if env_name in self.champions}
+
+    def update_champion(self, batch: EvalBatch) -> None:
+        """Promote a full-population ``EvalBatch`` to the in-session Champion when it improves
+        on the current Champion (or initializes the Champion on the first complete epoch)."""
+        if not self.config.early_stop:
+            return
+        if batch.early_stopped:
+            if self._deferred_pruned.pop(batch.env_name, None) is not None:
+                self._save_champions()
+            return
+        if batch.accumulator.cancelled > 0:
+            return
+        pruned = self._deferred_pruned.pop(batch.env_name, None) is not None
+        if not batch.task_scores:
+            if pruned:
+                self._save_champions()
+            return
+
+        mean_reward = sum(tb.mean_reward for tb in batch.task_scores.values()) / len(batch.task_scores)
+        current = self.champions.get(batch.env_name)
+        if current is None:
+            self._record_champion(
+                batch.env_name,
+                ChampionState(step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)),
+            )
+            self._save_champions()
+            get_logger().info(
+                f"Initialized in-session Champion for {batch.env_name} at step {batch.step} "
+                f"(mean_reward={mean_reward:.4f}, tasks={len(batch.task_scores)})"
+            )
+            return
+
+        improved = batch.paired_delta > 0.0 if batch.paired_delta is not None else mean_reward > current.mean_reward
+        if improved:
+            delta = batch.paired_delta if batch.paired_delta is not None else mean_reward - current.mean_reward
+            prev_label = f"step {current.step}" if current.step is not None else "baseline_dir"
+            self._record_champion(
+                batch.env_name,
+                ChampionState(step=batch.step, mean_reward=mean_reward, task_scores=dict(batch.task_scores)),
+            )
+            self._save_champions()
+            get_logger().success(
+                f"Promoted step {batch.step} to new Champion for {batch.env_name} "
+                f"(prev {prev_label}: {current.mean_reward:.4f} -> {mean_reward:.4f}, "
+                f"delta={delta:+.4f}, tasks={len(batch.task_scores)})"
+            )
+        elif pruned:
+            self._save_champions()
+
     async def maybe_run_eval(self, step: int, *, reload_weights: bool = False, force: bool = False) -> None:
         """Fire eligible envs for one checkpoint step and run the full epoch(s),
         reloading the inference weights first. No-op when no env is due — except
@@ -196,7 +382,14 @@ class OnlineEval:
         if not fired:
             return
         superseding_step = (lambda: self.next_published_step(step)) if self.config.cancel_on_new_checkpoint else None
-        await runner.run_epoch(fired, step, superseding_step=superseding_step)
+        batches = await runner.run_epoch(
+            fired,
+            step,
+            superseding_step=superseding_step,
+            champion_baselines=self.champion_baselines_for(fired),
+        )
+        for batch in batches:
+            self.update_champion(batch)
 
 
 @clean_exit

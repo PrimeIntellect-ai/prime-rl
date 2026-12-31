@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     import verifiers.v1 as vf
 
     from prime_rl.env.types import RestoreRef
+    from prime_rl.eval.gatekeeper import TaskBaseline
     from prime_rl.orchestrator.metrics import EvalAccumulator, TrainEpisodes
 
 
@@ -37,7 +38,7 @@ class Progress:
 
 WorkKind = Literal["train", "eval"]
 
-CancelReason = Literal["overload", "superseded", "shutdown", "stale"]
+CancelReason = Literal["overload", "superseded", "shutdown", "stale", "early_stop"]
 
 
 @dataclass
@@ -172,6 +173,14 @@ class EvalBatch:
     env_name: str
     step: int
     accumulator: EvalAccumulator
+    early_stopped: bool = False
+    stop_reason: str | None = None
+    paired_delta: float | None = None
+    paired_se: float | None = None
+    tasks_evaluated: int | None = None
+    tasks_total: int | None = None
+    promoted: bool = False
+    task_scores: dict[str, TaskBaseline] = field(default_factory=dict)
 
 
 class VersionObserver(Protocol):
