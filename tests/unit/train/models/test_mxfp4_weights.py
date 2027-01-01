@@ -9,21 +9,22 @@ E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float6
 
 
 def reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Float64 MXFP4: the smallest power-of-two scale (at least 2^-126) that puts the block max at most 6, found by
-    search; round to nearest on the E2M1 grid, ties to the even code; +0 for every zero."""
+    """Float64 MXFP4: scale 2^(r - 2), r the exponent of the block max rounded to one mantissa bit (up from 1.75),
+    biased exponent clamped to [0, 254]; round to nearest on the E2M1 grid, ties to the even code, saturating at 6; +0
+    for every zero."""
     blocks = x.double().cpu().view(*x.shape[:-1], -1, 32)
     amax = blocks.abs().amax(-1)
-    exponent = torch.ones_like(amax, dtype=torch.int64)
-    while (over := amax / torch.pow(2.0, exponent - 127) > 6).any():
-        exponent += over.long()
-    scaled = blocks / torch.pow(2.0, exponent - 127.0).unsqueeze(-1)
-    distance = (scaled.abs().unsqueeze(-1) - E2M1).abs()
+    mantissa, exponent = torch.frexp(amax)  # amax = mantissa * 2^exponent, mantissa in [0.5, 1)
+    rounded = exponent - 1 + (mantissa >= 0.875).long()
+    biased = torch.where(amax >= 2.0**-126, rounded - 2 + 127, 0).clamp(0, 254)
+    scaled = blocks / torch.pow(2.0, biased - 127.0).unsqueeze(-1)
+    distance = (scaled.abs().clamp(max=6).unsqueeze(-1) - E2M1).abs()
     nearest = distance == distance.min(-1, keepdim=True).values
     codes = torch.arange(8)
     even = torch.where(nearest & (codes % 2 == 0), codes, 99).min(-1).values
     magnitude = torch.where(even < 99, even, torch.where(nearest, codes, 99).min(-1).values)
     sign = (scaled < 0) & (magnitude > 0)
-    return (magnitude | sign.long() << 3).to(torch.uint8).view(x.shape), exponent.to(torch.uint8)
+    return (magnitude | sign.long() << 3).to(torch.uint8).view(x.shape), biased.to(torch.uint8)
 
 
 def decode(codes: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
@@ -42,7 +43,7 @@ def test_mxfp4_quantize_matches_float64_reference():
     ties = torch.tensor([0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.0, -1e-40, 0.0, 1.0], dtype=torch.float64)
     edge = torch.cat([ties, torch.zeros(20, dtype=torch.float64)])
     edges = torch.stack([torch.cat([edge[:31], torch.tensor([m])]) for m in (6.0, 6.0 * (1 + 2**-7), 3.0, 0.0)])
-    edges = torch.cat([edges * 2.0**k for k in (-130, -20, 0, 20, 120)]).bfloat16()
+    edges = torch.cat([edges * 2.0**k for k in (-135, -130, -127, -125, -20, 0, 20, 120)]).bfloat16()
     generator = torch.Generator().manual_seed(0)
     random = torch.randn((256, 2048), generator=generator) * torch.logspace(-30, 30, 256).unsqueeze(1)
     for x in (single, edges, random.bfloat16()):
@@ -51,6 +52,24 @@ def test_mxfp4_quantize_matches_float64_reference():
         assert torch.equal(scales.cpu(), expected_scales)
         assert torch.equal(codes.cpu(), expected_codes)
         assert torch.equal(mxfp4_round(x.cuda()).cpu(), decode(expected_codes, expected_scales).bfloat16())
+
+
+def test_mxfp4_quantize_matches_vllm():
+    from vllm.model_executor.layers.quantization.utils.mxfp4_utils import mxfp4_quantize as vllm_mxfp4_quantize
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    weight = (
+        torch.randn((4, 256, 2048), device="cuda", generator=generator)
+        * torch.logspace(-3, 3, 256, device="cuda")[:, None]
+    )
+    weight = weight.bfloat16()
+    codes, scales = mxfp4_quantize(weight)
+    for expert in range(weight.shape[0]):
+        packed, expected_scales = vllm_mxfp4_quantize(weight[expert].contiguous())
+        expected = torch.stack([packed & 0xF, packed >> 4], dim=-1).flatten(-2)
+        assert torch.equal(scales[expert], expected_scales.view(scales[expert].shape))
+        # vLLM keeps the sign of a negative that rounds to 0 (0x8); the trainer writes +0 (0x0)
+        assert torch.equal(codes[expert], expected.masked_fill(expected == 0x8, 0))
 
 
 def test_mxfp4_blockwise_fp8_is_exact():

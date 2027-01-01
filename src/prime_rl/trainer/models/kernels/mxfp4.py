@@ -1,6 +1,7 @@
-"""MXFP4 expert weights as the engines' online MXFP4 MoE quantizes them: blocks of 32 along the last (K) dim, each with
-the smallest power-of-two scale s such that |x| / s <= 6 (from the FP32 bits of the block's max, scales >= 2^-126),
-and the values rounded to nearest, ties to even, on the E2M1 grid, with +0 for every zero.
+"""MXFP4 expert weights as vLLM's online MXFP4 MoE quantizes them (`mxfp4_quantize`): blocks of 32 along the last (K)
+dim, each with the scale 2^(r - 2), r the exponent of the block's max rounded to one mantissa bit (from its FP32 bits,
+scales >= 2^-127), and the values rounded to nearest, ties to even, on the E2M1 grid (saturating at 6), with +0 for
+every zero (vLLM keeps the sign of a negative that rounds to 0; the decoded values are the same).
 
 `mxfp4_round` returns the decoded values, which are exact in bf16, for the kernels that compute with them, and
 `mxfp4_quantize` the codes and E8M0 scales themselves. `mxfp4_blockwise_fp8` holds the decoded values exactly as the
@@ -18,14 +19,14 @@ _BLOCKS_PER_PROGRAM = 64
 def _quantize_blocks(x):
     """``x`` ``[R, 32]`` FP32, one MXFP4 block per row: ``(decoded values, codes, biased E8M0 exponents)``."""
     amax = tl.max(tl.abs(x), axis=1)
-    # The smallest s = 2^(e - 127) with amax / s <= 6, e >= 1: the exponent of amax / 4, plus one when its mantissa is
-    # above 1.5 (the carry of adding 0x7FFFFF - 0x400000 to the FP32 bits)
+    # s = 2^(e - 127): e the biased exponent of amax / 4, plus one when amax's mantissa is at least 1.75 (the carry of
+    # adding 0x200000 to its FP32 bits), at least 0; amax / s < 7
     bits = amax.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-    e = tl.maximum((bits + 0x7FFFFF - 0x400000) >> 23, 3) - 2
+    e = tl.minimum(tl.maximum(((bits + 0x200000) >> 23) - 2, 0), 254)
     v = x * ((254 - e) << 23).to(tl.float32, bitcast=True)[:, None]  # x / s, exact
     a = tl.abs(v)
-    # Nearest of {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even code: one step per midpoint passed (0.25, 1.25, 2.5 and
-    # 5 round down, 0.75, 1.75 and 3.5 up)
+    # Nearest of {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even code, above 6 saturating: one step per midpoint passed
+    # (0.25, 1.25, 2.5 and 5 round down, 0.75, 1.75 and 3.5 up)
     code = (
         (a > 0.25).to(tl.int32)
         + (a >= 0.75).to(tl.int32)
@@ -37,7 +38,9 @@ def _quantize_blocks(x):
     )
     magnitude = tl.where(code < 4, code.to(tl.float32) * 0.5, (code - 2 + (code == 7).to(tl.int32)).to(tl.float32))
     negative = (v < 0) & (code > 0)
-    decoded = tl.where(negative, -magnitude, magnitude) * (e << 23).to(tl.float32, bitcast=True)[:, None]
+    # 2^(e - 127); e = 0 is the subnormal 2^-127
+    scale = tl.where(e == 0, 5.877471754111438e-39, (e << 23).to(tl.float32, bitcast=True))
+    decoded = tl.where(negative, -magnitude, magnitude) * scale[:, None]
     return decoded, code + tl.where(negative, 8, 0), e
 
 
