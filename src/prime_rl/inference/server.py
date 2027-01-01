@@ -41,6 +41,11 @@ def setup_vllm_env(config: EngineConfig):
     os.environ["PRIME_SAMPLING_SUPPORT_CAPACITY"] = str(config.sampling_support_capacity)
     # Read by the vLLM plugin (`apply_shared_vllm_patches`) in every vLLM process.
     os.environ["PRIME_ROUTED_EXPERTS_IN_KV_CACHE"] = "1" if config.routed_experts_in_kv_cache else "0"
+    if config.enforce_prefix_routing and not config.vllm.enable_return_routed_experts:
+        raise ValueError(
+            "inference.enforce_prefix_routing requires inference.vllm.enable_return_routed_experts = true."
+        )
+    os.environ["PRIME_ENFORCE_PREFIX_ROUTING"] = "1" if config.enforce_prefix_routing else "0"
     os.environ["PRIME_ENGINE_DP_SYNC_SHM"] = "1" if config.engine_dp_sync_shared_memory else "0"
     os.environ["PRIME_FRONTEND_BLOCK_HASHES"] = "1" if config.frontend_block_hashes else "0"
     os.environ["PRIME_FAST_PREFIX_LOOKUP"] = "1" if config.fast_prefix_cache_lookup else "0"

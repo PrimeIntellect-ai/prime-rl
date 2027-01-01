@@ -375,7 +375,7 @@ class RLConfig(EntrypointConfig):
         if self.sends_adapter:
             vllm.enable_lora = True
             set_max_lora_rank(vllm, self.trainer.model.lora.rank)
-        if self.trainer.enable_router_replay:
+        if self.trainer.enable_router_replay or inference.enforce_prefix_routing:
             vllm.enable_return_routed_experts = True
         compute = self.trainer.model.moe.compute
         if isinstance(compute, NVFP4MoEComputeConfig):
@@ -554,9 +554,10 @@ class RLConfig(EntrypointConfig):
         components = with_run_env(components, self.env_vars)
         if self.launches_orchestrator:
             # The env worker pools run the environments that the orchestrator's env_vars configure.
-            components.update(
-                with_run_env(self.env_worker_pool_configs(), {**self.env_vars, **self.orchestrator.env_vars})
-            )
+            worker_env = {**self.env_vars, **self.orchestrator.env_vars}
+            if self.inference is not None and self.inference.enforce_prefix_routing:
+                worker_env.setdefault("PRIME_ENFORCE_PREFIX_ROUTING", "1")
+            components.update(with_run_env(self.env_worker_pool_configs(), worker_env))
         return components
 
     def placement(self) -> dict[str, Placement]:
