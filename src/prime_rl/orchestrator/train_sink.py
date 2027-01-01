@@ -95,6 +95,16 @@ def _counts(counts: dict[str, int]) -> dict[int, int]:
     return {int(version): count for version, count in counts.items()}
 
 
+def _prefix_counts(spans: list[list[int]], num_tokens: int) -> dict[int, int]:
+    """Count selected tokens by policy version within the retained prefix."""
+    counts: Counter[int] = Counter()
+    for start, end, version in spans:
+        if start >= num_tokens:
+            break
+        counts[version] += min(end, num_tokens) - start
+    return dict(counts)
+
+
 def queued_samples(
     trace: TraceHead, *, env_name: str, temperature: float, policy_start: int | None, seq_len: int
 ) -> list[QueuedSample]:
@@ -111,7 +121,13 @@ def queued_samples(
     for index, summary in payload["branches"].items():
         num_tokens = mm_cut(summary.get("images") or [], summary["num_tokens"], seq_len)
         images = [image for image in summary.get("images") or [] if image[0] + image[1] <= num_tokens]
+        trainable = _counts(summary["trainable"])
         loss = {component: _counts(counts) for component, counts in summary["loss"].items()}
+        # TODO(0.16.0): remove the missing-spans fallback for older rollout checkpoints,
+        # whose summaries only hold counts for the full branch.
+        if num_tokens < summary["num_tokens"] and "loss_spans" in summary:
+            trainable = _prefix_counts(summary["trainable_spans"], num_tokens)
+            loss = {component: _prefix_counts(spans, num_tokens) for component, spans in summary["loss_spans"].items()}
         if advantage is None and token_values is None and any(loss.get("rl", {}).values()):
             raise ValueError(
                 f"sample from env '{env_name}' has rl member tokens but no advantages — "
@@ -133,8 +149,10 @@ def queued_samples(
             routed_dtype=summary.get("routed_dtype"),
             images=images or None,
         )
-        zero = advantage == 0.0 if token_values is None else not token_values[int(index)].any()
-        samples.append(QueuedSample(ref, _counts(summary["trainable"]), loss, zero_advantage=zero))
+        zero = (
+            advantage == 0.0 if token_values is None else not token_values[int(index)][: sum(trainable.values())].any()
+        )
+        samples.append(QueuedSample(ref, trainable, loss, zero_advantage=zero))
     return samples
 
 
