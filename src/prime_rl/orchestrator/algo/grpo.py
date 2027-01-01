@@ -6,11 +6,17 @@ import verifiers.v1 as vf
 from verifiers.v1.trace import min_new_input_tokens
 
 from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
-from prime_rl.configs.blocks.length_penalty import CostLengthPenaltyConfig, LinearSubagentLengthPenaltyConfig
+from prime_rl.configs.blocks.length_penalty import (
+    BudgetLengthPenaltyConfig,
+    CostLengthPenaltyConfig,
+    LinearSubagentLengthPenaltyConfig,
+)
 from prime_rl.orchestrator.algo.base import Algorithm, iter_trainable_traces, shaping_passed
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
+    import torch
+
     from prime_rl.env.heads import EpisodeHead, TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
 
@@ -54,12 +60,55 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
     return output, input, subagent_output, subagent_input
 
 
+def turn_output_tokens(trace: vf.Trace) -> list[int]:
+    """Tokens each model call on the trace's trainable branches generated, each call once."""
+    seen: set[int] = set()
+    tokens = []
+    for branch in trace.branches:
+        if not branch.trainable:
+            continue
+        for call in branch.calls:
+            if id(call) in seen or call.usage is None:
+                continue
+            seen.add(id(call))
+            tokens.append(call.usage.completion_tokens)
+    return tokens
+
+
+def budget_shaped_rewards(
+    traces: list[TraceHead], rewards: torch.Tensor, passed: list[bool], config: BudgetLengthPenaltyConfig
+) -> torch.Tensor:
+    """Each rollout's reward less a power of its share of the token budget and its charges, inside one clip."""
+    import torch
+
+    tokens = torch.tensor([trace.num_total_tokens for trace in traces], dtype=torch.float64)
+    length = config.weight * (tokens / config.budget) ** config.alpha
+    if config.apply_to == "solved":
+        length = length.masked_fill(~torch.tensor(passed, dtype=torch.bool), 0.0)
+    breaks = torch.tensor(
+        [sum(trace.metrics.get(name) or 0.0 for name in config.penalty_metrics) for trace in traces],
+        dtype=torch.float64,
+    )
+    threshold = config.long_turn_tokens or float("inf")
+    long_turns = torch.tensor(
+        [sum(n >= threshold for n in trace.turn_output_tokens) for trace in traces], dtype=torch.float64
+    )
+    charges = config.penalty_weight * breaks + config.long_turn_weight * long_turns
+    if config.max_charge is not None:
+        charges = charges.clamp(max=config.max_charge)
+    shaped = rewards - (length + charges).clamp(0, 1).to(rewards.dtype)
+    if config.ungraded_reward is not None:
+        ungraded = torch.tensor([trace.scoring_skipped is not None for trace in traces], dtype=torch.bool)
+        shaped = shaped.masked_fill(ungraded, config.ungraded_reward)
+    exempt = torch.tensor([trace.stop_condition in config.skip_stop_conditions for trace in traces], dtype=torch.bool)
+    return torch.where(exempt, rewards, shaped)
+
+
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
     length-shaped); action tokens feed the ``rl`` loss."""
 
-    skip_uniform_reward = True
     pool_by_default = True
 
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
@@ -71,9 +120,18 @@ class GRPOAlgorithm(Algorithm):
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
 
+    @property
+    def skip_uniform_reward(self) -> bool:
+        # The budget penalty shapes each rollout on its own, so a group of equal rewards can still differ by its
+        # charges; one whose shaped rewards are equal gets no advantage and prunes.
+        return not isinstance(self.length_penalty, BudgetLengthPenaltyConfig)
+
     def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:
         """Whether a group pays the length penalty. Not when no rollout passed and none scored above
-        0: charging length there would teach the policy to give up early."""
+        0, unless the budget penalty's ``charge_failed_groups`` says so: charging length there would
+        teach the policy to give up early."""
+        if isinstance(self.length_penalty, BudgetLengthPenaltyConfig) and self.length_penalty.charge_failed_groups:
+            return True
         return any(passed) or any(trace.reward > 0.0 for trace in traces)
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
@@ -104,6 +162,8 @@ class GRPOAlgorithm(Algorithm):
             )
             penalty = penalty.masked_fill(exempt, 0.0)
             shaped_rewards = rewards - penalty.to(rewards.dtype)
+        elif isinstance(length_penalty, BudgetLengthPenaltyConfig):
+            shaped_rewards = budget_shaped_rewards(traces, rewards, passed, length_penalty)
         else:
             subagent_weight = (
                 length_penalty.subagent_token_weight
