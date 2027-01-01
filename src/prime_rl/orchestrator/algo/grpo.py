@@ -75,6 +75,34 @@ def turn_output_tokens(trace: vf.Trace) -> list[int]:
     return tokens
 
 
+def check_bonus(traces: list[TraceHead], passed: list[bool], regression: str | None = None) -> torch.Tensor:
+    """Each failed rollout's share of its group's contested check weight. Over the group's graded rollouts
+    (``check_results``), a check passed by a share p of them weighs 1 - p; only contested checks (0 < p < 1) count, so
+    a check every rollout passes or none passes changes nothing. A failed rollout earns the weight of the contested
+    checks it passed over the weight of all contested checks, and none if it fails a check matching ``regression`` (a
+    regex searched in ``<rule>/<id>``) that another graded rollout passes. Rollouts that passed and ungraded rollouts
+    earn 0."""
+    import re
+
+    import torch
+
+    graded = [trace.check_results for trace in traces if trace.check_results]
+    passed_by = {check: sum(results.get(check, False) for results in graded) for check in set().union(*graded)}
+    weights = {check: 1.0 - n / len(graded) for check, n in passed_by.items() if 0 < n < len(graded)}
+    guards = {check for check, n in passed_by.items() if n and regression and re.search(regression, check)}
+    total = sum(weights.values())
+
+    def share(results: dict[str, bool] | None, solved: bool) -> float:
+        if not results or solved or total == 0 or any(not results.get(check, False) for check in guards):
+            return 0.0
+        return sum(weight for check, weight in weights.items() if results.get(check, False)) / total
+
+    return torch.tensor(
+        [share(trace.check_results, solved) for trace, solved in zip(traces, passed, strict=True)],
+        dtype=torch.float64,
+    )
+
+
 def budget_shaped_rewards(
     traces: list[TraceHead], rewards: torch.Tensor, passed: list[bool], config: BudgetLengthPenaltyConfig
 ) -> torch.Tensor:
@@ -97,6 +125,9 @@ def budget_shaped_rewards(
     if config.max_charge is not None:
         charges = charges.clamp(max=config.max_charge)
     shaped = rewards - (length + charges).clamp(0, 1).to(rewards.dtype)
+    if config.check_bonus and (config.check_bonus_solved_groups or not (any(passed) or (rewards > 0).any())):
+        bonus = check_bonus(traces, passed, config.check_bonus_regression)
+        shaped = shaped + (config.check_bonus * bonus).to(rewards.dtype)
     if config.ungraded_reward is not None:
         ungraded = torch.tensor([trace.scoring_skipped is not None for trace in traces], dtype=torch.bool)
         shaped = shaped.masked_fill(ungraded, config.ungraded_reward)
@@ -126,13 +157,13 @@ class GRPOAlgorithm(Algorithm):
         # charges; one whose shaped rewards are equal gets no advantage and prunes.
         return not isinstance(self.length_penalty, BudgetLengthPenaltyConfig)
 
-    def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:
+    def charges_length(self, traces: list[TraceHead], rewards: torch.Tensor, passed: list[bool]) -> bool:
         """Whether a group pays the length penalty. Not when no rollout passed and none scored above
         0, unless the budget penalty's ``charge_failed_groups`` says so: charging length there would
         teach the policy to give up early."""
         if isinstance(self.length_penalty, BudgetLengthPenaltyConfig) and self.length_penalty.charge_failed_groups:
             return True
-        return any(passed) or any(trace.reward > 0.0 for trace in traces)
+        return any(passed) or bool((rewards > 0).any())
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
@@ -142,8 +173,16 @@ class GRPOAlgorithm(Algorithm):
         length_penalty = self.length_penalty
         env = episodes[0].env
         passed = shaping_passed(traces, env.name or env.id) if length_penalty is not None else []
-        if length_penalty is None or not self.charges_length(traces, passed):
+        if isinstance(length_penalty, BudgetLengthPenaltyConfig) and length_penalty.failed_stop_conditions:
+            failed = [trace.stop_condition in length_penalty.failed_stop_conditions for trace in traces]
+            rewards = rewards.masked_fill(torch.tensor(failed, dtype=torch.bool), 0.0)
+            passed = [solved and not fail for solved, fail in zip(passed, failed, strict=True)]
+        if length_penalty is None or not self.charges_length(traces, rewards, passed):
             shaped_rewards = rewards
+            if isinstance(length_penalty, BudgetLengthPenaltyConfig) and length_penalty.check_bonus:
+                # A group where nothing passed trains on its check bonus alone.
+                bonus = check_bonus(traces, passed, length_penalty.check_bonus_regression)
+                shaped_rewards = rewards + (length_penalty.check_bonus * bonus).to(rewards.dtype)
         elif isinstance(length_penalty, CostLengthPenaltyConfig):
             # Each rollout pays for its own cost: no group normalization, no pass-rate scaling.
             # Subagent tokens count like the main agent's.

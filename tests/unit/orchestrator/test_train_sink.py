@@ -144,9 +144,14 @@ def sink(
     algorithm=None,
     on_result=None,
     pass_rate_window=(0.0, 1.0),
+    max_unsolved_share=None,
 ):
     config = OrchestratorConfig(
-        batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1, strict_staleness=strict
+        batch_size=batch_size,
+        constant_trainer_batch_size=constant,
+        max_staleness=1,
+        strict_staleness=strict,
+        max_unsolved_share=max_unsolved_share,
     )
     env = SimpleNamespace(
         config=SimpleNamespace(
@@ -619,6 +624,28 @@ def test_sink_trains_groups_with_unequal_rewards(rewards, expected_queued):
             assert bool(s.pending_batch) is expected_queued
         finally:
             HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_max_unsolved_share_drops_unsolved_groups_over_the_cap():
+    async def run():
+        s = sink(batch_size=8, max_unsolved_share=0.25)
+        groups = {
+            "unsolved-1": [trace(reward=0.0, advantage=0.1), trace(reward=0.0, advantage=-0.1)],
+            "unsolved-2": [trace(reward=0.0, advantage=0.1), trace(reward=0.0, advantage=-0.1)],
+            "mixed": [trace(reward=1.0, advantage=0.5), trace(reward=0.0, advantage=-0.5)],
+        }
+        episodes = [episode(traces, group=group) for group, traces in groups.items()]
+        try:
+            for ep in episodes:
+                await s.add(ep)
+            # the second unsolved group would hold 4 of the 2 slots (0.25 of 8) unsolved groups may take
+            assert [samples[0].unsolved for samples in s.pending_batch.values()] == [True, True, False, False]
+        finally:
+            for ep in episodes:
+                HOOK.discard(ep)
             wait_for_deletes()
 
     asyncio.run(run())

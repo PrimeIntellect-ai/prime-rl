@@ -93,6 +93,9 @@ class TraceHead(BaseModel):
     """Tokens each model call on the trace's trainable branches generated, each call once."""
     scoring_skipped: str | None = None
     """Why the env did not grade the trace (verifiers ``scoring.skip``), if it did not."""
+    check_results: dict[str, bool] | None = None
+    """Pass or fail of each check the env's static grader ran (``info.static.checks``), by check id. None when the
+    trace was not graded by checks or tampered with the graded files."""
     versions: dict[int, int] = Field(default_factory=dict)
     """Sampled tokens per policy version that sampled them (``UNLABELED``: the engine reported none)."""
 
@@ -194,6 +197,19 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     return counts
 
 
+def check_results(trace: vf.Trace) -> dict[str, bool] | None:
+    """The static grader's per-check results of a trace, keyed ``<rule>/<id>`` (``<id>`` for a check without a rule), or
+    None if it has none or was tampered with."""
+    static = trace.info.get("static")
+    if not isinstance(static, dict) or static.get("tampered") or not isinstance(static.get("checks"), list):
+        return None
+    return {
+        (f"{check['rule']}/{check['id']}" if check.get("rule") else str(check["id"])): bool(check["passed"])
+        for check in static["checks"]
+        if isinstance(check, dict) and "id" in check
+    } or None
+
+
 def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     """Training credit and token layouts require several passes over the graph."""
     from prime_rl.orchestrator.algo.grpo import length_penalty_tokens, turn_output_tokens
@@ -214,6 +230,7 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
         ),
         turn_output_tokens=turn_output_tokens(trace),
         scoring_skipped=trace.info.get("scoring_skipped"),
+        check_results=check_results(trace),
         versions=_versions(trace),
     )
 

@@ -130,6 +130,11 @@ class OrchestratorSection(BaseConfig):
     constant_trainer_batch_size: bool = True
     """Require each batch to reach its effective sample target."""
 
+    max_unsolved_share: float | None = Field(None, gt=0, le=1)
+    """Cap on the traces of groups where no rollout passed that the train queue holds at once, as a share of
+    ``batch_size``. A group that would go over it is dropped before it queues, so such groups never take more than
+    this share of a batch's slots. None leaves them uncapped."""
+
     concurrency: ConcurrencyConfig = ConcurrencyConfig()
     """Adaptive in-flight concurrency control (``[orchestrator.concurrency]``)."""
 

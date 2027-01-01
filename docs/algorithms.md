@@ -450,6 +450,26 @@ max_charge = 0.4             # cap on the charges (C)
 ungraded_reward = -0.6       # below every failure (-C - 0.2)
 ```
 
+`failed_stop_conditions` scores the rollouts that stop on a listed condition, such as the token budget (`max_total_tokens`) or the per-turn cap (`max_turn_tokens`), as failures whatever their grade: reward 0 and not passed, before the costs. Leave those conditions out of the env's `scoring.skip`, so the grader still runs and the check bonus sees their checks.
+
+The check bonus gives failed rollouts a signal from their group's per-check results, which a static grader reports in `info.static.checks` (`TraceHead.check_results`). Over the group's graded rollouts, a check passed by a share $p$ of them weighs $1 - p$, and only contested checks ($0 < p < 1$) count. A failed rollout earns `check_bonus` times the weight of the contested checks it passed over the weight of all contested checks, so passing a check few group-mates pass counts most. Rollouts that passed and ungraded rollouts earn none. A rollout that fails a check matching the `check_bonus_regression` regex while a group-mate passes it, such as the repo's own test suite, earns none. A group where nothing passed trains on the bonus alone. A group with a pass keeps its binary reward less the charges, unless `check_bonus_solved_groups = true`. Keep `check_bonus` below the lowest solved reward so a solve always outranks a failure.
+
+`orchestrator.max_unsolved_share` caps the traces of groups where no rollout passed that the train queue holds at once, as a share of `batch_size`. A group that would go over it is dropped before it queues, and the zero-output warning counts it under `unsolved share`.
+
+```toml
+[orchestrator]
+max_unsolved_share = 0.25
+
+[orchestrator.train.source.algo.length_penalty]
+type = "budget"
+budget = 500_000
+weight = 0.0                 # no length cost
+failed_stop_conditions = ["max_total_tokens", "max_turn_tokens"]
+check_bonus = 0.1
+check_bonus_regression = "(?i)test suite"
+ungraded_reward = 0.0
+```
+
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.
