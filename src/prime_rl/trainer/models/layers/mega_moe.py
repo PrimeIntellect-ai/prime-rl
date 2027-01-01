@@ -536,8 +536,15 @@ def mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward: bool) -> MegaMoeFP8
 
 
 def mega_moe_forward_mxfp4(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
+    import deep_gemm
+
     weights = mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward=False)
-    return _fp8_forward(x, quant_rows_e8m0(x), topk_idx, topk_weights, weights, buffer, activation_clamp)
+    num_tokens = x.shape[0]
+    quant_rows_e8m0(x, out=(buffer.x[:num_tokens], buffer.x_sf.view(torch.float32)[:num_tokens]))
+    _stage_routing(buffer, num_tokens, topk_idx, topk_weights)
+    y = torch.empty_like(x)
+    deep_gemm.fp8_mega_moe(y, weights.l1, weights.l2, buffer, activation_clamp=activation_clamp)
+    return y
 
 
 def mega_moe_forward_mxfp4_a16(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):

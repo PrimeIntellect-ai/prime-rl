@@ -129,14 +129,39 @@ def mxfp4_blockwise_fp8(w: torch.Tensor, natural: bool = True, transposed: bool 
     return (q, s) if natural else None, (qt, st) if transposed else None
 
 
-def quant_rows_e8m0(x: torch.Tensor, block: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
+@triton.jit
+def _e8m0_rows_kernel(x_ptr, q_ptr, s_ptr, T, H, ROWS: tl.constexpr, BLOCK: tl.constexpr):
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    cols = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    in_range = rows < T
+    offsets = rows[:, None].to(tl.int64) * H + cols[None, :]
+    x = tl.load(x_ptr + offsets, mask=in_range[:, None], other=0.0).to(tl.float32)
+    # The smallest 2^(e - 127) >= amax / 448, e >= 1: the exponent of amax / 256, plus one when its mantissa is above
+    # 1.75 (the carry of adding 0x7FFFFF - 0x600000 to the FP32 bits)
+    bits = tl.max(tl.abs(x), axis=1).to(tl.int32, bitcast=True)
+    e = tl.maximum((bits + 0x7FFFFF - 0x600000) >> 23, 9) - 8
+    q = (x * ((254 - e) << 23).to(tl.float32, bitcast=True)[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tl.store(q_ptr + offsets, tl.where(q == 0x80, 0, q), mask=in_range[:, None])
+    tl.store(s_ptr + rows * (H // BLOCK) + tl.program_id(1), (e << 23).to(tl.float32, bitcast=True), mask=in_range)
+
+
+def quant_rows_e8m0(
+    x: torch.Tensor, out: tuple[torch.Tensor, torch.Tensor] | None = None, block: int = 128
+) -> tuple[torch.Tensor, torch.Tensor]:
     """``x`` ``[T, H]`` as E4M3 per 1 x ``block``, each block scaled by the smallest power of two 2^(e - 127) that
     puts its max at most 448 (from the FP32 bits of the max, ``e >= 1``), rounded to nearest even, zeros as +0:
-    ``(values, fp32 scales [T, H / block])``."""
+    ``(values, fp32 scales [T, H / block])``, written into ``out`` when given."""
     t, h = x.shape
-    blocks = x.float().view(t, h // block, block)
-    bits = blocks.abs().amax(dim=2).view(torch.int32)
-    e = ((bits + 0x7FFFFF - 0x600000) >> 23).clamp(min=9) - 8
-    q = (blocks * ((254 - e) << 23).view(torch.float32).unsqueeze(-1)).to(torch.float8_e4m3fn).view(torch.uint8)
-    q = q.masked_fill(q == 0x80, 0)
-    return q.view(torch.float8_e4m3fn).view(t, h), (e << 23).view(torch.float32)
+    q, s = (
+        out
+        if out is not None
+        else (
+            torch.empty((t, h), dtype=torch.float8_e4m3fn, device=x.device),
+            torch.empty((t, h // block), dtype=torch.float32, device=x.device),
+        )
+    )
+    rows = 32
+    _e8m0_rows_kernel[(triton.cdiv(t, rows), h // block)](
+        x.contiguous(), q.view(torch.uint8), s, t, h, ROWS=rows, BLOCK=block, num_warps=4
+    )
+    return q, s

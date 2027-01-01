@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from prime_rl.trainer.models.kernels.mxfp4 import mxfp4_blockwise_fp8, mxfp4_quantize, mxfp4_round
+from prime_rl.trainer.models.kernels.mxfp4 import mxfp4_blockwise_fp8, mxfp4_quantize, mxfp4_round, quant_rows_e8m0
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="MXFP4 kernels need CUDA")]
 
@@ -65,3 +65,24 @@ def test_mxfp4_blockwise_fp8_is_exact():
         e, n, k = fp8.shape
         decoded = fp8.float().view(e, n // 128, 128, k // 128, 128) * scale.view(e, n // 128, 1, k // 128, 1)
         assert torch.equal(decoded.view(e, n, k), expected)
+
+
+def test_quant_rows_e8m0_matches_float64_reference():
+    generator = torch.Generator().manual_seed(0)
+    x = torch.randn((333, 512), generator=generator) * torch.logspace(-38, 30, 333).unsqueeze(1)
+    x[0] = 0.0
+    x[1, :128] = -0.0
+    x[2, :128] = 448.0 * 2.0 ** torch.arange(-4, 4).repeat(16)  # block maxima at 448 * 2^k
+    x = x.bfloat16()
+    q, scales = quant_rows_e8m0(x.cuda())
+    blocks = x.double().view(333, 4, 128)
+    amax = blocks.abs().amax(-1)
+    exponent = torch.ones_like(amax, dtype=torch.int64)
+    while (over := amax / torch.pow(2.0, exponent - 127) > 448).any():
+        exponent += over.long()
+    expected = (
+        (blocks / torch.pow(2.0, exponent - 127.0).unsqueeze(-1)).float().to(torch.float8_e4m3fn).view(torch.uint8)
+    )
+    expected = expected.masked_fill(expected == 0x80, 0).view(333, 512)
+    assert torch.equal(scales.cpu(), torch.pow(2.0, exponent - 127.0).float())
+    assert torch.equal(q.view(torch.uint8).cpu(), expected)
