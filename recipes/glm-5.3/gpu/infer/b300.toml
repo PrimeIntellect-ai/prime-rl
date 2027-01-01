@@ -39,6 +39,9 @@ max_num_batched_tokens = 8192
 all2all_backend = "flashinfer_nvlink_one_sided"
 max_num_seqs = 128
 max_num_batched_tokens = 256
+# Admit a waiting turn only while 2% of the KV cache stays free for the turns already running. Without it decode evicts
+# turns in the middle of generating from 25 sessions per GPU on, and computes them again.
+watermark = 0.02
 
 # BLHNC stores all layers of a KV block side by side, so NIXL fetches a block in one piece instead of one per layer.
 # Starting a fetch blocks the engine for a time that grows with its pieces, and EP makes the other GPUs wait for it.

@@ -278,14 +278,16 @@ about 65k prompt tokens per turn), output tok/s per GPU in a first run and a rep
 | P/D, KV read-back | 1 + 1 | NVFP4 | 0.74 + 0.78 | 406 / 405 | 358 / 241 | | |
 | P/D, KV read-back | 1 + 1 | NVFP4 | 0.90 | | 724 / 722 | | 168 |
 | P/D, KV read-back, Mooncake on prefill | 1 + 1 | NVFP4 | 0.90 | | | 757 | 603 / 494 |
-| **The same with the BLHNC KV layout** (`gpu/infer/b300.toml`) | 1 + 1 | NVFP4 | 0.90 | - | - | 808 / 813 | 751 / 757 |
+| The same with the BLHNC KV layout | 1 + 1 | NVFP4 | 0.90 | | | 808 / 813 | 751 / 757 |
+| **The same with 2% of decode's cache kept free** (`gpu/infer/b300.toml`) | 1 + 1 | NVFP4 | 0.90 | 404 | 720 | 820 / 819 | 845 / 839 |
 
 The KV cache decides. Prefill's prefix cache overflows at 20 sessions per GPU at 0.74 and at 30 at 0.90, where turns
 then wait over a minute for prefill; the Mooncake store brings that below 1 s. Decode's cache is full from 25 on, and
 it fetches dropped sessions from prefill again. In vLLM's default layout here a fetch has a piece per layer and block,
 and starting it stalls all eight GPUs for 25 ms on average at 30 sessions per GPU; `VLLM_KV_CACHE_LAYOUT=BLHNC` makes
-that 1 ms. One node holds 20 sessions per GPU at 0.74 and overflows at 30; returning the routed experts for router
-replay costs it 1-2%, with vLLM's own return or with `routed_experts_in_kv_cache`.
+that 1 ms. Decode also evicts running turns and computes them again; `watermark = 0.02` stops that. One node holds 20
+sessions per GPU at 0.74 and overflows at 30; returning the routed experts for router replay costs it 1-2%, with
+vLLM's own return or with `routed_experts_in_kv_cache`. On two nodes the latter costs 2-3%.
 
 GLM-5.3 Flash (BF16, ScaleSWE-like multi-turn load: ~40 turns, contexts of 38k tokens on average,
 tool waits), per GPU with prefill GPUs included:
