@@ -240,7 +240,8 @@ def test_stale_queue_releases_trace_without_recounting_arrivals():
     asyncio.run(run())
 
 
-def test_partially_stale_trace_ships_fresh_tokens():
+@pytest.mark.parametrize("label_prefix", [True, False])
+def test_partially_stale_trace_ships_fresh_tokens(label_prefix):
     async def run():
         s = sink(batch_size=1)
         s.progress.step = 4
@@ -250,6 +251,8 @@ def test_partially_stale_trace_ships_fresh_tokens():
             WeightVersionSpan(version="default", start=0, end=1),
             WeightVersionSpan(version="3", start=1, end=2),
         ]
+        if not label_prefix:
+            t.nodes[2].weight_versions = t.nodes[2].weight_versions[1:]
         t.nodes[2].loss_weights = {"ref_kl": np.ones(2, dtype=np.float32)}
         batch = await s.add(episode([t], version=1))
         [sample] = trained(batch, step=4)
@@ -258,6 +261,45 @@ def test_partially_stale_trace_ships_fresh_tokens():
         # Batch 4 trains on v3: the unlabelled token took dispatch version v1.
         assert sample.staleness.tolist() == [-1, -1, 2, 0]
         assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
+
+    asyncio.run(run())
+
+
+def test_missing_version_labels_do_not_keep_a_stale_trace():
+    async def run():
+        s = sink(batch_size=1)
+        s.progress.step = 4
+        t = trace()
+        t.nodes[2].weight_versions = [WeightVersionSpan(version="1", start=0, end=1)]
+        ep = episode([t], version=1)
+        try:
+            assert await s.add(ep) is None
+            assert not s.pending_batch
+        finally:
+            s.discard_queued()
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_grpo_masks_tokens_with_missing_version_labels():
+    async def run():
+        s = sink(batch_size=2, algorithm=GRPOAlgorithm(GRPOAlgoConfig(), clients=None))
+        s.progress.step = 4
+        traces = [trace(reward=1.0), trace(reward=0.0)]
+        for t in traces:
+            t.nodes[2].weight_versions = [WeightVersionSpan(version="3", start=1, end=2)]
+        ep = episode(traces, version=1)
+        try:
+            batch = await s.add(ep)
+            assert batch is not None
+            samples = trained(batch, step=4)
+            assert [sample.mask.tolist() for sample in samples] == [[False, False, False, True]] * 2
+        finally:
+            s.discard_queued()
+            HOOK.discard(ep)
+            wait_for_deletes()
 
     asyncio.run(run())
 
