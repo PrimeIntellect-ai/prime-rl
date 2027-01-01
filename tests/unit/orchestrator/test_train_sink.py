@@ -30,13 +30,14 @@ from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
+from prime_rl.orchestrator.algo.routing import assign_advantages
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
 from prime_rl.orchestrator.credit import trace_advantage
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
 from prime_rl.transports import payload
-from prime_rl.transports.batch.types import MicroBatchPlan, TrainingSample
+from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, MicroBatchPlan, TrainingSample
 from prime_rl.transports.payload import build_sample, sample_url, wait_for_deletes
 from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.logger import setup_logger
@@ -800,3 +801,245 @@ def test_a_group_without_a_verdict_falls_back_to_reward_at_least_one():
             wait_for_deletes()
 
     asyncio.run(run())
+
+
+def test_truncated_context_only_grpo_rollouts_do_not_fill_constant_batch():
+    async def run():
+        closed = []
+        s = sink(
+            batch_size=2,
+            strict=True,
+            closed=closed,
+            algorithm=GRPOAlgorithm(GRPOAlgoConfig(), clients=None),
+        )
+        s.config.seq_len = 2
+        s.train_envs.get("test").config.group_size = 2
+        s.progress.step = 4
+        episodes = [
+            episode([trace(reward=1.0)], version=3),
+            episode([trace(reward=0.0)], version=3),
+        ]
+        ids = [t.info[PAYLOAD_INFO_KEY]["branches"]["0"]["id"] for ep in episodes for t in ep.traces]
+        try:
+            assert await s.add(episodes[0]) is None
+            assert await s.add(episodes[1]) is None
+            assert not s.pending_batch and closed == ["g"]
+            assert s.zero_output_units == {"no retained loss tokens": 2}
+            wait_for_deletes()
+            assert not any(key in HOOK.server.blobs for key in ids)
+        finally:
+            for ep in episodes:
+                HOOK.discard(ep)
+            wait_for_deletes()
+
+        # Partial truncation keeps rollouts with retained trainable tokens.
+        s_partial = sink(batch_size=2, strict=True, algorithm=GRPOAlgorithm(GRPOAlgoConfig(), clients=None))
+        s_partial.config.seq_len = 3
+        s_partial.train_envs.get("test").config.group_size = 2
+        s_partial.progress.step = 4
+        partial_eps = [
+            episode([trace(reward=1.0)], version=3),
+            episode([trace(reward=0.0)], version=3),
+        ]
+        try:
+            assert await s_partial.add(partial_eps[0]) is None
+            batch = await s_partial.add(partial_eps[1])
+            assert batch is not None and len(batch.samples) == 2
+            samples = trained(batch, step=4)
+            assert [sample.mask.tolist() for sample in samples] == [[False, False, True], [False, False, True]]
+        finally:
+            for ep in partial_eps:
+                HOOK.discard(ep)
+            wait_for_deletes()
+
+        # Deferred pruning (constant=False) prunes context-only rollouts at batch assembly.
+        deferred_closed = []
+        s_deferred = sink(
+            constant=False,
+            batch_size=2,
+            strict=True,
+            closed=deferred_closed,
+            algorithm=GRPOAlgorithm(GRPOAlgoConfig(), clients=None),
+        )
+        s_deferred.config.seq_len = 2
+        s_deferred.train_envs.get("test").config.group_size = 2
+        s_deferred.progress.step = 4
+        deferred_eps = [
+            episode([trace(reward=1.0)], version=3),
+            episode([trace(reward=0.0)], version=3),
+        ]
+        try:
+            assert await s_deferred.add(deferred_eps[0]) is None
+            batch = await s_deferred.add(deferred_eps[1])
+            assert batch is not None and batch.samples == []
+            assert deferred_closed == ["g"]
+            assert s_deferred.take_rollout_window(force=True).metrics.to_dict()["rollout/queued/pruned"] == 2
+        finally:
+            for ep in deferred_eps:
+                HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_truncated_staleness_ignores_discarded_fresh_suffix():
+    async def run():
+        closed = []
+        s = sink(batch_size=1, strict=False, closed=closed)
+        s.config.seq_len = 3
+        s.progress.step = 4
+        t = trace()
+        t.nodes[2].weight_versions = [
+            WeightVersionSpan(version="1", start=0, end=1),
+            WeightVersionSpan(version="3", start=1, end=2),
+        ]
+        ep = episode([t], version=1)
+        try:
+            assert await s.add(ep) is None
+            assert not s.pending_batch and closed == ["g"]
+            assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/rollout/dropped"] == 1
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
+
+        # When 1 stale and 1 fresh token remain after truncation (out of 1 stale + 2 fresh),
+        # staleness/token/masked reflects only the retained prefix (1/2, not 1/3).
+        s_partial = sink(batch_size=1, strict=False)
+        s_partial.config.seq_len = 4
+        s_partial.progress.step = 4
+        t_partial = trace()
+        t_partial.nodes[2] = t_partial.nodes[2].model_copy(
+            update={
+                "token_ids": [3, 4, 5],
+                "mask": [True, True, True],
+                "is_content": [True, True, True],
+                "logprobs": [-0.1, -0.2, -0.3],
+                "reference_logprobs": [-0.3, -0.4, -0.5],
+                "routed_experts": np.ones((3, 2, 2), dtype=np.uint8),
+                "weight_versions": [
+                    WeightVersionSpan(version="1", start=0, end=1),
+                    WeightVersionSpan(version="3", start=1, end=3),
+                ],
+            }
+        )
+        ep_partial = episode([t_partial], version=1)
+        try:
+            batch = await s_partial.add(ep_partial)
+            assert batch is not None
+            [sample] = trained(batch, step=4)
+            assert sample.mask.tolist() == [False, False, False, True]
+            assert s_partial.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
+        finally:
+            HOOK.discard(ep_partial)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_truncated_loss_components_mm_cut_and_per_token_advantages():
+    async def run():
+        # ce only in the discarded suffix is pruned.
+        s_drop = sink(batch_size=1)
+        s_drop.config.seq_len = 2
+        t_drop = trace(advantage=0)
+        t_drop.nodes[2].loss_weights = {"ce": np.ones(2, dtype=np.float32)}
+        ep_drop = episode([t_drop])
+        try:
+            assert await s_drop.add(ep_drop) is None
+            assert not s_drop.pending_batch
+        finally:
+            HOOK.discard(ep_drop)
+            wait_for_deletes()
+
+        # ce in the retained context keeps the sample even when rl tokens are truncated away.
+        s_keep = sink(batch_size=1)
+        s_keep.config.seq_len = 2
+        t_keep = trace()
+        t_keep.nodes[1].loss_weights = {"ce": np.ones(1, dtype=np.float32)}
+        ep_keep = episode([t_keep])
+        try:
+            batch = await s_keep.add(ep_keep)
+            assert batch is not None
+            [sample] = trained(batch, step=1)
+            assert sample.mask.tolist() == [False, False]
+            assert sample.ce_weights.tolist() == [0.0, 1.0]
+        finally:
+            HOOK.discard(ep_keep)
+            wait_for_deletes()
+
+        # mm_cut moves the cutoff before a split image run, excluding trainable tokens in that run.
+        t_mm = trace()
+        t_mm.nodes[2] = t_mm.nodes[2].model_copy(
+            update={
+                "token_ids": [3, 4, 5],
+                "mask": [True, True, True],
+                "is_content": [True, True, True],
+                "logprobs": [-0.1, -0.2, -0.3],
+                "reference_logprobs": [-0.3, -0.4, -0.5],
+                "routed_experts": np.ones((3, 2, 2), dtype=np.uint8),
+            }
+        )
+        ep_mm = episode([t_mm])
+        try:
+            summary = ep_mm.traces[0].info[PAYLOAD_INFO_KEY]["branches"]["0"]
+            summary["images"] = [[2, 3]]
+            [q_split] = queued_samples(ep_mm.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=4)
+            assert q_split.ref.num_tokens == 2
+            assert q_split.trainable == {} and q_split.loss == {"rl": {}}
+            assert not q_split.has_loss(None)
+
+            summary["images"] = [[0, 4]]
+            [q_zero] = queued_samples(ep_mm.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=2)
+            assert q_zero.ref.num_tokens == 0
+            assert q_zero.trainable == {} and q_zero.loss == {"rl": {}}
+            assert not q_zero.has_loss(None)
+        finally:
+            HOOK.discard(ep_mm)
+            wait_for_deletes()
+
+        # Per-token advantages check only the retained trainable tokens.
+        s_tok = sink(batch_size=1)
+        s_tok.config.seq_len = 3
+        ep_tok = episode([trace()])
+        assign_advantages(ep_tok.traces[0], 0, [0.0, 1.0])
+        try:
+            [q_tok] = queued_samples(ep_tok.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=3)
+            assert q_tok.zero_advantage is True
+            assert await s_tok.add(ep_tok) is None
+            assert not s_tok.pending_batch
+        finally:
+            HOOK.discard(ep_tok)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+def test_legacy_dict_summary_checkpoint_compatibility():
+    ep = episode([trace()])
+    try:
+        summary = ep.traces[0].info[PAYLOAD_INFO_KEY]["branches"]["0"]
+        summary["trainable"] = {"-1": 2}
+        summary["loss"] = {"rl": {"-1": 2}}
+
+        [q_kept] = queued_samples(ep.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=4)
+        assert q_kept.trainable == {-1: 2}
+        assert q_kept.loss == {"rl": {-1: 2}}
+
+        # Legacy dicts lack positions, so a positive truncated length retains full-branch counts.
+        [q_partial] = queued_samples(ep.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=3)
+        assert q_partial.ref.num_tokens == 3
+        assert q_partial.trainable == {-1: 2}
+        assert q_partial.loss == {"rl": {-1: 2}}
+
+        [q_empty] = queued_samples(ep.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=0)
+        assert q_empty.trainable == {}
+        assert q_empty.loss == {"rl": {}}
+
+        summary["images"] = [[0, 4]]
+        [q_mm_zero] = queued_samples(ep.traces[0], env_name="test", temperature=1.0, policy_start=0, seq_len=2)
+        assert q_mm_zero.ref.num_tokens == 0
+        assert q_mm_zero.trainable == {}
+        assert q_mm_zero.loss == {"rl": {}}
+    finally:
+        HOOK.discard(ep)
+        wait_for_deletes()
