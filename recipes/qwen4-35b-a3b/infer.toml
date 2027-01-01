@@ -1,0 +1,30 @@
+# Qwen4-35B-A3B inference at 256k context. Model settings only: compose it with a compute overlay
+# from `gpu/infer/`:
+#
+#   uv run inference @ recipes/qwen4-35b-a3b/infer.toml @ recipes/qwen4-35b-a3b/gpu/infer/h200.toml
+
+enable_fp32_lm_head = true
+
+[slurm]
+
+[vllm]
+model = "Qwen/Qwen4-35B-A3B"
+max_model_len = 262144
+enable_prefix_caching = true
+mamba_cache_dtype = "float32"
+trust_remote_code = true
+tool_call_parser = "qwen4"
+reasoning_parser = "qwen4"
+
+# vLLM's strict weight check expects every shard of the fused hyper-connection weight from the
+# checkpoint, including its alignment padding, which no checkpoint holds.
+[vllm.model_loader_extra_config]
+enable_weights_track = false
+
+[vllm.engram_config]
+cpu_offload = true
+
+# Text only: skip the vision encoder.
+[vllm.limit_mm_per_prompt]
+image = 0
+video = 0

@@ -1,0 +1,30 @@
+# H200 overlay for infer.toml: one node of 4 independent TP2 engines with a DFlash2 drafter (4 draft
+# tokens). Replaying 434 multi-turn agentic SWE rollouts (prompts up to 230k tokens, T=1, top-p
+# 0.95, top-k 20) at 256 in flight: 20.2k output tok/s per node, acceptance length 2.93, 108 tok/s
+# per request, KV 55% mean. Same replay: MTP with 2 tokens 18.9k; no drafter 16.4k at 384 in flight.
+#
+#   uv run inference @ recipes/qwen4-35b-a3b/infer.toml @ recipes/qwen4-35b-a3b/gpu/infer/h200.toml
+
+# A server per engine: without expert parallelism, vLLM's own data parallelism would shard the experts over
+# all 8 GPUs and run the 4 ranks in lockstep.
+[deployment]
+type = "multi_node"
+num_nodes = 1
+
+[vllm]
+tensor_parallel_size = 2
+data_parallel_size = 4
+enable_expert_parallel = false
+gpu_memory_utilization = 0.88
+# vLLM keeps fp32 draft logits for max_num_seqs x draft tokens x vocab on every rank.
+max_num_seqs = 128
+# Prefill steps up to 8k tokens run as CUDA graphs (vLLM's default on SM90 is 512).
+compilation_config = { max_prefill_cudagraph_capture_tokens = 8192 }
+# The drafter reads the target's hyper-connection mix.
+hf_overrides = { aux_hidden_state = "hc_mix" }
+
+[vllm.speculative_config]
+method = "dflash"
+model = "RedHatAI/Qwen4-35B-A3B-speculator.dflash2"
+num_speculative_tokens = 4
+draft_sample_method = "probabilistic"
