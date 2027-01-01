@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, PrivateAttr
 from verifiers.v1.trace import Error, RunInfo, Timing
 from verifiers.v1.types import Usage
 
-from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNLABELED
+from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY
 
 MAX_ERROR_CHARS = 4000
 """An error's message and traceback keep their last this many characters."""
@@ -178,15 +178,14 @@ def task_head(task: vf.TraceTask) -> TaskHead:
 
 def _versions(trace: vf.Trace) -> dict[int, int]:
     """Sampled tokens per policy version, from the engine's ``weight_versions`` labels:
-    a node without labels has all its sampled tokens ``UNLABELED``."""
+    sampled tokens without a numeric label count as ``UNLABELED``."""
+    from prime_rl.orchestrator.trajectories import sampled_version_spans
+
     counts: dict[int, int] = {}
     for node in trace.nodes:
-        if node.weight_versions:
-            for span in node.weight_versions:
-                version = int(span.version) if span.version.isdigit() else UNLABELED
-                counts[version] = counts.get(version, 0) + span.end - span.start
-        elif sampled := int(np.count_nonzero(node.mask)):
-            counts[UNLABELED] = counts.get(UNLABELED, 0) + sampled
+        sampled = int(np.count_nonzero(node.mask))
+        for start, end, version in sampled_version_spans(sampled, node.weight_versions):
+            counts[version] = counts.get(version, 0) + end - start
     return counts
 
 

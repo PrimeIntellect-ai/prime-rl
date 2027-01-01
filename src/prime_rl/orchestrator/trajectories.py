@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 import numpy as np
 import verifiers.v1 as vf
+from verifiers.v1.types import WeightVersionSpan
 
 from prime_rl.transports.batch import MMImageRef, MMRefs
 from prime_rl.transports.batch.types import UNLABELED, UNVERSIONED
@@ -111,6 +112,31 @@ def _loss_weights(branch: vf.Branch, name: str, trained_nodes: set[int]) -> np.n
     return weights if weights.any() else None
 
 
+def sampled_version_spans(sampled: int, labels: list[WeightVersionSpan] | None) -> Iterator[tuple[int, int, int]]:
+    """Cover the completion with non-overlapping (start, end, version) ranges.
+
+    Gaps in the engine's labels are UNLABELED, just like an entirely unlabeled
+    completion. Only context tokens outside the completion are UNVERSIONED.
+    """
+    if not sampled:
+        return
+    cursor = 0
+    for span in sorted(labels or [], key=lambda span: span.start):
+        if not 0 <= span.start <= span.end <= sampled:
+            raise ValueError(f"Weight-version span [{span.start}, {span.end}) is outside {sampled} sampled tokens")
+        if span.start == span.end:
+            continue
+        if span.start < cursor:
+            raise ValueError("Overlapping weight-version spans")
+        if cursor < span.start:
+            yield cursor, span.start, UNLABELED
+        version = int(span.version) if span.version.isdigit() else UNLABELED
+        yield span.start, span.end, version
+        cursor = span.end
+    if cursor < sampled:
+        yield cursor, sampled, UNLABELED
+
+
 def token_versions(branch: vf.Branch) -> np.ndarray:
     """The int32 policy version that sampled each of the branch's tokens, from the engine's
     ``weight_versions`` labels: ``UNLABELED`` on a sampled token without a step label (engines
@@ -120,12 +146,8 @@ def token_versions(branch: vf.Branch) -> np.ndarray:
         versions = np.full(len(node.token_ids), UNVERSIONED, dtype=np.int32)
         sampled = int(np.count_nonzero(node.mask)) if node.sampled else 0
         offset = len(node.mask) - sampled
-        if node.weight_versions:
-            for span in node.weight_versions:
-                version = int(span.version) if span.version.isdigit() else UNLABELED
-                versions[offset + span.start : offset + span.end] = version
-        elif sampled:
-            versions[offset : offset + sampled] = UNLABELED
+        for start, end, version in sampled_version_spans(sampled, node.weight_versions):
+            versions[offset + start : offset + end] = version
         parts.append(versions)
     return np.concatenate(parts) if parts else np.zeros(0, dtype=np.int32)
 
