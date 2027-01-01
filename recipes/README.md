@@ -118,7 +118,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
-| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  | [✓](glm-5.3/gpu/infer/b300.toml) |
+| `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  | [✓](glm-5.3/gpu/infer/b300.toml), [1 node](glm-5.3/gpu/infer/b300_1node.toml) |
 | `glm-5.3-flash` | [✓](glm-5.3-flash/gpu/sft/h100.toml) | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  | [✓](glm-5.3-flash/gpu/rl/h100.toml) | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `gpt-oss-20b` |  |  |  |  |  | [✓](gpt-oss-20b/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `inkling-2-mini` | [✓](inkling-2-mini/gpu/sft/h100.toml) | [✓](inkling-2-mini/gpu/sft/h200.toml) |  |  | [✓](inkling-2-mini/gpu/rl/h100.toml) | [✓](inkling-2-mini/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -148,6 +148,9 @@ runs Muon (#4834): GLM-5.3 has `gpu/rl/h200.toml` (16 trainer, 16 inference) and
 `gpu/rl/h200_10nodes.toml` (6 trainer, 4 inference, Sign-SGD); Qwen4-35B-A3B has `gpu/rl/h100.toml`
 (2 trainer, 2 inference, Muon) and `gpu/rl/h100_2nodes.toml` (1 trainer, 1 inference, full offload +
 AdamW).
+
+GLM-5.3 also has a second B300 inference overlay, another exception to rule 5: `gpu/infer/b300.toml` (1 prefill, 1
+decode node) is the default, and `gpu/infer/b300_1node.toml` serves from a single node.
 
 ## Design rules
 
@@ -187,8 +190,8 @@ uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.t
 
 - [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one DEP8 node with online FP8 on
   H200, and P/D inference on 4 DEP8 nodes with online MXFP8 on B200 and B300.
-- [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes, and one DEP8 node with online
-  NVFP4 experts on B300.
+- [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3, FP8 on 6 H200 nodes, and online NVFP4 experts on 2 B300
+  nodes (one DEP8 prefill, one DEP8 decode) or, with `b300_1node.toml`, on one DEP8 node.
 
 ## ScaleSWE RL
 
@@ -267,15 +270,22 @@ inter-token latency. Both collapse once the KV cache or the prefill prefix cache
 GLM-5.3 on B300 (online quantization from the BF16 weights, 128k window, recorded multi-turn agentic sessions with
 about 65k prompt tokens per turn), output tok/s per GPU in a first run and a repeat on fresh engines:
 
-| Layout | Nodes | Experts | 10 sessions per GPU | 20 sessions per GPU |
-|---|---|---|---|---|
-| P/D: prefill DEP8 + decode DEP8 | 1 + 1 | MXFP8 | 304 / 321 | 46 / 48 |
-| DEP8 | 1 | MXFP8 | 337 / 338 | 85 / 65 |
-| **DEP8** (`gpu/infer/b300.toml`) | 1 | NVFP4 | 396 / 397 | 634 / 636 |
+| Layout | Nodes | Experts | GPU memory utilization | 10 sessions per GPU | 20 | 25 | 30 |
+|---|---|---|---|---|---|---|---|
+| DEP8 | 1 | MXFP8 | 0.74 | 337 / 338 | 85 / 65 | | |
+| DEP8 (`gpu/infer/b300_1node.toml`) | 1 | NVFP4 | 0.74 | 396 / 397 | 634 / 636 | | 131 |
+| P/D: prefill DEP8 + decode DEP8 | 1 + 1 | MXFP8 | 0.74 + 0.78 | 304 / 321 | 46 / 48 | | |
+| P/D, KV read-back | 1 + 1 | NVFP4 | 0.74 + 0.78 | 406 / 405 | 358 / 241 | | |
+| P/D, KV read-back | 1 + 1 | NVFP4 | 0.90 | | 724 / 722 | | 168 |
+| P/D, KV read-back, Mooncake on prefill | 1 + 1 | NVFP4 | 0.90 | | | 757 | 603 / 494 |
+| **The same with the BLHNC KV layout** (`gpu/infer/b300.toml`) | 1 + 1 | NVFP4 | 0.90 | - | - | 808 / 813 | 751 / 757 |
 
-NVFP4 experts leave 2.2M tokens of KV cache per GPU instead of 1.4M, so 20 sessions per GPU still fit; at 30 the
-cache overflows and throughput collapses. Returning the routed experts for router replay costs 1-2% on this recipe,
-with vLLM's own return or with `routed_experts_in_kv_cache`.
+The KV cache decides. Prefill's prefix cache overflows at 20 sessions per GPU at 0.74 and at 30 at 0.90, where turns
+then wait over a minute for prefill; the Mooncake store brings that below 1 s. Decode's cache is full from 25 on, and
+it fetches dropped sessions from prefill again. In vLLM's default layout here a fetch has a piece per layer and block,
+and starting it stalls all eight GPUs for 25 ms on average at 30 sessions per GPU; `VLLM_KV_CACHE_LAYOUT=BLHNC` makes
+that 1 ms. One node holds 20 sessions per GPU at 0.74 and overflows at 30; returning the routed experts for router
+replay costs it 1-2%, with vLLM's own return or with `routed_experts_in_kv_cache`.
 
 GLM-5.3 Flash (BF16, ScaleSWE-like multi-turn load: ~40 turns, contexts of 38k tokens on average,
 tool waits), per GPU with prefill GPUs included:
