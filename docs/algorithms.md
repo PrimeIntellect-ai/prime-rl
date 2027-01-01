@@ -445,6 +445,16 @@ type = "grpo"
 loss_aggregation = "prompt"
 ```
 
+**Leave-one-out prompt normalization** (`loss_aggregation = "prompt_loo"` on `grpo` and `echo`). With `"prompt"`, extending a failed rollout increases the group's token count and can reduce the penalty at the decision to continue, even if the extra tokens lower its reward. `"prompt_loo"` uses the mean trainable length of the *other* rollouts instead. For $n$ scored traces, trace $i$ of length $L_i$ gets an effective per-token coefficient of
+
+$$
+\frac{s_i - \bar{s}}{n \cdot (T_q - L_i)/(n-1)}.
+$$
+
+The `rl` weight stays $1/T_q$ so each intact group still contributes one unit to the trainer's denominator. The trainer, logs and `AdvRangeGate` see the rescaled advantage. The `shaped_reward` stays in reward units.
+
+Equal-length groups match `"prompt"`. A trace with no trainable peer tokens gets zero credit. Very short peers can amplify a long trace's advantage. This mode requires `length_weighted_baseline = false` and does not change reward shaping or the removal of zero-advantage tokens.
+
 ### Hierarchical GRPO
 
 GRPO gives each rollout its reward minus the average reward of comparable rollouts. In an ordinary single-agent group, every rollout answers the same task, so one group average is enough.
