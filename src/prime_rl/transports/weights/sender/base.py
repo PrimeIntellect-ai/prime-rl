@@ -24,7 +24,11 @@ class WeightSender(ABC):
     offered (``.sender_ready``), acknowledged by the consumer
     (``.receiver_ready``), transferred (``.started``), and committed
     (``.finished``). The trainer therefore runs in lockstep with its consumer
-    on every transport — a broadcast nobody receives blocks and then fails."""
+    on every transport — a broadcast nobody receives blocks and then fails.
+    A transport that is not ``lockstep`` commits a version as soon as it can be
+    read, and only the next broadcast or ``finish`` waits for the consumer."""
+
+    lockstep = True
 
     def __init__(self, output_dir: Path, timeout: int):
         self.logger = get_logger()
@@ -36,6 +40,8 @@ class WeightSender(ABC):
     def broadcast(self, model: nn.Module, step: int) -> None:
         """Broadcast policy v{step} to the inference pool."""
         start_time = time.perf_counter()
+        # Before the offer: a consumer that sees a newer version may skip this one
+        self.finish()
         step_dir = self.step_dir(step)
         if self.world.is_master:
             # Reset per attempt so a re-broadcast (e.g. on resume) never trips
@@ -43,7 +49,8 @@ class WeightSender(ABC):
             shutil.rmtree(step_dir, ignore_errors=True)
             step_dir.mkdir(parents=True)
             (step_dir / SENDER_READY_MARKER).touch()
-            self._wait_for_receiver_ready(step_dir)
+            if self.lockstep:
+                self._wait_for_receiver(step_dir / RECEIVER_READY_MARKER)
             (step_dir / STARTED_MARKER).touch()
         wait_for_master(f"weight_broadcast/{step}", self.timeout)
         self._broadcast(model, step, step_dir)
@@ -52,28 +59,34 @@ class WeightSender(ABC):
             self._clean(step)
             self.logger.debug(f"Broadcasted weights for step {step} in {time.perf_counter() - start_time:.2f}s")
 
+    def before_optimizer_step(self) -> None:
+        """Called while the weights are still those of the last broadcast, if an optimizer step and the next broadcast
+        follow."""
+
+    def finish(self) -> None:
+        """Wait until the consumer has taken the last version. Call before the trainer exits."""
+
     def step_dir(self, step: int) -> Path:
         return get_step_path(get_broadcast_dir(self.output_dir), step)
 
-    def _wait_for_receiver_ready(self, step_dir: Path) -> None:
-        """Wait for the consumer to acknowledge the offered version. Bounded:
-        a consumer that dies mid-handshake must fail the run instead of
-        stranding the trainer forever."""
-        ready_file = step_dir / RECEIVER_READY_MARKER
-        self.logger.debug(f"Waiting for the receiver at {ready_file}")
+    def _wait_for_receiver(self, reply: Path) -> None:
+        """Wait for a marker of the consumer. Bounded: a consumer that dies
+        mid-handshake must fail the run instead of stranding the trainer
+        forever."""
+        self.logger.debug(f"Waiting for the receiver at {reply}")
         start = time.monotonic()
         last_log = start
-        while not marker_exists(ready_file):
+        while not marker_exists(reply):
             now = time.monotonic()
             if now - start > self.timeout:
-                raise TimeoutError(f"No receiver joined the broadcast within {self.timeout}s ({ready_file})")
+                raise TimeoutError(f"No receiver joined the broadcast within {self.timeout}s ({reply})")
             if now - last_log > 60:
                 # A busy consumer (e.g. an evals process mid-epoch) can lag legitimately;
                 # raise weight_broadcast.timeout if this trips on long eval epochs.
                 self.logger.warning(f"Still waiting for the broadcast receiver after {now - start:.0f}s")
                 last_log = now
             time.sleep(MARKER_POLL_INTERVAL)
-        self.logger.debug("Receiver ready, starting the transfer")
+        self.logger.debug("The receiver has replied")
 
     @abstractmethod
     def _broadcast(self, model: nn.Module, step: int, step_dir: Path) -> None:

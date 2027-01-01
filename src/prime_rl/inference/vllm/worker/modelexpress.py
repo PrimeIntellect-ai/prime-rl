@@ -18,11 +18,18 @@ from vllm.logger import init_logger
 
 from prime_rl.inference.vllm.qwen38_weight_loading import install_host_tables_in_place
 from prime_rl.inference.vllm.slice_reads import patch_slice_reads
-from prime_rl.inference.vllm.untrained_weights import drop_unbuilt_parameters, patch_untrained_weight_capture
+from prime_rl.inference.vllm.untrained_weights import (
+    drop_unbuilt_parameters,
+    patch_untrained_weight_capture,
+    skipped_weights,
+)
 from prime_rl.inference.vllm.worker.weight_transfer import WeightRPCMixin
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu_worker import Worker
+
+    from prime_rl.inference.adapter_reader import AdapterReader
+    from prime_rl.inference.sparse_weights.updater import SparseUpdater
 else:
     Worker = object
 
@@ -38,6 +45,9 @@ def fitting_staging_buffers(count: int, buffer_bytes: int, free_bytes: int) -> i
 
 
 class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
+    _sparse: "SparseUpdater | None" = None
+    _adapters: "AdapterReader | None" = None
+
     def liveness_probe(self) -> None:
         return None
 
@@ -113,9 +123,61 @@ class ModelExpressWeightUpdateWorker(WeightRPCMixin, Worker):
     def update_weights_from_modelexpress(self, version_uid: str) -> None:
         if not version_uid:
             raise ValueError("modelexpress requires version_uid")
+        if self._sparse is not None:
+            self._sparse.forget_version()
         version = WeightVersionRef(version_uid)
         staged = self._generator.stage_weight(version=version)
         try:
             self._generator.apply_weight(staged)
         finally:
             staged.release()
+
+    def weight_formats(self, tensors: dict[str, tuple[str, list[int]]]) -> dict[str, str]:
+        """In which format this worker keeps each checkpoint tensor that it holds, "" for as it is."""
+        from prime_rl.inference.sparse_weights.reader import DTYPES
+        from prime_rl.inference.vllm.worker.sparse_weights import weight_formats
+
+        model = cast(nn.Module, self.model_runner.get_model())
+        return weight_formats(model, {name: (tuple(shape), DTYPES[dtype]) for name, (dtype, shape) in tensors.items()})
+
+    def start_sparse_pull(self, server_url: str, version_uid: str, policy_version: int) -> None:
+        """Start to read what a version changed, next to the engine."""
+        from prime_rl.inference.sparse_weights.reader import SparseReader, TrainerMemory
+        from prime_rl.inference.vllm.worker.sparse_weights import shard_workers, sparse_updater
+
+        workers = shard_workers(self.device)
+        with workers.together():
+            is_current = self._sparse is not None and self._sparse.reader.memory.is_from_trainer_of(version_uid)
+        if workers.anywhere(not is_current):
+            with workers.together():
+                if self._sparse is not None:
+                    self._sparse.close()
+                    self._sparse = None
+                model = cast(nn.Module, self.model_runner.get_model())
+                reader = SparseReader(TrainerMemory(server_url, self.device.index, version_uid), version_uid)
+            self._sparse = sparse_updater(model, reader, self.device)
+            with workers.together():
+                skipped_weights(model, set(self._sparse.weights.param_names), self.load_config.load_format)
+        self._sparse.start_pull(version_uid, policy_version)
+
+    def sparse_pull_done(self) -> bool:
+        """Whether the read has ended. Raises what it raised."""
+        return self._sparse.pull_done()
+
+    def apply_sparse_weights(self) -> None:
+        """Bring the live weights to the version that this worker read last."""
+        self._sparse.apply()
+
+    def start_adapter_pull(self, server_url: str, version_uid: str) -> None:
+        """Start to read the LoRA adapter of a version, next to the engine."""
+        if self._adapters is None:
+            from prime_rl.inference.adapter_reader import AdapterReader
+            from prime_rl.inference.vllm.worker.adapter import load_adapters_from_memory
+
+            self._adapters = AdapterReader(self.device.index)
+            load_adapters_from_memory(self.model_runner.lora_manager, self._adapters)
+        self._adapters.start_pull(server_url, version_uid)
+
+    def adapter_pull_done(self) -> bool:
+        """Whether the read has ended. Raises what it raised."""
+        return self._adapters.pull_done()

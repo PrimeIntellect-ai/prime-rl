@@ -5,15 +5,14 @@ import shutil
 import time
 from pathlib import Path
 
-from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.utils.pathing import get_all_ckpt_steps, get_broadcast_dir, get_step_path
 from prime_rl.utils.wiring import Wiring
 
-# Broadcast-dir sentinels. Every transport goes through the same four stages:
+# Broadcast-dir sentinels. Every broadcast goes through the same four stages:
 # the trainer resets the step dir and raises ``.sender_ready``, the consumer
 # joins the transfer and replies ``.receiver_ready``, the trainer raises
-# ``.started`` and moves the weights, then raises ``.finished`` — for
-# filesystem, the weights are fully on disk.
+# ``.started`` and moves the weights, then raises ``.finished``.
 SENDER_READY_MARKER = ".sender_ready"
 RECEIVER_READY_MARKER = ".receiver_ready"
 STARTED_MARKER = ".started"
@@ -23,6 +22,11 @@ FINISHED_MARKER = ".finished"
 # consumer confirms its installation in ``.installed``.
 VERSION_MARKER = ".mx_version"
 INSTALLED_MARKER = ".installed"
+
+# A sparse update adds a question, once per trainer: it lists the checkpoint's tensors in ``.tensors``, and the consumer
+# answers in ``.formats`` how the engines keep them.
+TENSORS_MARKER = ".tensors"
+FORMATS_MARKER = ".formats"
 
 # Seconds between two looks for a marker. The trainer is blocked during a broadcast, and an update waits for several
 # markers in a row.
@@ -45,7 +49,7 @@ class MarkerPoll:
         await asyncio.sleep(MARKER_POLL_INTERVAL if waited < 1 else 10 * MARKER_POLL_INTERVAL)
 
 
-def modelexpress_host(config: ModelExpressWeightBroadcastConfig) -> str:
+def modelexpress_host(config: WeightBroadcastConfig) -> str:
     """The host of the ModelExpress server: the configured one, else the run's own."""
     return config.host or Wiring.from_env().host("modelexpress-server")
 

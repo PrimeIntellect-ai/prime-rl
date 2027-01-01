@@ -21,13 +21,6 @@ from prime_rl.configs.components.engine.layout import engine_layout, set_engine_
 from prime_rl.configs.components.engine.vllm import ServerConfig, VllmConfig
 
 
-class EngineWeightBroadcastConfig(BaseConfig):
-    """Weight broadcast that an engine receives updated weights over."""
-
-    type: Literal["filesystem", "modelexpress"] = "filesystem"
-    """Weight broadcast transport."""
-
-
 class EngineSection(BaseConfig):
     """The settings of one inference engine that a user writes: a vLLM server without a router."""
 
@@ -135,6 +128,9 @@ class EngineSection(BaseConfig):
 NIXL_SIDE_CHANNEL_BASE_PORT = 5600
 """NIXL side channel port of the first API server on a node of a disaggregated engine. Server ``k`` uses this plus
 ``k``."""
+MODELEXPRESS_BASE_PORTS = {"MX_METADATA_PORT": 5855, "MX_WORKER_GRPC_PORT": 6855}
+"""Where ModelExpress' loader listens for engines that copy the weights: on these ports, plus the index of the GPU. Its
+own defaults, 5555 and 6555, are those of the rollout transport and of the trainer's manifests."""
 
 
 class EngineConfig(EngineSection, ComponentConfig):
@@ -164,6 +160,12 @@ class EngineConfig(EngineSection, ComponentConfig):
         ports = [LaunchPort(name="http", port=self.server.port, count=servers, metrics=True)]
         if self.pd_kv_transfer is not None:
             ports.append(LaunchPort(name="nixl-side-channel", port=NIXL_SIDE_CHANNEL_BASE_PORT, count=servers))
+        if self.vllm.load_format == "modelexpress":
+            vllm = self.vllm
+            ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
+            gpus = ranks * vllm.tensor_parallel_size * vllm.pipeline_parallel_size
+            for name, port in MODELEXPRESS_BASE_PORTS.items():
+                ports.append(LaunchPort(name=name.lower().replace("_", "-"), port=port, count=gpus))
         if self.group_spans_nodes:
             # The first node of the group runs its coordinator.
             ports.append(LaunchPort(name="data-parallel-rpc", port=self.vllm.data_parallel_rpc_port, nodes="first"))
@@ -171,9 +173,6 @@ class EngineConfig(EngineSection, ComponentConfig):
             # The node starts one client per NUMA node of its RDMA NICs, which only the node knows: list the most.
             ports.append(LaunchPort(name="mooncake-client", port=MOONCAKE_CLIENT_PORT, count=MOONCAKE_MAX_CLIENTS))
         return ports
-
-    weight_broadcast: EngineWeightBroadcastConfig = EngineWeightBroadcastConfig()
-    """Transport the engine receives updated weights over. It selects the vLLM worker extension."""
 
     pd_kv_transfer: PDKVTransferConfig | None = None
     """NIXL KV transfer to the other role of a disaggregated deployment. The launcher sets it on the prefill and
@@ -202,21 +201,6 @@ class EngineConfig(EngineSection, ComponentConfig):
     def validate_server_per_rank(self):
         if self.server_per_rank and self.vllm.data_parallel_size_local is None:
             raise ValueError("server_per_rank needs vllm.data_parallel_size_local: the ranks, and servers, per node.")
-        return self
-
-    @model_validator(mode="after")
-    def validate_weight_transfer_servers(self):
-        """In-memory weight transfer waits for every worker, and vLLM starts ``api_server_count *
-        tensor_parallel_size`` workers per node, so fewer API servers than local ranks deadlock it. LoRA runs one API
-        server, a vLLM limit."""
-        vllm = self.vllm
-        local_ranks = vllm.data_parallel_size_local or vllm.data_parallel_size
-        if self.weight_broadcast.type != "filesystem" and not vllm.enable_lora and vllm.api_server_count < local_ranks:
-            raise ValueError(
-                f"inference.vllm.api_server_count ({vllm.api_server_count}) is below the engine's {local_ranks} "
-                f"local data parallel ranks, which deadlocks the {self.weight_broadcast.type} weight transfer. "
-                "Remove it to start one API server per rank."
-            )
         return self
 
     def build_kv_transfer_config(self) -> dict[str, Any] | None:

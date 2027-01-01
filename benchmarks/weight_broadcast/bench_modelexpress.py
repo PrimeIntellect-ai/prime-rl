@@ -8,6 +8,12 @@ depends on the shapes and the layout, not on the values.
     uv run python -m benchmarks.weight_broadcast.bench_modelexpress OUTPUT_DIR --recipe recipes/qwen3.6-35b-a3b \
         --trainer-hosts node0 --inference-host node1
 
+Updates that send only what changed need weights that train. This starts from those stored at the model, and takes a
+real optimizer step on random tokens before every update:
+
+    --trainer '{"name": MODEL_DIR, "init": {"type": "pretrained"}}' --optimizer '{"type": "muon", "lr": 2e-6}' \
+        --weight-broadcast '{"sparse": true}'
+
 Without hosts, both sides run on this node: pass ``--trainer-gpus 0,1,2,3 --inference-gpus 4,5,6,7``. Hosts are reached
 with ``srun`` from inside a Slurm job, and need OUTPUT_DIR on a shared filesystem.
 """
@@ -25,7 +31,14 @@ import time
 import tomllib
 from pathlib import Path
 
-from tools.check_weight_update_bit_exact import free_port_range, on_host, wait_healthy, watched
+from tools.check_weight_update_bit_exact import (
+    build_optimizer,
+    free_port_range,
+    on_host,
+    optimizer_step,
+    wait_healthy,
+    watched,
+)
 
 MODULE = "benchmarks.weight_broadcast.bench_modelexpress"
 SERVED_MODEL = "mx-bench"
@@ -64,9 +77,10 @@ def read_recipe(recipe: Path) -> tuple[dict, dict]:
 
 
 def train(plan: dict) -> None:
+    import torch
     import torch.distributed as dist
 
-    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
     from prime_rl.configs.components.trainer.model import TrainerModelConfig
     from prime_rl.trainer.model import setup_model
     from prime_rl.trainer.parallel_dims import get_parallel_dims, resolve_ep
@@ -80,7 +94,9 @@ def train(plan: dict) -> None:
     setup_torch_distributed()
     config = TrainerModelConfig(**{"init": {"type": "scratch"}, "compile": None, "ac": None, **plan["trainer"]})
     resolve_ep(config)
-    model = setup_model(config, get_parallel_dims(config))
+    parallel_dims = get_parallel_dims(config)
+    model = setup_model(config, parallel_dims)
+    optimizer = build_optimizer(model, plan["optimizer"], parallel_dims) if plan["optimizer"] else None
     is_fp32 = getattr(model, "keep_in_fp32_for_weight_transfer", lambda name: False)
     # DTensors count the elements of the whole tensor
     model_bytes = sum(
@@ -88,13 +104,25 @@ def train(plan: dict) -> None:
         for name, tensor in transfer_state_dict(model).items()
     )
     output_dir = Path(plan["output_dir"])
-    broadcast_config = ModelExpressWeightBroadcastConfig(**plan["weight_broadcast"])
+    broadcast_config = WeightBroadcastConfig(**plan["weight_broadcast"])
     sender = setup_weight_sender(output_dir, broadcast_config, model_name=SERVED_MODEL)
     seconds = []
     for step in range(plan["updates"] + 1):
+        snapshot = 0.0
+        if optimizer is not None and step:
+            # The rest of a training step, in which the engines take the last version
+            time.sleep(plan["step_seconds"])
+            started = time.perf_counter()
+            sender.before_optimizer_step()
+            torch.cuda.synchronize()
+            snapshot = time.perf_counter() - started
+            optimizer_step(model, optimizer, step, parallel_dims)
+            torch.cuda.synchronize()
+            dist.barrier()
         started = time.perf_counter()
         sender.broadcast(model, step)
-        seconds.append(time.perf_counter() - started)
+        seconds.append(snapshot + time.perf_counter() - started)
+    sender.finish()
     if get_world().is_master:
         result = {"model_bytes": model_bytes, "ep": config.ep, "dtype": config.optimization_dtype, "seconds": seconds}
         (output_dir / "trainer.json").write_text(json.dumps(result))
@@ -110,7 +138,6 @@ def engine_config(engine: dict, model: str, gpus: int, port: int) -> dict:
     return {
         **{key: value for key, value in engine.items() if key not in ("vllm", "env_vars")},
         "server": {"host": "0.0.0.0", "port": port},
-        "weight_broadcast": {"type": "modelexpress"},
         "vllm": vllm,
     }
 
@@ -119,7 +146,7 @@ async def update(plan: dict, processes, engine_url: str) -> list[dict]:
     """Install every version that the trainer offers. Returns the seconds of each phase."""
     from prime_rl.components.router import router_binary
     from prime_rl.configs.blocks.client import VLLMClientConfig
-    from prime_rl.configs.blocks.weight_broadcast import ModelExpressWeightBroadcastConfig
+    from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
     from prime_rl.orchestrator.clients import AdminPlane
     from prime_rl.transports.weights.receiver import setup_weight_receiver
     from prime_rl.utils.pathing import get_broadcast_dir
@@ -129,7 +156,7 @@ async def update(plan: dict, processes, engine_url: str) -> list[dict]:
     command = [router_binary(), "--host", "127.0.0.1", "--port", str(router_port), "--worker-urls", engine_url]
     processes.start("router", command, env=dict(os.environ), log_path=output_dir / "logs" / "router.log")
     admin_plane = AdminPlane(VLLMClientConfig(base_url=f"http://127.0.0.1:{router_port}/v1"))
-    config = ModelExpressWeightBroadcastConfig(**plan["weight_broadcast"])
+    config = WeightBroadcastConfig(**plan["weight_broadcast"])
     try:
         receiver = setup_weight_receiver(get_broadcast_dir(output_dir), config, admin_plane, plan["trainer"]["name"])
         await watched(admin_plane.wait_for_ready(SERVED_MODEL), processes, READY_TIMEOUT_S)
@@ -162,12 +189,37 @@ def read_transfers(log: Path) -> list[dict]:
     ]
 
 
+def read_sparse_updates(logs: Path) -> dict:
+    """Medians over the updates that send only what changed, from the logs of both sides."""
+    trainer, engine = ((logs / name).read_text(errors="replace") for name in ("trainer0.log", "engine.log"))
+    seconds = r"([\d.]+)s"
+    share = r"([\d.]+)%"
+    changed = re.findall(
+        rf"v[1-9]\d* changed {share} of the weights, fullest buffer {share} of [\d.]+%, ([\d.]+) GB \(encoded in {seconds}, last version from \w+ memory\)",
+        trainer,
+    )
+    pulled = re.findall(rf"Pulled the changes of v[1-9]\d*: ([\d.]+) GB in {seconds}, checked in {seconds}", engine)
+    names = ["changed_percent", "fullest_buffer_percent", "written_gb", "encode_s"]
+    names += ["worker_read_gb", "worker_read_s", "worker_check_s"]
+    return {name: statistics.median(map(float, values)) for name, values in zip(names, [*zip(*changed), *zip(*pulled)])}
+
+
 def summarize(plan: dict, engine: dict, phases: list[dict]) -> dict:
     output_dir = Path(plan["output_dir"])
     trainer = json.loads((output_dir / "trainer.json").read_text())
-    transfer = read_transfers(output_dir / "logs" / "engine.log")[-1]
     # The first update also connects the workers and plans their reads
     install = [phase["transfer"] for phase in phases[1:]]
+    if plan["weight_broadcast"].get("sparse"):
+        # Only the first one, to an engine with random weights, reads all of them
+        reads = read_sparse_updates(output_dir / "logs")
+    else:
+        transfer = read_transfers(output_dir / "logs" / "engine.log")[-1]
+        read_gb = transfer["bytes"] / 1e9
+        reads = {
+            "read_gb": read_gb,
+            "reads_per_worker": transfer["reads_per_worker"],
+            "gb_per_s": read_gb / statistics.median(install),
+        }
     vllm = engine["vllm"]
     return {
         "model": plan["trainer"]["name"],
@@ -176,14 +228,13 @@ def summarize(plan: dict, engine: dict, phases: list[dict]) -> dict:
         + (", EP" if vllm.get("enable_expert_parallel") else "")
         + (f", {vllm['quantization']}" if vllm.get("quantization") else ""),
         "model_gb": trainer["model_bytes"] / 1e9,
-        "read_gb": transfer["bytes"] / 1e9,
-        "reads_per_worker": transfer["reads_per_worker"],
+        **reads,
         "first_update_s": phases[0]["transfer"],
         "update_s": statistics.median(install),
         "update_max_s": max(install),
-        "paused_s": statistics.median(sum(phase.values()) for phase in phases[1:]),
+        "pull_s": statistics.median(phase.get("pull", 0) for phase in phases[1:]),
+        "paused_s": statistics.median(sum(phase.values()) - phase.get("pull", 0) for phase in phases[1:]),
         "trainer_blocked_s": statistics.median(trainer["seconds"][1:]),
-        "gb_per_s": transfer["bytes"] / 1e9 / statistics.median(install),
         "phases": phases,
     }
 
@@ -211,9 +262,10 @@ def bench(args: argparse.Namespace) -> dict:
         "trainer_nodes": len(trainer_hosts),
         "trainer_gpus": len(trainer_gpus),
         "updates": args.updates,
+        "optimizer": json.loads(args.optimizer),
+        "step_seconds": args.step_seconds,
         "remote_launcher": args.remote_launcher,
         "weight_broadcast": {
-            "type": "modelexpress",
             "host": socket.gethostname() if args.trainer_hosts or args.inference_host else "localhost",
             "port": free_port_range(),
             "metadata_port": metadata_port,
@@ -264,6 +316,8 @@ def main() -> None:
     parser.add_argument("--trainer", default="{}", help="Trainer model config fields over the recipe's, as JSON")
     parser.add_argument("--engine", default="{}", help="Engine config fields over the recipe's, as JSON")
     parser.add_argument("--weight-broadcast", default="{}", help="ModelExpress config fields, as JSON")
+    parser.add_argument("--optimizer", default="null", help="Optimizer that steps before every update, as JSON")
+    parser.add_argument("--step-seconds", type=float, default=3, help="Seconds between updates, with an optimizer")
     parser.add_argument("--updates", type=int, default=10, help="Updates to measure, after the first one")
     parser.add_argument("--trainer-gpus", default="0,1,2,3,4,5,6,7", help="GPU indices on every trainer host")
     parser.add_argument("--inference-gpus", default="0,1,2,3,4,5,6,7", help="GPU indices on the inference host")

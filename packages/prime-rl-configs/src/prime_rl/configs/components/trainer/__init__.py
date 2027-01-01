@@ -6,8 +6,13 @@ from prime_rl.configs.base import AdminTokenUse, ComponentConfig, LaunchPort, Pl
 from prime_rl.configs.blocks.ckpt import ResumeConfig
 from prime_rl.configs.blocks.monitors import MonitorsConfig
 from prime_rl.configs.blocks.transport import ZMQTransportConfig
-from prime_rl.configs.blocks.weight_broadcast import FileSystemWeightBroadcastConfig, WeightBroadcastConfig
-from prime_rl.configs.components.trainer.base import BaseTrainerConfig, TrainerRunConfig, trainer_ports
+from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
+from prime_rl.configs.components.trainer.base import (
+    BaseTrainerConfig,
+    TrainerRunConfig,
+    trainer_ports,
+    validate_lora_broadcast,
+)
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig, TrainerCheckpointSection
 from prime_rl.configs.components.trainer.data import DataLoaderConfig
 from prime_rl.configs.components.trainer.draft import DraftConfig
@@ -124,28 +129,15 @@ class TrainerConfig(TrainerSection, TrainerRunConfig, ComponentConfig):
     monitors: MonitorsConfig = MonitorsConfig()
     """Metric monitors (``monitors.wandb``, ``monitors.file``, ``monitors.prime``)."""
 
-    weight_broadcast: WeightBroadcastConfig = FileSystemWeightBroadcastConfig()
-    """Transport used to broadcast updated weights from trainer to inference."""
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+    """How updated weights go to inference."""
 
     output_dir: Path = Field(default_factory=default_output_dir)
     """The run directory: checkpoints, weights, rollouts, and logs are written as subdirectories. The ``rl`` entrypoint sets it to its ``output_dir / run.name``. Standalone, it defaults to ``$PRL_OUTPUT_DIR`` if set, else ``outputs``."""
 
     @model_validator(mode="after")
     def validate_lora_broadcast(self):
-        lora, broadcast = self.model.lora, self.weight_broadcast
-        if lora is None:
-            return self
-        if not lora.merge_for_inference and broadcast.type == "modelexpress":
-            raise ValueError(
-                "LoRA requires weight_broadcast.type = 'filesystem': vLLM loads adapters only from a "
-                "PEFT-shaped directory on disk - in-memory transports have no disk artifact to load from. "
-                "Set model.lora.merge_for_inference = true to send merged weights instead."
-            )
-        if lora.merge_for_inference and broadcast.type == "modelexpress" and broadcast.staging_mode == "IN_PLACE":
-            raise ValueError(
-                "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
-                "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
-            )
+        validate_lora_broadcast(self.model.lora, self.weight_broadcast)
         return self
 
     @model_validator(mode="after")

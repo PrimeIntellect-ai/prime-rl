@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" role="img" aria-labelledby="t d" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title id="t">Sparse updates of weights in FP8 with a scale for each block</title>
+<desc id="d">A matrix is split into blocks of 128 x 128 weights, each with one scale. If a step does not change a block's largest weight, the scale stays and engines get only the bytes that changed. If it does, the whole block is rounded again, and engines get the bytes that changed and the new scale. Two trainer GPUs that share a block agree on its largest weight before they round.</desc>
+<style>
+.bg{fill:#fff;stroke:#d5dcd8}.ink{fill:#0b0f0c}.dim{fill:#5b6660}.busy{fill:#e6ebe8}.wait{fill:#f5b94e}.stop{fill:#e5484d}.new{fill:#00a86b}.peer{fill:#cfe0fb}.all{fill:#fbe3b5}
+.on{fill:#fff}.onwait{fill:#0b0f0c}.stoptext{fill:#c92f36}.newtext{fill:#00804f}.line{stroke:#d5dcd8}.box{fill:none;stroke:#b9c3be}.arrow{fill:none;stroke:#00a86b}.ask{fill:none;stroke:#5b6660}
+@media (prefers-color-scheme:dark){
+.bg{fill:#0d1117;stroke:#30363d}.ink{fill:#e9eef2}.dim{fill:#9aa5ae}.busy{fill:#272e36}.wait{fill:#d79a34}.stop{fill:#f0585d}.new{fill:#1fbf82}.peer{fill:#23406e}.all{fill:#594318}
+.on,.onwait{fill:#0d1117}.stoptext{fill:#ff7b7f}.newtext{fill:#3fd69b}.line{stroke:#30363d}.box{stroke:#4a535c}.arrow{stroke:#1fbf82}.ask{stroke:#9aa5ae}}
+</style>
+<rect x=".5" y=".5" width="959" height="399" rx="10" class="bg"/>
+<text x="28" y="42" font-size="20" class="ink" font-weight="600">One scale for each block of 128 x 128 weights</text>
+<text x="28" y="78" font-size="15" class="dim">A matrix in the trainer, bf16</text>
+<rect x="28" y="92" width="58" height="50" rx="4" class="busy"/>
+<rect x="90" y="92" width="58" height="50" rx="4" class="busy"/>
+<rect x="152" y="92" width="58" height="50" rx="4" class="new"/>
+<rect x="214" y="92" width="58" height="50" rx="4" class="busy"/>
+<rect x="28" y="146" width="58" height="50" rx="4" class="busy"/>
+<rect x="90" y="146" width="58" height="50" rx="4" class="busy"/>
+<rect x="152" y="146" width="58" height="50" rx="4" class="busy"/>
+<rect x="214" y="146" width="58" height="50" rx="4" class="busy"/>
+<rect x="28" y="200" width="58" height="50" rx="4" class="busy"/>
+<rect x="90" y="200" width="58" height="50" rx="4" class="wait"/>
+<rect x="152" y="200" width="58" height="50" rx="4" class="busy"/>
+<rect x="214" y="200" width="58" height="50" rx="4" class="busy"/>
+<rect x="28" y="254" width="58" height="50" rx="4" class="busy"/>
+<rect x="90" y="254" width="58" height="50" rx="4" class="busy"/>
+<rect x="152" y="254" width="58" height="50" rx="4" class="busy"/>
+<rect x="214" y="254" width="58" height="50" rx="4" class="busy"/>
+<path d="M20 225L280 225" class="ask" stroke-width="2" stroke-dasharray="5 4"/>
+<text x="286" y="219" font-size="15" class="dim">GPU 0</text>
+<text x="286" y="242" font-size="15" class="dim">GPU 1</text>
+<text x="28" y="338" font-size="15" class="dim">Two trainer GPUs share the yellow block.</text>
+<text x="28" y="360" font-size="15" class="dim">They agree on its largest weight</text>
+<text x="28" y="382" font-size="15" class="dim">before they round.</text>
+<path d="M356 138L396 138" class="arrow" stroke-width="2"/><path d="M388 132L397 138L388 144" class="arrow" stroke-width="2"/>
+<rect x="408" y="92" width="258" height="92" rx="6" class="box"/>
+<text x="424" y="132" font-size="16" class="ink" font-weight="600">Same largest weight</text>
+<text x="424" y="155" font-size="15" class="dim">so the scale stays</text>
+<path d="M676 138L704 138" class="arrow" stroke-width="2"/><path d="M696 132L705 138L696 144" class="arrow" stroke-width="2"/>
+<rect x="716" y="92" width="216" height="92" rx="6" class="box"/>
+<text x="732" y="122" font-size="15" class="newtext" font-weight="600">Engines get</text>
+<text x="732" y="145" font-size="15" class="ink">the bytes that changed</text>
+<path d="M356 258L396 258" class="arrow" stroke-width="2"/><path d="M388 252L397 258L388 264" class="arrow" stroke-width="2"/>
+<rect x="408" y="212" width="258" height="92" rx="6" class="box"/>
+<text x="424" y="252" font-size="16" class="ink" font-weight="600">New largest weight</text>
+<text x="424" y="275" font-size="15" class="dim">so the block is rounded again</text>
+<path d="M676 258L704 258" class="arrow" stroke-width="2"/><path d="M696 252L705 258L696 264" class="arrow" stroke-width="2"/>
+<rect x="716" y="212" width="216" height="92" rx="6" class="box"/>
+<text x="732" y="242" font-size="15" class="newtext" font-weight="600">Engines get</text>
+<text x="732" y="265" font-size="15" class="ink">the bytes that changed,</text>
+<text x="732" y="286" font-size="15" class="ink">and the new scale</text>
+<text x="408" y="338" font-size="15" class="dim">Engines copy both as they are, and never round.</text>
+<text x="408" y="360" font-size="15" class="dim">Their weights equal a fresh load in vLLM, bit for bit.</text>
+</svg>

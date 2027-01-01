@@ -13,6 +13,9 @@ from tools.check_weight_update_bit_exact import (
     write_version,
 )
 
+PLAN = {"staging": {"sparse": False}, "engine_restarts_at": None}
+REPORT = {"full_reads": {}, "expected_full_reads": {}}
+
 
 def entry(**changes):
     return {
@@ -36,7 +39,7 @@ def test_comparison_detects_metadata_and_state_with_identical_bytes():
         "weight": entry(dtype="torch.float16", shape=[4], stride=[1]),
         "other_scale": entry(kind="buffer"),
     }
-    assert compare_tensors(cold, live, None, mx=True) == {
+    assert compare_tensors(cold, live, None) == {
         "compared": 1,
         "missing": ["scale"],
         "added": ["other_scale"],
@@ -45,7 +48,7 @@ def test_comparison_detects_metadata_and_state_with_identical_bytes():
 
 
 def test_each_install_is_checked_against_its_own_reference():
-    plan = {"steps": [0, 1, 0, 2, 0], "transport": "filesystem", "forward": False}
+    plan = PLAN | {"steps": [0, 1, 0, 2, 0], "forward": False}
     references = {i: {"tensors": {"weight": entry(sha256=f"w{i}")}} for i in range(3)}
     installed = {
         -1: references[0]["tensors"],
@@ -55,8 +58,9 @@ def test_each_install_is_checked_against_its_own_reference():
         3: references[2]["tensors"],
         4: references[0]["tensors"],
     }
-    steps = compare(plan, references, installed, {}, {}, None)
-    report = {
+    wire = {step: {"matches": True} for step in range(5)}
+    steps = compare(plan, references, installed, {}, wire, None)
+    report = REPORT | {
         "error": None,
         "trainer_checkpoint_check": {"compared": 1, "differ": []},
         "reference_changes": True,
@@ -110,13 +114,18 @@ def test_checkpoint_versions_keep_tied_embeddings_equal(tmp_path, tied):
 
 
 def test_a_forward_probe_that_is_not_finite_fails_even_when_both_sides_agree():
-    plan = {"steps": [0], "transport": "filesystem", "forward": True}
+    plan = PLAN | {"steps": [0], "forward": True}
     tensors = {"weight": entry()}
     broken = [{"token_ids": [1], "logprobs": {"content": [{"logprob": -9999.0}]}}]
     steps = compare(
-        plan, {0: {"tensors": tensors, "forward": broken}}, {-1: tensors, 0: tensors}, {0: broken}, {}, None
+        plan,
+        {0: {"tensors": tensors, "forward": broken}},
+        {-1: tensors, 0: tensors},
+        {0: broken},
+        {0: {"matches": True}},
+        None,
     )
-    report = {
+    report = REPORT | {
         "error": None,
         "trainer_checkpoint_check": {"compared": 1, "differ": []},
         "reference_changes": True,

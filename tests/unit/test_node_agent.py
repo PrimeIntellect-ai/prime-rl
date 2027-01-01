@@ -460,7 +460,6 @@ def rl_config(**data) -> RLConfig:
         pytest.param(
             lambda: rl_config(
                 deployment={"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes": 2},
-                weight_broadcast={"type": "modelexpress"},
                 slurm={},
             ),
             3,

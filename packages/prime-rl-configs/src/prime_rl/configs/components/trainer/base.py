@@ -15,7 +15,7 @@ from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig, Weig
 from prime_rl.configs.components.online_eval import SFTOnlineEvalSection
 from prime_rl.configs.components.trainer.ckpt import TrainerCheckpointConfig
 from prime_rl.configs.components.trainer.data import BaseDataConfig, BaseValConfig, ValConfig
-from prime_rl.configs.components.trainer.model import TrainerModelConfig
+from prime_rl.configs.components.trainer.model import LoRAConfig, TrainerModelConfig
 from prime_rl.configs.components.trainer.moe import mega_moe_max_tokens_per_rank
 from prime_rl.configs.components.trainer.optim import (
     AdamWConfig,
@@ -41,13 +41,34 @@ def trainer_ports(
         ports.append(LaunchPort(name="rendezvous", port=RENDEZVOUS_PORT, nodes="first"))
     if control is not None:
         ports.append(LaunchPort(name="control", port=control.port, nodes="first"))
-    if weight_broadcast is not None and weight_broadcast.type == "modelexpress":
+    if weight_broadcast is not None:
         # Each local rank listens on both base ports plus its device id.
         ports += [
             LaunchPort(name="nixl-metadata", port=weight_broadcast.metadata_port, count=placement.gpus_per_node),
             LaunchPort(name="mx-manifest", port=weight_broadcast.manifest_port, count=placement.gpus_per_node),
         ]
     return ports
+
+
+def validate_lora_broadcast(lora: LoRAConfig | None, broadcast: WeightBroadcastConfig) -> None:
+    """Reject the ways to send weights that do not work with LoRA."""
+    sends_adapter = lora is not None and not lora.merge_for_inference
+    if broadcast.adapter_only != sends_adapter:
+        raise ValueError(
+            f"weight_broadcast.adapter_only must be {str(sends_adapter).lower()}, here and in the config of the process "
+            "that receives the weights: only LoRA without model.lora.merge_for_inference sends just its adapter."
+        )
+    if lora is None:
+        return
+    if broadcast.sparse:
+        raise ValueError("weight_broadcast.sparse does not support LoRA, also not merged")
+    if sends_adapter:
+        return
+    if broadcast.staging_mode == "IN_PLACE":
+        raise ValueError(
+            "model.lora.merge_for_inference needs a copying weight_broadcast.staging_mode: the merged weights "
+            "are new tensors at every update, and IN_PLACE serves the trainer's own storage."
+        )
 
 
 class BaseTrainerConfig(BaseConfig):
@@ -213,9 +234,8 @@ class SupervisedTrainerSection(TrainerRunConfig):
     """Online evaluation configuration: rollout-based evals against a live inference
     server that receives the trainer's weight broadcasts. If None, no online evals run."""
 
-    weight_broadcast: WeightBroadcastSection | None = None
-    """Trainer-to-inference weight transport for online evals. Defaults to ModelExpress. LoRA that sends only its
-    adapter and external inference use filesystem broadcast."""
+    weight_broadcast: WeightBroadcastSection = WeightBroadcastSection()
+    """Trainer-to-inference weight transfer for online evals."""
 
     resume: ResumeConfig | None = None
     """Resume the run from a checkpoint (point at it with the previous run's ``run.name``). Without ``[ckpt]`` the run loads the checkpoint but saves no new ones. The checkpoint supplies the training state; the hyperparameters and the learning rate schedule come from this config. If None, does not resume."""

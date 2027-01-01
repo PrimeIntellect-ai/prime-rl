@@ -111,7 +111,9 @@ SCRATCH = r"\.(topk_indices_buffer|workspace|_prefetch_ids|_prefetch_buffer|stag
 UNSTABLE_TP_FORWARD = {"minimax_m2"}
 # vLLM 0.35 cannot start this model compiled with tensor parallelism on Blackwell: its fused all-reduce and RMS norm
 # requires a norm weight, which this model lacks
-EAGER_TP = {"muse_glimmer"}
+# With two tensor-parallel ranks, Mamba's input projection in this tiny config of Nemotron-H is 644 wide. PyTorch may pad
+# it to a multiple of 8 if a benchmark says so, and then vLLM's next compiled graph fails on the stride
+EAGER_TP = {"muse_glimmer", "nemotron_h"}
 # vLLM 0.35 serves the MXFP8 experts of these models with Marlin on Blackwell, whose kernels fail to load there with
 # CUDA 13.0 ("PTX was compiled with an unsupported toolchain")
 NO_MXFP8 = {"gpt_oss", "inkling2", "inkling2_loop"}
@@ -253,6 +255,106 @@ def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Pat
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
 
 
+SPARSE_CASES = ["llama", "qwen3_moe", "glm_moe_dsa", "deepseek_v4", "deepseek_v41"]
+
+
+@pytest.mark.parametrize("name", SPARSE_CASES)
+def test_sparse_update_is_bit_exact_after_every_optimizer_step(name: str, tmp_path: Path):
+    """The engine reads only what each step changed, and must hold what a cold load of the trained weights gives."""
+    case = next(case for case in CASES if case.name == name)
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=["--sparse", "--forward"])
+
+
+ONLINE_FP8 = "mxfp8" if on_sm100() else "fp8_per_block"
+QUANTIZED = {
+    "qwen3_moe": {"quantization": "online", "quantization_config": {"moe": ONLINE_FP8}},
+    "llama": {"quantization": ONLINE_FP8},
+    # Its linear layers have biases, which stay in bf16
+    "glm4_moe": {"quantization": ONLINE_FP8},
+}
+
+
+@pytest.mark.parametrize("name", QUANTIZED)
+def test_sparse_update_of_a_quantized_engine_is_bit_exact(name: str, tmp_path: Path, monkeypatch):
+    """On Hopper with DeepGEMM, as in the recipes. The layouts below use other kernels."""
+    monkeypatch.setenv("VLLM_USE_DEEP_GEMM_E8M0", "0")
+    case = next(case for case in CASES if case.name == name)
+    engines = [{"gpus": "1", "vllm": QUANTIZED[name], "config": {"use_deep_gemm": not on_sm100()}}]
+    run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse"])
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 3, reason="needs one trainer GPU and two inference GPUs")
+def test_an_engine_that_restarted_catches_up_from_the_log_of_sparse_updates(tmp_path: Path):
+    case = next(case for case in CASES if case.name == "qwen3_moe")
+    engines = [{"gpus": "1"}, {"gpus": "2"}]
+    run_check(case, tmp_path, trainer_gpus="0", engines=engines, extra_args=["--sparse", "--engine-restarts-at", "2"])
+
+
+def test_sparse_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Path):
+    """The new trainer does not know what the engine holds, so the engine reads all weights once, and then changes."""
+    case = next(case for case in CASES if case.name == "qwen3_moe")
+    args = ["--sparse", "--forward", "--trainer-dies-at", "2"]
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], extra_args=args)
+
+
+TP2, DP2 = {"tensor_parallel_size": 2}, {"data_parallel_size": 2}
+EP = {"enable_expert_parallel": True}
+# Two engines in a layout take the updates of the same run
+SPARSE_LAYOUTS = {
+    "llama-fsdp4-tp4": ({}, [{"tensor_parallel_size": 4}]),
+    "llama-hsdp2-tp2_dp2": ({"dp_replicate": 2}, [TP2 | DP2]),
+    "llama-cp2-tp2-dp2": ({"cp": 2}, [TP2, DP2]),
+    "qwen3_moe-ep2-tp2_dp2_ep": ({"ep": 2}, [TP2 | DP2 | EP]),
+    "qwen3_moe-cp2_ep4-tp2_ep-dp2_ep": ({"cp": 2, "ep": 4}, [TP2 | EP, DP2 | EP]),
+    "glm_moe_dsa-hsdp2_ep2-tp4_ep": ({"dp_replicate": 2, "ep": 2}, [{"tensor_parallel_size": 4} | EP]),
+    "deepseek_v4-cp2_ep2-dp4_ep": ({"cp": 2, "ep": 2}, [{"data_parallel_size": 4} | EP]),
+    # Their checkpoints fuse experts, or their loaders compute weights
+    "deepseek_v4-ep2-tp4_ep": ({"ep": 2}, [{"tensor_parallel_size": 4} | EP]),
+    "qwen3_5_moe-ep4-tp2-tp2_ep": ({"ep": 4}, [TP2, TP2 | EP]),
+    "gpt_oss-ep2-tp2-dp2_ep": ({"ep": 2}, [TP2, DP2 | EP]),
+    "inkling2-ep4-tp2-tp2_ep": ({"ep": 4}, [TP2, TP2 | EP]),
+    "nemotron_h-ep2-tp2-tp2_ep": ({"ep": 2}, [TP2, TP2 | EP]),
+    # In the engines' own format
+    "qwen3_moe-ep4-dp4_ep_quantized": ({"ep": 4}, [{"data_parallel_size": 4} | EP | QUANTIZED["qwen3_moe"]]),
+    "qwen3_moe-ep2-dp2_ep-dp2_ep_quantized": ({"ep": 2}, [DP2 | EP, DP2 | EP | QUANTIZED["qwen3_moe"]]),
+    # Each trainer rank has 64 rows of a matrix, half a block of the FP8 weights that share a scale
+    "llama-fsdp4-dp2-dp2_quantized": ({}, [DP2, DP2 | QUANTIZED["llama"]]),
+}
+
+
+def sparse_layout_params():
+    """The layouts above, and every architecture from four trainer GPUs to a data parallel engine."""
+    for layout, (model, engines) in SPARSE_LAYOUTS.items():
+        case = next(case for case in CASES if case.name == layout.partition("-")[0])
+        yield pytest.param(case, model, engines, id=layout)
+    for case in CASES:
+        # Those with a dash differ only in the KV cache
+        if "-" in case.name:
+            continue
+        is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
+        layout = "ep4-dp4_ep" if is_moe else "fsdp4-dp4"
+        model, engine = (MOE_LAYOUTS if is_moe else DENSE_LAYOUTS)[layout]
+        yield pytest.param(case, model, [engine], id=f"{case.name}-{layout}")
+
+
+@pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
+@pytest.mark.parametrize(("case", "model", "engines"), sparse_layout_params())
+def test_sparse_update_is_bit_exact_across_layouts(case: Case, model: dict, engines: list[dict], tmp_path: Path):
+    gpus = ["4,5,6,7"] if len(engines) == 1 else ["4,5", "6,7"]
+    engines = [
+        {"enforce_eager": case.name in EAGER_TP and engine.get("tensor_parallel_size", 1) > 1, **engine}
+        for engine in engines
+    ]
+    run_check(
+        case,
+        tmp_path,
+        trainer_gpus="0,1,2,3",
+        engines=[{"gpus": x, "vllm": engine} for x, engine in zip(gpus, engines)],
+        model_override=model,
+        extra_args=["--sparse", "--forward"],
+    )
+
+
 def layout_params():
     for case in CASES:
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
@@ -324,8 +426,14 @@ def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer_across_layout
 
 
 @pytest.mark.skipif(torch.cuda.device_count() < 8, reason="needs four trainer GPUs and four inference GPUs")
-@pytest.mark.parametrize("name", ["llama", "qwen3_moe", "deepseek_v4", "glm_moe_dsa"])
-def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_path: Path):
+@pytest.mark.parametrize(
+    ("name", "update"),
+    [
+        *((name, "full") for name in ("llama", "qwen3_moe", "deepseek_v4", "glm_moe_dsa")),
+        *((name, "sparse") for name in ("llama", "qwen3_moe", "deepseek_v4", "deepseek_v41", "glm_moe_dsa")),
+    ],
+)
+def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, update: str, tmp_path: Path):
     """One update installs into a prefill and a decode engine with different layouts and NIXL connectors."""
     is_moe = name != "llama"
     prefill = {"enforce_eager": False, "tensor_parallel_size": 2}
@@ -341,7 +449,7 @@ def test_modelexpress_update_is_bit_exact_on_prefill_and_decode(name: str, tmp_p
             {"gpus": "6,7", "role": "decode", "vllm": decode, "config": {"pd_kv_transfer": {}}},
         ],
         model_override={"ep": 2} if is_moe else {},
-        extra_args=[*STAGING, "--forward"],
+        extra_args=[*(["--sparse"] if update == "sparse" else STAGING), "--forward"],
     )
 
 
@@ -424,8 +532,6 @@ def run_check(
         TOOL.as_posix(),
         model_dir.as_posix(),
         run_dir.as_posix(),
-        "--transport",
-        "modelexpress",
         *(f"--engine={json.dumps(engine)}" for engine in engines),
         "--parallel-cold-loads",
         "--frozen",

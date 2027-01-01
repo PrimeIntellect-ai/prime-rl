@@ -86,8 +86,8 @@ class SFTOnlineEvalConfig(SFTOnlineEvalSection, ComponentConfig):
     weight updates (weights are swapped in place), so per-step results are told apart by
     ``eval/{env}/policy_version``."""
 
-    weight_broadcast: WeightBroadcastConfig | None = None
-    """Weight transport. None reloads weights from the filesystem broadcasts."""
+    weight_broadcast: WeightBroadcastConfig = WeightBroadcastConfig()
+    """How updated weights come from the trainer."""
 
     broadcasts_dir: Path | None = None
     """Directory to watch for ``step_{n}`` weight broadcasts. Defaults to

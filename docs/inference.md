@@ -16,6 +16,7 @@ This page covers the inference configuration and the supported features/deployme
     - [Admin fan-out](#admin-fan-out)
     - [Routes](#routes)
 - [Admin Routes](#admin-routes)
+- [External Engines](#external-engines)
 - [Adaptive Concurrency](#adaptive-concurrency)
 - [Advanced Configuration](#advanced-configuration)
     - [KV Cache Offload](#kv-cache-offload)
@@ -224,7 +225,7 @@ A request to `/admin/<path>` goes to every engine at `<path>`, with the same met
 
 The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries a ModelExpress weight transfer: a failed one leaves inference paused. A metrics scrape keeps the engines that answered.
 
-The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
+The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights_from_modelexpress`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
 
 ### Routes
 
@@ -252,7 +253,7 @@ The router also serves Prometheus metrics at `GET /metrics` on a separate port, 
 
 ## Admin Routes
 
-On top of vLLM's API, each engine serves the routes the orchestrator drives it with: `/pause`, `/resume`, `/update_weights`, `/update_weights_from_modelexpress`, `/update_draft_weights`, `/weight_fingerprint/{target}`, `/load_lora_adapter` and `/init_broadcaster`. They sit at the root of the engine port, outside the paths vLLM's `--api-key` protects, so they have their own token. The same token guards the control APIs of the trainer, orchestrator and eval ([Training](training.md), [Eval](eval.md)).
+On top of vLLM's API, each engine serves the routes the orchestrator drives it with: `/pause`, `/resume`, `/update_weights_from_modelexpress`, `/weight_formats`, `/pull_sparse_weights`, `/apply_sparse_weights`, `/update_draft_weights`, `/weight_fingerprint/{target}`, `/load_lora_adapter` and `/init_broadcaster`. They sit at the root of the engine port, outside the paths vLLM's `--api-key` protects, so they have their own token. The same token guards the control APIs of the trainer, orchestrator and eval ([Training](training.md), [Eval](eval.md)).
 
 A request to a guarded route must carry the token in the `X-Prime-Admin-Token` header, or it gets a `401`. A process that sends the token reads it from `PRIME_RL_ADMIN_TOKEN`. A process that only checks it can instead be given its SHA-256 digest in `PRIME_RL_ADMIN_TOKEN_SHA256`, so it cannot make the calls it guards. The orchestrator sends the header on its admin requests to the router's `/admin/<path>` fan-out, and the router forwards it to the engines. The router checks no token itself. `/liveness` and vLLM's own health routes stay open for probes.
 
@@ -269,6 +270,40 @@ require_admin_token = true
 
 The variable name is configurable: `inference.server.admin_token_var`, `orchestrator.model.client.admin_token_var`, and `admin_token_var` in each `[control]` block. Only the name lives in the config; the token itself is never written to it.
 
+
+## External Engines
+
+An `rl` run can use inference servers that it does not start. Leave out `[inference]`, and give the orchestrator their URL:
+
+```toml
+[orchestrator.model.client]
+base_url = "http://inference-host:8000/v1"
+
+[weight_broadcast]
+sparse = true  # optional
+```
+
+On a `multi_node` deployment, leave `num_infer_nodes` at 0. The orchestrator then runs on the first trainer node. The engines must reach the trainer nodes over RDMA and TCP, and the ModelExpress server on the first one at `weight_broadcast.port`.
+
+The server can be this repo's `uv run inference`. With [sparse weight updates](sparse-weight-updates.md), it can also be any other engine that answers these requests:
+
+| Request | Answer |
+|---|---|
+| `GET /health` | `200` once it can serve |
+| `GET /v1/models` | A list with `orchestrator.model.name`. `orchestrator.model.client.skip_model_check` turns the check off |
+| `POST /inference/v1/generate` | vLLM's route for token ids in and out, with a logprob for each sampled token |
+| `POST /pull_sparse_weights` | Read what a version changed, and go on serving. `200` once it has arrived and its checksums are right |
+| `POST /pause?mode=keep&clear_cache=false` | Stop generating and keep all requests and their KV. `200` once nothing runs |
+| `POST /apply_sparse_weights` | Bring the weights to the pulled version, from its changes or by reading all weights. `200` only if the checksums over the weights are right |
+| `POST /resume` | Go on with all requests |
+
+Both `sparse_weights` requests have the body `{"server_url": "<host>:<port>", "version_uid": "<id>", "weight_version": <step>}`, where `server_url` is the ModelExpress server. [Sparse Weight Updates](sparse-weight-updates.md) says how to read a version. If one of the requests fails, the run stops and the engines stay paused.
+
+Three things are optional:
+
+- `GET /engines` and `/admin/<path>`, as the router [serves them](#admin-fan-out), for several engines behind one URL. A server without `/engines` counts as one engine.
+- `GET /metrics` with vLLM's metrics. Without them the [concurrency](#adaptive-concurrency) does not adapt, so set `orchestrator.concurrency.initial_inflight`.
+- `POST /finish_session?session_id=<id>`, which tells the server that a session is over.
 
 ## Adaptive Concurrency
 
