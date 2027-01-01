@@ -2,6 +2,7 @@ import re
 
 # (regex, parser_name) — first match wins.
 TOOL_CALL_PARSER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^(Amazon-FMR|inference-optimization)/Ergo"), "ergo"),
     # Trinity-Large-Thinking uses the Qwen3-Coder tool format; the rest of the family is Hermes.
     (re.compile(r"^arcee-ai/Trinity-Large-Thinking"), "qwen3_coder"),
     (re.compile(r"^arcee-ai/Trinity-"), "hermes"),
@@ -27,6 +28,7 @@ TOOL_CALL_PARSER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 REASONING_PARSER_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"^(Amazon-FMR|inference-optimization)/Ergo"), "ergo"),
     # Trinity-Large-Preview doesn't reason; the Thinking/Mini/Nano variants do.
     (re.compile(r"^arcee-ai/Trinity-(Large-Thinking|Mini|Nano)"), "deepseek_r1"),
     # V4 reasons inside <think> blocks, but vLLM only splits them out into `reasoning_content`

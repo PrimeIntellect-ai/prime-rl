@@ -582,6 +582,7 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         "shard_placement_fn": shard_placement_fn,
     }
 
+    dp_mod_ep_mesh = None
     expert_mesh_info: FSDPMeshInfo | None = None
     if parallel_dims.ep_enabled:
         dp_mod_ep_mesh_dim_names = []
@@ -625,29 +626,20 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
     # Parameters kept in FP32 skip the BF16 cast: each module holding them is its own unit, gathered before the language
     # model runs, so the compiled decoder layers only read them. The final backward callback reduces their gradients
     # and frees them; a forward without grad frees them at its end.
+    shard_norm_and_lm_head = hasattr(model, "config") and not model.config.tie_word_embeddings
+    embed_module = getattr(language_model, "embed_tokens", None) or getattr(language_model, "embeddings", None)
+    final_module = (
+        getattr(language_model, "norm", None)
+        or getattr(language_model, "norm_f", None)
+        or getattr(language_model, "hyper_connection_mixer", None)
+    )
+    fp32_policy = MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32)
     fp32_modules = get_fp32_modules(model)
-    for module in fp32_modules:
-        fully_shard(
-            module,
-            mesh=hsdp_mesh,
-            mp_policy=MixedPrecisionPolicy(param_dtype=torch.float32, reduce_dtype=torch.float32),
-            offload_policy=offload_policy,
-            shard_placement_fn=shard_placement_fn,
-        )
-    if fp32_modules:
-
-        def unshard_fp32_modules(module: nn.Module, args: tuple) -> None:
-            for fp32_module in fp32_modules:
-                fp32_module.unshard()
-
-        def reshard_fp32_modules(module: nn.Module, args: tuple, output) -> None:
-            if not torch.is_grad_enabled():
-                for fp32_module in fp32_modules:
-                    fp32_module.reshard()
-
-        language_model.register_forward_pre_hook(unshard_fp32_modules)
-        language_model.register_forward_hook(reshard_fp32_modules)
-
+    outer_fp32 = (
+        {module for module in (embed_module, final_module) if module is not None and module in fp32_modules}
+        if shard_norm_and_lm_head
+        else set()
+    )
     # Only full offload keeps the expert masters and Muon state in host RAM, where an uneven share caps the fit; other
     # modes keep FSDP's dim-0 layout, which on-GPU Muon orthogonalizes in place and HF loading reads by row windows.
     packing_dims = (
@@ -655,6 +647,57 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
         if config.offload == "full"
         else None
     )
+
+    ep_fp32_modules: set[nn.Module] = set()
+    if expert_mesh_info is not None:
+        for transformer_block in transformer_layers:
+            block_mlp = getattr(transformer_block, "mlp", None)
+            if isinstance(block_mlp, MoE):
+                ep_fp32_modules.update(block_mlp.experts.modules())
+
+    def ep_fp32_shard_placement_fn(parameter: nn.Parameter) -> Shard | None:
+        placement = shard_placement_fn(parameter)
+        if placement is None and packing_dims is not None and expert_mesh_info is not None:
+            dim = even_expert_shard_dim(
+                parameter.to_local().shape, expert_mesh_info.shard_mesh_size, packing_dims.get(id(parameter))
+            )
+            placement = None if dim is None else Shard(dim)
+        return placement
+
+    inner_fp32_modules = [module for module in fp32_modules if module not in outer_fp32]
+    for module in inner_fp32_modules:
+        if module in ep_fp32_modules:
+            assert dp_mod_ep_mesh is not None
+            fully_shard(
+                module,
+                mesh=dp_mod_ep_mesh,
+                mp_policy=fp32_policy,
+                offload_policy=offload_policy,
+                shard_placement_fn=ep_fp32_shard_placement_fn,
+            )
+            module.set_gradient_divide_factor(parallel_dims.fsdp_gradient_divide_factor)
+        else:
+            fully_shard(
+                module,
+                mesh=hsdp_mesh,
+                mp_policy=fp32_policy,
+                offload_policy=offload_policy,
+                shard_placement_fn=shard_placement_fn,
+            )
+    if inner_fp32_modules:
+
+        def unshard_fp32_modules(module: nn.Module, args: tuple) -> None:
+            for fp32_module in inner_fp32_modules:
+                fp32_module.unshard()
+
+        def reshard_fp32_modules(module: nn.Module, args: tuple, output) -> None:
+            if not torch.is_grad_enabled():
+                for fp32_module in inner_fp32_modules:
+                    fp32_module.reshard()
+
+        language_model.register_forward_pre_hook(unshard_fp32_modules)
+        language_model.register_forward_hook(reshard_fp32_modules)
+
     for transformer_block in transformer_layers:
         block_mlp = getattr(transformer_block, "mlp", None)
         block_fsdp_config = fsdp_config
@@ -678,29 +721,39 @@ def setup_fsdp(model: nn.Module, config: TrainerModelConfig, parallel_dims: Para
             # data-parallel size. That is already the dense parameters' default divisor.
             transformer_block.set_gradient_divide_factor(parallel_dims.fsdp_gradient_divide_factor)
 
-    shard_norm_and_lm_head = hasattr(model, "config") and not model.config.tie_word_embeddings
-    final_module = (
-        getattr(language_model, "norm", None)
-        or getattr(language_model, "norm_f", None)
-        or getattr(language_model, "hyper_connection_mixer", None)
-    )
-
     if shard_norm_and_lm_head:
         # This optimization breaks weight tying
-        embed_module = getattr(language_model, "embed_tokens", None) or getattr(language_model, "embeddings", None)
         fully_shard(
             embed_module,
             mesh=hsdp_mesh,
-            **fsdp_config,
+            **{**fsdp_config, "mp_policy": fp32_policy if embed_module in outer_fp32 else mp_policy},
         )
-        fully_shard(
-            [model.lm_head, final_module],
-            mesh=hsdp_mesh,
-            mp_policy=mp_policy,
-            offload_policy=offload_policy,
-            reshard_after_forward=False,
-            shard_placement_fn=shard_placement_fn,
-        )
+        if final_module in outer_fp32:
+            fully_shard(
+                final_module,
+                mesh=hsdp_mesh,
+                mp_policy=fp32_policy,
+                offload_policy=offload_policy,
+                reshard_after_forward=False,
+                shard_placement_fn=shard_placement_fn,
+            )
+            fully_shard(
+                model.lm_head,
+                mesh=hsdp_mesh,
+                mp_policy=mp_policy,
+                offload_policy=offload_policy,
+                reshard_after_forward=False,
+                shard_placement_fn=shard_placement_fn,
+            )
+        else:
+            fully_shard(
+                [model.lm_head, final_module],
+                mesh=hsdp_mesh,
+                mp_policy=mp_policy,
+                offload_policy=offload_policy,
+                reshard_after_forward=False,
+                shard_placement_fn=shard_placement_fn,
+            )
     else:
         get_logger().warning("Model uses tied word embeddings, so skipping the last-layer no-reshard optimization.")
 

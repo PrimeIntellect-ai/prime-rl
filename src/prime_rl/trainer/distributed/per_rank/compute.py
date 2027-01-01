@@ -91,6 +91,8 @@ class GatheredCompute(ABC):
         self.validate_activation(experts.activation)
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("The gathered expert compute supports bias-free experts only.")
+        if experts.output_norm is not None:
+            raise ValueError("The gathered expert compute does not support expert output norms.")
 
     def validate_activation(self, activation) -> None:
         from prime_rl.trainer.models.layers.activations import Silu

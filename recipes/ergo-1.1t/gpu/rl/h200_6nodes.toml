@@ -1,0 +1,65 @@
+# 6-node minimum full-FT H200 overlay for rl.toml: 4 trainer nodes (Sign-SGD + full CPU offload,
+# ep=16, cp=8) and 2 inference nodes (one 2-node TP8 x DP2 = EP16 online FP8 replica).
+#
+# Measured on 8x H200 (131,072 context):
+# - Trainer fit (fake 128k, balanced routing, batch 4): 14.9k tok/s (465 tok/s/GPU, 25.2% MFU),
+#   117.4 GiB peak allocated (134.9 GiB reserved, ~16% GPU headroom), ~2.01 TiB/node host RAM
+#   (128.7 GiB FP32 masters + 128.7 GiB FP32 accumulators per rank; Sign-SGD keeps no optimizer state).
+# - Inference (2-node TP8 x DP2 = EP16, fp8_per_block, allgather_reducescatter): 67.49 GiB/GPU weights,
+#   ~29.7 GiB/GPU KV cache at 0.75 util (~4.88M tokens / ~37x concurrent 131k reqs).
+#
+#   uv run rl @ recipes/ergo-1.1t/rl.toml @ recipes/ergo-1.1t/gpu/rl/h200_6nodes.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/ergo-1.1t/rl.toml @ recipes/ergo-1.1t/gpu/rl/h200_6nodes.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 4
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4
+num_infer_nodes = 2
+orchestrator_on_inference = true
+
+[trainer]
+dist_timeout_seconds = 1800
+
+[trainer.model]
+cp = 8
+ep = 16
+offload = "full"
+ac_offloading = "None"
+
+[trainer.model.quantization]
+type = "fp8"
+
+[trainer.model.moe.compute]
+type = "deepgemm_fp8"
+
+[trainer.optim]
+type = "sign_sgd"
+lr = 1e-6
+
+[orchestrator.concurrency]
+initial_inflight = 32
+max_inflight = 64
+
+[inference]
+use_deep_gemm = true
+
+[inference.env_vars]
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+CUDA_HOME = "/usr/local/cuda"
+TRTLLM_DG_CACHE_DIR = "/tmp/trtllm-dg-cache"
+VLLM_DEEP_GEMM_WARMUP = "skip"
+
+[inference.deployment]
+type = "multi_node"
+num_nodes = 2
+
+[inference.vllm]
+dtype = "bfloat16"
+quantization = "fp8_per_block"
+tensor_parallel_size = 8
+data_parallel_size = 2
+enable_expert_parallel = true
+all2all_backend = "allgather_reducescatter"
+gpu_memory_utilization = 0.75
+enable_eplb = false
+safetensors_load_strategy = "prefetch"

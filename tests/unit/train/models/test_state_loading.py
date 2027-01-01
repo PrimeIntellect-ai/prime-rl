@@ -22,6 +22,7 @@ from prime_rl.trainer.models import (
     DeepseekV4Config,
     DeepseekV41Config,
     DeepseekV41TextConfig,
+    ErgoConfig,
     Glm4MoeConfig,
     Glm5NextConfig,
     Glm5NextTextConfig,
@@ -865,6 +866,23 @@ SUPPORTED_MODEL_CONFIGS = {
     "inkling2_text": lambda: Inkling2TextConfig(**_inkling2_text_config()),
     "inkling2_loop_text": lambda: Inkling2LoopTextConfig(
         **(_inkling2_text_config() | {"loop_config": dict(core_start=2, core_end=6, num_passes=3, gate_rank=4)})
+    ),
+    "ergo": lambda: ErgoConfig(
+        vocab_size=64,
+        hidden_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=128,
+        global_attention_every_n_layers=2,
+        local_attention_window=8,
+        num_dense_blocks=1,
+        first_dense_intermediate_size=48,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=16,
+        shared_intermediate_size=16,
     ),
 }
 

@@ -710,6 +710,8 @@ class MegaMoEExpertCompute:
             raise ValueError("Mega MoE requires gated experts (SwiGLU gate+up), got non-gated experts.")
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("Mega MoE does not support expert biases.")
+        if experts.output_norm is not None:
+            raise ValueError("Mega MoE does not support expert output norms.")
         _activation_clamp(experts.activation)
         shape = (experts.num_experts, experts.down_proj.shape[1], experts.hidden_dim)
         expected = (self.num_experts, self.hidden, self.intermediate_hidden)

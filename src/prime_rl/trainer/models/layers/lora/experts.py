@@ -1,7 +1,7 @@
 import torch
 from torch.distributed.tensor import DTensor
 
-from prime_rl.trainer.models.layers.expert_compute import broadcast_expert_bias
+from prime_rl.trainer.models.layers.expert_compute import apply_expert_output_norm, broadcast_expert_bias
 from prime_rl.trainer.models.layers.lora.base import LoRAModule, lora_parameter, merge_lora_weight
 from prime_rl.trainer.models.layers.moe import GroupedExperts
 
@@ -85,7 +85,15 @@ class LoRAGroupedExperts(LoRAModule):
         gate = self._project("gate_proj", x, lora_x, offsets) if "gate_proj" in self.projections else None
         up = self._project("up_proj", x, lora_x, offsets)
         h = self.base_layer.activation.apply(gate, up)
-        return self._project("down_proj", h, self.lora_dropout(h), offsets).type_as(x)
+        out = self._project("down_proj", h, self.lora_dropout(h), offsets)
+        if self.base_layer.output_norm is not None:
+            out = apply_expert_output_norm(
+                out,
+                _to_local(self.base_layer.output_norm.weight),
+                self.base_layer.output_norm.eps,
+                num_tokens_per_expert,
+            )
+        return out.type_as(x)
 
 
 class LoRAGptOssGroupedExperts(LoRAModule):

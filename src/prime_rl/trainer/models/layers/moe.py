@@ -33,6 +33,7 @@ from prime_rl.trainer.models.layers.moe_balancing import (
     record_seq_balance_stats,
     sequence_balance,
 )
+from prime_rl.trainer.models.layers.norms import Norm
 from prime_rl.utils.cp import CPContext
 
 ScoreFuncType = Literal["softmax", "sigmoid", "topk_softmax", "sqrtsoftplus"]
@@ -84,6 +85,19 @@ class MoEArgs:
         ActivationDispatch[self.activation]
 
 
+class ExpertOutputRMSNorm(Norm):
+    """Per-expert RMSNorm scale on grouped expert outputs, in its own module so FSDP and optimizers treat it as an
+    FP32 norm rather than a BF16 expert matrix."""
+
+    def __init__(self, num_experts: int, dim: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(num_experts, dim, dtype=torch.float32))
+        self.eps = eps
+
+    def init_weights(self) -> None:
+        nn.init.ones_(self.weight)
+
+
 class GroupedExperts(nn.Module):
     supported_fusions = {"gate_up": fuse_gate_up_projections}
 
@@ -96,6 +110,8 @@ class GroupedExperts(nn.Module):
         expert_type: ExpertType = "gated",
         activation: ActivationType | Activation = "silu",
         bias: bool = False,
+        output_norm: bool = False,
+        output_norm_eps: float = 1e-6,
         compute: ExpertCompute | FusedDispatchExpertCompute | None = None,
     ):
         super().__init__()
@@ -110,6 +126,7 @@ class GroupedExperts(nn.Module):
         )
         self.up_proj_bias = nn.Parameter(torch.empty(num_experts, hidden_dim)) if bias else None
         self.down_proj_bias = nn.Parameter(torch.empty(num_experts, dim)) if bias else None
+        self.output_norm = ExpertOutputRMSNorm(num_experts, dim, output_norm_eps) if output_norm else None
 
         self.activation = ActivationDispatch[activation] if isinstance(activation, str) else activation
         if expert_type == "non_gated":
@@ -131,12 +148,17 @@ class GroupedExperts(nn.Module):
         return self.compute(self, x, *routing)
 
     def init_weights(self, init_std: float):
-        for weight in (self.gate_proj, self.up_proj, self.gate_up_proj, self.down_proj):
-            if weight is not None:
-                nn.init.trunc_normal_(weight, mean=0.0, std=init_std)
+        with torch.no_grad():
+            for weight in (self.gate_proj, self.up_proj, self.gate_up_proj, self.down_proj):
+                if weight is not None:
+                    # PyTorch's rejection-sampling trunc_normal_ evaluates mask.any(), which redistributes a 2D-sharded
+                    # DTensor to Replicate and allocates the full unsharded bool mask on every rank.
+                    weight.normal_(0.0, init_std).clamp_(-2.0, 2.0)
         for bias in (self.gate_proj_bias, self.up_proj_bias, self.down_proj_bias):
             if bias is not None:
                 nn.init.zeros_(bias)
+        if self.output_norm is not None:
+            self.output_norm.init_weights()
 
 
 class TokenChoiceTopKRouter(nn.Module):

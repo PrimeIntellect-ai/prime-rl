@@ -1,0 +1,32 @@
+# 2-node H200 overlay for infer.toml: 16 H200s running TP8 (intra-node NVLink) x DP2 (cross-node IB)
+# with EP=16 and online per-block FP8 quantization.
+# Measured on 2x 8xH200 (131,072 context, 0.85 util): 67.49 GiB/GPU weights, 43.78 GiB/GPU KV cache
+# (3.61M tokens/rank = 7.21M tokens / 55.0x concurrent 131k requests per 2-node replica; beats
+# TP4 x DP4's 71.16 GiB weights and 5.86M KV tokens by +23% KV capacity).
+# Uses allgather_reducescatter: DeepEP internode (deepep_high_throughput) hard-asserts on hidden_size=8192
+# in BF16 (16,384 + 8 B header > 16 KiB TMA warp buffer in DeepEP internode.cu).
+#
+#   uv run inference @ recipes/ergo-1.1t/infer.toml @ recipes/ergo-1.1t/gpu/infer/h200.toml
+
+use_deep_gemm = true
+
+[env_vars]
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+CUDA_HOME = "/usr/local/cuda"
+TRTLLM_DG_CACHE_DIR = "/tmp/trtllm-dg-cache"
+VLLM_DEEP_GEMM_WARMUP = "skip"
+
+[deployment]
+type = "multi_node"
+num_nodes = 2
+
+[vllm]
+dtype = "bfloat16"
+quantization = "fp8_per_block"
+tensor_parallel_size = 8
+data_parallel_size = 2
+enable_expert_parallel = true
+all2all_backend = "allgather_reducescatter"
+gpu_memory_utilization = 0.85
+enable_eplb = false
+safetensors_load_strategy = "prefetch"

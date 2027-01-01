@@ -1,0 +1,67 @@
+# H200 overlay for rl.toml: 6 trainer nodes (Muon + full CPU offload, ep=16, cp=8) and 4 inference
+# nodes (two 2-node TP8 x DP2 = EP16 online FP8 replicas).
+#
+# Measured on 8x H200 (131,072 context):
+# - Trainer fit (fake 128k, balanced routing, batch 6): 19.7k tok/s (411 tok/s/GPU, 22.3% MFU),
+#   108.6 GiB peak allocated (134.0 GiB reserved, ~23% GPU headroom), ~1.90 TiB/node host RAM
+#   (96.3 GiB FP32 masters + 96.3 GiB Muon momentum + 48.3 GiB accumulators + 1.8 GiB pinned / rank).
+#   4 nodes with Muon peaked at 128.6 GiB allocated (139.8 GiB reserved) with 6 allocator retries/step
+#   (6.6k tok/s), and ep=16 requires even node counts, so 6 trainer nodes is the minimum clean Muon fit.
+# - Inference (2-node TP8 x DP2 = EP16, fp8_per_block, allgather_reducescatter): 67.49 GiB/GPU weights;
+#   43.78 GiB/GPU KV cache at 0.85 util (7.21M tokens / 55.0x concurrent 131k reqs per replica; ~29.7 GiB
+#   / ~4.88M tokens at 0.75 util for RL weight-broadcast headroom). DeepEP internode hard-asserts on
+#   hidden_size=8192 in BF16 (16,384 + 8 B header > 16 KiB TMA warp buffer in DeepEP internode.cu).
+#
+#   uv run rl @ recipes/ergo-1.1t/rl.toml @ recipes/ergo-1.1t/gpu/rl/h200.toml @ recipes/data/rl/swe.toml
+#   uv run rl @ recipes/ergo-1.1t/rl.toml @ recipes/ergo-1.1t/gpu/rl/h200.toml @ recipes/data/rl/fake.toml --trainer.model.debug.force-balanced-routing --trainer.data.fake.batch-size 6
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 6
+num_infer_nodes = 4
+orchestrator_on_inference = true
+
+[trainer]
+dist_timeout_seconds = 1800
+
+[trainer.model]
+cp = 8
+ep = 16
+offload = "full"
+ac_offloading = "None"
+
+[trainer.model.quantization]
+type = "fp8"
+
+[trainer.model.moe.compute]
+type = "deepgemm_fp8"
+
+[orchestrator.concurrency]
+initial_inflight = 64
+max_inflight = 128
+
+[inference]
+use_deep_gemm = true
+
+[inference.env_vars]
+# vLLM defaults to power-of-two (UE8M0) scales; the trainer uses exact fp32 scales on SM90.
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+CUDA_HOME = "/usr/local/cuda"
+TRTLLM_DG_CACHE_DIR = "/tmp/trtllm-dg-cache"
+VLLM_DEEP_GEMM_WARMUP = "skip"
+
+# Two 2-node replicas (num_infer_nodes / num_nodes = 2).
+[inference.deployment]
+type = "multi_node"
+num_nodes = 2
+
+[inference.vllm]
+dtype = "bfloat16"
+quantization = "fp8_per_block"
+tensor_parallel_size = 8
+data_parallel_size = 2
+enable_expert_parallel = true
+all2all_backend = "allgather_reducescatter"
+gpu_memory_utilization = 0.75
+enable_eplb = false
+safetensors_load_strategy = "prefetch"

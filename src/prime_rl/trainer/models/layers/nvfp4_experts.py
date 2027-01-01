@@ -248,6 +248,8 @@ class NVFP4ExpertCompute:
             raise ValueError("NVFP4 expert compute supports gated experts only.")
         if any(bias is not None for bias in (experts.gate_proj_bias, experts.up_proj_bias, experts.down_proj_bias)):
             raise ValueError("NVFP4 expert compute does not support expert biases.")
+        if experts.output_norm is not None:
+            raise ValueError("NVFP4 expert compute does not support expert output norms.")
         _swiglu_limit(experts.activation)
         # Whole 128x4 scale tiles for the weights, whole 64-value tiles for the MXFP8 requantization
         dim = experts.down_proj.shape[-2]

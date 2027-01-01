@@ -36,8 +36,8 @@ uv run rl @ recipes/<model>/rl.toml @ recipes/<model>/gpu/rl/h200.toml @ recipes
 ```
 
 Every recipe runs at 256k context, or at the model's native maximum when that is shorter:
-GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. GLM-5.3 runs
-at 128k because its overlays do not fit 256k yet.
+GLM-4.5-Air, INTELLECT-3.1 and Muse Glimmer 30B run at 128k, and MiniMax-M2.5 at 192k. GLM-5.3 and
+Ergo 1.1T run at 128k because their overlays do not fit 256k yet.
 
 Trainer fits: trainer only, fake 256k samples, random weights, balanced MoE routing, 8x H200 nodes.
 Every fit uses Muon, ep 8 (MoE models), cp 8, and the default optimizer offload, full activation
@@ -57,6 +57,7 @@ checkpointing and activation offloading.
 | [Nemotron 3.5 Super](nemotron-3.5-super/rl.toml) | 4 | | | | verified on Model Factory H100 (`general-agent` RL + `math` SFT) and dedicated clusters |
 | [Inkling 2 Small](inkling-2-small/rl.toml) | 6 | 20.3k tok/s | 424 tok/s | 107.6 GiB allocated | real weights, FP8 routed experts, full offload, Sign-SGD, no activation offloading; verified on `i3_math` and `prebuilt-harbor` RL |
 | [Inkling 2 Mini](inkling-2-mini/rl.toml) | 1 | 7.0k tok/s | 873 tok/s | 59.8 GiB allocated | real weights, AdamW, no activation offloading |
+| [Ergo 1.1T](ergo-1.1t/rl.toml) | 6 | 19.7k tok/s | 411 tok/s | 108.6 GiB allocated | fake 128k samples, ep 16, cp 8, FP8 dense layers and experts, full offload, no activation offloading, Muon (~1.90 TiB/node RAM); 4 nodes with Muon peaked at 128.6 GiB allocated (6.6k tok/s, 6 allocator retries/step); `gpu/rl/h200_6nodes.toml` fits 4 trainer nodes with Sign-SGD at 14.9k tok/s (465 tok/s/GPU), 117.4 GiB allocated |
 
 "Reserved" includes PyTorch's allocator cache, so real use is lower; "allocated" is the peak of
 live tensors (`perf/peak_allocated_memory`). Both include memory outside the allocator (NCCL, CUDA
@@ -117,6 +118,7 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 |---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
 | `deepseek-v4-flash-0731` |  | [✓](deepseek-v4-flash-0731/gpu/sft/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/sft/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/rl/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/rl/b300.toml) |  | [✓](deepseek-v4-flash-0731/gpu/infer/h200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b200.toml) | [✓](deepseek-v4-flash-0731/gpu/infer/b300.toml) |
 | `deepseek-v4.1-flash` |  | [✓](deepseek-v4.1-flash/gpu/sft/h200.toml) |  |  |  | [✓](deepseek-v4.1-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
+| `ergo-1.1t` |  | [✓](ergo-1.1t/gpu/sft/h200.toml) |  |  |  | [✓](ergo-1.1t/gpu/rl/h200.toml), [6 nodes](ergo-1.1t/gpu/rl/h200_6nodes.toml) |  |  |  | [✓](ergo-1.1t/gpu/infer/h200.toml) |  |  |
 | `glm-4.5-air` |  | [✓](glm-4.5-air/gpu/sft/h200.toml) |  |  |  | [✓](glm-4.5-air/gpu/rl/h200.toml) |  |  |  |  |  |  |
 | `glm-5.3` |  | [✓](glm-5.3/gpu/sft/h200.toml) |  |  |  | [✓](glm-5.3/gpu/rl/h200.toml), [10 nodes](glm-5.3/gpu/rl/h200_10nodes.toml) |  |  |  | [✓](glm-5.3/gpu/infer/h200.toml) |  |  |
 | `glm-5.3-flash` | [✓](glm-5.3-flash/gpu/sft/h100.toml) | [✓](glm-5.3-flash/gpu/sft/h200.toml) |  |  | [✓](glm-5.3-flash/gpu/rl/h100.toml) | [✓](glm-5.3-flash/gpu/rl/h200.toml) |  |  |  |  |  |  |
@@ -143,11 +145,13 @@ Each mark links the compute overlay for that model, entrypoint and GPU:
 accepts `depth` values of `low`, `high`, `max` (default) or a positive number. For chat requests,
 set `chat_template_kwargs.depth`.
 
-GLM-5.3 and Qwen4-35B-A3B each have a second RL overlay as an exception to rule 5 until full offload
-runs Muon (#4834): GLM-5.3 has `gpu/rl/h200.toml` (16 trainer, 16 inference) and
-`gpu/rl/h200_10nodes.toml` (6 trainer, 4 inference, Sign-SGD); Qwen4-35B-A3B has `gpu/rl/h100.toml`
-(2 trainer, 2 inference, Muon) and `gpu/rl/h100_2nodes.toml` (1 trainer, 1 inference, full offload +
-AdamW).
+GLM-5.3, Ergo 1.1T and Qwen4-35B-A3B each have a second RL overlay as an exception to rule 5:
+GLM-5.3 has `gpu/rl/h200.toml` (16 trainer, 16 inference) and `gpu/rl/h200_10nodes.toml` (6 trainer,
+4 inference, Sign-SGD) until full offload runs Muon (#4834); Ergo 1.1T has `gpu/rl/h200.toml` (6
+trainer, 4 inference, Muon + full offload) and `gpu/rl/h200_6nodes.toml` (4 trainer, 2 inference,
+Sign-SGD + full offload) for smaller clusters where 4 trainer nodes cannot cleanly fit Muon;
+Qwen4-35B-A3B has `gpu/rl/h100.toml` (2 trainer, 2 inference, Muon) and `gpu/rl/h100_2nodes.toml`
+(1 trainer, 1 inference, full offload + AdamW).
 
 ## Design rules
 
@@ -165,15 +169,15 @@ Every recipe follows these rules:
    tested with, and leave router replay at the trainer default (off). Use Muon for a model that is
    known to be pretrained with Muon: DeepSeek-V4-Flash, GLM-4.5-Air, INTELLECT-3.1 (GLM-4.5-Air
    base), GLM-5.3, GLM-5.3 Flash, Qwen3.8 Flash Next and Qwen4-35B-A3B. Muon also keeps less optimizer state than
-   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT and the GLM-5.3 10-node RL overlay) only saves
-   memory; replace it when an overlay fits without it.
+   AdamW. Sign-SGD (Inkling 2 Small, GLM-5.3 SFT, GLM-5.3 10-node and Ergo 1.1T 6-node RL overlays)
+   only saves memory; replace it when an overlay fits without it.
 4. **256k context.** Every recipe runs at 256k, or at the model's native maximum when that is
    shorter. A model whose overlays do not fit 256k yet runs at the longest context that fits
-   (GLM-5.3: 128k). Compute overlays do not change the context length.
+   (GLM-5.3, Ergo 1.1T: 128k). Compute overlays do not change the context length.
 5. **One config per role and GPU type.** Each model has at most one model layer per entrypoint
    (`rl.toml`, `sft.toml`, `infer.toml`) and one compute overlay per entrypoint and GPU type. Update
-   the [coverage grid](#coverage) when you add one. GLM-5.3 is an exception for now (see the note
-   under the grid).
+   the [coverage grid](#coverage) when you add one. GLM-5.3, Ergo 1.1T and Qwen4-35B-A3B are
+   exceptions for now (see the note under the grid).
 
 ## Inference pre-flights
 
@@ -187,6 +191,8 @@ uv run inference @ recipes/<model>/infer.toml @ recipes/<model>/gpu/infer/h200.t
 
 - [`deepseek-v4-flash-0731`](deepseek-v4-flash-0731/gpu/infer): one DEP8 node with online FP8 on
   H200, and P/D inference on 4 DEP8 nodes with online MXFP8 on B200 and B300.
+- [`ergo-1.1t`](ergo-1.1t/gpu/infer): 2 H200 nodes running TP8 × DP2 (EP16) with online per-block
+  FP8 and `allgather_reducescatter` (67.5 GiB/GPU weights, 7.21M KV tokens at 0.85 util).
 - [`glm-5.3`](glm-5.3/gpu/infer): P/D-disaggregated GLM-5.3 FP8 on 6 H200 nodes.
 
 ## ScaleSWE RL

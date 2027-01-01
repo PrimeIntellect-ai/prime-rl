@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING, Protocol
 import torch
 from torch.distributed.tensor import DTensor
 
+from prime_rl.trainer.models.kernels.expert_output_rmsnorm import expert_output_rmsnorm
+
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
 
@@ -73,6 +75,15 @@ def broadcast_expert_bias(
     )
 
 
+def apply_expert_output_norm(
+    output: torch.Tensor,
+    output_norm: torch.Tensor,
+    eps: float,
+    num_tokens_per_expert: torch.Tensor,
+) -> torch.Tensor:
+    return expert_output_rmsnorm(output, output_norm, eps, num_tokens_per_expert)
+
+
 class GroupedGemmExpertCompute:
     def __init__(
         self,
@@ -124,6 +135,10 @@ class GroupedGemmExpertCompute:
         if experts.down_proj_bias is not None:
             down_proj_bias = to_local(experts.down_proj_bias)
             output = output + broadcast_expert_bias(down_proj_bias, num_tokens_per_expert, output.shape[0]).bfloat16()
+        if experts.output_norm is not None:
+            output = apply_expert_output_norm(
+                output, to_local(experts.output_norm.weight), experts.output_norm.eps, num_tokens_per_expert
+            )
         return output.type_as(x)
 
     def _grouped_mm(
