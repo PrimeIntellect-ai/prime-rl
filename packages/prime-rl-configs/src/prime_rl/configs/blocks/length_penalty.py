@@ -126,6 +126,29 @@ class BudgetLengthPenaltyConfig(BaseConfig):
     is, for example a stop the env gives a fixed reward (``scoring.skip``). Empty by default: a rollout that hits a
     limit is scored as usual and then pays its length cost."""
 
+    failed_stop_conditions: list[str] = Field(default_factory=list)
+    """Stop conditions (``Trace.stop_condition``) whose rollouts count as failures whatever their grade: their reward
+    is 0 and they did not pass, before costs and the check bonus. For example the token budget (``max_total_tokens``)
+    or the per-turn cap (``max_turn_tokens``), so reaching a limit is never a solve but is not a fixed worst reward
+    either. Leave them out of the env's ``scoring.skip`` so the grader runs and the check bonus sees their checks."""
+
+    check_bonus: float = Field(0.0, ge=0, lt=1, allow_inf_nan=False)
+    """Largest bonus a failed rollout earns from its group's per-check results (``TraceHead.check_results``). Over the
+    group's graded rollouts, a check passed by a share p of them weighs 1 - p, and only contested checks (0 < p < 1)
+    count; a failed rollout earns ``check_bonus`` times the weight of the contested checks it passed over the weight of
+    all contested checks. Added after the clip of the costs. Rollouts that passed and ungraded rollouts earn none; keep
+    it below the lowest solved reward so a solve always outranks a failure. A group where nothing passed and that
+    ``charge_failed_groups`` leaves uncharged trains on the bonus alone, so it trains only where its rollouts' bonuses
+    differ. 0 disables it."""
+
+    check_bonus_solved_groups: bool = False
+    """Also pay the check bonus in groups where a rollout passed. Off, those groups keep the binary reward (less the
+    charges) and the bonus only reaches groups where nothing passed."""
+
+    check_bonus_regression: str | None = None
+    """Regex searched in each check's ``<rule>/<id>``: a failed rollout that fails a matching check another graded
+    rollout of its group passes earns no check bonus (a regression gate, for example on the repo's own test suite)."""
+
     @model_validator(mode="after")
     def weights_need_their_counts(self):
         if self.penalty_weight > 0 and not self.penalty_metrics:

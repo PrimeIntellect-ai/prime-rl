@@ -12,6 +12,7 @@ from prime_rl.orchestrator.trajectories import iter_trainable_branches
 from prime_rl.utils.utils import import_object
 
 if TYPE_CHECKING:
+    import torch
     import verifiers.v1 as vf
 
     from prime_rl.env.heads import TraceHead
@@ -41,9 +42,9 @@ class EchoAlgorithm(GRPOAlgorithm):
         if config.filter is not None:
             self.filter_fn = partial(import_object(config.filter.import_path), **config.filter.kwargs)
 
-    def charges_length(self, traces: list[TraceHead], passed: list[bool]) -> bool:
+    def charges_length(self, traces: list[TraceHead], rewards: torch.Tensor, passed: list[bool]) -> bool:
         # A uniform-reward group's rl advantage is zero; a length penalty alone would train it.
-        return not has_uniform_reward(traces) and super().charges_length(traces, passed)
+        return not has_uniform_reward(traces) and super().charges_length(traces, rewards, passed)
 
     async def score_episode(self, episode: vf.Episode) -> None:
         for trace in episode.traces:

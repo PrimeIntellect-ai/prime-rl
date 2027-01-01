@@ -23,7 +23,13 @@ from typing import TYPE_CHECKING
 
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
-from prime_rl.orchestrator.algo.base import has_uniform_reward, iter_trainable_traces, pass_rate, pass_rate_skip_reason
+from prime_rl.orchestrator.algo.base import (
+    has_uniform_reward,
+    iter_trainable_traces,
+    pass_rate,
+    pass_rate_skip_reason,
+    shaping_passed,
+)
 from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
@@ -62,6 +68,8 @@ class QueuedSample:
     """Zero-advantage tokens are out of its rl component."""
     zero_advantage: bool = False
     """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
+    unsolved: bool = False
+    """No rollout of its group passed (``max_unsolved_share``)."""
 
     def is_fresh(self, version: int, min_version: int | None) -> bool:
         """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
@@ -519,6 +527,16 @@ class TrainSink(Reconfigurable):
             self._record_group(group, failures, cancellation, env_name)
             self._record_zero_output(group, survivors, n_owed, reason="zero advantage")
             return
+        if self.config.max_unsolved_share is not None and not any(shaping_passed(survivors, env_name)):
+            queued = sum(samples[0].unsolved for samples in self.pending_batch.values())
+            if queued + len(samples_by_trace) > self.config.max_unsolved_share * self.batch_size:
+                self._close([group_id])
+                self._record_group(group, failures, cancellation, env_name)
+                self._record_zero_output(group, survivors, n_owed, reason="unsolved share")
+                return
+            for samples in samples_by_trace.values():
+                for sample in samples:
+                    sample.unsolved = True
 
         self.pending_batch.update(samples_by_trace)
         for episode in group:

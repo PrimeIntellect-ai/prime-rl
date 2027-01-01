@@ -367,6 +367,63 @@ def test_budget_penalty_charges_budget_share_and_rule_breaks():
     assert GRPOAlgorithm(GRPOAlgoConfig(length_penalty=None), clients=None).skip_uniform_reward
 
 
+def test_budget_penalty_failed_stops_and_check_bonus():
+    def checks(*passed):
+        return {"checks": [{"id": c, "passed": c in passed} for c in ("c1", "c2", "c3")]}
+
+    def group(rewards):
+        episodes = [_make_episode(r, 99) for r in rewards]
+        for episode, static in zip(
+            episodes, [checks("c1", "c2", "c3"), checks("c1"), checks("c2"), checks("c1", "c2", "c3")]
+        ):
+            episode.traces[0].info["static"] = static
+        return episodes
+
+    def centered(shaped):
+        return [s - sum(shaped) / len(shaped) for s in shaped]
+
+    cfg = BudgetLengthPenaltyConfig(
+        budget=1000,
+        weight=0.0,
+        penalty_metrics=["breaks"],
+        penalty_weight=0.04,
+        failed_stop_conditions=["max_total_tokens"],
+        check_bonus=0.1,
+    )
+    # The last rollout passed every check but reached the token budget: it scores as a failure. A group with a solve
+    # keeps the binary reward unless check_bonus_solved_groups; then c1 and c2 (passed by 3 of 4, weight 0.25 each) and
+    # c3 (2 of 4, weight 0.5) pay the failures, the capped rollout the full bonus.
+    episodes = group([1.0, 0.0, 0.0, 1.0])
+    episodes[3].traces[0].stop("max_total_tokens")
+    assert _grpo(episodes, length_penalty=cfg) == pytest.approx(centered([1.0, 0.0, 0.0, 0.0]), abs=1e-6)
+    episodes = group([1.0, 0.0, 0.0, 1.0])
+    episodes[3].traces[0].stop("max_total_tokens")
+    solved_groups = cfg.model_copy(update={"check_bonus_solved_groups": True})
+    assert _grpo(episodes, length_penalty=solved_groups) == pytest.approx(centered([1.0, 0.025, 0.025, 0.1]), abs=1e-6)
+
+    # a group where every rollout failed trains on its bonus alone (no charges); a tampered rollout earns none
+    episodes = group([0.0, 0.0, 0.0, 0.0])
+    episodes[2].traces[0].info["static"]["tampered"] = True
+    episodes[1].traces[0].metrics["breaks"] = 5.0
+    # graded: 0 (c1, c2, c3), 1 (c1), 3 (c1, c2, c3): c1 weighs 0, c2 and c3 1/3 each
+    assert _grpo(episodes, length_penalty=cfg) == pytest.approx(centered([0.1, 0.0, 0.0, 0.1]), abs=1e-6)
+
+    # rollouts with equal bonuses in a group without a solve have no advantage
+    episodes = group([0.0, 0.0, 0.0, 0.0])
+    for episode in episodes:
+        episode.traces[0].info["static"] = checks("c1")
+    episodes[0].traces[0].metrics["breaks"] = 5.0
+    assert _grpo(episodes, length_penalty=cfg) == pytest.approx([0.0] * 4, abs=1e-6)
+
+    # regression gate: breaking a suite check another rollout keeps green forfeits the bonus. Contested weights: suite
+    # 0.25 (3 of 4), c2 and c3 0.5 each (2 of 4), total 1.25.
+    episodes = group([0.0, 0.0, 0.0, 0.0])
+    for episode, passed in zip(episodes, [("suite", "c2"), ("c2", "c3"), ("suite",), ("suite", "c3")]):
+        episode.traces[0].info["static"] = {"checks": [{"id": c, "passed": c in passed} for c in ("suite", "c2", "c3")]}
+    gated = cfg.model_copy(update={"check_bonus_regression": "suite"})
+    assert _grpo(episodes, length_penalty=gated) == pytest.approx(centered([0.06, 0.0, 0.02, 0.06]), abs=1e-6)
+
+
 def test_max_rl_mean_normalized():
     # mean 0.25: the success gets (1 - 0.25)/0.25 = 3, failures (0 - 0.25)/0.25 = -1
     assert _max_rl(_make_group(rewards=[1.0, 0.0, 0.0, 0.0])) == pytest.approx([3.0, -1.0, -1.0, -1.0])
