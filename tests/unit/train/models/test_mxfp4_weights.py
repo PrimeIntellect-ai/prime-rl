@@ -16,7 +16,8 @@ def reference(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     amax = blocks.abs().amax(-1)
     mantissa, exponent = torch.frexp(amax)  # amax = mantissa * 2^exponent, mantissa in [0.5, 1)
     rounded = exponent - 1 + (mantissa >= 0.875).long()
-    biased = torch.where(amax >= 2.0**-126, rounded - 2 + 127, 0).clamp(0, 254)
+    # A max that rounds past the largest exponent (from 1.75 x 2^127) takes 254, as vLLM's clamp gives it
+    biased = torch.where(rounded >= 128, 254, torch.where(amax >= 2.0**-126, rounded - 2 + 127, 0).clamp(0, 254))
     scaled = blocks / torch.pow(2.0, biased - 127.0).unsqueeze(-1)
     distance = (scaled.abs().clamp(max=6).unsqueeze(-1) - E2M1).abs()
     nearest = distance == distance.min(-1, keepdim=True).values
@@ -63,6 +64,8 @@ def test_mxfp4_quantize_matches_vllm():
         * torch.logspace(-3, 3, 256, device="cuda")[:, None]
     )
     weight = weight.bfloat16()
+    # Blocks whose max rounds past FP32's largest exponent
+    weight[0, :4, :32] = torch.tensor([1.5, 1.75, 1.875, 1.9921875], device="cuda")[:, None] * 2.0**127
     codes, scales = mxfp4_quantize(weight)
     for expert in range(weight.shape[0]):
         packed, expected_scales = vllm_mxfp4_quantize(weight[expert].contiguous())

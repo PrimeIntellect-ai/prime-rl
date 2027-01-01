@@ -20,10 +20,12 @@ def _quantize_blocks(x):
     """``x`` ``[R, 32]`` FP32, one MXFP4 block per row: ``(decoded values, codes, biased E8M0 exponents)``."""
     amax = tl.max(tl.abs(x), axis=1)
     # s = 2^(e - 127): e the biased exponent of amax / 4, plus one when amax's mantissa is at least 1.75 (the carry of
-    # adding 0x200000 to its FP32 bits), at least 0; amax / s < 7
-    bits = amax.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-    e = tl.minimum(tl.maximum(((bits + 0x200000) >> 23) - 2, 0), 254)
-    v = x * ((254 - e) << 23).to(tl.float32, bitcast=True)[:, None]  # x / s, exact
+    # adding 0x200000 to its FP32 bits), at least 0; amax / s < 7. A max that rounds past FP32's range takes e = 254, as
+    # vLLM's clamp gives it, and the subnormal inverse 2^-127
+    r = ((amax.to(tl.int32, bitcast=True) & 0x7FFFFFFF) + 0x200000) >> 23
+    e = tl.where(r >= 255, 254, tl.maximum(r - 2, 0))
+    inv = tl.where(e == 254, 5.877471754111438e-39, ((254 - e) << 23).to(tl.float32, bitcast=True))
+    v = x * inv[:, None]  # x / s, exact
     a = tl.abs(v)
     # Nearest of {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even code, above 6 saturating: one step per midpoint passed
     # (0.25, 1.25, 2.5 and 5 round down, 0.75, 1.75 and 3.5 up)
