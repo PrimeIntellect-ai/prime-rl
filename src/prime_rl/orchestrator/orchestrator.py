@@ -67,9 +67,10 @@ from prime_rl.orchestrator.ckpt import (
 )
 from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, wire_inference_client
-from prime_rl.orchestrator.concurrency import ConcurrencyController
+from prime_rl.orchestrator.concurrency import ConcurrencyController, EngineLoadSample
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
 from prime_rl.orchestrator.draft import DraftLoader
+from prime_rl.orchestrator.engine_demand import EngineDemand
 from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, env_worker_pool_addresses
 from prime_rl.orchestrator.eval_sink import EvalSink
 from prime_rl.orchestrator.eval_source import EvalSource
@@ -164,6 +165,7 @@ class Orchestrator:
     train_sink: TrainSink
     dispatcher: Dispatcher
     concurrency: ConcurrencyController
+    engine_demand: EngineDemand
     watcher: WeightWatcher
     lag_monitor: EventLoopLagMonitor
     gc: GarbageCollector | None
@@ -476,11 +478,12 @@ class Orchestrator:
             get_train_finished=lambda: self.dispatcher.finished_train_rollouts,
             trainer=self.trainer_capacity,
         )
+        self.engine_demand = EngineDemand(self.concurrency, self.trainer_capacity, config.prometheus_port)
         # The collector always polls — it feeds the concurrency controller;
         # metrics fan out to every registered monitor when collection is on.
         self.inference_metrics = InferenceMetricsCollector(
             self.admin_plane,
-            on_load=self.concurrency.observe,
+            on_load=self.observe_engines,
             log_metrics=config.collect_inference_metrics,
         )
         await self.inference_metrics.start()
@@ -878,6 +881,7 @@ class Orchestrator:
         self.shipped_at = shipped_at
         self.trainer_capacity.shipped(batch.cohort.num_traces, self.sender.last_requested_at)
         self.concurrency.trainer_shipped()
+        self.engine_demand.shipped()
         wait_for_policy_time = shipped_at - send_start_time - send_batch_time
         # No await since the trainer took the batch: a rollout checkpoint finds the
         # batch either unshipped or shipped.
@@ -1076,6 +1080,7 @@ class Orchestrator:
             **watcher_gauges,
             **self.concurrency.gauges(),
             **self.trainer_capacity.gauges(),
+            **self.engine_demand.gauges(),
             **self.clients.session_release_gauges(),
             **self.ckpt_manager.gauges(),
         }
@@ -1623,6 +1628,10 @@ class Orchestrator:
             inflight_eval=self.dispatcher.inflight_eval_count,
             inference=self._inference_progress(),
         )
+
+    def observe_engines(self, samples: list[EngineLoadSample]) -> None:
+        self.concurrency.observe(samples)
+        self.engine_demand.observe(samples)
 
     async def serve_control(self) -> None:
         """Apply each submitted pause or checkpoint on the event loop, also while a send blocks on

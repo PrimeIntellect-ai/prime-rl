@@ -192,6 +192,32 @@ def test_step_up_that_buys_nothing_returns():
     assert all(75 <= limit <= 115 for limit in pool.limits[rejected:])  # then small steps around the knee
 
 
+@pytest.mark.parametrize("slower", [True, False], ids=["engines-full", "environment-full"])
+def test_saturated_only_where_the_engines_limit_throughput(slower):
+    ctl, pool = controller()
+    knee = 150
+    for _ in range(600):
+        pool.inflight = ctl.max_inflight
+        for _ in range(max(1, pool.inflight // 50)):
+            ctl.record_episode(10_000, 16)
+        # Past the knee a call takes longer in full engines; behind a full environment it does not
+        latency = 2.0 * (max(1.0, pool.inflight / knee) if slower else 1.0)
+        generated = int(10 * min(pool.inflight, knee) * POLL_SECONDS)
+        ctl.observe([engine(finished=10, generated=generated, latency=10 * latency)])
+    assert ctl.saturated is slower
+    assert ctl.saturated_throughput == (pytest.approx(10 * knee, rel=0.1) if slower else None)
+
+
+def test_a_queue_that_trims_the_cap_shows_full_engines():
+    ctl, _ = controller()
+    for _ in range(LOAD_WINDOW_POLLS // 2):  # idle between two batches: no measure of what the engines can give
+        ctl.observe([engine()])
+    for _ in range(LOAD_WINDOW_POLLS // 2):
+        ctl.observe([engine(waiting=60, generated=5000)])
+    assert ctl.max_inflight < 100
+    assert ctl.saturated and ctl.saturated_throughput == 5000 / POLL_SECONDS
+
+
 def test_fed_trainer_cuts_the_cap_and_a_starving_one_takes_the_cut_back():
     # The pool finishes 0.4 train rollouts/s at 100 units, in proportion to the pool, and engine throughput grows
     # with it; the trainer consumes 0.24/s, so beyond ~66 units rollouts only go stale

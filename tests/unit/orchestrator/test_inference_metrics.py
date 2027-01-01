@@ -5,6 +5,7 @@ from prime_rl.orchestrator.inference_metrics import (
     EngineSnapshot,
     InferenceMetricsCollector,
     TimedSnapshot,
+    build_metrics_endpoints,
     engine_values,
     ratio_deltas,
 )
@@ -55,3 +56,12 @@ def test_speculative_zero_acceptance_includes_bonus_token():
     sample = EngineSample(collector.endpoints[0], "0", 10.0, snapshot)
     previous = TimedSnapshot(5.0, EngineSnapshot(counters=dict.fromkeys(snapshot.counters, 0)))
     assert engine_values(sample, previous)["spec_decode_acceptance_length"] == 1.0
+
+
+def test_ranks_on_one_host_are_one_group_unless_one_address_stands_for_a_fleet():
+    urls = ["http://10.0.0.1:8100", "http://10.0.0.1:8101", "http://[fd00::2]:8100"]
+    engines = [{"url": url, "role": "decode"} for url in urls] + [{"url": urls[0], "role": "prefill"}]
+    groups = [endpoint.group for endpoint in build_metrics_endpoints(engines)]
+    assert groups == ["decode@10.0.0.1", "decode@10.0.0.1", "decode@fd00::2", "prefill@10.0.0.1"]
+    (fleet,) = build_metrics_endpoints([{"url": urls[0], "role": "server", "direct": True}])
+    assert fleet.group is None

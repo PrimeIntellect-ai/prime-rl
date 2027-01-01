@@ -340,6 +340,7 @@ class AdminPlane:
             "index": 0,
             "url": engine["url"],
             "role": engine["role"],
+            "direct": True,
             "status": response.status_code,
             "elapsed_s": time.perf_counter() - start,
             "body": body,
