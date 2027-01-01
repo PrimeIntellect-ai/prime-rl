@@ -67,16 +67,24 @@ def _arrays(values: np.ndarray | None, dtype: type[np.generic]) -> bytes | None:
     return None if values is None else np.ascontiguousarray(values, dtype=dtype).tobytes()
 
 
-def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int]:
-    """How many of the ``selected`` tokens each policy version (see ``SampleBody.versions``) sampled."""
-    values, counts = np.unique(versions[selected], return_counts=True)
-    return {str(int(value)): int(count) for value, count in zip(values, counts)}
+def _version_spans(versions: np.ndarray, selected: np.ndarray) -> list[list[int]]:
+    """Half-open ``[start, end, version]`` runs of ``selected`` tokens by policy version
+    (see ``SampleBody.versions``), so the sink can count any truncated prefix."""
+    versions = np.asarray(versions)
+    selected = np.asarray(selected, dtype=np.bool_)
+    if len(versions) != len(selected):
+        raise ValueError(f"versions length ({len(versions)}) must match selected length ({len(selected)})")
+    if not len(selected):
+        return []
+    changes = (selected[1:] != selected[:-1]) | (versions[1:] != versions[:-1])
+    bounds = [0, *(np.flatnonzero(changes) + 1).tolist(), len(selected)]
+    return [[start, end, int(versions[start])] for start, end in zip(bounds, bounds[1:]) if selected[start]]
 
 
 def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
     """A branch sample as the body an env worker keeps, and the summary the orchestrator
-    decides with: its token count, which arrays it holds, and per loss component how many of
-    its tokens each policy version sampled."""
+    decides with: its token count, which arrays it holds, and position-aware per-version
+    runs of its trainable tokens and each loss component."""
     branch, num_tokens = sample.branch, len(sample.token_ids)
     support = None
     try:
@@ -101,14 +109,14 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
         sampler_support=support,
     )
     rl = sample.mask if sample.rl_weights is None else sample.mask & (sample.rl_weights != 0)
-    loss = {"rl": _version_counts(sample.versions, rl)}
+    loss = {"rl": _version_spans(sample.versions, rl)}
     for name, weights in (("ce", sample.ce_weights), ("ref_kl", sample.ref_kl_weights)):
         if weights is not None and weights.any():
-            loss[name] = _version_counts(sample.versions, weights != 0)
+            loss[name] = _version_spans(sample.versions, weights != 0)
     summary: dict[str, Any] = {
         "num_tokens": num_tokens,
         "fields": sorted(_fields(body)),
-        "trainable": _version_counts(sample.versions, sample.mask),
+        "trainable": _version_spans(sample.versions, sample.mask),
         "loss": loss,
     }
     if body.routed_experts is not None:

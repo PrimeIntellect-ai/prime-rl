@@ -61,7 +61,7 @@ class QueuedSample:
     pruned: bool = False
     """Zero-advantage tokens are out of its rl component."""
     zero_advantage: bool = False
-    """Its every token has advantage 0.0, so pruning takes it out of the rl component whole."""
+    """Every retained trainable token has advantage 0.0, so pruning takes it out of the rl component whole."""
 
     def is_fresh(self, version: int, min_version: int | None) -> bool:
         """Whether this sample's tokens of ``version`` train in a batch whose oldest policy is
@@ -91,8 +91,24 @@ class QueuedSample:
         return sum(self.trainable.values())
 
 
-def _counts(counts: dict[str, int]) -> dict[int, int]:
-    return {int(version): count for version, count in counts.items()}
+def _counts(spans: list[list[int]] | dict[str, int], num_tokens: int) -> dict[int, int]:
+    """Per-version token counts within the first ``num_tokens`` tokens (legacy dict summaries
+    lack positions, so they keep full-branch counts whenever ``num_tokens > 0``)."""
+    if num_tokens <= 0:
+        return {}
+    # TODO(0.16.0): remove the dict branch, narrow `spans` to `list[list[int]]`, and drop
+    # test_legacy_dict_summary_checkpoint_compatibility. Rollout checkpoints saved before
+    # position-aware summaries hold full-branch ``{version: count}`` dicts instead of
+    # ``[start, end, version]`` spans.
+    if isinstance(spans, dict):
+        return {int(version): count for version, count in spans.items()}
+    counts: dict[int, int] = {}
+    for start, end, version in spans:
+        if start >= num_tokens:
+            break
+        if (overlap := min(end, num_tokens) - start) > 0:
+            counts[version] = counts.get(version, 0) + overlap
+    return counts
 
 
 def queued_samples(
@@ -111,7 +127,8 @@ def queued_samples(
     for index, summary in payload["branches"].items():
         num_tokens = mm_cut(summary.get("images") or [], summary["num_tokens"], seq_len)
         images = [image for image in summary.get("images") or [] if image[0] + image[1] <= num_tokens]
-        loss = {component: _counts(counts) for component, counts in summary["loss"].items()}
+        trainable = _counts(summary["trainable"], num_tokens)
+        loss = {component: _counts(counts, num_tokens) for component, counts in summary["loss"].items()}
         if advantage is None and token_values is None and any(loss.get("rl", {}).values()):
             raise ValueError(
                 f"sample from env '{env_name}' has rl member tokens but no advantages — "
@@ -133,8 +150,10 @@ def queued_samples(
             routed_dtype=summary.get("routed_dtype"),
             images=images or None,
         )
-        zero = advantage == 0.0 if token_values is None else not token_values[int(index)].any()
-        samples.append(QueuedSample(ref, _counts(summary["trainable"]), loss, zero_advantage=zero))
+        zero = (
+            advantage == 0.0 if token_values is None else not token_values[int(index)][: sum(trainable.values())].any()
+        )
+        samples.append(QueuedSample(ref, trainable, loss, zero_advantage=zero))
     return samples
 
 
@@ -482,6 +501,8 @@ class TrainSink(Reconfigurable):
             get_logger().warning(f"Dropped {len(lost)} traces whose env workers no longer keep their samples")
             self._release(url for trace in survivors if trace.id in lost for url in trace_payload_urls(trace))
         samples_by_trace: dict[str, list[QueuedSample]] = {}
+        saw_sample = False
+        had_loss = False
         # The temperature the group sampled with, which a live update may have changed since.
         temperature = env.sampling_at(train_work(group[0]).step).temperature
         for episode, trace in iter_trainable_traces(group):
@@ -509,6 +530,9 @@ class TrainSink(Reconfigurable):
                     raise RuntimeError(
                         f"env {env_name!r} requested sampler logprobs but returned none. {_KEEP_SAMPLES_HINT}"
                     )
+            if samples:
+                saw_sample = True
+                had_loss = had_loss or any(sample.has_loss(None) for sample in samples)
             if self.config.constant_trainer_batch_size:
                 samples = self._prune(samples)
             if samples:
@@ -517,7 +541,8 @@ class TrainSink(Reconfigurable):
         if not samples_by_trace:
             self._close([group_id])
             self._record_group(group, failures, cancellation, env_name)
-            self._record_zero_output(group, survivors, n_owed, reason="zero advantage")
+            reason = "no retained loss tokens" if saw_sample and not had_loss else "zero advantage"
+            self._record_zero_output(group, survivors, n_owed, reason=reason)
             return
 
         self.pending_batch.update(samples_by_trace)
