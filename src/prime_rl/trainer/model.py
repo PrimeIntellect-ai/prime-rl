@@ -97,6 +97,10 @@ KV_ROUNDING_MODEL_TYPES = (
     "glm_moe_dsa",
     "glm5_next",
     "glm5_next_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+    "qwen4_moe",
+    "qwen4_moe_text",
 )
 
 # We increase the torch.compile recompile limit and cache size as we found this
@@ -384,6 +388,9 @@ def get_model(config: TrainerModelConfig, dtype: torch.dtype = torch.bfloat16) -
         text_config = model_config.get_text_config()
         text_config.kv_precision = "fp8" if config.kv_precision == "auto" else config.kv_precision
         text_config.dsa_backend = config.dsa_backend
+    if model_config.model_type in ("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"):
+        # vLLM's sparse attention defaults these models to a bf16 KV cache.
+        model_config.get_text_config().kv_precision = "bf16" if config.kv_precision == "auto" else config.kv_precision
     if model_config.model_type in ("glm_moe_dsa", "glm5_next", "glm5_next_text"):
         model_config.kv_precision = config.kv_precision
         if config.kv_precision == "auto":
