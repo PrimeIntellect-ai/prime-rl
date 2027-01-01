@@ -11,8 +11,9 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Protocol
 
 import torch
-import torch.nn.functional as F
 from torch.distributed.tensor import DTensor
+
+from prime_rl.trainer.models.kernels.expert_output_rmsnorm import expert_output_rmsnorm
 
 if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
@@ -80,9 +81,7 @@ def apply_expert_output_norm(
     eps: float,
     num_tokens_per_expert: torch.Tensor,
 ) -> torch.Tensor:
-    normalized = F.rms_norm(output.float(), (output.shape[-1],), eps=eps)
-    scale = broadcast_expert_bias(output_norm, num_tokens_per_expert, output.shape[0])
-    return (normalized * scale.float()).to(output.dtype)
+    return expert_output_rmsnorm(output, output_norm, eps, num_tokens_per_expert)
 
 
 class GroupedGemmExpertCompute:
