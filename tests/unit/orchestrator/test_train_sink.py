@@ -30,13 +30,14 @@ from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
+from prime_rl.orchestrator.algo.routing import assign_advantages
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
 from prime_rl.orchestrator.credit import trace_advantage
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
 from prime_rl.orchestrator.utils import episode_group_id, min_fresh_version
 from prime_rl.transports import payload
-from prime_rl.transports.batch.types import MicroBatchPlan, TrainingSample
+from prime_rl.transports.batch.types import PAYLOAD_INFO_KEY, UNVERSIONED, MicroBatchPlan, TrainingSample
 from prime_rl.transports.payload import build_sample, sample_url, wait_for_deletes
 from prime_rl.transports.payload_hook import PayloadHook
 from prime_rl.utils.logger import setup_logger
@@ -240,10 +241,12 @@ def test_stale_queue_releases_trace_without_recounting_arrivals():
     asyncio.run(run())
 
 
-def test_partially_stale_trace_ships_fresh_tokens():
+@pytest.mark.parametrize("seq_len", [3, 4])
+def test_partially_stale_trace_ships_fresh_tokens(seq_len):
     async def run():
         s = sink(batch_size=1)
         s.progress.step = 4
+        s.config.seq_len = seq_len
         t = trace()
         # Unlabelled tokens take the episode's dispatch version.
         t.nodes[2].weight_versions = [
@@ -252,12 +255,103 @@ def test_partially_stale_trace_ships_fresh_tokens():
         ]
         t.nodes[2].loss_weights = {"ref_kl": np.ones(2, dtype=np.float32)}
         batch = await s.add(episode([t], version=1))
+        if seq_len == 3:
+            # The only fresh token was in the truncated suffix.
+            assert batch is None
+            assert not s.pending_batch
+            assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/rollout/dropped"] == 1
+            return
         [sample] = trained(batch, step=4)
         assert sample.mask.tolist() == [False, False, False, True]
         assert sample.ref_kl_weights.tolist() == [0.0, 0.0, 0.0, 1.0]
         # Batch 4 trains on v3: the unlabelled token took dispatch version v1.
         assert sample.staleness.tolist() == [-1, -1, 2, 0]
         assert s.take_rollout_window(force=True).metrics.to_dict()["staleness/token/masked"] == 0.5
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("seq_len", [2, 3])
+def test_constant_grpo_batch_requires_retained_loss_tokens(seq_len):
+    async def run():
+        s = sink(batch_size=2, strict=True, algorithm=GRPOAlgorithm(GRPOAlgoConfig(), clients=None))
+        s.config.seq_len = seq_len
+        s.train_envs.get("test").config.group_size = 2
+        s.progress.step = 4
+        episodes = [episode([trace(reward=reward)], version=3) for reward in (1.0, 0.0)]
+        try:
+            assert await s.add(episodes[0]) is None
+            batch = await s.add(episodes[1])
+            if seq_len == 2:
+                assert batch is None
+                assert not s.pending_batch
+            else:
+                assert batch is not None
+                assert [ref.advantage for ref in batch.samples] == [0.5, -0.5]
+                assert [sample.mask.tolist() for sample in trained(batch, step=4)] == [[False, False, True]] * 2
+        finally:
+            for ep in episodes:
+                HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "legacy", "trainable", "rl", "ref_kl"),
+    [
+        (2, False, {}, {}, {}),
+        (3, False, {1: 1}, {}, {}),
+        (4, False, {1: 1, 3: 1}, {3: 1}, {3: 1}),
+        (3, True, {1: 1, 3: 1}, {3: 1}, {3: 1}),
+    ],
+)
+def test_queued_sample_counts_respect_truncation(seq_len, legacy, trainable, rl, ref_kl):
+    t = trace()
+    t.nodes[1].loss_weights = {"ce": np.ones(1, dtype=np.float32)}
+    t.nodes[2].loss_weights = {
+        "rl": np.array([0.0, 1.0], dtype=np.float32),
+        "ref_kl": np.array([0.0, 1.0], dtype=np.float32),
+    }
+    t.nodes[2].weight_versions = [
+        WeightVersionSpan(version="1", start=0, end=1),
+        WeightVersionSpan(version="3", start=1, end=2),
+    ]
+    ep = episode([t], version=1)
+    try:
+        head = ep.traces[0]
+        if legacy:
+            summary = head.info[PAYLOAD_INFO_KEY]["branches"]["0"]
+            summary.pop("trainable_spans")
+            summary.pop("loss_spans")
+        (sample,) = queued_samples(head, env_name="test", temperature=1.0, policy_start=1, seq_len=seq_len)
+        assert sample.trainable == trainable
+        assert sample.loss == {"rl": rl, "ce": {UNVERSIONED: 1}, "ref_kl": ref_kl}
+        assert sample.has_loss(min_version=2)  # Context-only CE is still eligible.
+    finally:
+        HOOK.discard(ep)
+        wait_for_deletes()
+
+
+@pytest.mark.parametrize("seq_len", [3, 4])
+def test_truncated_token_credit_does_not_admit_zero_advantage_prefix(seq_len):
+    async def run():
+        s = sink(batch_size=1)
+        s.config.seq_len = seq_len
+        ep = episode([trace()])
+        assign_advantages(ep.traces[0], 0, [0.0, 1.0])
+        try:
+            batch = await s.add(ep)
+            if seq_len == 3:
+                assert batch is None
+                assert not s.pending_batch
+            else:
+                assert batch is not None
+                (sample,) = trained(batch, step=1)
+                assert sample.advantages.tolist() == [0.0, 0.0, 0.0, 1.0]
+        finally:
+            HOOK.discard(ep)
+            wait_for_deletes()
 
     asyncio.run(run())
 
@@ -531,6 +625,19 @@ def echo_trace(reward: float) -> vf.Trace:
         ),
     ]
     return base.model_copy(update={"nodes": nodes})
+
+
+def test_multi_turn_prefix_counts_exclude_unsampled_gaps():
+    ep = episode([echo_trace(0.5)], version=3)
+    try:
+        head = ep.traces[0]
+        for seq_len, expected_count in ((4, 2), (5, 2), (6, 3), (7, 4)):
+            (sample,) = queued_samples(head, env_name="test", temperature=1.0, policy_start=3, seq_len=seq_len)
+            assert sample.num_trainable == expected_count
+            assert sample.loss["rl"] == sample.trainable
+    finally:
+        HOOK.discard(ep)
+        wait_for_deletes()
 
 
 @pytest.mark.parametrize(("algorithm_type", "queued"), [(EchoAlgorithm, True), (GRPOAlgorithm, False)])

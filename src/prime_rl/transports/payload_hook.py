@@ -73,6 +73,18 @@ def _version_counts(versions: np.ndarray, selected: np.ndarray) -> dict[str, int
     return {str(int(value)): int(count) for value, count in zip(values, counts)}
 
 
+def _version_spans(versions: np.ndarray, selected: np.ndarray) -> list[list[int]]:
+    """Contiguous selected token ranges as [start, end, policy version], in token order."""
+    positions = np.flatnonzero(selected)
+    if not len(positions):
+        return []
+    labels = versions[positions]
+    breaks = np.flatnonzero((positions[1:] != positions[:-1] + 1) | (labels[1:] != labels[:-1])) + 1
+    starts = np.concatenate(([0], breaks))
+    ends = np.concatenate((breaks, [len(positions)])) - 1
+    return np.column_stack((positions[starts], positions[ends] + 1, labels[starts])).tolist()
+
+
 def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
     """A branch sample as the body an env worker keeps, and the summary the orchestrator
     decides with: its token count, which arrays it holds, and per loss component how many of
@@ -102,14 +114,19 @@ def encode_sample(sample: BranchSample) -> tuple[SampleBody, dict[str, Any]]:
     )
     rl = sample.mask if sample.rl_weights is None else sample.mask & (sample.rl_weights != 0)
     loss = {"rl": _version_counts(sample.versions, rl)}
+    trainable_spans = _version_spans(sample.versions, sample.mask)
+    loss_spans = {"rl": trainable_spans if sample.rl_weights is None else _version_spans(sample.versions, rl)}
     for name, weights in (("ce", sample.ce_weights), ("ref_kl", sample.ref_kl_weights)):
         if weights is not None and weights.any():
             loss[name] = _version_counts(sample.versions, weights != 0)
+            loss_spans[name] = _version_spans(sample.versions, weights != 0)
     summary: dict[str, Any] = {
         "num_tokens": num_tokens,
         "fields": sorted(_fields(body)),
         "trainable": _version_counts(sample.versions, sample.mask),
+        "trainable_spans": trainable_spans,
         "loss": loss,
+        "loss_spans": loss_spans,
     }
     if body.routed_experts is not None:
         summary |= {"routed_shape": body.routed_experts.shape[1:], "routed_dtype": body.routed_experts.dtype}
