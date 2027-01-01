@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from prime_rl.trainer.models.kernels.mxfp4 import fold_blockwise_fp8, mxfp4_quantize, mxfp4_round
+from prime_rl.trainer.models.kernels.mxfp4 import mxfp4_blockwise_fp8, mxfp4_quantize, mxfp4_round
 
 pytestmark = [pytest.mark.gpu, pytest.mark.skipif(not torch.cuda.is_available(), reason="MXFP4 kernels need CUDA")]
 
@@ -53,16 +53,15 @@ def test_mxfp4_quantize_matches_float64_reference():
         assert torch.equal(mxfp4_round(x.cuda()).cpu(), decode(expected_codes, expected_scales).bfloat16())
 
 
-def test_fold_blockwise_fp8_is_exact():
+def test_mxfp4_blockwise_fp8_is_exact():
     generator = torch.Generator(device="cuda").manual_seed(0)
     # 32-element block scales spread over about 14 binades inside each 128 x 128 block
     weight = torch.randn((4, 256, 512), device="cuda", generator=generator)
-    weight = weight * torch.exp2(
-        torch.randint(-6, 7, (4, 256, 16, 1), device="cuda", generator=generator)
-    ).repeat_interleave(32, 2).flatten(2)
-    values = mxfp4_round(weight.bfloat16())
-    for transpose in (False, True):
-        fp8, scale = fold_blockwise_fp8(values, transpose)
+    spread = torch.randint(-6, 7, (4, 256, 16, 1), device="cuda", generator=generator)
+    weight = (weight * torch.exp2(spread).repeat_interleave(32, 2).flatten(2)).bfloat16()
+    values = mxfp4_round(weight).float()
+    natural, transposed = mxfp4_blockwise_fp8(weight, transposed=True)
+    for (fp8, scale), expected in ((natural, values), (transposed, values.transpose(1, 2))):
         e, n, k = fp8.shape
         decoded = fp8.float().view(e, n // 128, 128, k // 128, 128) * scale.view(e, n // 128, 1, k // 128, 1)
-        assert torch.equal(decoded.view(e, n, k), (values.transpose(1, 2) if transpose else values).float())
+        assert torch.equal(decoded.view(e, n, k), expected)

@@ -15,7 +15,7 @@ from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import (
     mx_weight_sf,
     pack_ue8m0_k_major,
 )
-from prime_rl.trainer.models.kernels.mxfp4 import fold_blockwise_fp8, mxfp4_round, quant_rows_e8m0
+from prime_rl.trainer.models.kernels.mxfp4 import mxfp4_blockwise_fp8, mxfp4_round, quant_rows_e8m0
 from prime_rl.trainer.models.layers.activations import Activation, ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master, MegaMoeMXFP8Weight
@@ -521,19 +521,18 @@ def mega_moe_backward_nvfp4(
 
 # MXFP4 (SM90): the engines' online MXFP4 expert weights (`mxfp4_quantize`), with FP8 activations scaled by a power of
 # two per 1 x 128 (`mxfp4`) or bf16 activations (`mxfp4_a16`). The FP8 kernels read the weights folded exactly into
-# E4M3 (`fold_blockwise_fp8`), and the backward runs the SM90 blockwise-FP8 kernels on those same weights.
+# E4M3 (`mxfp4_blockwise_fp8`), and the backward runs the SM90 blockwise-FP8 kernels on those same weights.
 
 
 def mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward: bool) -> MegaMoeFP8ExpertWeights:
     """`MegaMoeFP8ExpertWeights` holding the MXFP4 quantization of the weights."""
-    gate_up, down = mxfp4_round(gate_up_proj), mxfp4_round(down_proj)
     if not for_backward:
-        return MegaMoeFP8ExpertWeights(
-            l1=fold_blockwise_fp8(gate_up), l2=fold_blockwise_fp8(down), l2_t=None, l1_t=None
-        )
-    l1 = fold_blockwise_fp8(gate_up)
-    l1_t = (l1[0].transpose(1, 2).contiguous(), l1[1].transpose(1, 2).contiguous())
-    return MegaMoeFP8ExpertWeights(l1=l1, l2=None, l2_t=fold_blockwise_fp8(down, transpose=True), l1_t=l1_t)
+        l1, _ = mxfp4_blockwise_fp8(gate_up_proj)
+        l2, _ = mxfp4_blockwise_fp8(down_proj)
+        return MegaMoeFP8ExpertWeights(l1=l1, l2=l2, l2_t=None, l1_t=None)
+    l1, l1_t = mxfp4_blockwise_fp8(gate_up_proj, transposed=True)
+    _, l2_t = mxfp4_blockwise_fp8(down_proj, natural=False, transposed=True)
+    return MegaMoeFP8ExpertWeights(l1=l1, l2=None, l2_t=l2_t, l1_t=l1_t)
 
 
 def mega_moe_forward_mxfp4(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):

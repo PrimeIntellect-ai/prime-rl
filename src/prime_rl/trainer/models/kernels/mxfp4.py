@@ -2,9 +2,9 @@
 the smallest power-of-two scale s such that |x| / s <= 6 (from the FP32 bits of the block's max, scales >= 2^-126),
 and the values rounded to nearest, ties to even, on the E2M1 grid, with +0 for every zero.
 
-`mxfp4_round` returns the decoded values, which are exact in bf16, for the kernels that compute with them;
-`mxfp4_quantize` returns the codes and E8M0 scales themselves. `fold_blockwise_fp8` holds the decoded values exactly as
-the SM90 FP8 kernels' weights, and `quant_rows_e8m0` casts the activations those kernels read."""
+`mxfp4_round` returns the decoded values, which are exact in bf16, for the kernels that compute with them, and
+`mxfp4_quantize` the codes and E8M0 scales themselves. `mxfp4_blockwise_fp8` holds the decoded values exactly as the
+SM90 FP8 kernels' weights, and `quant_rows_e8m0` casts the activations those kernels read."""
 
 import torch
 import triton
@@ -15,46 +15,69 @@ _BLOCKS_PER_PROGRAM = 64
 
 
 @triton.jit
+def _quantize_blocks(x):
+    """``x`` ``[R, 32]`` FP32, one MXFP4 block per row: ``(decoded values, codes, biased E8M0 exponents)``."""
+    amax = tl.max(tl.abs(x), axis=1)
+    # The smallest s = 2^(e - 127) with amax / s <= 6, e >= 1: the exponent of amax / 4, plus one when its mantissa is
+    # above 1.5 (the carry of adding 0x7FFFFF - 0x400000 to the FP32 bits)
+    bits = amax.to(tl.int32, bitcast=True) & 0x7FFFFFFF
+    e = tl.maximum((bits + 0x7FFFFF - 0x400000) >> 23, 3) - 2
+    v = x * ((254 - e) << 23).to(tl.float32, bitcast=True)[:, None]  # x / s, exact
+    a = tl.abs(v)
+    # Nearest of {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even code: one step per midpoint passed (0.25, 1.25, 2.5 and
+    # 5 round down, 0.75, 1.75 and 3.5 up)
+    code = (
+        (a > 0.25).to(tl.int32)
+        + (a >= 0.75).to(tl.int32)
+        + (a > 1.25).to(tl.int32)
+        + (a >= 1.75).to(tl.int32)
+        + (a > 2.5).to(tl.int32)
+        + (a >= 3.5).to(tl.int32)
+        + (a > 5.0).to(tl.int32)
+    )
+    magnitude = tl.where(code < 4, code.to(tl.float32) * 0.5, (code - 2 + (code == 7).to(tl.int32)).to(tl.float32))
+    negative = (v < 0) & (code > 0)
+    decoded = tl.where(negative, -magnitude, magnitude) * (e << 23).to(tl.float32, bitcast=True)[:, None]
+    return decoded, code + tl.where(negative, 8, 0), e
+
+
+@triton.jit
 def _mxfp4_kernel(x_ptr, y_ptr, codes_ptr, scales_ptr, num_blocks, WRITE_CODES: tl.constexpr, BLOCKS: tl.constexpr):
     rows = tl.program_id(0) * BLOCKS + tl.arange(0, BLOCKS)
     in_range = rows < num_blocks
     offsets = rows[:, None].to(tl.int64) * 32 + tl.arange(0, 32)[None, :]
     x = tl.load(x_ptr + offsets, mask=in_range[:, None], other=0.0).to(tl.float32)
-    amax = tl.max(tl.abs(x), axis=1)
-    # Biased E8M0 exponent of the smallest s = 2^(e - 127) with amax / s <= 6, at least 1: the exponent of amax / 4,
-    # plus one when its mantissa is above 1.5 (the carry of adding 0x7FFFFF - 0x400000 to the FP32 bits)
-    bits = amax.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-    e = tl.maximum((bits + 0x7FFFFF - 0x400000) >> 23, 3) - 2
-    inv = ((254 - e) << 23).to(tl.float32, bitcast=True)  # 2^(127 - e), exact
-    scale = (e << 23).to(tl.float32, bitcast=True)  # 2^(e - 127)
-    v = x * inv[:, None]
-    a = tl.abs(v)
-    # Round to nearest on {0, 0.5, 1, 1.5, 2, 3, 4, 6}, ties to the even code: the midpoints 0.25 (-> 0), 0.75 (-> 1.0),
-    # 1.25 (-> 1.0), 1.75 (-> 2), 2.5 (-> 2), 3.5 (-> 4) and 5 (-> 4)
-    code = tl.where(
-        a <= 0.25,
-        0,
-        tl.where(
-            a < 0.75,
-            1,
-            tl.where(
-                a <= 1.25,
-                2,
-                tl.where(a < 1.75, 3, tl.where(a <= 2.5, 4, tl.where(a < 3.5, 5, tl.where(a <= 5.0, 6, 7)))),
-            ),
-        ),
-    )
-    mag = tl.where(
-        code < 4,
-        code.to(tl.float32) * 0.5,
-        tl.where(code == 4, 2.0, tl.where(code == 5, 3.0, tl.where(code == 6, 4.0, 6.0))),
-    )
-    negative = (v < 0) & (code > 0)
-    y = tl.where(negative, -mag, mag) * scale[:, None]
-    tl.store(y_ptr + offsets, y.to(y_ptr.dtype.element_ty), mask=in_range[:, None])
+    decoded, codes, e = _quantize_blocks(x)
+    tl.store(y_ptr + offsets, decoded.to(y_ptr.dtype.element_ty), mask=in_range[:, None])
     if WRITE_CODES:
-        tl.store(codes_ptr + offsets, (code + tl.where(negative, 8, 0)).to(tl.uint8), mask=in_range[:, None])
+        tl.store(codes_ptr + offsets, codes.to(tl.uint8), mask=in_range[:, None])
         tl.store(scales_ptr + rows, e.to(tl.uint8), mask=in_range)
+
+
+@triton.jit
+def _mxfp4_blockwise_fp8_kernel(
+    w_ptr, q_ptr, s_ptr, qt_ptr, st_ptr, N, K, NATURAL: tl.constexpr, TRANSPOSED: tl.constexpr
+):
+    expert, n_tile, k_tile = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+    rows = n_tile * 128 + tl.arange(0, 128)
+    cols = k_tile * 128 + tl.arange(0, 128)
+    base = expert.to(tl.int64) * N * K
+    w = tl.load(w_ptr + base + rows[:, None] * K + cols[None, :]).to(tl.float32)
+    decoded, _, _ = _quantize_blocks(tl.reshape(w, (512, 32)))
+    decoded = tl.reshape(decoded, (128, 128))
+    # The tile max is 1 or 1.5 times 2^(p - 127) (p its biased exponent): the scale 2^(p - 8 - 127) puts it at 256 or
+    # 384, and every value whose 32-block scale is within 14 binades of the largest stays exact in E4M3
+    p = (tl.max(tl.max(tl.abs(decoded), axis=1), axis=0).to(tl.int32, bitcast=True) >> 23) & 0xFF
+    s = tl.maximum(p - 8, 1)
+    q = (decoded * ((254 - s) << 23).to(tl.float32, bitcast=True)).to(tl.float8e4nv)
+    scale = (s << 23).to(tl.float32, bitcast=True)
+    n_tiles, k_tiles = N // 128, K // 128
+    if NATURAL:
+        tl.store(q_ptr + base + rows[:, None] * K + cols[None, :], q)
+        tl.store(s_ptr + (expert * n_tiles + n_tile) * k_tiles + k_tile, scale)
+    if TRANSPOSED:
+        tl.store(qt_ptr + base + rows[:, None] + cols[None, :] * N, q)
+        tl.store(st_ptr + (expert * k_tiles + k_tile) * n_tiles + n_tile, scale)
 
 
 def _run(x: torch.Tensor, write_codes: bool):
@@ -86,21 +109,24 @@ def mxfp4_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return codes, scales
 
 
-def fold_blockwise_fp8(w: torch.Tensor, transpose: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
-    """MXFP4 values ``w`` ``[E, N, K]`` (`mxfp4_round`) in the layout of `deep_gemm.quantize_weight_blockwise_fp8`: E4M3
-    with one FP32 scale per 128 x 128 block, here the power of two that puts the block's max at 256 or 384. Every
-    value is exact when the block's 32-element MXFP4 scales lie within 14 binades of its largest (smaller values
-    round). ``transpose`` returns ``w.transpose(1, 2)`` folded."""
+def mxfp4_blockwise_fp8(w: torch.Tensor, natural: bool = True, transposed: bool = False):
+    """``w`` ``[E, N, K]`` quantized to MXFP4 along K, in the layout of `deep_gemm.quantize_weight_blockwise_fp8`: E4M3
+    ``[E, N, K]`` with one power-of-two FP32 scale per 128 x 128 block (``[E, N / 128, K / 128]``), exact for every
+    value whose 32-element scale is within 14 binades of the block's largest. ``(natural, transposed)``, each
+    ``(values, scales)`` or None: ``transposed`` is ``w.transpose(1, 2)``'s (``[E, K, N]``, ``[E, K / 128, N / 128]``)."""
     e, n, k = w.shape
-    blocks = w.float().view(e, n // 128, 128, k // 128, 128)
-    # MXFP4 maxima are 1 or 1.5 times a power of two 2^(p - 1), p from frexp
-    _, exponent = torch.frexp(blocks.abs().amax(dim=(2, 4), keepdim=True))
-    scale = torch.ldexp(torch.ones_like(exponent, dtype=torch.float32), exponent - 9)
-    values = (blocks / scale).to(torch.float8_e4m3fn).view(e, n, k)
-    scale = scale.view(e, n // 128, k // 128)
-    if transpose:
-        return values.transpose(1, 2).contiguous(), scale.transpose(1, 2).contiguous()
-    return values, scale
+    if n % 128 or k % 128:
+        raise ValueError(f"128 x 128 blocks need both weight dims to be multiples of 128, got {tuple(w.shape)}")
+    w = w.to(torch.bfloat16).contiguous()
+    fp8, fp32 = torch.float8_e4m3fn, torch.float32
+    q = torch.empty((e, n, k), dtype=fp8, device=w.device)
+    s = torch.empty((e, n // 128, k // 128), dtype=fp32, device=w.device)
+    qt = torch.empty((e, k, n), dtype=fp8, device=w.device) if transposed else q
+    st = torch.empty((e, k // 128, n // 128), dtype=fp32, device=w.device) if transposed else s
+    _mxfp4_blockwise_fp8_kernel[(e, n // 128, k // 128)](
+        w, q, s, qt, st, n, k, NATURAL=natural, TRANSPOSED=transposed, num_warps=8
+    )
+    return (q, s) if natural else None, (qt, st) if transposed else None
 
 
 def quant_rows_e8m0(x: torch.Tensor, block: int = 128) -> tuple[torch.Tensor, torch.Tensor]:
