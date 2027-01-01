@@ -322,6 +322,11 @@ class MoERuntimeConfig(BaseConfig):
     dispatch: MoEDispatchConfig = TorchMoEDispatchConfig()
     """How routed tokens move to and from the expert-parallel ranks."""
 
+    router_precision: Literal["fp32", "bf16"] = "fp32"
+    """Precision of the router logits and routing weights. ``bf16`` rounds both to bf16, with a straight-through
+    gradient, as vLLM computes them for models whose gate runs in bf16 (Qwen3.5/3.6 and Qwen4 MoE: a bf16 gate GEMM and
+    bf16 routing weights in the fused MoE) and as their reference implementations do."""
+
     @model_validator(mode="after")
     def fp8_gathered_requirements(self):
         if not (isinstance(self.compute, DeepGemmFP8MoEComputeConfig) and self.compute.backend == "gathered"):
