@@ -155,6 +155,8 @@ class GroupState:
     emitted: int = 0
     policy_version_at_start: int = 0
     group_id: uuid.UUID | None = None
+    sampling: vf.SamplingConfig | None = None
+    """Pinned sampling for this train group, including across checkpoint resume."""
 
 
 @dataclass

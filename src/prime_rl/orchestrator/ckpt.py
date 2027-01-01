@@ -432,7 +432,11 @@ def _dump_episode(episode: EpisodeHead) -> dict:
 
 def _dump_group(group: GroupState) -> dict:
     """A group's fields, its task as the wire data an env worker gets (``Env.build_task``)."""
-    return {**vars(group), "task": group.task.data.model_dump(mode="json")}
+    return {
+        **vars(group),
+        "task": group.task.data.model_dump(mode="json"),
+        "sampling": group.sampling.model_dump(mode="json", exclude_unset=True) if group.sampling is not None else None,
+    }
 
 
 def _dump_sample(sample: QueuedSample | SampleRef) -> QueuedSample | SampleRef:

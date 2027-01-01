@@ -19,6 +19,7 @@ from prime_rl.configs.blocks.algorithm import GRPOAlgoConfig
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig
 from prime_rl.configs.components.orchestrator.curriculum import CurriculumConfig
+from prime_rl.configs.components.orchestrator.sources import TrainSourceConfig
 from prime_rl.env.heads import EpisodeHead, recorded_head
 from prime_rl.env.types import RestoreRef
 from prime_rl.orchestrator import orchestrator as orchestrator_module
@@ -39,7 +40,7 @@ from prime_rl.orchestrator.ckpt import (
     write_state,
 )
 from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMetrics
-from prime_rl.orchestrator.envs import Env
+from prime_rl.orchestrator.envs import Env, TrainEnv
 from prime_rl.orchestrator.orchestrator import Orchestrator
 from prime_rl.orchestrator.step_loop import Phase, StepLoop
 from prime_rl.orchestrator.train_sink import TrainSink
@@ -229,11 +230,20 @@ class EnvTask(vf.Task[EnvData, vf.State, EnvTaskConfig]):
     """A task type that only its env defines."""
 
 
-def test_a_resumed_group_gets_its_envs_own_task_back(tmp_path):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_a_resumed_group_gets_its_envs_own_task_back(tmp_path, legacy):
     task = EnvTask(EnvData(idx=3, prompt="task 3", answer=7), EnvTaskConfig(strict=True))
     saved = dataclasses.replace(group(to_schedule=1), task=task)
     removed = dataclasses.replace(saved, env_name="removed", group_id=uuid.uuid4())
     write_open_work(open_work(groups=[saved, removed]), tmp_path)
+    if legacy:
+        checkpoint = tmp_path / "open_work.pkl"
+        with checkpoint.open("rb") as f:
+            dumped = pickle.load(f)
+        for item in dumped["groups"]:
+            item.pop("sampling")
+        with checkpoint.open("wb") as f:
+            pickle.dump(dumped, f)
 
     env = Env(SimpleNamespace(env=SimpleNamespace(taskset=SimpleNamespace(task=task.config))), [])
     env.task_cls = EnvTask
@@ -814,6 +824,103 @@ def test_the_orchestrator_saves_and_resumes_its_unshipped_work(tmp_path):
         resumed.train_source = o.train_source
         resumed.concurrency = o.concurrency
         assert resumed.open_work({})["batch"] is resumed.step_loop.batch
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("resume_temperature", [1.5, 0.8])
+def test_rollout_checkpoint_preserves_sampling_for_open_and_finished_groups(tmp_path, resume_temperature):
+    def config(temperature):
+        return TrainSourceConfig(
+            name="test",
+            env={"taskset": {"id": "harbor"}},
+            sampling={"temperature": temperature, "max_completion_tokens": 64 if temperature == 0.5 else 128},
+        )
+
+    def make_env(temperature):
+        source = config(temperature)
+        env = TrainEnv(source, [], FakeEnv().clients, None, Algorithm(source.algo, None))
+        calls = []
+
+        async def run(**kwargs):
+            calls.append(kwargs)
+            head = episode([trace()], group=kwargs["group_id"])
+            task = env.build_task(kwargs["task_data"])
+            head.task.key, head.task.hash = task.key, task.hash
+            return head
+
+        env.run = run
+        return env, calls
+
+    def make_orchestrator(env, sizes):
+        o = orchestrator()
+        o.resume_step = 3
+        o.train_envs = SimpleNamespace(names=["test"], get=lambda name: env)
+        o.train_sink = sink(group_size=sizes.get)
+        o.train_sink.train_envs = o.train_envs
+        o.dispatcher = dispatcher(env)
+        o.dispatcher.queued_train_rollouts = o.dispatcher.finished_train_rollouts = 0
+        o.train_source = SimpleNamespace(open_groups={}, reopened=[], adopt_open_groups=lambda *args: None)
+        o.concurrency = SimpleNamespace(max_inflight=8)
+        return o
+
+    async def finish(d, task):
+        head = await task
+        meta = d.inflight.pop(task)
+        await d.emit_episode(meta, d.groups[meta.group_id], head)
+        return d.out_q.get_nowait()
+
+    async def dispatch(d, g, resumed=False):
+        d.groups[g.group_id] = g
+        assert await d.schedule_group_episode(g.group_id, g, resumed=resumed)
+        return next(task for task, meta in d.inflight.items() if meta.group_id == g.group_id)
+
+    async def run():
+        env, calls = make_env(0.5)
+        old = dataclasses.replace(group(to_schedule=2), target_episodes=2)
+        staged = dataclasses.replace(group(to_schedule=1), step=4, target_episodes=1)
+        fresh = dataclasses.replace(group(to_schedule=1), step=4, target_episodes=1)
+        sizes = {str(g.group_id): g.target_episodes for g in (old, staged, fresh)}
+        o = make_orchestrator(env, sizes)
+
+        first = await finish(o.dispatcher, await dispatch(o.dispatcher, old))
+        assert calls[-1]["sampling"].temperature == 0.5
+        await o.train_sink.add(first)
+        env.reconfigure(config(1.5), step=4)
+        o.staged.append(await finish(o.dispatcher, await dispatch(o.dispatcher, staged)))
+        assert calls[-1]["sampling"].temperature == 1.5
+
+        # The older group's last episode is in flight when the checkpoint is taken.
+        task = await dispatch(o.dispatcher, old)
+        restore = restore_ref("old")
+        work = o.open_work({o.dispatcher.inflight[task].dispatch_id: restore})
+        write_open_work(work, tmp_path)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+        env, calls = make_env(resume_temperature)
+        resumed = make_orchestrator(env, sizes)
+        resumed.resume_open_work(read_open_work(tmp_path, "file:///arrays"))
+
+        restored_group = resumed.dispatcher.groups[old.group_id]
+        last = await finish(resumed.dispatcher, await dispatch(resumed.dispatcher, restored_group, resumed=True))
+        assert calls[-1]["restore"] == restore.path
+        assert calls[-1]["sampling"].temperature == 0.5
+        assert calls[-1]["sampling"].max_tokens == 64
+        await resumed.train_sink.add(last)
+        await resumed.train_sink.add(resumed.staged.popleft())
+        new = await finish(resumed.dispatcher, await dispatch(resumed.dispatcher, fresh))
+        assert calls[-1]["sampling"].temperature == resume_temperature
+        assert calls[-1]["sampling"].max_tokens == 128
+        await resumed.train_sink.add(new)
+
+        temperatures = {
+            trace_id: [sample.ref.temperature for sample in samples]
+            for trace_id, samples in resumed.train_sink.pending_batch.items()
+        }
+        assert temperatures[first.traces[0].id] == [0.5]
+        assert temperatures[last.traces[0].id] == [0.5]
+        assert sorted(temperatures.values()) == sorted([[0.5], [0.5], [1.5], [resume_temperature]])
 
     asyncio.run(run())
 

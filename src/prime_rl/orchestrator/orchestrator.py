@@ -1385,7 +1385,16 @@ class Orchestrator:
         self.train_sink.load_state_dict(work["sink"])
         self.train_source.adopt_open_groups(work["open_groups"], work["reopened"])
         groups = [
-            GroupState(**{**group, "task": self.train_envs.get(group["env_name"]).build_task(group["task"])})
+            GroupState(
+                **{
+                    **group,
+                    "task": self.train_envs.get(group["env_name"]).build_task(group["task"]),
+                    # TODO(0.16.0): require the pinned sampling saved by rollout checkpoints.
+                    "sampling": vf.SamplingConfig.model_validate(sampling)
+                    if (sampling := group.get("sampling")) is not None
+                    else None,
+                }
+            )
             for group in work["groups"]
             if group["env_name"] in names
         ]

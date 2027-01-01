@@ -122,6 +122,8 @@ class EpisodeHead(BaseModel):
     task: TaskHead
     group: vf.GroupInfo | None = None
     run: RunInfo | None = None
+    sampling_temperature: float | None = None
+    """Temperature used at dispatch, retained until training (including checkpoint resume)."""
     ok: bool = False
     errors: list[Error] = Field(default_factory=list)
     traces: list[TraceHead] = Field(default_factory=list)
