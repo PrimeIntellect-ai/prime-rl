@@ -1,9 +1,8 @@
 """MXFP4 routed experts on Hopper with the numerics the trainer reproduces.
 
-vLLM's online MXFP4 method quantizes expert weights with its Triton quantizer, whose E8M0 scale rounds the block max
-to the nearest power of two (so the largest values can saturate) and which keeps negative zeros. On sm90 this swaps in
-prime-kernels' quantizer: the smallest power-of-two scale that holds the block max, round to nearest even, every zero
-stored as +0. The trainer's MXFP4 experts quantize the same way, byte for byte.
+vLLM's online MXFP4 method quantizes expert weights with a Triton kernel per expert, and its codes keep negative zeros.
+On sm90 this swaps in prime-kernels' quantizer: the same scales and decoded values as vLLM, every zero stored as +0,
+all experts in one launch. The trainer's MXFP4 experts quantize the same way, byte for byte.
 """
 
 import torch
