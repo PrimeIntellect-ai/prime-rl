@@ -30,3 +30,17 @@ def patch_mxfp4_expert_quantizer() -> None:
 
     quantize_mxfp4_moe_weight._prime_rl_hopper = True
     online_mxfp4._quantize_mxfp4_moe_weight = quantize_mxfp4_moe_weight
+
+
+def patch_humming_locks_across_reloads() -> None:
+    """Keep the Humming MoE kernels' lock tensor across weight reloads.
+
+    Every post-load rerun (a weight update) builds a new experts object, and captured CUDA graphs read the tensors of
+    the first one. Humming's experts allocate a lock tensor for their split-K kernels but do not list it in
+    `kept_constants`, so after a reload the graphs spin on the freed locks and the engine hangs. Listed, the rerun
+    refills the first lock tensor in place (all zeros, as between kernels).
+    """
+    from vllm.model_executor.layers.fused_moe.experts.fused_humming_moe import HummingExpertsBase
+
+    if "locks" not in HummingExpertsBase.kept_constants:
+        HummingExpertsBase.kept_constants = (*HummingExpertsBase.kept_constants, "locks")

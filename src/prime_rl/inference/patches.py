@@ -16,7 +16,7 @@ def apply_shared_vllm_patches():
     from vllm.tokenizers.registry import TokenizerRegistry
 
     from prime_rl.inference.vllm.gpt_oss_weight_loading import patch_gpt_oss_weight_loading
-    from prime_rl.inference.vllm.mxfp4_experts import patch_mxfp4_expert_quantizer
+    from prime_rl.inference.vllm.mxfp4_experts import patch_humming_locks_across_reloads, patch_mxfp4_expert_quantizer
     from prime_rl.inference.vllm.qwen4_compat import patch_qwen4_moe
     from prime_rl.inference.vllm.qwen38_weight_loading import patch_qwen38_weight_loading, patch_shared_ple_capture
     from prime_rl.inference.vllm.routes_in_kv import monkey_patch_routed_experts_in_kv_cache, routes_in_kv_enabled
@@ -31,6 +31,7 @@ def apply_shared_vllm_patches():
     patch_shared_ple_capture()
     patch_qwen4_moe()
     patch_mxfp4_expert_quantizer()
+    patch_humming_locks_across_reloads()
     _patch_fi1s_cutedsl()
     _patch_qwen4_mtp_aux_output()
     _patch_lora_key_prefix()
