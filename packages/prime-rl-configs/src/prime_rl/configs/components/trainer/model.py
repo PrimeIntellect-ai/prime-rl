@@ -186,7 +186,47 @@ class MXFP8Config(QuantizedLinearConfig):
     """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
 
 
-QuantizationConfig: TypeAlias = Annotated[FP8Config | MXFP8Config, Field(discriminator="type")]
+class NVFP4Config(BaseConfig):
+    """Replace dense linear modules with NVFP4 linears matching the engines' online NVFP4 per-token linear
+    (``quantization_config.linear = {weight = "nvfp4", activation = "nvfp4_per_token"}``, SM100): NVFP4 forward on the
+    FP4 tensor cores, MXFP8 backward on the forward's NVFP4 operands. Keep ``ignore_patterns`` in step with the
+    engines' ``quantization_config.ignore``."""
+
+    type: Literal["nvfp4"] = "nvfp4"
+
+    four_over_six: bool = False
+    """Pick each activation block's scale with 4/6, as the engines do with ``FLASHINFER_NVFP4_4OVER6=1``."""
+
+    ignore_patterns: list[str] = [
+        *_DEFAULT_FP8_IGNORE_PATTERNS,
+        "hyper_connection",
+        r"\.ple\.",
+        "indexer",
+        "visual",
+    ]
+    """Dense linear module names kept in bf16: routers and gates, lm_head, hyper-connections, n-gram position
+    learning, sparse-attention indexers and vision."""
+
+    extra_ignore_patterns: list[str] = []
+    """Patterns appended to `ignore_patterns`, to exclude model-specific modules while keeping the defaults."""
+
+    scale_groups: list[list[str]] = [
+        ["q_proj", "k_proj", "v_proj"],
+        ["gate_proj", "up_proj"],
+        ["in_proj_qkv", "in_proj_z"],
+    ]
+    """Sibling linears the engines fuse into one layer and quantize with one weight scale; they share it here."""
+
+    @property
+    def flashinfer_env(self) -> dict[str, str]:
+        """FlashInfer quantizer settings the trainer and the engines share: IEEE division, 4/6 on or off."""
+        return {
+            "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH": "1",
+            "FLASHINFER_NVFP4_4OVER6": "1" if self.four_over_six else "0",
+        }
+
+
+QuantizationConfig: TypeAlias = Annotated[FP8Config | MXFP8Config | NVFP4Config, Field(discriminator="type")]
 
 
 class ScratchInit(BaseConfig):
