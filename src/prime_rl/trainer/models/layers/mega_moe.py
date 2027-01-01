@@ -46,7 +46,7 @@ _REQUIRED_KERNELS: dict[str, tuple[str, ...]] = {
         "nvfp4_weights_to_mxfp8_rows",
     ),
     "mxfp4": ("fp8_mega_moe", "fp8_mega_moe_backward"),
-    "mxfp4_a16": ("bf16_mega_moe", "fp8_mega_moe_backward"),
+    "mxfp4_a16": ("bf16_mega_moe", "bf16_mega_moe_backward"),
 }
 _MIN_CAPABILITY: dict[str, tuple[int, int]] = {
     "bf16": (9, 0),
@@ -519,9 +519,10 @@ def mega_moe_backward_nvfp4(
     return dx, dw1, dw2, dtopk
 
 
-# MXFP4 (SM90): the engines' online MXFP4 expert weights (`mxfp4_quantize`), with FP8 activations scaled by a power of
-# two per 1 x 128 (`mxfp4`) or bf16 activations (`mxfp4_a16`). The FP8 kernels read the weights folded exactly into
-# E4M3 (`mxfp4_blockwise_fp8`), and the backward runs the SM90 blockwise-FP8 kernels on those same weights.
+# MXFP4 (SM90): the engines' online MXFP4 expert weights (`mxfp4_quantize`). `mxfp4` runs FP8 activations scaled by a
+# power of two per 1 x 128 and the blockwise-FP8 backward, the FP8 kernels reading the weights folded exactly into E4M3
+# (`mxfp4_blockwise_fp8`); `mxfp4_a16` runs the bf16 kernels both ways on the weights decoded (exact in bf16). Both
+# backwards run on the forward's weights (the straight-through estimator).
 
 
 def mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward: bool) -> MegaMoeFP8ExpertWeights:
@@ -552,6 +553,13 @@ def mega_moe_forward_mxfp4_a16(x, topk_idx, topk_weights, gate_up_proj, down_pro
     return mega_moe_forward_bf16(x, topk_idx, topk_weights, gate_up, down, buffer, activation_clamp)
 
 
+def mega_moe_backward_mxfp4_a16(
+    dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp
+):
+    gate_up, down = mxfp4_round(gate_up_proj), mxfp4_round(down_proj)
+    return mega_moe_backward_bf16(dy, x, topk_idx, topk_weights, gate_up, down, buffer, dw_dtype, activation_clamp)
+
+
 def mega_moe_backward_mxfp4(dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp):
     weights = mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward=True)
     return _fp8_backward(dy, x, topk_idx, topk_weights, weights, buffer, dw_dtype, activation_clamp)
@@ -565,7 +573,7 @@ MEGA_MOE_IMPLS: dict[str, tuple[Callable, Callable]] = {
     "fp8_bwd": (mega_moe_forward_bf16, mega_moe_backward_fp8),
     "nvfp4": (mega_moe_forward_nvfp4, mega_moe_backward_nvfp4),
     "mxfp4": (mega_moe_forward_mxfp4, mega_moe_backward_mxfp4),
-    "mxfp4_a16": (mega_moe_forward_mxfp4_a16, mega_moe_backward_mxfp4),
+    "mxfp4_a16": (mega_moe_forward_mxfp4_a16, mega_moe_backward_mxfp4_a16),
 }
 
 

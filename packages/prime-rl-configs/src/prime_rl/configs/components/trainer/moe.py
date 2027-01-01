@@ -239,7 +239,8 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     weight scales), MXFP8 backward on the forward's NVFP4 operands (SM100). In ``rl`` the engines must run that MoE
     quantization with the same ``four_over_six``. ``mxfp4``: MXFP4 weights (E8M0 scale per 32 along the input dim,
     rounded up so no value clips; round to nearest even) with FP8 activations scaled by a power of two per 128,
-    blockwise FP8 backward on the forward's MXFP4 weights (SM90). ``mxfp4_a16``: the same with BF16 activations."""
+    blockwise FP8 backward on the forward's MXFP4 weights (SM90). ``mxfp4_a16``: the same MXFP4 weights with BF16
+    activations, BF16 forward and backward (SM90)."""
 
     four_over_six: bool = False
     """``nvfp4`` only: choose each activation block's scale with 4/6, as FlashInfer's ``FLASHINFER_NVFP4_4OVER6``."""
@@ -257,8 +258,8 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
     ``llep``, whose weight copies run next to the grid, and 16 without."""
 
     llep: MegaMoeLLEPConfig | None = None
-    """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"`` or ``"mxfp4"``
-    (SM90), ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
+    """Balance imbalanced routing with least-loaded expert parallelism. Requires ``precision = "bf16"``, ``"mxfp4"`` or
+    ``"mxfp4_a16"`` (SM90), ``"mxfp8"``, ``"mxfp8_qat"`` or ``"nvfp4"`` (SM100)."""
 
     quantized_all_gather: bool = False
     """``mxfp8`` only: FSDP all-gathers the routed experts' weights as the MXFP8 operands the kernels read (scaled along
@@ -269,10 +270,17 @@ class MegaMoeMoEDispatchConfig(BaseConfig):
 
     @model_validator(mode="after")
     def validate_llep_precision(self):
-        if self.llep is not None and self.precision not in ("bf16", "mxfp4", "mxfp8", "mxfp8_qat", "nvfp4"):
+        if self.llep is not None and self.precision not in (
+            "bf16",
+            "mxfp4",
+            "mxfp4_a16",
+            "mxfp8",
+            "mxfp8_qat",
+            "nvfp4",
+        ):
             raise ValueError(
-                "model.moe.dispatch.llep requires model.moe.dispatch.precision 'bf16', 'mxfp4', 'mxfp8', 'mxfp8_qat' "
-                "or 'nvfp4'."
+                "model.moe.dispatch.llep requires model.moe.dispatch.precision 'bf16', 'mxfp4', 'mxfp4_a16', 'mxfp8', "
+                "'mxfp8_qat' or 'nvfp4'."
             )
         return self
 
