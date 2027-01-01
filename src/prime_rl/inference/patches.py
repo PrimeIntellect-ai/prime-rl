@@ -1306,22 +1306,23 @@ def monkey_patch_keep_prefix_cache_across_lora_updates():
 def _patch_qwen35_moe_lora_format():
     """Force Qwen3.5-MoE onto vLLM's 2D per-expert LoRA format.
 
-    vLLM 0.24.0 still defaults ``Qwen3_5MoeForConditionalGeneration.is_3d_moe_weight = True``,
+    vLLM defaults ``Qwen3_5MoeForConditionalGeneration.is_3d_moe_weight = True``,
     which makes the LoRA loader expect 3D stacked-expert adapters
     (``base_layer.lora_{A,B}.weight`` / ``lora_{A,B}.weight``, experts folded into the
     rank dim; see ``_stack_moe_lora_weights``). Our trainer instead emits the 2D
     per-expert layout (``{expert_id}.gate_proj.lora_A.weight`` ...) from
     ``LoRAGroupedExperts.adapter_state_dict`` -- vLLM only consults that layout
     when ``is_3d_moe_weight`` is False (or ``enable_mixed_moe_lora_format=True``).
-    Without this override the adapters fail to load with key/shape mismatches.
+    Without this override, ``_patch_lora_key_prefix`` lets the 2D keys pass validation
+    and vLLM silently skips routed-expert LoRA weights.
 
-    The rest of the old Qwen3.5 LoRA shim (the in_proj_qkvz packed-mapping fix and the
-    N-slice ``can_replace_layer`` / ``slice_lora_a`` generalizations for vllm#36372) is
-    handled natively by 0.23.0 and was dropped. Remove this too once we either adopt the
-    3D stacked save format (like gpt-oss) or start the engine with
+    Import from ``vllm.models.qwen3_5`` (the registry entry point that selects the
+    active platform class, e.g. ``nvidia/model.py`` on CUDA) rather than the legacy
+    ``vllm.model_executor.models.qwen3_5`` fallback. Remove this once we either adopt
+    the 3D stacked save format (like gpt-oss) or start the engine with
     ``enable_mixed_moe_lora_format=True``.
     """
-    from vllm.model_executor.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
+    from vllm.models.qwen3_5 import Qwen3_5MoeForConditionalGeneration
 
     Qwen3_5MoeForConditionalGeneration.is_3d_moe_weight = False
 
