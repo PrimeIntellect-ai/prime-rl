@@ -15,12 +15,10 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
-import triton
 from rich import print as rich_print
 from rich.text import Text
 from torch import Tensor, nn
 from torch.distributed.tensor import DTensor
-from transformers.tokenization_utils import PreTrainedTokenizer
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
 from prime_rl.control.controller import Controller
@@ -31,6 +29,8 @@ from prime_rl.utils.logger import format_time, get_logger
 from prime_rl.utils.pathing import get_ckpt_dir
 
 if TYPE_CHECKING:
+    from transformers.tokenization_utils import PreTrainedTokenizer
+
     from prime_rl.trainer.optim import GradientOffloadManager
 
 DEFAULT_TIMEOUT = timedelta(seconds=600)
@@ -53,6 +53,8 @@ class GarbageCollection:
     """
 
     def __init__(self, interval: int = 50):
+        import triton
+
         assert interval > 0, "gc interval must be a positive integer"
         self.interval = interval
         gc.disable()
@@ -363,7 +365,7 @@ def get_peak_memory_across_ranks() -> tuple[float, float, float]:
     return peak_memory, non_torch_memory, peak_allocated_memory
 
 
-def print_sample(input_ids: list[int], loss_mask: list[bool], tokenizer: PreTrainedTokenizer):
+def print_sample(input_ids: list[int], loss_mask: list[bool], tokenizer: "PreTrainedTokenizer"):
     """
     Visualize the loss mask of a tokenized sample using rich.
     Reference: https://huggingface.co/Qwen/Qwen3-8B/discussions/14

@@ -1,14 +1,23 @@
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Protocol
 
 import torch
 from beartype import beartype as typechecker
 from jaxtyping import Bool, Float, Int, jaxtyped
 from torch import Tensor
 
-from prime_rl.configs.components.trainer.loss import CustomLossConfig, IcePopLossConfig, IPOLossConfig, LossConfig
-from prime_rl.trainer.models.layers.lm_head import TokenSupport, support_replay_mask
+from prime_rl.configs.components.trainer.loss import (
+    CustomLossConfig,
+    FIPOLossConfig,
+    IcePopLossConfig,
+    IPOLossConfig,
+    LossConfig,
+)
+from prime_rl.trainer.rl.fipo import compute_fipo_influence
 from prime_rl.utils.utils import import_object
+
+if TYPE_CHECKING:
+    from prime_rl.trainer.models.layers.lm_head import TokenSupport
 
 
 @dataclass
@@ -75,11 +84,13 @@ def _segment_logsumexp(values: Tensor, rows: Tensor, num_rows: int) -> Tensor:
 
 
 def selective_log_softmax_with_support(
-    logits: Float[Tensor, "batch seq vocab"], index: Int[Tensor, "batch seq"], support: TokenSupport
+    logits: Float[Tensor, "batch seq vocab"], index: Int[Tensor, "batch seq"], support: "TokenSupport"
 ) -> tuple[Float[Tensor, "batch seq"], Float[Tensor, " entries"]]:
     """Per-token logprobs with support replay, and the logprob of every support entry under the same
     normalization: tokens with a usable sampling mask (see ``support_replay_mask``) get ``logits[index] -
     logsumexp(logits[mask])``, others full-vocab."""
+    from prime_rl.trainer.models.layers.lm_head import support_replay_mask
+
     logits, index = logits.squeeze(0), index.squeeze(0)
     rows = support.row_index().long()
     # Out-of-vocabulary ids (invalid evidence, raised after the step) get -inf like in the fused head
@@ -289,6 +300,77 @@ class IcePopLoss:
         return LossOutputs(loss=loss, metrics=metrics)
 
 
+class FIPOLoss:
+    """Clipped policy gradient with detached, discounted Future-KL influence weights."""
+
+    def __init__(self, config: FIPOLossConfig):
+        self.config = config
+
+    def loss(self, inputs: LossInputs) -> LossOutputs:
+        config = self.config
+        loss_mask = inputs.loss_mask
+        dtype = torch.float64 if inputs.trainer_logprobs.dtype == torch.float64 else torch.float32
+        trainer_logprobs = inputs.trainer_logprobs[loss_mask].to(dtype)
+        if inputs.trainer_logprobs.dtype == torch.float16 and trainer_logprobs.requires_grad:
+            # An unbounded influence can exceed FP16 range on the backward cast even with a finite FP32 loss.
+            limit = torch.finfo(torch.float16).max
+            trainer_logprobs.register_hook(lambda grad: grad.clamp(-limit, limit))
+        inference_logprobs = inputs.inference_logprobs[loss_mask].to(dtype)
+        advantages = inputs.advantages[loss_mask].to(dtype)
+        weights = inputs.loss_weights[loss_mask].to(dtype) if inputs.loss_weights is not None else None
+        log_importance_ratio = trainer_logprobs - inference_logprobs
+
+        if trainer_logprobs.numel() == 0:
+            loss = trainer_logprobs.sum() * 0.0
+            active_future_kl = active_weight = trainer_logprobs.detach()
+            active_influence_clipped = ppo_clipped = dual_clipped = trainer_logprobs.bool()
+        else:
+            with torch.no_grad():
+                # Keep the original distances across masked gaps without reading inactive logprobs.
+                full_log_ratio = log_importance_ratio.new_zeros(loss_mask.shape)
+                full_log_ratio[loss_mask] = log_importance_ratio.detach()
+                influence = compute_fipo_influence(full_log_ratio, loss_mask, config)
+                active_future_kl = influence.future_kl[loss_mask]
+                active_weight = influence.influence_weight[loss_mask]
+                active_influence_clipped = influence.influence_clipped[loss_mask]
+
+            effective_adv = (config.adv_tau * active_weight * advantages).detach()
+            ratio = _capped_importance_ratio(log_importance_ratio, config.max_importance_ratio)
+            low, high = 1.0 - config.eps_low, 1.0 + config.eps_high
+            ppo_clipped = ((effective_adv > 0) & (ratio.detach() > high)) | (
+                (effective_adv < 0) & (ratio.detach() < low)
+            )
+            # Keep the full policy gradient at equality, including a zero-width PPO band.
+            pg_loss = -torch.where(ppo_clipped, ratio.detach().clamp(low, high), ratio) * effective_adv
+            # exp(log(cap)) can round up past a nearby dual bound.
+            if config.dual_clip is not None and config.dual_clip < config.max_importance_ratio:
+                dual_bound = -config.dual_clip * effective_adv
+                dual_clipped = (effective_adv < 0) & (dual_bound < pg_loss.detach())
+                pg_loss = torch.where(dual_clipped, dual_bound, pg_loss)
+            else:
+                dual_clipped = torch.zeros_like(ppo_clipped)
+            if weights is not None:
+                pg_loss = pg_loss * weights
+            loss = pg_loss.sum()
+
+        is_masked = ppo_clipped | dual_clipped
+        keep_mask = ~is_masked
+        count = max(is_masked.numel(), 1)
+        mismatch_kl = _mismatch_kl_from_log_ratio(log_importance_ratio.detach())
+        metrics = {
+            "masked_mismatch_kl": _safe_mean(mismatch_kl, is_masked),
+            "unmasked_mismatch_kl": _safe_mean(mismatch_kl, keep_mask),
+            **_importance_ratio_metrics(log_importance_ratio, keep_mask),
+            "is_masked": is_masked.sum() / count,
+            "fipo/future_kl": active_future_kl,
+            "fipo/influence_weight": active_weight,
+            "fipo/influence_clipfrac": active_influence_clipped.sum() / count,
+            "fipo/ppo_clipfrac": ppo_clipped.sum() / count,
+            "fipo/dual_clipfrac": dual_clipped.sum() / count,
+        }
+        return LossOutputs(loss=loss, metrics=metrics)
+
+
 def ref_kl_loss_fn(inputs: LossInputs) -> LossOutputs:
     """
     Ref-KL loss type (on-policy distillation): the reverse KL to the reference
@@ -370,6 +452,8 @@ def setup_rl_loss_fn(loss_config: LossConfig) -> Loss:
             return IPOLoss(loss_config)
         case IcePopLossConfig():
             return IcePopLoss(loss_config)
+        case FIPOLossConfig():
+            return FIPOLoss(loss_config)
         case _:
             raise TypeError(f"Unsupported RL loss config: {type(loss_config).__name__}")
 
@@ -387,7 +471,7 @@ def compute_loss(
     rl_scale: float,
     ce_scale: float,
     ref_kl_scale: float,
-    support: TokenSupport | None = None,
+    support: "TokenSupport | None" = None,
     trainer_support_logprobs: Float[Tensor, " entries"] | None = None,
 ) -> tuple[Float[Tensor, ""], dict[str, Any]]:
     """
@@ -466,7 +550,7 @@ def compute_loss(
     # truncated distillation sample, whose stamped streams survive as all-zero
     # prefixes) must still return a backward-able loss so every rank runs
     # backward and FSDP collectives stay in sync.
-    rl_loss = trainer_logprobs[0].sum() * 0.0
+    rl_loss = trainer_logprobs[0][:0].sum()
     ce_loss = 0.0
     ref_kl_loss = 0.0
     for t_logp, i_logp, ref_logp, adv, mask, rl_w, ce_w, ref_kl_w, sample_support in zip(

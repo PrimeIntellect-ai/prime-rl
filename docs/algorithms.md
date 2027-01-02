@@ -14,6 +14,8 @@ This page covers the math and the configurable algorithmic components: the algor
 - [Loss](#loss)
   - [Loss Components](#loss-components)
   - [IPO Loss](#ipo-loss)
+  - [IcePop Loss](#icepop-loss)
+  - [FIPO Loss](#fipo-loss)
   - [Custom Loss](#custom-loss)
 - [Advantage](#advantage)
   - [Default Advantage](#default-advantage)
@@ -196,7 +198,7 @@ $$
 \mathcal{L} = \frac{\sum \mathcal{L}_{rl}}{N_{rl}} + \frac{\sum \mathcal{L}_{ce}}{N_{ce}} + \frac{\sum \mathcal{L}_{ref\_kl}}{N_{ref\_kl}}
 $$
 
-- `rl` — the configured RL loss (`[trainer.loss]`): IPO by default, or optionally [IcePop](#icepop-loss) or a [custom loss](#custom-loss). Fed by the advantage-assigning algorithms (`grpo`, `max_rl`, `rae`, `hierarchical_grpo`, and `echo`'s action tokens).
+- `rl` — the configured RL loss (`[trainer.loss]`). Options are [IPO](#ipo-loss) (default), [IcePop](#icepop-loss), [FIPO Loss](#fipo-loss) and a [custom loss](#custom-loss). Fed by the advantage-assigning algorithms (`grpo`, `max_rl`, `rae`, `hierarchical_grpo`, and `echo`'s action tokens).
 - `ce` — masked NLL. Used for frozen-model tokens (`sft`) and env-observation tokens (`echo`).
 - `ref_kl` — the per-token reverse KL to a reference model ($\log \pi_{\text{ref}} - \log \pi$) as the policy-gradient signal, importance-ratio corrected with a one-sided trust region (`opd`, `opsd`). Requires `ref_logprobs` from a [reference scoring](#reference-scoring); the scoring model must be a vLLM server (it's the only one that exposes `prompt_logprobs`).
 
@@ -299,6 +301,88 @@ replayed support; the rest use the head and modeled tail), captured sampler
 `score_centering/head_mass`, modeled `score_centering/tail_scale`, and
 `score_centering/logit_correction_l1` (the baseline's logit-gradient L1 norm before advantage
 scaling).
+
+### FIPO Loss
+
+[Future-KL Influenced Policy Optimization (arXiv:2603.19835)](https://arxiv.org/abs/2603.19835)
+turns a shared rollout advantage into token-specific credit. With the default signed estimator, a token
+gets more weight when the trainer assigns higher probability to the sampled continuation and less when
+it assigns lower probability. Discounting gives nearby changes more influence.
+
+```toml
+[trainer.loss]
+type = "fipo"
+```
+
+Let $x_t = \log \pi(y_t) - \log \mu(y_t)$ be the trainer minus sampler log probability and
+$M_t$ the RL membership mask. The inclusive suffix sum uses the original token positions,
+so each masked turn consumes discount steps without contributing to the sum.
+
+$$
+d_t =
+\begin{cases}
+x_t & \text{k1}\\
+x_t^2/2 & \text{k2}\\
+\exp(-x_t)-1+x_t & \text{k3}
+\end{cases}
+\qquad
+\mathrm{FutureKL}_t = M_t \sum_{k=t}^{L-1} \gamma^{k-t} M_k d_k .
+$$
+
+Let $F$ be the largest finite value in the compute dtype (FP32 or FP64), $S=\log(F)/2$
+and $B$ the configured `max_future_kl`. To avoid overflow, `k2` limits $|x_t|$ to $\sqrt{F}/2$
+before squaring. For positive discounts, the scan limits $|d_t|$ to $F/(2L)$
+to leave room for the full suffix sum. The `k3` estimator replaces
+$-x_t$ with $\min(-x_t,S)$ in both terms of $\exp(-x_t)-1-(-x_t)$.
+
+$$
+w_t = \operatorname{stopgrad}\!\left(
+\operatorname{clip}\!\left(\exp(\operatorname{clip}(\alpha\,\mathrm{FutureKL}_t,-B,\min(B,S))),w_{\min},w_{\max}\right)
+\right), \qquad
+\tilde A_t = \operatorname{stopgrad}(\tau_A w_t \hat A_t).
+$$
+
+The importance ratio $r_t=\min(\exp(x_t),r_{\max})$ retains policy gradient
+$\partial r_t/\partial x_t=r_t$ even at the safety cap. For FP16 trainer log probabilities,
+gradients outside the FP16 range saturate at $\pm 65504$ on the backward cast.
+The per-token loss before RL weighting is
+
+$$
+\ell_t^{\mathrm{PPO}} = -\min\!\left(r_t\tilde A_t,\,
+\operatorname{clip}(r_t,1-\epsilon_{\rm low},1+\epsilon_{\rm high})\tilde A_t\right),
+\qquad
+\ell_t =
+\begin{cases}
+\min(\ell_t^{\mathrm{PPO}},-c\tilde A_t) & \tilde A_t < 0 \text{ and dual clip } c \text{ enabled}\\
+\ell_t^{\mathrm{PPO}} & \text{otherwise}.
+\end{cases}
+$$
+
+| Knob | Default | What it does |
+|---|---|---|
+| `type` | `"fipo"` | Selects FIPO. Omitting `[trainer.loss]` selects IPO. |
+| `gamma` | 0.99 | Discount per position. Zero uses only the current token and one sums the full suffix. |
+| `alpha` | 1.0 | Scale Future-KL. Zero recovers clipped PPO when the weight bounds include 1. |
+| `future_kl_mode` | `"k1"` | Token estimator (`k1`, `k2` or `k3`). |
+| `influence_clip_low` | 0.5 | Minimum weight $w_{\min}$. `None` disables the floor. |
+| `influence_clip_high` | 2.0 | Maximum weight $w_{\max}$. `None` disables the ceiling. |
+| `max_future_kl` | 20.0 | Bound $B$ on the absolute scaled Future-KL before exponentiation. |
+| `eps_low` | 0.2 | Lower clip distance below 1. |
+| `eps_high` | 0.2 | Upper clip distance above 1. |
+| `dual_clip` | `None` | Optional ceiling multiplier $c>1$ for negative advantages. |
+| `max_importance_ratio` | 10000 | Safety cap $r_{\max}$ on the importance ratio. |
+| `adv_tau` | 1.0 | Advantage multiplier $\tau_A$. |
+| `chunk_size` | 256 | Reverse scan block width. Influence crosses block boundaries. |
+
+TOML has no null value. To disable a weight bound, use a CLI override such as
+`--trainer.loss.influence-clip-high None`.
+
+The trainer logs `fipo/future_kl` and `fipo/influence_weight` per active token.
+`fipo/influence_clipfrac`, `fipo/ppo_clipfrac` and `fipo/dual_clipfrac` report the
+fraction of active tokens affected by each clamp per sequence. Only PPO and dual
+clipping count toward `is_masked`. A ratio exactly on a clip boundary keeps its
+full policy gradient. The dashboard's Stable mask overlay uses the IPO probability
+threshold. Use the FIPO clip fractions to monitor policy clipping.
 
 ### Custom Loss
 
