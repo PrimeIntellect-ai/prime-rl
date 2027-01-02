@@ -420,6 +420,7 @@ def test_fused_weights_go_out_in_mxfp8_as_vllm_rounds_them(monkeypatch):
         }
         for name, weight in to_checkpoint(None, trainer.state_dict()).items():
             values, scales = mxfp8_e4m3_quantize(weight.flatten(0, 1).contiguous())
+            values = without_signs_of_zeros(values.contiguous())
             for kind, wanted in (("mxfp8", values), ("mxfp8_scale", scales)):
                 assert torch.equal(sent[f"{name}:{kind}"].cuda(), wanted.contiguous().view(torch.uint8).flatten()), name
 
@@ -746,10 +747,18 @@ class QuantizedEngine(nn.Module):
                 self.layer.weight.weight_loader(self.layer.weight, tensor)
 
 
+def without_signs_of_zeros(tensor):
+    """The bytes of values in MXFP8 as the trainer sends them."""
+    bits = tensor.view(torch.uint8)
+    return torch.where(bits == 0x80, 0, bits)
+
+
 def assert_same_as_loaded(trainer, engine, kind, cols):
     wanted = QuantizedEngine(kind, cols, wire_weights(trainer))
     for (name, live), tensor in zip(engine.named_parameters(), wanted.parameters()):
-        assert torch.equal(live.view(torch.uint8), tensor.view(torch.uint8)), name
+        is_mxfp8 = kind == MXFP8 and tensor.dtype == torch.float8_e4m3fn
+        bits = without_signs_of_zeros(tensor) if is_mxfp8 else tensor.view(torch.uint8)
+        assert torch.equal(live.view(torch.uint8), bits), name
 
 
 @pytest.mark.parametrize("cols", [(0, COLS), (128, 256)], ids=["whole", "columns"])
@@ -760,7 +769,7 @@ def test_engines_in_bf16_and_quantized_ones_take_the_same_updates(connect, kind,
     with torch.no_grad():
         # Blocks of every magnitude, and one of zeros
         trainer.weight.mul_(2.0 ** torch.randint(-20, 20, (ROWS, COLS // 32), device="cuda").repeat_interleave(32, 1))
-        trainer.weight[3, 160:192] = 0
+        trainer.weight[3, 160:192] = -0.0
     engine, other = QuantizedEngine(kind, cols, wire_weights(trainer)), Engine().cuda()
     encoder, sparse, in_bf16 = connect(trainer, engine, other)
     for version in range(8):
@@ -860,6 +869,27 @@ def test_weights_that_the_checkpoint_joins_share_the_scales_of_blocks(connect, m
         for (name, live), wanted in zip(engine.named_parameters(), loaded().parameters()):
             assert torch.equal(live.view(torch.uint8), wanted.view(torch.uint8)), name
     assert not sparse.reader.memory.full_reads
+
+
+def test_an_mxfp8_value_that_stays_zero_is_not_sent_when_its_sign_flips(connect):
+    trainer = Trainer().cuda()
+    # Below the smallest value that a block with a 1 has
+    tiny = torch.arange(COLS, device="cuda") % 32 > 0
+
+    def step():
+        with torch.no_grad():
+            trainer.weight[:, tiny] = 1e-9 * torch.randn(ROWS, int(tiny.sum()), device="cuda")
+            trainer.weight[:, ~tiny] = 1
+
+    step()
+    engine = QuantizedEngine(MXFP8, (0, COLS), wire_weights(trainer))
+    encoder, sparse = connect(trainer, engine)
+    sparse.pull("", 0)
+    sparse.apply()
+    assert not sparse.reader.memory.full_reads
+    step()
+    send(encoder, 1, 0)
+    assert not any(part.num_changes for part in encoder.parts if part.layout.dtype in ("F8_E4M3", "U8"))
 
 
 def test_a_weight_that_an_engine_does_not_hold_goes_out_only_in_the_format_of_the_others(connect):
