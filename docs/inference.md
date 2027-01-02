@@ -329,6 +329,26 @@ In RL, rollouts made faster than the trainer consumes them only wait and go stal
 
 The cap starts from a safe bound derived from the engines (KV capacity divided by the maximum context length), or from `initial_inflight` when a good value is known, and always stays within `[min_inflight, max_inflight]`. `max_inflight` is unbounded by default; set it when episodes hold other scarce resources (e.g. sandboxes).
 
+## Engines Wanted
+
+The orchestrator also works out how many engines the run needs, for an autoscaler or a script that starts and stops them. It starts none itself. The number is logged as `engines/wanted/<role>` next to `engines/serving`, and `orchestrator.prometheus_port` serves it as `prime_rl_engines_wanted{role="..."}` at `/metrics`.
+
+The **load** (`engines/load`) is what the trainer needs over what the engines can give. The need is the tokens generated for a step per second that the trainer is busy in it. What the engines can give is their throughput where the concurrency controller last measured them saturated: more episodes in flight did not pay, and requests queued in the engines or took longer in them (`concurrency/saturated`).
+
+| What the run shows | Engines wanted |
+|---|---|
+| The trainer waits for its batches over 10% of the time, and the engines are saturated | more, in proportion to the load, at most twice as many at once |
+| The trainer waits, but the engines still have room, or the environment is what is slow | no change: more engines would not help |
+| Fewer engines would feed the trainer too, with 10% to spare | fewer, at most a quarter (or one engine) at once |
+| The trainer is fed, and the engines were never saturated | one fewer |
+| The trainer waits after a cut | the engines from before the cut |
+
+Each verdict takes at least three trainer steps and three minutes, after the pool has turned over on the engines that serve now. Until then the last number stands, also when an engine fails, so that it gets replaced. Nothing is published before the first verdict.
+
+Noise does not start or stop engines: a request for more stands until the engines that serve have 10% to spare, and a cut until the trainer would wait over 10% of the time without the engines it takes away. While the controller tries fewer episodes in flight, only the wait beyond what that explains counts.
+
+An engine is a data-parallel group with all its ranks: what the router reaches on one host in one role. Without a router there is one address, and every `engine` label in its metrics counts as an engine. With a Kubernetes `HorizontalPodAutoscaler`, use the number as an external metric with `averageValue: 1`, or the nodes of an engine that spans several, and set the limits there (`minReplicas`, `maxReplicas`). The number needs the metrics that the concurrency controller adapts to. With a pinned concurrency (`min_inflight = max_inflight`) the controller measures no levels, so the number never rises above the engines the run started with.
+
 ## Advanced Configuration
 
 ### KV Cache Offload

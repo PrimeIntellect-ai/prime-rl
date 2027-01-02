@@ -121,6 +121,9 @@ class OrchestratorSection(BaseConfig):
     collect_inference_metrics: bool = True
     """Mirror inference-server metrics to W&B (requires wandb). The ``/metrics`` poll itself always runs — it feeds the concurrency controller."""
 
+    prometheus_port: int | None = Field(None, ge=1, le=65535)
+    """Port that serves how many engines the run needs (``prime_rl_engines_wanted``) at ``/metrics``, for an autoscaler. None disables it."""
+
     dispatch_per_minute: int | None = Field(None, ge=1)
     """Rate limit on episode dispatch, shared by train and eval: at most this many episodes start per minute. Each episode counts once, so a group of ``group_size`` episodes counts ``group_size`` times. Recommended for sandbox-backed environments to pace provisioning during autoscaling. None disables it."""
 
@@ -337,6 +340,8 @@ class OrchestratorConfig(OrchestratorSection, ComponentConfig):
         ports = [LaunchPort(name="rollouts", port=self.rollout_transport.port)]
         if self.control is not None:
             ports.append(LaunchPort(name="control", port=self.control.port))
+        if self.prometheus_port is not None:
+            ports.append(LaunchPort(name="metrics", port=self.prometheus_port, metrics=True))
         return ports
 
     monitors: MonitorsConfig = MonitorsConfig()

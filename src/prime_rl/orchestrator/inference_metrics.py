@@ -6,6 +6,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from statistics import mean, median
+from urllib.parse import urlsplit
 
 from prometheus_client.parser import text_string_to_metric_families
 
@@ -71,6 +72,9 @@ class MetricsEndpoint:
     role: str | None
     key: str
     name: str
+    group: str | None = None
+    """The servers of one role on one host: the ranks of a data-parallel group may each have their own. None without a
+    router, where one address may stand for a whole fleet of engines."""
 
 
 @dataclass(frozen=True)
@@ -138,7 +142,8 @@ def build_metrics_endpoints(engines: list[dict]) -> list[MetricsEndpoint]:
         prefix = role or "server"
         index = counts.get(prefix, 0)
         counts[prefix] = index + 1
-        endpoints.append(MetricsEndpoint(role=role, key=engine["url"], name=f"{prefix}{index}"))
+        group = None if engine.get("direct") else f"{prefix}@{urlsplit(engine['url']).hostname}"
+        endpoints.append(MetricsEndpoint(role=role, key=engine["url"], name=f"{prefix}{index}", group=group))
     return endpoints
 
 
@@ -425,6 +430,7 @@ class InferenceMetricsCollector:
             finished_delta=counter_delta(sample, previous, ("request_success", "request_success_total")),
             generation_tokens_delta=counter_delta(sample, previous, ("generation_tokens", "generation_tokens_total")),
             latency_delta=histogram_sum_delta(sample, previous, "e2e_request_latency_seconds"),
+            group=sample.endpoint.group,
         )
 
     def build_metrics(self, samples: list[EngineSample]) -> dict[str, float]:

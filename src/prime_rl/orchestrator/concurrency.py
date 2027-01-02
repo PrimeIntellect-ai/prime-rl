@@ -58,6 +58,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import pairwise
 
 from prime_rl.configs.components.orchestrator import ConcurrencyConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
@@ -144,6 +145,10 @@ TRAINER_MARGIN = 0.1
 TRAINER_STARVED = 0.1
 """Share of a trainer step spent waiting for its batch that takes back a cut the trainer's capacity allowed."""
 
+ENGINE_SLOWDOWN = 0.5
+"""The engines are what limits throughput when their latency per call grows by at least this share of the relative
+change in units in flight. Behind a slower environment it stays where it was."""
+
 COLOCATED = "colocated"
 """Role of engines that both prefill and decode (no P/D role)."""
 
@@ -163,6 +168,8 @@ class EngineLoadSample:
     generation_tokens_delta: int = 0
     # Summed end-to-end latency (arrival at the engine to finish) of the requests in ``finished_delta``
     latency_delta: float = 0.0
+    # The data-parallel group it belongs to, whose ranks start and stop together (None: it is one of its own)
+    group: str | None = None
 
 
 @dataclass(frozen=True)
@@ -367,6 +374,10 @@ class ConcurrencyController(Reconfigurable):
         # The last measurement showed growth still pays: the queue neither holds nor trims the cap
         self.paying = False
         self.elasticity: float | None = None
+        # Whether the engines limited the throughput where it was last measured (None: not measured), and the
+        # throughput at which they last did
+        self.saturated: bool | None = None
+        self.saturated_throughput: float | None = None
         # Fast climb: the window being measured, the reference its growth is judged against, and the previous one
         self.climbing = True
         self.climb_window: Window | None = None
@@ -643,12 +654,15 @@ class ConcurrencyController(Reconfigurable):
         elif window.inflight >= (STEP_MIN if turned else STEP_MAX) * reference.inflight:
             self.climb_reference = window
             self.elasticity = elasticity(window, reference)
+            self.judge_saturation(window, reference, paid=self.elasticity >= ELASTICITY)
             if self.elasticity < ELASTICITY:
                 # The knee lies between the two windows: step down from their geometric midpoint
                 midpoint = math.sqrt(window.inflight * reference.inflight)
                 self.end_climb(f"elasticity {self.elasticity:.2f}", int(midpoint))
         elif window.inflight < STEP_MIN * previous.inflight and not window.held:
             # The queue holds the pool where it is: the knee by the queue, approached from above
+            if self.queued_share >= QUEUE_TARGET / 2:
+                self.set_saturated(self.queued_throughput() or window.throughput)
             self.end_climb("held by the queue", self.max_inflight)
 
     def projected(self, units: float) -> float:
@@ -673,6 +687,11 @@ class ConcurrencyController(Reconfigurable):
         self.level = Level(cap=self.max_inflight)
         self.base = None
         self.direction = direction
+
+    @property
+    def tried_share(self) -> float:
+        """The cap over the level measured last, while it tries a lower one to see whether that costs throughput."""
+        return min(self.level.cap / self.base.cap, 1.0) if self.base is not None else 1.0
 
     def measure(self, poll: Poll) -> None:
         """Fold one poll into the level being measured; once its dwell is complete, keep or reject it."""
@@ -718,6 +737,8 @@ class ConcurrencyController(Reconfigurable):
         if abs(units) < 0.5 * math.log(STEP_MIN) or (units > 0) != up:
             self.elasticity = None
             keep = False
+            if self.queued_share < QUEUE_TARGET:
+                self.set_saturated(None)
         else:
             self.elasticity = elasticity(level.window, base.window)
             keep = (self.elasticity >= ELASTICITY) == up
@@ -725,6 +746,10 @@ class ConcurrencyController(Reconfigurable):
                 keep = False  # the trainer was fed already: the units would only add staleness
             elif not up and not keep and self.fed(level.window):
                 keep = self.fed_cut = True  # throughput fell, but the trainer stays fed
+            paid = self.elasticity >= ELASTICITY
+            # A rejected step down returns to the level it started from, which is as saturated as before
+            if keep or not paid:
+                self.judge_saturation(level.window, base.window, paid=paid)
         # Whether the units at the level the steps settle on pay: a kept step up and a rejected step down measured
         # it; a rejected step up says only that the units above do not
         if keep or not up:
@@ -748,6 +773,34 @@ class ConcurrencyController(Reconfigurable):
         # Re-measure the reference level: the pool and the workload moved during the step
         self.restart_steps(direction=-self.direction)
         return False
+
+    def judge_saturation(self, window: Window, reference: Window, *, paid: bool) -> None:
+        """Whether the engines limit the throughput: the units between the two windows did not pay, and requests wait in
+        the engines' queues or took longer in them."""
+        slower = 0.0
+        if window.latency > 0 and reference.latency > 0:
+            slower = math.log(window.latency / reference.latency) / math.log(window.inflight / reference.inflight)
+        limits = not paid and (self.queued_share >= QUEUE_TARGET or slower >= ENGINE_SLOWDOWN)
+        self.set_saturated(max(window.throughput, reference.throughput) if limits else None)
+
+    def queued_throughput(self) -> float | None:
+        """Tokens per second of the last polls, only while requests waited: a pool that runs batch by batch leaves the
+        engines idle in between. None where none waited."""
+        full = [poll for before, poll in pairwise(self.polls) if before.queued > 0 and poll.queued > 0]
+        seconds = sum(poll.seconds for poll in full)
+        return sum(poll.generated for poll in full) / seconds or None if seconds > 0 else None
+
+    def set_saturated(self, throughput: float | None) -> None:
+        """The engines gave ``throughput`` and had no more to give, or (None) they had."""
+        self.saturated = throughput is not None
+        if throughput is not None:
+            self.saturated_throughput = throughput
+
+    def engines_changed(self) -> None:
+        """Other engines serve from now on: measure them afresh, as no window of theirs compares with one before."""
+        self.saturated = self.saturated_throughput = None
+        self.climb_window = self.climb_reference = self.climb_previous = None
+        self.restart_steps(self.direction)
 
     def next_step(self) -> None:
         """Step the cap from the reference level in the current direction, or the other way where the band or the
@@ -851,6 +904,8 @@ class ConcurrencyController(Reconfigurable):
         binding = inflight >= BINDING_FRACTION * self.max_inflight
         if not cancel and (self.paying or not binding or self.turnover - self.trim_turnover < 1.0):
             return False
+        if (throughput := self.queued_throughput()) is not None:
+            self.set_saturated(throughput)
         self.trim(
             self.projected(inflight * (1.0 - share + QUEUE_TARGET)),
             inflight,
@@ -934,6 +989,7 @@ class ConcurrencyController(Reconfigurable):
             "concurrency/climbing": float(self.climbing),
             "concurrency/step": self.step**self.direction,
             "concurrency/paying": float(self.paying),
+            "concurrency/saturated": float(bool(self.saturated)),
             "concurrency/paused": float(self.paused),
             "concurrency/call_turnover": self.call_turnover,
         }
