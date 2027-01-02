@@ -186,6 +186,7 @@ def configure_moe_runtime(model: nn.Module, config: TrainerModelConfig, parallel
             selected_compute = _llep_compute(moe_layers[0], dispatch, ep_mesh)
 
     for moe in moe_layers:
+        moe.router.bf16_precision = config.moe.router_precision == "bf16"
         if ep_mesh is not None and moe.experts.num_experts % parallel_dims.ep:
             raise ValueError(
                 f"MoE expert count {moe.experts.num_experts} must be divisible by model.ep={parallel_dims.ep}."

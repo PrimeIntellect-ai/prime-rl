@@ -139,6 +139,11 @@ class GroupedExperts(nn.Module):
                 nn.init.zeros_(bias)
 
 
+def _bf16_round(x: torch.Tensor) -> torch.Tensor:
+    """``x`` rounded to bf16 and kept in its dtype, with a straight-through gradient."""
+    return x + (x.detach().bfloat16().to(x.dtype) - x.detach())
+
+
 class TokenChoiceTopKRouter(nn.Module):
     """Route each token to its top-k experts.
 
@@ -182,6 +187,8 @@ class TokenChoiceTopKRouter(nn.Module):
         self.route_scale = route_scale
         self.topk_sorted = topk_sorted
         self.force_balanced = False
+        # Round logits and routing weights to bf16, as the engines' bf16 gate and fused MoE do.
+        self.bf16_precision = False
         self.cp_context = CPContext()
         # Load-balancing hooks configured by `MoEBalancer` before compilation.
         self.balancing = False
@@ -218,6 +225,8 @@ class TokenChoiceTopKRouter(nn.Module):
             f"routed_experts shape: {routed_experts.shape}, top_k: {self.top_k}"
         )
         logits = self.gate(x)
+        if self.bf16_precision:
+            logits = _bf16_round(logits)
 
         if self.score_func == "sigmoid":
             scores = torch.sigmoid(logits)
@@ -284,6 +293,8 @@ class TokenChoiceTopKRouter(nn.Module):
             denominator = top_scores.sum(dim=-1, keepdim=True) + 1e-20
             top_scores = top_scores / denominator
         top_scores = top_scores * self.route_scale
+        if self.bf16_precision:
+            top_scores = _bf16_round(top_scores)
 
         # group tokens together by expert indices from 0 to num_experts and pass that to experts forward
         num_tokens_per_expert = torch.histc(
