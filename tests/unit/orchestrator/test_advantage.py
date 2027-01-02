@@ -19,6 +19,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
+from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
@@ -202,10 +203,43 @@ def _shaped(heads: list[EpisodeHead]) -> list[float | None]:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("reward", [float("nan"), float("inf"), float("-inf"), 1e39])
+def test_grpo_excludes_invalid_rewards_before_centering(reward):
+    group = _make_group([0.0, 1.0, reward])
+    assert [trace.reward for _, trace in iter_trainable_traces(group)] == [0.0, 1.0]
+
+    heads = _grpo_heads(group)
+    assert [trace_advantage(head.traces[0]) for head in heads] == [-0.5, 0.5, None]
+
+
+def test_grpo_skips_length_penalty_when_all_rewards_are_invalid():
+    group = _make_group([float("nan"), float("inf"), 1e39])
+    heads = _grpo_heads(group, length_penalty=LinearLengthPenaltyConfig())
+    assert all(trace_advantage(head.traces[0]) is None for head in heads)
+
+
 def test_grpo_plain_mean():
     advs = _grpo(_make_group(rewards=[1.0, 0.5, 0.8], completion_lengths=[10, 12, 8]))
     assert len(advs) == 3
     assert sum(advs) == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    "scales,completion_lengths,length_weighted_baseline",
+    [
+        pytest.param([0, 1, 1], None, False, id="mean-overflow"),
+        pytest.param([1, -1, -1], None, False, id="finite-mean-out-of-range-advantage"),
+        pytest.param([1, -1], [2, 2], True, id="nan-from-opposite-weighted-products"),
+        pytest.param([1, 0], [2, 1], True, id="weighted-product-overflow"),
+    ],
+)
+def test_grpo_drops_group_when_advantage_exceeds_float32(scales, completion_lengths, length_weighted_baseline):
+    limit = float(np.finfo(np.float32).max)
+    group = _make_group([scale * limit for scale in scales], completion_lengths)
+    heads = _grpo_heads(group, length_weighted_baseline=length_weighted_baseline)
+    assert not list(iter_trainable_traces(heads))
+    assert all(head.traces[0].dropped == "grpo_advantage_overflow" for head in heads)
+    assert all(trace_advantage(head.traces[0]) is None for head in heads)
 
 
 def test_grpo_singleton_group_is_zero():

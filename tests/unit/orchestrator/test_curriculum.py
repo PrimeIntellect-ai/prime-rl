@@ -376,6 +376,22 @@ def test_curriculum_matches_gates_by_name() -> None:
     assert loaded == ["kept"]
 
 
+@pytest.mark.parametrize("reward", [float("nan"), float("inf"), float("-inf"), 1e39])
+def test_difficulty_pool_ignores_invalid_rewards(reward: float) -> None:
+    task = make_task(0)
+    pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
+    sampler = DifficultyPoolSampler(DifficultyPoolSamplerConfig(pools=pools), [task])
+    invalid = make_rollout(task, reward=reward, advantage=0.0)
+    invalid[0].traces[0].passed = False
+    sampler.observe(make_rollout(task, reward=1.0, advantage=0.5) + make_rollout(task, reward=0.5) + invalid)
+    assert sampler.task_pass_rates[task.key] == 1.0
+    assert sampler.task_rewards[task.key] == 0.75
+
+    sampler.observe(invalid)
+    assert sampler.task_pass_rates[task.key] == 1.0
+    assert sampler.task_rewards[task.key] == 0.75
+
+
 def test_difficulty_pool_sampler_drops_observations_of_removed_tasks() -> None:
     tasks = reload_tasks(list(range(3)))
     pools = {"all": DifficultyPoolConfig(threshold=1.0, weight=1.0)}
