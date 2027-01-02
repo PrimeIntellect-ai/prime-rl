@@ -11,6 +11,16 @@ def fake_dataset(**kwargs) -> SFTDataset:
     return SFTDataset([FakeSource(vocab_size=10000, seq_len=128, **kwargs)])
 
 
+@pytest.mark.parametrize("length", ["fixed", "variable"])
+@pytest.mark.parametrize("input_ids", ["increasing", "random"])
+def test_fake_source_keeps_single_token_samples_in_vocabulary(length: str, input_ids: str):
+    source = FakeSource(vocab_size=3, seq_len=1, length=length, input_ids=input_ids)
+    for index in (2, 3, 4, 100):
+        sample = source.sample(index)
+        assert len(sample["input_ids"]) == len(sample["target_ids"]) == 1
+        assert all(0 <= token < 3 for token in (*sample["input_ids"], *sample["target_ids"]))
+
+
 def test_fake_dataset_state():
     dataset = fake_dataset()
     dataiter = iter(dataset)
