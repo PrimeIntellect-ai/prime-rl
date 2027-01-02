@@ -15,7 +15,7 @@ from torch.testing._internal.distributed.fake_pg import FakeStore
 from transformers import LlamaConfig, Qwen3Config
 
 from prime_rl.configs.components.trainer.model import TrainerModelConfig
-from prime_rl.trainer.model import load_dcp_from_hf
+from prime_rl.trainer.model import load_dcp_from_hf, snapshot_converts_to_prime
 from prime_rl.trainer.models import (
     _CUSTOM_CAUSAL_LM_MODELS,
     AfmoeConfig,
@@ -1014,6 +1014,31 @@ def test_fused_gate_up_proj_hf_source_streams_sharded(tmp_path, monkeypatch):
             }
         else:
             assert not gate_up_reads
+
+
+@pytest.mark.parametrize("arch", ["qwen3_5_moe_composite", "qwen3_8_flash_next_composite"])
+def test_numbered_qwen_experts_load_bitwise_identical(arch, tmp_path):
+    with torch.device("meta"):
+        model = custom_causal_lm_from_config(SUPPORTED_MODEL_CONFIGS[arch]())
+    generator = torch.Generator().manual_seed(0)
+    prime = {key: _dummy_tensor(tensor, generator) for key, tensor in model.state_dict().items()}
+    hf = model.convert_to_hf({key: tensor.clone() for key, tensor in prime.items()})
+    for key in [key for key in hf if key.endswith("experts.gate_up_proj")]:
+        prefix = key.removesuffix(".gate_up_proj")
+        gate, up = hf.pop(key).chunk(2, dim=1)
+        for proj, weights in (("gate_proj", gate), ("up_proj", up), ("down_proj", hf.pop(f"{prefix}.down_proj"))):
+            hf.update({f"{prefix}.{expert}.{proj}.weight": weight for expert, weight in enumerate(weights)})
+    save_shards(hf, tmp_path)
+    loaded = {key: torch.zeros_like(tensor) for key, tensor in prime.items()}
+
+    assert snapshot_converts_to_prime(model, hf, loaded)
+    load_converted_state_dict(model, loaded, tmp_path, to_prime=True)
+    torch.testing.assert_close(loaded, prime, rtol=0, atol=0)
+
+    # An FP8 release has the same names plus its scales, which the trainer cannot apply.
+    save_shards(hf | {f"{prefix}.0.gate_proj.weight_scale_inv": torch.ones(1, 1)}, tmp_path)
+    with pytest.raises(ValueError, match="experts.0.gate_proj.weight is quantized"):
+        load_converted_state_dict(model, loaded, tmp_path, to_prime=True)
 
 
 @pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)

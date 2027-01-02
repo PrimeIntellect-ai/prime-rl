@@ -4,7 +4,17 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor
 
-from prime_rl.trainer.models.conversion_ops import ChunkedConvOp, ConvOp, Drop, Rename, SplitConcat
+from prime_rl.trainer.models.conversion_ops import (
+    ChunkedConvOp,
+    Conditional,
+    ConvOp,
+    Drop,
+    Rename,
+    SplitConcat,
+    key_present,
+    routed_experts_op,
+)
+from prime_rl.trainer.models.dequantize import reject_fp8_release
 from prime_rl.trainer.models.layers.ngram import LAYOUT_BUFFERS
 
 
@@ -38,7 +48,9 @@ class NGramEmbeddingWeights(ChunkedConvOp):
 
 def is_hf_state_dict(state_dict: dict[str, Tensor]) -> bool:
     return any(
-        name.endswith("mlp.experts.gate_up_proj") or ".ngram_embedding.shard_0.weight" in name for name in state_dict
+        name.endswith(("mlp.experts.gate_up_proj", "mlp.experts.0.gate_proj.weight"))
+        or ".ngram_embedding.shard_0.weight" in name
+        for name in state_dict
     )
 
 
@@ -49,7 +61,7 @@ def is_prime_state_dict(state_dict: dict[str, Tensor]) -> bool:
 def conversion_chain(config) -> list[ConvOp]:
     text_config = getattr(config, "text_config", config)
     model_prefix = "model.language_model" if hasattr(config, "text_config") else "model"
-    operations: list[ConvOp] = [Drop("mtp.", is_prefix=True)]
+    operations: list[ConvOp] = [Drop("mtp.", is_prefix=True), reject_fp8_release()]
 
     for layer_index in range(text_config.num_hidden_layers):
         prefix = f"{model_prefix}.layers.{layer_index}.mlp"
@@ -60,13 +72,19 @@ def conversion_chain(config) -> list[ConvOp]:
                     f"{prefix}.shared_expert_gate.weight",
                     f"{prefix}.shared_expert.output_gate.weight",
                 ),
-                SplitConcat(
-                    combined=f"{prefix}.experts.gate_up_proj",
-                    parts=[
-                        (f"{prefix}.experts.gate_proj", None),
-                        (f"{prefix}.experts.up_proj", None),
+                Conditional(
+                    key_present(f"{prefix}.experts.0.gate_proj.weight"),
+                    then=[routed_experts_op(prefix, hf_experts="experts", prime_experts="experts")],
+                    else_=[
+                        SplitConcat(
+                            combined=f"{prefix}.experts.gate_up_proj",
+                            parts=[
+                                (f"{prefix}.experts.gate_proj", None),
+                                (f"{prefix}.experts.up_proj", None),
+                            ],
+                            dim=1,
+                        )
                     ],
-                    dim=1,
                 ),
             ]
         )
