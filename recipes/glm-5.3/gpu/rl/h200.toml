@@ -32,6 +32,10 @@ max_inflight = 512
 [inference]
 use_deep_gemm = true
 
+[inference.env_vars]
+# vLLM defaults to power-of-two (UE8M0) scales; the trainer uses exact fp32 scales on SM90.
+VLLM_USE_DEEP_GEMM_E8M0 = "0"
+
 [inference.deployment]
 type = "disaggregated"
 prefill_nodes_per_replica = 2
