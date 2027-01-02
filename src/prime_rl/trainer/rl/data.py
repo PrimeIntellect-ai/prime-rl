@@ -555,20 +555,24 @@ def score_centering_data_errors(
     def any_per_token(flags: Tensor) -> Tensor:
         return torch.zeros(rl_mask.numel(), dtype=torch.int32, device=ids.device).index_add_(0, rows, flags.int()) > 0
 
+    # Float32 can round the mass across the tolerance in either exp or the sum.
+    # Exponentiate a private copy and release it before sorting.
+    q = values.new_zeros(rl_mask.numel(), dtype=torch.float64)
+    q.index_add_(0, rows, values.to(dtype=q.dtype, copy=True).exp_())
+    normalized = (q - 1).abs() <= 1e-4
     in_vocab = (ids >= 0) & (ids < vocab_size)
     # Out-of-vocabulary ids get unique keys: they fail the first check, not this one
     keys = torch.where(in_vocab, rows * vocab_size + ids, -1 - torch.arange(ids.numel(), device=ids.device))
     sorted_keys, order = keys.sort()
     duplicate = torch.zeros_like(ids, dtype=torch.bool)
     duplicate[order[1:]] = sorted_keys[1:] == sorted_keys[:-1]
-    q = torch.zeros(rl_mask.numel(), dtype=values.dtype, device=values.device).index_add_(0, rows, values.exp())
     errors = torch.stack(
         [
             ~any_per_token(torch.ones_like(rows, dtype=torch.bool)) | any_per_token(~in_vocab),
             any_per_token(~values.isfinite() | (values > 1e-6)),
             any_per_token(duplicate),
             q > 1.0001,
-            replayed & ~torch.isclose(q, torch.ones_like(q), atol=1e-4, rtol=0),
+            replayed & ~normalized,
             replayed & ~any_per_token(ids == input_ids[rows]),
         ],
         dim=-1,
