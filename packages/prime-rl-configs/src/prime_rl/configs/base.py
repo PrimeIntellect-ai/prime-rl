@@ -90,6 +90,10 @@ class ComponentConfig(BaseConfig):
         """The ports the component listens on when it runs at ``placement``."""
         return []
 
+    def replaceable(self) -> bool:
+        """Whether the run goes on when a replica exits and all its nodes start again at the same hosts."""
+        return False
+
 
 class Placement(BaseConfig):
     """Where a launcher runs one component: ``replicas`` copies, each on ``nodes`` nodes with ``gpus_per_node`` GPUs
@@ -215,6 +219,10 @@ class LaunchComponent(Placement):
     metrics scrapers. A port that the OS assigns (an env worker pool's sample server) is not listed: the component
     tells its peers about it."""
 
+    replaceable: bool = False
+    """``ComponentConfig.replaceable``: when a node of a replica exits, a launcher may start the replica again, all its
+    nodes at the same hosts, instead of failing the run."""
+
 
 class LaunchStep(BaseModel):
     """A command that a launcher runs once, before it starts the components."""
@@ -292,6 +300,7 @@ def dump_launch(config: "EntrypointConfig") -> dict[str, str]:
                 stop_grace_s=component.stop_grace_s(),
                 admin_token=component.admin_token_use(),
                 ports=component.ports(placement[key]),
+                replaceable=component.replaceable(),
                 **placement[key].model_dump(),
             )
             for key, component in components.items()

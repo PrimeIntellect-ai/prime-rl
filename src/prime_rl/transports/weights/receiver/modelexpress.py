@@ -6,6 +6,7 @@ import contextlib
 import json
 from pathlib import Path
 
+import httpx
 from modelexpress_rl import ModelExpressControlClient, WeightVersionState
 
 from prime_rl.transports.weights.base import (
@@ -64,17 +65,8 @@ class ModelExpressWeightReceiver(WeightReceiver):
             if is_finished and (installed is not None or uid is None or not self._stays_readable):
                 break
             if uid is not None and uid != installed and await self._is_ready(uid):
-                if self.config.adapter_only:
-                    await self.admin_plane.load_lora_adapter(
-                        self.model_name, server_url=self._server_url, version_uid=uid, step=step
-                    )
-                elif self.config.sparse:
-                    await self.admin_plane.update_sparse_weights(
-                        server_url=self._server_url, version_uid=uid, step=step
-                    )
-                else:
-                    await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step)
-                    await asyncio.to_thread(self._control.delete_weight_version, uid)
+                self._version_uid = uid
+                await self._install(step)
                 installed = uid
                 self._reply(step_dir / INSTALLED_MARKER, uid)
                 poll.restart()
@@ -83,6 +75,43 @@ class ModelExpressWeightReceiver(WeightReceiver):
             raise RuntimeError(
                 f"The broadcast of v{step} finished without this receiver: {step_dir} is from another run"
             )
+
+    async def rejoin(self, step: int) -> None:
+        """Move the engines that do not serve v{step}, such as restarted ones, onto it."""
+        if self.config.adapter_only:
+            # Loading an adapter does not resume an engine, so these do not start paused, and do not restart
+            return
+        engines = await self.admin_plane.engines_behind(step)
+        if not engines:
+            return
+        if self.config.staging_mode == "IN_PLACE" and not self.config.sparse:
+            raise RuntimeError(
+                f"Inference engines {engines} restarted, and weight_broadcast.staging_mode = 'IN_PLACE' keeps no copy "
+                "of the weights for them; use COPY_TO_HOST to let engines restart during a run"
+            )
+        self.logger.info(f"Moving inference engines {engines} onto policy v{step}")
+        try:
+            await self._install(step, engines)
+        except httpx.HTTPStatusError:
+            # A trainer that does not wait for the engines may have taken the version back for its next one, which
+            # every engine gets
+            if self.next_version(step) == step:
+                raise
+            self.logger.warning(f"The trainer replaced v{step} before inference engines {engines} had it")
+
+    async def _install(self, step: int, engines: list[int] | None = None) -> None:
+        """Move every engine, or ``engines`` only, onto the version that the trainer offered last."""
+        uid = self._version_uid
+        if self.config.adapter_only:
+            await self.admin_plane.load_lora_adapter(
+                self.model_name, server_url=self._server_url, version_uid=uid, step=step
+            )
+        elif self.config.sparse:
+            await self.admin_plane.update_sparse_weights(
+                server_url=self._server_url, version_uid=uid, step=step, engines=engines
+            )
+        else:
+            await self.admin_plane.update_modelexpress_weights(version_uid=uid, step=step, engines=engines)
 
     async def _tell_formats(self, step_dir: Path) -> None:
         """Tell a trainer that asks in which formats the engines keep the checkpoint's tensors."""

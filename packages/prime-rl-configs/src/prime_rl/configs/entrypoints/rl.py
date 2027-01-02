@@ -480,7 +480,13 @@ class RLConfig(EntrypointConfig):
             return {}
         # The launcher gives every engine the run's admin token, so none may serve its admin routes open. Each node
         # of a multi-node run starts its own engine, with a server per rank.
-        return inference.engine_configs(require_admin_token=True, server_per_rank=self.deployment.type == "multi_node")
+        engines = inference.engine_configs(
+            require_admin_token=True, server_per_rank=self.deployment.type == "multi_node"
+        )
+        # Loading a LoRA adapter neither pauses nor resumes the engine.
+        return {
+            key: copy_validated(engine, starts_paused=not engine.vllm.enable_lora) for key, engine in engines.items()
+        }
 
     def router_config(self) -> RouterConfig | None:
         """The router process's config."""

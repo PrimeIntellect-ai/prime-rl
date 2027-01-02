@@ -1,6 +1,8 @@
 import asyncio
+import contextlib
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
@@ -51,7 +53,7 @@ def broadcast(tmp_path):
 
     installed, states = [], {}
 
-    async def install(*, version_uid, step):
+    async def install(*, version_uid, step, engines=None):
         installed.append((version_uid, step))
 
     receiver = ModelExpressWeightReceiver(
@@ -59,16 +61,16 @@ def broadcast(tmp_path):
         WeightBroadcastConfig(),
         SimpleNamespace(
             update_modelexpress_weights=install,
-            update_sparse_weights=lambda *, server_url, version_uid, step: install(version_uid=version_uid, step=step),
+            update_sparse_weights=lambda *, server_url, version_uid, step, engines: install(
+                version_uid=version_uid, step=step
+            ),
             load_lora_adapter=lambda name, *, server_url, version_uid, step: install(
                 version_uid=version_uid, step=step
             ),
         ),
         "model",
     )
-    receiver._control = SimpleNamespace(
-        get_weight_version=lambda uid: SimpleNamespace(state=states[uid]), delete_weight_version=lambda uid: None
-    )
+    receiver._control = SimpleNamespace(get_weight_version=lambda uid: SimpleNamespace(state=states[uid]))
     return receiver, Trainer(receiver.step_dir(STEP), states), installed
 
 
@@ -156,6 +158,60 @@ def test_receiver_rejects_a_broadcast_that_another_run_finished(broadcast, spars
     with pytest.raises(RuntimeError, match="from another run"):
         asyncio.run(receiver.receive(STEP))
     assert not installed
+
+
+@pytest.fixture
+def restarted(broadcast):
+    """A receiver whose engine 1 restarted after it installed ``STEP``, and what it asks of the engines."""
+    receiver, _, _ = broadcast
+    installs, errors = [], []
+
+    async def engines_behind(step):
+        return [1]
+
+    async def install(*, version_uid, step, engines, server_url=None):
+        installs.append((version_uid, step, engines))
+        if errors:
+            raise errors[0]
+
+    receiver.admin_plane = SimpleNamespace(
+        engines_behind=engines_behind, update_modelexpress_weights=install, update_sparse_weights=install
+    )
+    receiver._version_uid, receiver._server_url = "current", ""
+    return receiver, installs, errors
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_a_restarted_engine_gets_the_installed_version(restarted, sparse):
+    receiver, installs, _ = restarted
+    receiver.config = WeightBroadcastConfig(sparse=sparse)
+
+    asyncio.run(receiver.rejoin(STEP))
+
+    assert installs == [("current", STEP, [1])]
+
+
+def test_an_engine_cannot_rejoin_from_weights_that_the_trainer_trains_on(restarted):
+    receiver, installs, _ = restarted
+    receiver.config = WeightBroadcastConfig(staging_mode="IN_PLACE")
+
+    with pytest.raises(RuntimeError, match="use COPY_TO_HOST"):
+        asyncio.run(receiver.rejoin(STEP))
+
+    assert installs == []
+
+
+@pytest.mark.parametrize("is_replaced", [False, True])
+def test_a_rejoin_may_fail_only_once_the_trainer_replaced_the_version(restarted, is_replaced):
+    receiver, _, errors = restarted
+    receiver.config = WeightBroadcastConfig(sparse=True)
+    errors.append(httpx.HTTPStatusError("failed", request=None, response=None))
+    if is_replaced:
+        receiver.step_dir(STEP + 1).mkdir(parents=True)
+        (receiver.step_dir(STEP + 1) / SENDER_READY_MARKER).touch()
+
+    with contextlib.nullcontext() if is_replaced else pytest.raises(httpx.HTTPStatusError):
+        asyncio.run(receiver.rejoin(STEP))
 
 
 def test_a_long_wait_looks_for_markers_less_often(monkeypatch):

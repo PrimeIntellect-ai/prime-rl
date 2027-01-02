@@ -13,6 +13,9 @@ from prime_rl.transports.weights.receiver import WeightReceiver
 from prime_rl.utils.async_utils import safe_cancel
 from prime_rl.utils.logger import format_time, get_logger
 
+# Seconds between two looks for engines that restarted.
+REJOIN_INTERVAL_S = 5.0
+
 
 class WeightWatcher:
     """``await watcher.start()`` to drive the polling loop until ``stop()``."""
@@ -69,11 +72,16 @@ class WeightWatcher:
 
     async def start(self) -> None:
         self.task = asyncio.current_task()
+        next_rejoin = time.monotonic()
         try:
             while not self.stopped.is_set():
                 next_step = self.receiver.next_version(self.ckpt_step)
                 if next_step > self.ckpt_step:
                     await self.apply_policy_update(next_step)
+                elif time.monotonic() >= next_rejoin:
+                    async with self.update_lock:
+                        await self.receiver.rejoin(self.ckpt_step)
+                    next_rejoin = time.monotonic() + REJOIN_INTERVAL_S
                 await asyncio.sleep(self.poll_interval)
         except asyncio.CancelledError:
             return
@@ -165,6 +173,7 @@ class WeightWatcher:
             **{
                 f"watcher/{phase}/{stat}": value
                 for phase, times in self.receiver.admin_plane.update_times.items()
+                if times
                 for stat, value in (("min", min(times)), ("mean", sum(times) / len(times)), ("max", max(times)))
             },
         }

@@ -14,6 +14,7 @@ This page covers the inference configuration and the supported features/deployme
     - [Routing](#routing)
     - [P/D turns](#pd-turns)
     - [Admin fan-out](#admin-fan-out)
+    - [Engines that restart](#engines-that-restart)
     - [Routes](#routes)
 - [Admin Routes](#admin-routes)
 - [External Engines](#external-engines)
@@ -199,7 +200,7 @@ The router places requests with sticky least-loaded routing on the `x-session-id
 - The first request of a session pins it to the engine with the fewest pinned sessions. Ties go to the highest rendezvous hash of the session and the engine.
 - Every later turn of the session goes to the same engine, so it reuses that engine's prefix cache.
 - A request without a session goes to the engine with the fewest requests in flight and pins nothing.
-- An engine that refuses a connection, or does not accept one within 5 seconds, gets no requests for 30 seconds. Its sessions move to other engines with their next request.
+- An engine that refuses a connection, or does not accept one within 5 seconds, gets no requests until it accepts one again. The request that found out and the engine's sessions move to other engines. While no engine can be reached, requests wait.
 - `POST /finish_session?session_id=<id>` unpins a session and its sub-agent sessions (`<id>:<agent>`). The router also unpins a session after two hours without a request in flight.
 
 The orchestrator releases sessions when rollouts complete, fail, or are cancelled, including traces discarded during retries. Releases run with bounded concurrency. A release that waits too long for a slot, or fails, is dropped, and the router expires the session after its TTL. Failed releases are logged as a warning and counted in the cumulative `sessions/released` and `sessions/release_failed` metrics.
@@ -222,9 +223,15 @@ A request to `/admin/<path>` goes to every engine at `<path>`, with the same met
 - `x-prl-engines: <i>,<j>`: fan out to these `/engines` indices only.
 - `x-prl-timeout-s: <seconds>`: how long each engine may take.
 
-The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries a ModelExpress weight transfer: a failed one leaves inference paused. A metrics scrape keeps the engines that answered.
+The orchestrator retries a transient failure on the engines that failed only, so an engine that succeeded never runs a weight update twice. It never retries a ModelExpress weight transfer: one that fails on a running engine leaves inference paused. A weight update goes on without an engine the router cannot reach (`502`). A metrics scrape keeps the engines that answered.
 
 The orchestrator drives the engines only through this fan-out: `/admin/pause`, `/admin/update_weights_from_modelexpress`, `/admin/resume`, `/admin/load_lora_adapter`, `/admin/init_broadcaster` and the other [admin routes](#admin-routes). Under P/D, `/admin/pause` pauses the prefill engines before the others, because a paused decode engine never pulls the KV that a prefill engine's pause waits on. If a prefill engine fails to pause, the router does not pause the others and reports them with status 503, so a retry pauses them too. The orchestrator also polls `/admin/metrics` for each engine's vLLM Prometheus metrics. These feed [adaptive concurrency](#adaptive-concurrency) and the `inference/*` metrics. An endpoint without `/engines`, such as a standalone vLLM server, counts as one engine: the orchestrator and `eval` send it the same requests without the `/admin` prefix.
+
+### Engines that restart
+
+An RL run outlives its engines. An engine that dies loses its sessions to the others, and its requests in flight fail and are retried like any failed request. An engine starts paused: it queues requests and samples nothing from the weights it launched with. Every 5 s between updates the orchestrator reads each engine's `/weight_version` and installs the current version on an engine that has another one, then resumes it. The other engines keep serving meanwhile.
+
+Whatever started the engine must start it again at the same address. `launch.json` marks the components a launcher may start again as `replaceable`: the engines of an RL run, except those that serve LoRA adapters. An engine that spans several nodes must start again whole; it gets the current version once all its servers answer. A local or SLURM launch does not use it and ends the run when an engine exits. A restarted engine speculates with the draft it launched with until the next draft update, which costs speed only.
 
 ### Routes
 
@@ -252,7 +259,7 @@ The router also serves Prometheus metrics at `GET /metrics` on a separate port, 
 
 ## Admin Routes
 
-On top of vLLM's API, each engine serves the routes the orchestrator drives it with: `/pause`, `/resume`, `/update_weights_from_modelexpress`, `/weight_formats`, `/pull_sparse_weights`, `/apply_sparse_weights`, `/update_draft_weights`, `/weight_fingerprint/{target}`, `/load_lora_adapter` and `/init_broadcaster`. They sit at the root of the engine port, outside the paths vLLM's `--api-key` protects, so they have their own token. The same token guards the control APIs of the trainer, orchestrator and eval ([Training](training.md), [Eval](eval.md)).
+On top of vLLM's API, each engine serves the routes the orchestrator drives it with: `/pause`, `/resume`, `/update_weights_from_modelexpress`, `/weight_formats`, `/pull_sparse_weights`, `/apply_sparse_weights`, `/update_draft_weights`, `/weight_fingerprint/{target}`, `/weight_version`, `/load_lora_adapter` and `/init_broadcaster`. They sit at the root of the engine port, outside the paths vLLM's `--api-key` protects, so they have their own token. The same token guards the control APIs of the trainer, orchestrator and eval ([Training](training.md), [Eval](eval.md)).
 
 A request to a guarded route must carry the token in the `X-Prime-Admin-Token` header, or it gets a `401`. A process that sends the token reads it from `PRIME_RL_ADMIN_TOKEN`. A process that only checks it can instead be given its SHA-256 digest in `PRIME_RL_ADMIN_TOKEN_SHA256`, so it cannot make the calls it guards. The orchestrator sends the header on its admin requests to the router's `/admin/<path>` fan-out, and the router forwards it to the engines. The router checks no token itself. `/liveness` and vLLM's own health routes stay open for probes.
 

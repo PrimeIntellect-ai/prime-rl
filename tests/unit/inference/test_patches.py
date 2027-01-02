@@ -8,7 +8,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from prime_rl.inference.patches import monkey_patch_dp_resume_scheduler_idempotent
+from prime_rl.inference.patches import (
+    monkey_patch_dp_resume_scheduler_idempotent,
+    monkey_patch_scheduler_starts_paused,
+)
 
 HAS_VLLM = importlib.util.find_spec("vllm") is not None
 
@@ -194,3 +197,14 @@ def test_dp_resume_scheduler_rejects_resume_while_pause_in_flight(
     )
     with pytest.raises(RuntimeError, match="pause is still in flight"):
         engine.resume_scheduler()
+
+
+@pytest.mark.skipif(not HAS_VLLM, reason="needs vLLM")
+def test_a_patched_scheduler_starts_paused(monkeypatch):
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.core.sched.scheduler import Scheduler
+
+    monkeypatch.setattr(Scheduler, "__init__", lambda self: None)
+    monkey_patch_scheduler_starts_paused()
+
+    assert Scheduler().pause_state == PauseState.PAUSED_ALL

@@ -20,17 +20,28 @@ from prime_rl.orchestrator.clients import (
 ENGINES = [{"url": "http://p0:8100", "role": "prefill"}, {"url": "http://d0:8200", "role": "decode"}]
 
 
+def server(version: str = "default", group_rank: int = 0, group_size: int = 1) -> dict:
+    return {"weight_version": version, "group_rank": group_rank, "group_size": group_size}
+
+
 def fake_router(
-    admin_plane: AdminPlane, status: int = 200, body=None, statuses=None, engines=ENGINES
+    admin_plane: AdminPlane, status: int = 200, body=None, statuses=None, engines=ENGINES, servers=(server(), server())
 ) -> list[httpx.Request]:
     """Answer the admin plane's requests like a prl-router fronting ``engines``; return the requests it got.
-    ``statuses`` gives each fan-out's per-engine statuses in turn, else every engine answers ``status``."""
+    ``statuses`` gives each fan-out's per-engine statuses in turn, else every engine answers ``status``. ``servers``
+    are the engines' answers to ``/weight_version``, None for one that is gone."""
     requests: list[httpx.Request] = []
     statuses = list(statuses or [])
 
     def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/engines":
             return httpx.Response(200, json={"engines": engines})
+        if request.url.path == "/admin/weight_version":
+            results = [
+                {"index": i, **engines[i], "status": 200 if servers[i] else 502, "elapsed_s": 0.5, "body": servers[i]}
+                for i in range(len(engines))
+            ]
+            return httpx.Response(200 if all(servers) else 502, json={"results": results})
         requests.append(request)
         engine_status = statuses.pop(0) if statuses else [status] * len(engines)
         selected = request.headers.get("X-Prl-Engines")
@@ -155,6 +166,56 @@ def test_a_sparse_update_lets_every_other_engine_pause_on_its_own():
     assert admin_plane.update_times["pause"] == [0.1, 0.1]
 
 
+SPARSE_UPDATE = ["/admin/pull_sparse_weights", "/admin/pause", "/admin/apply_sparse_weights", "/admin/resume"]
+
+
+@pytest.mark.parametrize("lost_at", SPARSE_UPDATE)
+def test_a_sparse_update_goes_on_without_an_engine_that_died(lost_at):
+    admin_plane = AdminPlane(ClientConfig())
+    statuses = [[200, 502 if path == lost_at else 200] for path in SPARSE_UPDATE]
+    requests = fake_router(admin_plane, statuses=statuses, body=APPLY_SECONDS)
+
+    asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1))
+
+    lost = SPARSE_UPDATE.index(lost_at)
+    assert [(request.url.path, request.headers.get("X-Prl-Engines")) for request in requests] == [
+        (path, "0,1" if index <= lost else "0") for index, path in enumerate(SPARSE_UPDATE)
+    ]
+
+
+def test_an_engine_rejoins_a_sparse_run_without_a_pause_of_the_others():
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.after_transfer = AsyncMock()
+    requests = fake_router(admin_plane, body=APPLY_SECONDS)
+
+    asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1, engines=[1]))
+
+    assert [(request.url.path, request.headers["X-Prl-Engines"]) for request in requests] == [
+        ("/admin/pull_sparse_weights", "1"),
+        ("/admin/apply_sparse_weights", "1"),
+    ]
+    assert json.loads(requests[1].content)["is_paused"] is False
+    admin_plane.after_transfer.assert_not_awaited()
+
+
+def test_an_update_reaches_every_engine_that_does_not_report_its_version():
+    """Another project's engine need not serve ``/weight_version``."""
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        status = 404 if request.url.path in ("/engines", "/weight_version") else 200
+        return httpx.Response(status, json=APPLY_SECONDS)
+
+    paths: list[str] = []
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.client = httpx.AsyncClient(base_url="http://sglang:8000", transport=httpx.MockTransport(handle))
+
+    asyncio.run(admin_plane.update_sparse_weights(server_url="mx:8001", version_uid="v1", step=1))
+
+    assert paths[-2:] == ["/pull_sparse_weights", "/apply_sparse_weights"]
+    assert asyncio.run(admin_plane.engines_behind(3)) == []
+
+
 def test_wait_for_ready_checks_the_model_on_every_engine():
     admin_plane = AdminPlane(ClientConfig())
     fake_router(admin_plane, body={"data": [{"id": "m"}]})
@@ -258,6 +319,104 @@ def test_weight_update_pauses_transfers_and_resumes_every_engine():
     assert events == ["/admin/pause", "/admin/update_weights_from_modelexpress", "swap draft", "/admin/resume"]
     assert requests[0].url.params["mode"] == "keep"
     assert admin_plane.update_times == {"pause": [0.5, 0.5], "transfer": [0.5, 0.5], "resume": [0.5, 0.5]}
+
+
+@pytest.mark.parametrize("lost_at", ["/admin/pause", "/admin/update_weights_from_modelexpress", "/admin/resume"])
+def test_a_weight_update_goes_on_without_an_engine_that_died(lost_at):
+    phases = ["/admin/pause", "/admin/update_weights_from_modelexpress", "/admin/resume"]
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 502 if phase == lost_at else 200] for phase in phases])
+
+    asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+
+    lost = phases.index(lost_at)
+    assert [(request.url.path, request.headers.get("X-Prl-Engines")) for request in requests] == [
+        (phase, "0,1" if index <= lost else "0") for index, phase in enumerate(phases)
+    ]
+
+
+@pytest.mark.parametrize("engines", [None, [1]], ids=["update", "rejoin"])
+def test_a_modelexpress_update_first_initializes_the_engines_it_paused(engines):
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[200, 502], [200, 200]])
+
+    asyncio.run(admin_plane.initialize_modelexpress("trainer", 8001, 1200, None, 2))
+    asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1, engines=engines))
+
+    updated = "0,1" if engines is None else "1"
+    assert [(request.url.path, request.headers.get("X-Prl-Engines")) for request in requests] == [
+        ("/admin/init_broadcaster", None),
+        ("/admin/pause", "0,1" if engines is None else "1"),
+        ("/admin/init_broadcaster", updated),
+        ("/admin/update_weights_from_modelexpress", updated),
+        ("/admin/resume", updated),
+    ]
+    assert requests[0].content == requests[2].content
+
+
+def test_a_draft_loads_on_the_engines_that_are_not_gone():
+    admin_plane = AdminPlane(ClientConfig())
+    fake_router(admin_plane, statuses=[[200, 502], [200, 502]], body={"results": [{"w": {"sha256": "a"}}]})
+
+    asyncio.run(admin_plane.update_draft_weights(Path("/drafts/v2")))
+
+    assert len(asyncio.run(admin_plane.draft_digests())) == 1
+
+
+def test_a_weight_update_without_any_engine_left_completes():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, status=502)
+
+    asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+
+    assert [request.url.path for request in requests] == ["/admin/pause"]
+
+
+def test_a_lost_prefill_engine_does_not_keep_decode_from_pausing():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, statuses=[[502, 503], [None, 200]])
+
+    results = asyncio.run(admin_plane.fanout("POST", "/pause", skip_lost=True))
+
+    assert [result["index"] for result in results] == [1]
+    assert requests[1].headers["X-Prl-Engines"] == "1"
+
+
+@pytest.mark.parametrize(
+    ("servers", "behind"),
+    [
+        ([server(), None], [0]),
+        ([server(), server("3")], [0]),
+        ([server("3"), server("3")], []),
+        ([server(group_rank=0, group_size=2), None], []),
+        ([None, server(group_rank=1, group_size=2)], []),
+        ([server(group_rank=0, group_size=2), server(group_rank=1, group_size=2)], [0, 1]),
+    ],
+)
+def test_engines_behind_are_those_that_are_back_with_another_version(servers, behind):
+    admin_plane = AdminPlane(ClientConfig())
+    fake_router(admin_plane, servers=servers)
+
+    assert asyncio.run(admin_plane.engines_behind(3)) == behind
+
+
+def test_a_weight_update_leaves_out_a_group_that_lost_a_server():
+    admin_plane = AdminPlane(ClientConfig())
+    requests = fake_router(admin_plane, servers=[server(group_rank=0, group_size=2), None])
+
+    asyncio.run(admin_plane.update_modelexpress_weights(version_uid="v1", step=1))
+
+    assert requests == []
+
+
+def test_an_unreachable_router_reports_no_engines_behind():
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused")
+
+    admin_plane = AdminPlane(ClientConfig())
+    admin_plane.client = httpx.AsyncClient(base_url="http://router:8000", transport=httpx.MockTransport(refuse))
+
+    assert asyncio.run(admin_plane.engines_behind(3)) == []
 
 
 def test_draft_digests_hash_every_worker_of_every_engine():

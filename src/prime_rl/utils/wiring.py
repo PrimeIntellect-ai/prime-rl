@@ -1,11 +1,12 @@
 """Where the processes of a run are: the one input a launcher gives every process besides its config.
 
-A launcher sets three environment variables for each process it starts:
+A launcher sets these environment variables for each process it starts:
 
 - ``PRL_HOSTS``: a JSON object from each component key of ``components()`` to the hosts of its nodes, one host
   per node and replica-major (``hosts[replica * nodes + node]``), as ``placement()`` sizes them.
 - ``PRL_COMPONENT``: the key of the process's own component.
-- ``PRL_NODE_RANK``: the index of the process's node in ``PRL_HOSTS[PRL_COMPONENT]``.
+- ``PRL_NODE_RANK``: the index of the process's node in ``PRL_HOSTS[PRL_COMPONENT]``, or ``PRL_HOST``, its entry
+  there, from a launcher that knows a node by its host.
 
 Each process derives every peer address from these: the trainer's rendezvous, the orchestrator's rollout socket,
 the router's engine URLs, an engine's data parallel rank and head. A process started without them runs every
@@ -18,10 +19,11 @@ A launcher may also set ``PRL_OWN_IP``, the address that the other nodes reach t
 import json
 import os
 import socket
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 HOSTS_VAR = "PRL_HOSTS"
 COMPONENT_VAR = "PRL_COMPONENT"
+HOST_VAR = "PRL_HOST"
 NODE_RANK_VAR = "PRL_NODE_RANK"
 OWN_IP_VAR = "PRL_OWN_IP"
 LOCALHOST = "localhost"
@@ -48,6 +50,10 @@ class Wiring:
         wiring = cls(hosts, component, int(os.environ.get(NODE_RANK_VAR, "0")))
         if hosts is not None and component is not None:
             nodes = wiring.nodes(component)
+            if host := os.environ.get(HOST_VAR):
+                if host not in nodes:
+                    raise ValueError(f"{HOST_VAR}={host} is not a node of {component} ({nodes})")
+                return replace(wiring, node_rank=nodes.index(host))
             if not 0 <= wiring.node_rank < len(nodes):
                 raise ValueError(f"{NODE_RANK_VAR}={wiring.node_rank} is not a node of {component} ({nodes})")
         return wiring

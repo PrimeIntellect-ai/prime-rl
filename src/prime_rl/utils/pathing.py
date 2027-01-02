@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import json
 import os
 import re
@@ -621,13 +622,18 @@ def marker_exists(marker: Path) -> bool:
     shared NFS mount. NFS clients cache "not found" answers for the attribute
     timeout (30 s by default); opening a directory forces the client to
     revalidate it (close-to-open). The marker's directory may not exist yet,
-    so the one above it is opened too."""
-    for directory in (marker.parent.parent, marker.parent):
-        try:
+    so the one above it is opened too. A directory that the other host just
+    deleted is a stale handle here: its marker is gone."""
+    try:
+        for directory in (marker.parent.parent, marker.parent):
             os.close(os.open(directory, os.O_RDONLY | os.O_DIRECTORY))
-        except FileNotFoundError:
-            pass
-    return marker.exists()
+        return marker.exists()
+    except FileNotFoundError:
+        return False
+    except OSError as error:
+        if error.errno == errno.ESTALE:
+            return False
+        raise
 
 
 async def wait_for_path(path: Path, interval: int = 1, log_interval: int = 10) -> None:

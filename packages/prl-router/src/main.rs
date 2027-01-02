@@ -33,7 +33,7 @@ use body::{ReqBody, RespBody};
 use handles::Handles;
 use metrics::Metrics;
 use policy::{Lease, Pool};
-use upstream::Upstream;
+use upstream::{wait_reachable, Error, Upstream};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -148,6 +148,22 @@ fn session_id(headers: &HeaderMap) -> Option<&str> {
         .get(SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.is_empty())
+}
+
+/// Send the leased engine no requests until it accepts connections again.
+fn avoid(lease: &Lease, error: &std::io::Error) {
+    let base = lease.worker().base.clone();
+    let pool = Arc::clone(lease.pool());
+    let Ok(uri) = base.parse() else { return };
+    if !pool.set_reachable(&base, false) {
+        return;
+    }
+    eprintln!("{} {base} is unreachable: {error}", pool.role);
+    tokio::spawn(async move {
+        wait_reachable(&uri).await;
+        pool.set_reachable(&base, true);
+        eprintln!("{} {base} is reachable again", pool.role);
+    });
 }
 
 fn upstream_uri(base: &str, path: &str) -> Result<Uri, Resp> {
@@ -271,9 +287,7 @@ impl Router {
                 }
                 _ => {
                     let pool = self.pools.last().unwrap();
-                    let lease = pool.acquire(session_id(req.headers()));
-                    let (parts, body) = req.into_parts();
-                    self.forward(parts, ReqBody::Stream(body), lease).await
+                    self.forward(req.map(ReqBody::Stream), pool).await
                 }
             }
         };
@@ -316,37 +330,37 @@ impl Router {
         Ok(Request::from_parts(parts, body))
     }
 
-    /// Send the request to the leased worker and stream its response back.
-    async fn forward(
-        &self,
-        parts: hyper::http::request::Parts,
-        body: ReqBody,
-        lease: Lease,
-    ) -> Resp {
-        let upstream = match self.upstream_request(&lease, parts, body) {
-            Ok(request) => request,
-            Err(response) => return response,
-        };
-        match self.client.request(upstream).await {
-            Ok(response) => {
-                let (mut parts, body) = response.into_parts();
-                strip_hop_headers(&mut parts.headers);
-                Response::from_parts(
-                    parts,
-                    RespBody::Upstream {
-                        body: Box::new(body),
-                        _lease: lease,
-                    },
-                )
-            }
-            Err(e) => {
-                if e.is_unreachable() {
-                    lease.avoid_worker();
+    /// Send the request to a worker of the pool that can be reached and stream its response back.
+    async fn forward(&self, mut request: Request<ReqBody>, pool: &Arc<Pool>) -> Resp {
+        loop {
+            let lease = pool.acquire(session_id(request.headers())).await;
+            let (parts, body) = request.into_parts();
+            let upstream = match self.upstream_request(&lease, parts, body) {
+                Ok(request) => request,
+                Err(response) => return response,
+            };
+            match self.client.request(upstream).await {
+                Ok(response) => {
+                    let (mut parts, body) = response.into_parts();
+                    strip_hop_headers(&mut parts.headers);
+                    return Response::from_parts(
+                        parts,
+                        RespBody::Upstream {
+                            body: Box::new(body),
+                            _lease: lease,
+                        },
+                    );
                 }
-                text(
-                    StatusCode::BAD_GATEWAY,
-                    format!("upstream {}: {e}", lease.worker().base),
-                )
+                Err(Error::Unreachable(e, unsent)) => {
+                    avoid(&lease, &e);
+                    request = *unsent;
+                }
+                Err(e) => {
+                    return text(
+                        StatusCode::BAD_GATEWAY,
+                        format!("upstream {}: {e}", lease.worker().base),
+                    )
+                }
             }
         }
     }
@@ -373,10 +387,8 @@ impl Router {
         };
         let session = session_id(&parts.headers).map(str::to_owned);
         if pd::runs_whole_on_decode(&fields) {
-            let lease = self.pools[1].acquire(session.as_deref());
-            return self
-                .forward(parts, ReqBody::Full(Full::new(body.clone())), lease)
-                .await;
+            let request = Request::from_parts(parts, ReqBody::Full(Full::new(body.clone())));
+            return self.forward(request, &self.pools[1]).await;
         }
         let path = parts.uri.path().to_owned();
         let streaming = fields.get("stream").is_some_and(|v| v.get() == "true");
@@ -408,7 +420,7 @@ impl Router {
                     )
                 }
             };
-            let prefill_lease = prefill_pool.acquire(session.as_deref());
+            let prefill_lease = prefill_pool.acquire(session.as_deref()).await;
             let prefill = match self.upstream_request(
                 &prefill_lease,
                 parts.clone(),
@@ -419,15 +431,14 @@ impl Router {
             };
             let prefill = match self.client.request(prefill).await {
                 Ok(response) => response,
-                Err(e) => {
-                    if e.is_unreachable() {
-                        prefill_lease.avoid_worker();
-                    }
-                    match self.retry_turn(&mut attempt, "prefill", &prefill_lease, e) {
-                        Some(response) => return response,
-                        None => continue,
-                    }
+                Err(Error::Unreachable(e, _)) => {
+                    avoid(&prefill_lease, &e);
+                    continue;
                 }
+                Err(e) => match self.retry_turn(&mut attempt, "prefill", &prefill_lease, e) {
+                    Some(response) => return response,
+                    None => continue,
+                },
             };
             let (prefill_parts, prefill_response) = prefill.into_parts();
             let prefill_response = match prefill_response.collect().await {
@@ -480,7 +491,7 @@ impl Router {
                     )
                 }
             };
-            let decode_lease = decode_pool.acquire(session.as_deref());
+            let decode_lease = decode_pool.acquire(session.as_deref()).await;
             let decode = match self.upstream_request(
                 &decode_lease,
                 parts.clone(),
@@ -491,15 +502,14 @@ impl Router {
             };
             let response = match self.client.request(decode).await {
                 Ok(response) => response,
-                Err(e) => {
-                    if e.is_unreachable() {
-                        decode_lease.avoid_worker();
-                    }
-                    match self.retry_turn(&mut attempt, "decode", &decode_lease, e) {
-                        Some(response) => return response,
-                        None => continue,
-                    }
+                Err(Error::Unreachable(e, _)) => {
+                    avoid(&decode_lease, &e);
+                    continue;
                 }
+                Err(e) => match self.retry_turn(&mut attempt, "decode", &decode_lease, e) {
+                    Some(response) => return response,
+                    None => continue,
+                },
             };
             let (mut response_parts, body) = response.into_parts();
             strip_hop_headers(&mut response_parts.headers);

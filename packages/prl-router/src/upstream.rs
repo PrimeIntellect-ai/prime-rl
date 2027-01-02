@@ -28,31 +28,30 @@ use crate::MAX_BUF_SIZE;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A host that is gone answers nothing, and the kernel gives up on it only after about two minutes.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(1);
 
-#[derive(Debug)]
 pub enum Error {
+    /// Nothing answers at the engine's address, so it got none of the request, which comes back.
+    Unreachable(std::io::Error, Box<Request<ReqBody>>),
+    /// Other connect errors, such as the router's own limit on open files, say nothing about the engine.
     Connect(std::io::Error),
     Http(hyper::Error),
 }
 
-impl Error {
-    /// Whether nothing answers at the engine's address. Other connect errors, such as the router's own limit on open
-    /// files, say nothing about the engine.
-    pub fn is_unreachable(&self) -> bool {
-        matches!(self, Error::Connect(e) if matches!(
-            e.kind(),
-            ErrorKind::ConnectionRefused
-                | ErrorKind::HostUnreachable
-                | ErrorKind::NetworkUnreachable
-                | ErrorKind::TimedOut
-        ))
-    }
+fn is_unreachable(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::ConnectionRefused
+            | ErrorKind::HostUnreachable
+            | ErrorKind::NetworkUnreachable
+            | ErrorKind::TimedOut
+    )
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Connect(e) => write!(f, "connect: {e}"),
+            Error::Unreachable(e, _) | Error::Connect(e) => write!(f, "connect: {e}"),
             Error::Http(e) => e.fmt(f),
         }
     }
@@ -68,7 +67,15 @@ struct Connection {
 
 impl Connection {
     async fn open(authority: &str) -> Result<Self, Error> {
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(authority))
+        let connect = async {
+            // The name of an engine that is being replaced may not resolve.
+            let addresses: Vec<_> = tokio::net::lookup_host(authority)
+                .await
+                .map_err(|e| std::io::Error::new(ErrorKind::HostUnreachable, e))?
+                .collect();
+            TcpStream::connect(&addresses[..]).await
+        };
+        let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect)
             .await
             .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
             .map_err(Error::Connect)?;
@@ -112,20 +119,35 @@ pub struct Upstream {
     pool: Arc<Mutex<Pool>>,
 }
 
+/// `host:port` of an engine's URI.
+fn authority(uri: &Uri) -> std::io::Result<String> {
+    match uri.authority() {
+        Some(a) if a.port().is_some() => Ok(a.to_string()),
+        Some(a) => Ok(format!("{a}:80")),
+        None => Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "no engine host",
+        )),
+    }
+}
+
+/// Return once the engine at `base` accepts connections.
+pub async fn wait_reachable(base: &Uri) {
+    let Ok(authority) = authority(base) else {
+        return;
+    };
+    while Connection::open(&authority).await.is_err() {
+        tokio::time::sleep(RECONNECT_INTERVAL).await;
+    }
+}
+
 impl Upstream {
     /// Send a request to the engine its absolute URI names.
     pub async fn request(
         &self,
         mut request: Request<ReqBody>,
     ) -> Result<Response<UpstreamBody>, Error> {
-        let authority: Arc<str> = match request.uri().authority() {
-            Some(a) if a.port().is_some() => a.as_str().into(),
-            Some(a) => format!("{a}:80").into(),
-            None => {
-                let e = std::io::Error::new(ErrorKind::InvalidInput, "no engine host");
-                return Err(Error::Connect(e));
-            }
-        };
+        let authority: Arc<str> = authority(request.uri()).map_err(Error::Connect)?.into();
         if let Ok(host) = HeaderValue::from_str(&authority) {
             request.headers_mut().insert(HOST, host);
         }
@@ -134,7 +156,12 @@ impl Upstream {
         loop {
             let (mut connection, reused) = match self.take(&authority) {
                 Some(connection) => (connection, true),
-                None => (Connection::open(&authority).await?, false),
+                None => match Connection::open(&authority).await {
+                    Err(Error::Connect(e)) if is_unreachable(&e) => {
+                        return Err(Error::Unreachable(e, Box::new(request)))
+                    }
+                    connection => (connection?, false),
+                },
             };
             let mut response = pin!(connection.sender.try_send_request(request));
             let driver = &mut connection.driver;

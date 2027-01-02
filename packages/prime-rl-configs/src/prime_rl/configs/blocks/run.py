@@ -13,6 +13,7 @@ PROTECTED_ENV_VARS = frozenset(
         "CUDA_VISIBLE_DEVICES",
         "PRL_RUN_ID",
         "WANDB_RUN_ID",
+        "PRL_HOST",
         "PRL_HOSTS",
         "PRL_COMPONENT",
         "PRL_NODE_RANK",
