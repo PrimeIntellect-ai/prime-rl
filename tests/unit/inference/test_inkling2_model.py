@@ -82,3 +82,79 @@ def test_hopper_far_prefix_parity(monkeypatch):
     actual, lse = run(sm90.rel_attention)
     torch.testing.assert_close(actual, reference, atol=0.005, rtol=0.01)
     torch.testing.assert_close(lse, ref_lse, atol=0.001, rtol=0.001)
+
+
+def test_combine_layouts_and_sequence_parallelism(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.distributed.device_communicators.all2all import AgRsAll2AllManager
+
+    from prime_rl.inference.vllm.models.inkling2.ops.moe_opt import patch_agrs_allreduce_combine
+
+    monkeypatch.setenv("INKLING2_ALLREDUCE_COMBINE", "1")
+    sizes = [2, 3, 1]
+    x = torch.arange(12).reshape(6, 2)
+    group = SimpleNamespace(
+        world_size=3,
+        rank_in_group=1,
+        all_reduce=lambda tensor: tensor * 3,
+    )
+    manager = SimpleNamespace(
+        _get_comm_group=lambda sp: group, _get_sizes=lambda n, group: sizes, combine=AgRsAll2AllManager.combine
+    )
+    original = AgRsAll2AllManager.combine
+    patch_agrs_allreduce_combine(manager, ())
+    assert AgRsAll2AllManager.combine is original
+    expected = x[2:5] * 3
+    torch.testing.assert_close(manager.combine(x), expected)
+    out = torch.empty_like(expected)
+    manager.combine_into_output(x, out)
+    torch.testing.assert_close(out, expected)
+    torch.testing.assert_close(manager.combine(x, is_sequence_parallel=True), expected)
+    with pytest.raises(ValueError, match="Invalid reduce-scatter sizes"):
+        manager.combine(x[:-1])
+    with pytest.raises(ValueError, match="Expected reduce-scatter output"):
+        manager.combine_into_output(x, out[:-1])
+
+    def reduce_scatter(dst, src):
+        assert src.is_contiguous() and dst.is_contiguous()
+        dst.copy_(src[2:4] * 3)
+
+    sizes[:] = [2, 2, 2]
+    group.device_communicator = SimpleNamespace(
+        pynccl_comm=SimpleNamespace(disabled=False, reduce_scatter=reduce_scatter)
+    )
+    monkeypatch.setattr(
+        "vllm.distributed.device_communicators.all_reduce_utils.should_nccl_symm_mem_ag_rs", lambda: False
+    )
+    strided = x[:, ::2]
+    expected = strided[2:4] * 3
+    torch.testing.assert_close(manager.combine(strided), expected)
+    out = torch.empty_like(expected)
+    manager.combine_into_output(strided, out)
+    torch.testing.assert_close(out, expected)
+
+
+def test_padding_mask_preserves_real_tokens():
+    if not torch.cuda.is_available():
+        pytest.skip("Requires CUDA")
+    from prime_rl.inference.vllm.models.inkling2.ops.moe_opt import _mask_padded_topk_ids_kernel
+
+    ids = torch.arange(5 * 8, device="cuda", dtype=torch.int32).reshape(5, 8)
+    slots = torch.tensor([0, 3, -1, 7, -1], device="cuda")
+    expected = torch.where(slots[:, None] < 0, -1, ids)
+    _mask_padded_topk_ids_kernel[(1,)](ids, slots, 5, TOPK=8, BLOCK=256)
+    torch.testing.assert_close(ids, expected)
+
+
+def test_slot_mapping_skips_strided_views(monkeypatch):
+    from types import SimpleNamespace
+
+    from prime_rl.inference.vllm.models.inkling2.ops.moe_opt import _find_full_attn_slot_mapping
+
+    slots = torch.arange(8)
+    context = SimpleNamespace(attn_metadata={"full": SimpleNamespace(slot_mapping=slots[::2])})
+    monkeypatch.setattr("vllm.forward_context.get_forward_context", lambda: context)
+    assert _find_full_attn_slot_mapping(4, ("full",)) is None
+    context.attn_metadata["full"].slot_mapping = slots
+    assert _find_full_attn_slot_mapping(4, ("full",)) is slots
