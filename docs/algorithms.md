@@ -550,6 +550,8 @@ Curriculum admission and metrics read each trace's advantage after group scoring
 - `opd` — score each sample's own context under the `teacher` (a frozen [model reference](#model-references)) via prefill; fills `ref_logprobs` for the `ref_kl` loss component (on-policy distillation). The `teacher` is typed `FrozenModelConfig`, so `"policy"` isn't representable (the KL would be identically zero).
 - `opsd` — SDFT: prepend an expert demonstration as a leading system message (`template`, with a `{demonstration}` placeholder) and score the sample under that demo-conditioned context. The sample is scored verbatim (`hint_block + token_ids`, slicing the hint's logprobs back off), so the join is BPE-clean and it's robust to tool/multimodal prompts and any number of turns. The scoring reference *is* the live policy — self-distillation names no teacher. opsd tokenizes the hint block with the policy's renderer (`orchestrator.renderer`) and tokenizer. The demonstration is read from the example's `info[demo_key]`, falling back to a top-level rollout field of the same name (e.g. `answer`).
 
+Prefill logprobs are always full-vocabulary scores at temperature 1, so `opd` and `opsd` sources must sample the policy the same way: `temperature = 1` and no `top_p` / `top_k`. Any other value is rejected, at launch and in a [live config update](training.md#updating-the-config-live). Eval sampling and the other sources of a mixed run are free.
+
 ```toml
 [orchestrator.train.algo]
 type = "opsd"

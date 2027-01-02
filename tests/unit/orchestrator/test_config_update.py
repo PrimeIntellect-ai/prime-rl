@@ -57,6 +57,20 @@ def test_example_config_live_changes_are_accepted(example):
     ]
 
 
+def test_opsd_source_rejects_live_temperature_change(example):
+    raw = dump_resolved_config(example)
+    raw["train"]["source"][0]["algo"] = {"type": "opsd"}
+    running = OrchestratorConfig.model_validate(raw)
+    raw = dump_resolved_config(running)
+    raw["train"]["source"][0]["sampling"]["temperature"] = 0.8
+
+    with pytest.raises(InvalidConfigError) as error:
+        validate_update(running, raw)
+
+    [invalid] = error.value.detail["errors"]
+    assert "opsd, which requires sampling.temperature = 1" in invalid["msg"]
+
+
 def test_example_config_frozen_changes_are_rejected(example):
     raw = dump_resolved_config(example)
     raw["seq_len"] += 1
