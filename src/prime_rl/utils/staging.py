@@ -13,6 +13,10 @@ from tempfile import TemporaryFile
 from prime_rl.utils.logger import get_logger
 
 
+def _nbytes(data: bytes | memoryview) -> int:
+    return data.nbytes if isinstance(data, memoryview) else len(data)
+
+
 class _Chunk:
     """The last outstanding slice owns the anonymous scratch file."""
 
@@ -36,7 +40,7 @@ class _Slice:
 
 @dataclass(slots=True, weakref_slot=True)
 class StagedBytes:
-    """One item, which a consumer may read more than once or discard unread."""
+    """One contiguous binary item, which a consumer may read again or discard unread."""
 
     data: bytes | memoryview
     _location: _Slice | None = field(default=None, init=False)
@@ -68,14 +72,14 @@ class StagingBuffer:
             self._resident -= size
 
     async def stage(self, items: Sequence[StagedBytes]) -> None:
-        size = sum(len(item.data) for item in items)
+        size = sum(_nbytes(item.data) for item in items)
         with self._lock:
             fits = self._resident + size <= self.max_bytes
             if fits:
                 self._resident += size
         if fits:
             for item in items:
-                weakref.finalize(item, self._release, len(item.data))
+                weakref.finalize(item, self._release, _nbytes(item.data))
             return
         try:
             await asyncio.to_thread(self._spill, items)
@@ -90,7 +94,7 @@ class StagingBuffer:
                 self._chunk = weakref.ref(chunk)
             parts = []
             for item in items:
-                parts.append(_Slice(chunk, chunk.file.tell(), len(item.data)))
+                parts.append(_Slice(chunk, chunk.file.tell(), _nbytes(item.data)))
                 chunk.file.write(item.data)
             chunk.file.flush()
             self.spilled_bytes += sum(part.size for part in parts)
