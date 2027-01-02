@@ -433,6 +433,23 @@ num_input_tokens_weight = 0.25
 skip_stop_conditions = ["max_turn_tokens"]
 ```
 
+The `budget` penalty charges each rollout against a token budget plus per-rollout charges: its reward becomes $r - \min(1, \lambda (T / B)^{\alpha} + q)$ with $q = \min(C, \gamma K + \delta L)$, where $T$ is the rollout's `num_total_tokens` (the count the env's `max_total_tokens` limits), $B$ the `budget`, $\lambda$ the `weight`, $K$ the sum of the trace metrics listed in `penalty_metrics` (for example a task metric counting malformed tool calls) scaled by $\gamma$ = `penalty_weight`, $L$ the number of model calls that generated at least `long_turn_tokens` tokens (an early warning before the env's per-turn cap) scaled by $\delta$ = `long_turn_weight`, and $C$ = `max_charge` the cap on the charges. With $\alpha > 1$ short rollouts pay little and the cost rises steeply toward the budget; with $\alpha = 1$ it is linear, and with $\lambda = 1$ a rollout at the budget loses a full reward. The charges let a rollout keep running and pay per break instead of being stopped. Like `cost`, it does not scale with the group's pass rate. With `apply_to = "all"` (the default) failed rollouts in a group with a success pay the length cost too, so a long failure ranks below a short one; `apply_to = "solved"` takes the length cost only from rollouts that passed, while failures still pay their charges. A group where no rollout passed and no reward is above 0 is not charged, unless `charge_failed_groups = true`: then its rollouts differ by their charges and train. `ungraded_reward` gives a rollout its env did not grade (verifiers `scoring.skip`: a truncated turn, the token budget, a format violation) that fixed shaped reward instead; below $-C$ it ranks such a rollout below every failure, while `reward` keeps the env's value. A rollout whose stop condition is in `skip_stop_conditions` (empty by default) keeps its reward as is. Since it shapes each rollout on its own, a group of equal rewards, such as one where every rollout passed, still trains on its charges; a group whose shaped rewards are equal gets no advantage and is pruned.
+
+```toml
+[orchestrator.train.source.algo.length_penalty]
+type = "budget"
+budget = 500_000             # usually the env's max_total_tokens
+alpha = 1.0
+weight = 0.5                 # cost at the budget (lambda)
+apply_to = "solved"
+penalty_metrics = ["format_violations"]
+penalty_weight = 0.04        # per counted break (gamma)
+long_turn_tokens = 8_192     # below the env's per-turn cap
+long_turn_weight = 0.1       # per long turn (delta)
+max_charge = 0.4             # cap on the charges (C)
+ungraded_reward = -0.6       # below every failure (-C - 0.2)
+```
+
 A **length-weighted baseline** (`length_weighted_baseline = true` on the `grpo`-family algorithms) replaces the plain group mean with $b = \sum_i L_i s_i / \sum_i L_i$, where $L_i$ is the number of trainable (policy-sampled, loss-masked) tokens of rollout $i$, summed across all its turns; it applies after the length penalty. With token-level loss normalization, long rollouts carry more gradient weight, so this baseline makes the per-token advantage zero-mean across the group's tokens rather than across rollouts.
 
 The reward an advantage derives from, after every shaping step such as the length penalty, is logged next to `reward` as `shaped_reward`: `train/{agg,<env>}/{all,effective}/<agent>/shaped_reward/{mean,max,min,p10,p90}`. For a binary task `reward` is the solve rate, while `shaped_reward` is the objective the advantages train. `grpo`, `echo`, `hierarchical_grpo` and `rae` log it; `max_rl` normalizes by the group mean instead of subtracting a baseline, so it does not.
