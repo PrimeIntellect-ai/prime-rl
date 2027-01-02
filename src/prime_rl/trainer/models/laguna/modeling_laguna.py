@@ -92,6 +92,7 @@ def _laguna_attention_config(config: LagunaConfig, num_heads: int) -> AttentionC
         num_key_value_heads=config.num_key_value_heads,
         is_causal=True,
         attention_bias=config.attention_bias,
+        output_bias=config.attention_bias,
         use_qk_norm=True,
         rms_norm_eps=config.rms_norm_eps,
         qk_norm_type="per_head",
@@ -117,7 +118,6 @@ class LagunaFlashAttention(FlashAttention):
         if self.gating:
             gate_size = num_heads if self.gate_per_head else num_heads * self.head_dim
             self.g_proj = nn.Linear(config.hidden_size, gate_size, bias=False)
-        self.o_proj = nn.Linear(num_heads * self.head_dim, config.hidden_size, bias=config.attention_bias)
 
     def muon_head_partitions(self) -> dict[nn.Parameter, tuple[int, ...] | None]:
         partitions = super().muon_head_partitions()

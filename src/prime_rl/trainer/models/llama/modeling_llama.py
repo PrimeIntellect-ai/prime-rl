@@ -44,6 +44,7 @@ class LlamaDecoderLayer(nn.Module):
             num_key_value_heads=config.num_key_value_heads,
             is_causal=True,
             attention_bias=config.attention_bias,
+            output_bias=config.attention_bias,
             use_qk_norm=False,
             rms_norm_eps=config.rms_norm_eps,
         )

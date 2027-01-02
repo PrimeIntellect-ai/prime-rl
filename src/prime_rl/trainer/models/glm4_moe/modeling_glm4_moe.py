@@ -41,6 +41,8 @@ class Glm4MoeDecoderLayer(nn.Module):
             num_key_value_heads=config.num_key_value_heads,
             is_causal=True,
             attention_bias=config.attention_bias,
+            # HF Glm4MoeAttention applies attention_bias to Q/K/V only and keeps o_proj unbiased.
+            output_bias=False,
             use_qk_norm=config.use_qk_norm,
             rms_norm_eps=config.rms_norm_eps,
         )

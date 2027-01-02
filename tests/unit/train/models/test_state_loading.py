@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import torch.distributed as dist
+import transformers
 from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.distributed.device_mesh import init_device_mesh
@@ -1153,3 +1154,196 @@ def test_load_dcp_from_hf_streams_hf_snapshot_without_dcp_load(model, tmp_path, 
     loaded = model.state_dict()
     for key, want in expected.items():
         assert torch.equal(loaded[key], want), key
+
+
+_ATTENTION_BIAS_HF_SPECS = {
+    "llama": (
+        transformers.LlamaConfig,
+        transformers.LlamaForCausalLM,
+        dict(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+        ),
+    ),
+    "qwen3": (
+        transformers.Qwen3Config,
+        transformers.Qwen3ForCausalLM,
+        dict(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+        ),
+    ),
+    "qwen3_moe": (
+        transformers.Qwen3MoeConfig,
+        transformers.Qwen3MoeForCausalLM,
+        dict(
+            vocab_size=64,
+            hidden_size=32,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            num_experts=4,
+            num_experts_per_tok=2,
+        ),
+    ),
+    "glm4_moe": (
+        transformers.Glm4MoeConfig,
+        transformers.Glm4MoeForCausalLM,
+        dict(
+            vocab_size=64,
+            hidden_size=32,
+            intermediate_size=64,
+            moe_intermediate_size=16,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            n_routed_experts=4,
+            num_experts_per_tok=2,
+            n_shared_experts=1,
+            first_k_dense_replace=1,
+            n_group=1,
+            topk_group=1,
+        ),
+    ),
+}
+
+
+def _attention_bias_configs(arch: str, attention_bias: bool, *, tie_word_embeddings: bool = False):
+    hf_config_cls, hf_model_cls, kwargs = _ATTENTION_BIAS_HF_SPECS[arch]
+    shared = dict(kwargs, attention_bias=attention_bias, tie_word_embeddings=tie_word_embeddings)
+    prime_cfg_cls = type(SUPPORTED_MODEL_CONFIGS[arch]())
+    return prime_cfg_cls(**shared), hf_config_cls(**shared), hf_model_cls
+
+
+@pytest.mark.parametrize(
+    ("arch", "attention_bias", "expect_o_proj_bias"),
+    [
+        ("llama", True, True),
+        ("llama", False, False),
+        ("qwen3", True, True),
+        ("qwen3_moe", True, True),
+        ("qwen3_moe", False, False),
+        ("glm4_moe", True, False),
+    ],
+)
+def test_attention_bias_matches_hf_state_dict_keys(arch, attention_bias, expect_o_proj_bias):
+    """PrimeRL and HF models expose identical keys and shapes under attention_bias=True/False."""
+    prime_cfg, hf_cfg, hf_model_cls = _attention_bias_configs(arch, attention_bias)
+
+    with torch.device("meta"):
+        hf_model = hf_model_cls(hf_cfg)
+        prime_model = custom_causal_lm_from_config(prime_cfg)
+
+    hf_state = hf_model.state_dict()
+    prime_state = prime_model.state_dict()
+    hf_as_prime = apply_hf_to_prime(dict(hf_state), prime_model.conversion_chain(prime_cfg))
+
+    qkv_bias_keys = {
+        f"model.layers.{layer}.self_attn.{proj}.bias"
+        for layer in range(prime_cfg.num_hidden_layers)
+        for proj in ("q_proj", "k_proj", "v_proj")
+    }
+    o_bias_keys = {f"model.layers.{layer}.self_attn.o_proj.bias" for layer in range(prime_cfg.num_hidden_layers)}
+    assert (qkv_bias_keys.issubset(prime_state)) is attention_bias
+    assert (o_bias_keys.issubset(prime_state)) is expect_o_proj_bias
+    assert (o_bias_keys.issubset(hf_state)) is expect_o_proj_bias
+
+    assert {k: v.shape for k, v in prime_state.items()} == {k: v.shape for k, v in hf_as_prime.items()}
+
+
+@pytest.mark.parametrize("attention_bias", [True, False])
+def test_laguna_attention_bias_sets_o_proj_bias(attention_bias):
+    """LagunaFlashAttention creates o_proj.bias through AttentionConfig when attention_bias is enabled."""
+    cfg = SUPPORTED_MODEL_CONFIGS["laguna"]()
+    cfg.attention_bias = attention_bias
+    with torch.device("meta"):
+        model = custom_causal_lm_from_config(cfg)
+    o_bias_keys = {f"model.layers.{layer}.self_attn.o_proj.bias" for layer in range(cfg.num_hidden_layers)}
+    assert (o_bias_keys.issubset(model.state_dict())) is attention_bias
+
+
+@pytest.mark.parametrize(
+    ("arch", "tie_word_embeddings"),
+    [("llama", False), ("llama", True), ("qwen3_moe", False)],
+)
+def test_load_dcp_from_hf_preserves_o_proj_bias(arch, tie_word_embeddings, tmp_path, monkeypatch):
+    """Loading an HF checkpoint with attention_bias=True preserves all weights including o_proj.bias."""
+    _, hf_cfg, hf_model_cls = _attention_bias_configs(arch, True, tie_word_embeddings=tie_word_embeddings)
+    hf_model = hf_model_cls(hf_cfg)
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for param in hf_model.parameters():
+            param.copy_(_dummy_tensor(param, generator))
+    if tie_word_embeddings:
+        hf_model.tie_weights()
+    hf_model.save_pretrained(tmp_path)
+    expected_hf = {k: v.clone() for k, v in hf_model.state_dict().items()}
+
+    loaded_cfg = transformers.AutoConfig.from_pretrained(tmp_path, attn_implementation="flash_attention_2")
+    prime_model = custom_causal_lm_from_config(loaded_cfg, dtype=torch.float32)
+    if tie_word_embeddings:
+        prime_model.tie_weights()
+    with torch.no_grad():
+        for param in prime_model.parameters():
+            param.zero_()
+
+    dist.init_process_group("fake", store=FakeStore(), rank=0, world_size=1)
+    try:
+        monkeypatch.setattr("prime_rl.trainer.model.get_dcp_group", lambda: None)
+        load_dcp_from_hf(prime_model, TrainerModelConfig(name=str(tmp_path)), materialize=False)
+    finally:
+        dist.destroy_process_group()
+
+    expected_prime = apply_hf_to_prime(dict(expected_hf), prime_model.conversion_chain(loaded_cfg))
+    loaded = prime_model.state_dict()
+    assert set(loaded) == set(expected_prime)
+    for key, want in expected_prime.items():
+        assert torch.equal(loaded[key], want), key
+
+    o_bias_keys = [k for k in expected_hf if k.endswith(".o_proj.bias")]
+    assert len(o_bias_keys) == loaded_cfg.num_hidden_layers
+    for layer_idx, key in enumerate(sorted(o_bias_keys)):
+        o_proj = prime_model.model.layers[layer_idx].self_attn.o_proj
+        assert torch.equal(o_proj(torch.zeros(1, o_proj.in_features)).squeeze(0), expected_hf[key])
+
+    roundtrip_hf = prime_model.convert_to_hf({k: v.clone() for k, v in loaded.items()})
+    for key in o_bias_keys:
+        assert torch.equal(roundtrip_hf[key], expected_hf[key]), key
+
+
+@pytest.mark.parametrize("mesh", range(WORLD_SIZE), indirect=True)
+def test_sharded_streaming_load_preserves_o_proj_bias(mesh, tmp_path):
+    """Streaming conversion loads 1D Shard(0) o_proj.bias slices accurately across ranks."""
+    prime_cfg, hf_cfg, hf_model_cls = _attention_bias_configs("qwen3_moe", True)
+    hf_model = hf_model_cls(hf_cfg)
+    generator = torch.Generator().manual_seed(0)
+    with torch.no_grad():
+        for param in hf_model.parameters():
+            param.copy_(_dummy_tensor(param, generator))
+    hf_state = hf_model.state_dict()
+    save_shards(hf_state, tmp_path)
+
+    with torch.device("meta"):
+        prime_model = custom_causal_lm_from_config(prime_cfg)
+    expected = apply_hf_to_prime(dict(hf_state), prime_model.conversion_chain(prime_cfg))
+    sharded = {key: sharded_zeros(value, mesh, 0) for key, value in expected.items()}
+
+    load_converted_state_dict(prime_model, sharded, tmp_path, to_prime=True)
+
+    o_bias_keys = [k for k in expected if k.endswith(".o_proj.bias")]
+    assert len(o_bias_keys) == prime_cfg.num_hidden_layers
+    for key, want in expected.items():
+        assert torch.equal(sharded[key].to_local(), want[local_box(sharded[key])]), key

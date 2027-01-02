@@ -478,10 +478,10 @@ class AttentionConfig:
     num_key_value_heads: int
     is_causal: bool
     attention_bias: bool
+    output_bias: bool
     use_qk_norm: bool
     rms_norm_eps: float
     qk_norm_type: Literal["per_head", "per_layer"] = "per_head"
-    output_bias: bool = False
 
 
 def qkv_head_partitions(
