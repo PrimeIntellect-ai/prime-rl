@@ -26,11 +26,10 @@ env.taskset.dataset_subset = "default"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 
-[orchestrator.eval]
-interval = 50
-
-[[orchestrator.eval.source]]
+[[orchestrator.train.source]]
 name = "aime2024"
+trainable = false
+ratio = 0.05
 group_size = 32
 env.taskset.id = "aime24"
 env.agent.harness.id = "null"

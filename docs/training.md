@@ -135,7 +135,7 @@ A condensed view of the knobs you'll most often tune. For trainer-side paralleli
 | `[orchestrator.train.algo]` | Training algorithm — its `type` names it (`grpo` default, `max_rl`, `rae`, `hierarchical_grpo`, `opd`, `opsd`, `sft`, `echo`). See [Algorithms](#algorithms). |
 | `trainer.model.freeze_moe_router` | Freeze MoE router gates (default `true` for RL, `false` for SFT). Router updates in RL shift the trainer's expert choices away from the ones inference sampled, amplifying the train-inference mismatch, so RL keeps the pretrained router. Set `false` to train it. |
 | `[[orchestrator.train.source]]` | Training sources. List multiple tables for multi-env training; weight them via `ratio`. See [Configuration § Environments](configuration.md#environments). |
-| `[[orchestrator.eval.source]]` + `orchestrator.eval.interval` | Eval environments and cadence (default every 100 steps). |
+| `orchestrator.train.source[].trainable` | `false` makes a training source a validation source, the run's online eval: sampled by `ratio` alongside training, never trained on, logged every step under `valid/{name}`. See [Configuration § Environments](configuration.md#environments). |
 
 **Monitoring:**
 
@@ -192,7 +192,7 @@ Pulled from the console logs and mirrored to W&B.
 - `is_timeout/{all,env}/mean` — share of rollouts stopped by a stage deadline (`setup`/`agent`/`finalize`/`scoring` `_timeout`). Training counts a timed-out rollout as an error, so it stays out of the batch; eval scores it.
 - `num_turns/{all,env}/mean` — for multi-turn envs.
 - `empty_rollouts/{all,env}`, `errored_rollouts/{all,env}` — non-zero is fine in small numbers; sustained > 5% is a smell.
-- `eval/{env}/{avg@k,pass@k}` — eval scores when `[orchestrator.eval]` is set.
+- `valid/{env}/{avg@k,pass@k}` — scores of a validation source (`trainable = false`) at every step; `valid/{env}/policy_version/{min,max}` spans the policy versions its rollouts started on.
 
 **Stability** (trainer):
 
@@ -325,7 +325,7 @@ Add `--monitors.prime` to stream the run to the Prime Intellect platform — see
 
 ### Online Evals
 
-`uv run sft` can evaluate the model on rollout-based envs as it trains, reusing the RL orchestrator's eval machinery. Configure an `[eval]` block — the same shape as `[orchestrator.eval]`: multiple `[[eval.source]]` envs with per-source `interval` / `select` / `group_size` / sampling overrides — plus an `[inference]` block for the vLLM server:
+`uv run sft` can evaluate the model on rollout-based envs as it trains, reusing the RL orchestrator's eval machinery. Configure an `[eval]` block: multiple `[[eval.source]]` envs with per-source `interval` / `select` / `group_size` / sampling overrides — plus an `[inference]` block for the vLLM server:
 
 ```toml
 [eval]

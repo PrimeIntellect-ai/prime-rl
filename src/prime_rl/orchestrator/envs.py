@@ -260,8 +260,9 @@ class TrainEnv(Env):
         self.requires_sampling_masks = config.sampling.truncates_distribution() and self.uses_live_policy
         self.requires_sampler_logprobs = config.sampling.logprobs is not None and self.uses_live_policy
 
-    def train_request(self) -> TrainRequest:
-        return TrainRequest(algo=self.config.algo.model_dump(mode="json"))
+    def train_request(self) -> TrainRequest | None:
+        # An untrainable source's worker keeps no samples and scores none.
+        return TrainRequest(algo=self.config.algo.model_dump(mode="json")) if self.config.trainable else None
 
     def build_sampling(self, config: TrainSourceConfig) -> vf.SamplingConfig:
         return vf.SamplingConfig(

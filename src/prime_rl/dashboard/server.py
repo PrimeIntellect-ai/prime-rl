@@ -288,14 +288,20 @@ def run_meta(run_dir: Path, progress: bool = True) -> dict:
     run_type, config = main_config(run_dir)
     resolved = resolved_config_dir(run_dir)
 
+    def source_name(source: dict) -> str:
+        env = source.get("env") or {}
+        return source.get("name") or "+".join(filter(None, (env.get("id"), (env.get("taskset") or {}).get("id"))))
+
     def envs(split: str) -> list[str]:
         sources = (config.get(split) or {}).get("source") or []
         names = {p.stem for p in (resolved / "envs" / split).glob("*.json")}
-        for source in sources:
-            env = source.get("env") or {}
-            env_id = "+".join(filter(None, (env.get("id"), (env.get("taskset") or {}).get("id"))))
-            names.add(source.get("name") or env_id)
+        names.update(source_name(source) for source in sources)
         return sorted(name for name in names if name)
+
+    # An RL run's untrainable train sources are its validation sources, which log under valid/
+    train = config.get("train") or (config.get("orchestrator") or {}).get("train") or {}
+    train_sources = train.get("source") or []
+    valid_envs = sorted(source_name(source) for source in train_sources if source.get("trainable") is False)
 
     steps = step_numbers(run_dir) if progress else []
     metrics_path = metrics_file(run_dir)
@@ -346,7 +352,8 @@ def run_meta(run_dir: Path, progress: bool = True) -> dict:
         "total_episodes": eval_total_episodes(config),
         "eval_totals": eval_totals(config),
         "max_steps": config.get("max_steps"),
-        "train_envs": envs("train"),
+        "train_envs": [env for env in envs("train") if env not in valid_envs],
+        "valid_envs": valid_envs,
         "eval_envs": envs("eval"),
         "has_metrics": metrics_path.exists(),
         "last_step": max(steps, default=None),
@@ -597,7 +604,9 @@ class MetricColumns:
         if self.meta["type"] == "sft":
             return "trainer"
         for k in row:
-            if k.startswith(self._tr) or k.startswith(("train/", "batch/", "staleness/", "curriculum/", "eval/")):
+            if k.startswith(self._tr) or k.startswith(
+                ("train/", "batch/", "staleness/", "curriculum/", "eval/", "valid/")
+            ):
                 return "trainer" if k.startswith(self._tr) else "orchestrator"
         return "orchestrator" if any(k.startswith("progress/") for k in row) else "trainer"
 

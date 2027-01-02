@@ -75,7 +75,7 @@ ENCODER = msgspec.msgpack.Encoder(enc_hook=lambda value: value.tolist())
 def sink(*, batch_size=100, names=("test",), group_size=None) -> TrainSink:
     config = OrchestratorConfig(batch_size=batch_size, max_staleness=8)
     env = SimpleNamespace(
-        config=SimpleNamespace(group_size=1, curriculum=CurriculumConfig()),
+        config=SimpleNamespace(trainable=True, group_size=1, curriculum=CurriculumConfig()),
         sampling_at=lambda step: vf.SamplingConfig(temperature=1.0),
         requires_sampling_masks=False,
         requires_sampler_logprobs=False,
@@ -723,9 +723,8 @@ def test_progress_throttles_counters_but_reports_phase_changes_immediately(monke
     o.controller = Mock()
     o.admin_plane = None
     o.progress = SimpleNamespace(step=4)
-    o.dispatcher = SimpleNamespace(inflight_train_count=3, inflight_eval_count=0)
+    o.dispatcher = SimpleNamespace(inflight_train_count=3)
     o.train_sink = SimpleNamespace(batch_progress=lambda: (5, 8))
-    o.eval_sink = None
     o.step_loop.since = 1.0
     clock = Mock(return_value=1.0)
     monkeypatch.setattr(orchestrator_module, "time", SimpleNamespace(perf_counter=clock))
@@ -820,7 +819,7 @@ def test_the_orchestrator_saves_and_resumes_its_unshipped_work(tmp_path):
 
 def train_env(name: str, num_tasks: int = 4) -> SimpleNamespace:
     tasks = [vf.Task(vf.TaskData(idx=i, prompt=f"task {i}")) for i in range(num_tasks)]
-    config = SimpleNamespace(ratio=1.0, curriculum=CurriculumConfig(), group_size=2)
+    config = SimpleNamespace(trainable=True, ratio=1.0, curriculum=CurriculumConfig(), group_size=2)
     return SimpleNamespace(name=name, tasks=iter(tasks), num_tasks=num_tasks, config=config)
 
 

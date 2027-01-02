@@ -7,9 +7,8 @@ and drives the pipeline. Components are single-purpose:
 - ``TrainSink`` ingests train rollouts (score → admission → sample compilation)
   and returns a ``TrainBatch`` when the threshold is met. Completed groups
   contribute scalar metrics to finite rollout windows regardless of admission.
-- ``EvalSink`` ingests eval rollouts and returns an ``EvalBatch`` (the full
-  returned cohort) on epoch completion.
-- ``TrainEpisodes`` / ``EvalEpisodes`` preserve episode boundaries and build per-step metrics.
+- ``TrainEpisodes`` preserve episode boundaries and build per-step metrics; the groups of
+  untrainable (validation) sources fold into ``RolloutWindow.validation``.
 - ``WeightWatcher`` advances ``Policy`` and notifies observers.
 - ``PeriodicLogger`` polls the components on a shared interval for the
   pipeline log, a time-keyed row through the monitors.
@@ -50,7 +49,7 @@ from prime_rl.control.server import ControlServer
 from prime_rl.control.types import ConfigUpdate, InvalidConfigError, Reconfigurable
 from prime_rl.env.sandbox_owners import reap_previous_sandbox_pools
 from prime_rl.orchestrator.algo.routing import is_trainable
-from prime_rl.orchestrator.annotations import log_arrival, stamp_batch, stamp_effective_traces
+from prime_rl.orchestrator.annotations import log_arrival, stamp_batch
 from prime_rl.orchestrator.ckpt import (
     ROLLOUTS_DIR,
     batch_refs,
@@ -68,11 +67,9 @@ from prime_rl.orchestrator.ckpt import (
 from prime_rl.orchestrator.ckpt_sync import remove_uncommitted_orchestrator_steps
 from prime_rl.orchestrator.clients import AdminPlane, InferenceClient, wire_inference_client
 from prime_rl.orchestrator.concurrency import ConcurrencyController
-from prime_rl.orchestrator.dispatcher import Dispatcher, DispatcherMode
+from prime_rl.orchestrator.dispatcher import Dispatcher
 from prime_rl.orchestrator.draft import DraftLoader
-from prime_rl.orchestrator.envs import EvalEnvs, TrainEnvs, env_worker_pool_addresses
-from prime_rl.orchestrator.eval_sink import EvalSink
-from prime_rl.orchestrator.eval_source import EvalSource
+from prime_rl.orchestrator.envs import TrainEnvs, env_worker_pool_addresses
 from prime_rl.orchestrator.gc import GarbageCollector
 from prime_rl.orchestrator.inference_metrics import InferenceMetricsCollector
 from prime_rl.orchestrator.metrics import TrainEpisodes
@@ -84,7 +81,6 @@ from prime_rl.orchestrator.trainer_capacity import TrainerCapacity
 from prime_rl.orchestrator.types import (
     DispatchFailure,
     DispatchResult,
-    EvalBatch,
     GroupCancellation,
     GroupState,
     Policy,
@@ -149,7 +145,6 @@ class Orchestrator:
     policy: Policy
     step_loop: StepLoop
     last_batch_at: float | None
-    eval_triggered_at: dict[tuple[str, int], float]
     ckpt_manager: CheckpointManager
     controller: Controller | None
     shipped_state: tuple[int, dict] | None
@@ -174,9 +169,6 @@ class Orchestrator:
     # Set by ``setup()`` only when relevant config is present
     heart: Heartbeat | None
     inference_metrics: InferenceMetricsCollector | None
-    eval_envs: EvalEnvs | None
-    eval_sink: EvalSink | None
-    eval_source: EvalSource | None
     receiver: WeightReceiver
     resume_step: int | None
     lag_task: asyncio.Task | None
@@ -234,11 +226,8 @@ class Orchestrator:
         # Previous ``TrainBatch`` arrival timestamp; reset every ship so
         # ``step_time`` in the success log is real sink-to-sink cycle time
         self.last_batch_at = None
-        # Trigger timestamps so eval success logs can report epoch duration
-        self.eval_triggered_at = {}
         # Pulsed after inference applies a policy, waking wait_for_version.
         self.version_advanced = asyncio.Event()
-        self.eval_triggered_steps: set[int] = set()
         self.component_tasks = []
         self.release_future: asyncio.Future | None = None
         # Batches shipped by this process, when the last one shipped, and the rollouts per second the trainer took
@@ -258,9 +247,6 @@ class Orchestrator:
         # config is present
         self.heart = None
         self.inference_metrics = None
-        self.eval_envs = None
-        self.eval_sink = None
-        self.eval_source = None
         self.lag_task = None
 
     # ── lifecycle ──────────────────────────────────────────────────────────
@@ -305,8 +291,8 @@ class Orchestrator:
             file=config.monitors.file,
             output_dir=config.output_dir,
             run_config=config,
-            train_env_names=[env.resolved_name for env in config.train.source],
-            eval_env_names=[source.resolved_name for source in config.eval.source] if config.eval is not None else [],
+            train_env_names=[source.resolved_name for source in config.train.source if source.trainable],
+            valid_env_names=[source.resolved_name for source in config.train.source if not source.trainable],
         )
         # The launcher-set $PRL_RUN_ID is the run identity; a standalone run mints a local one.
         self.run_id = os.environ.get("PRL_RUN_ID") or uuid.uuid4().hex
@@ -331,8 +317,6 @@ class Orchestrator:
             renderer_config=config.renderer,
             owner=config.env_worker_pool_owner,
         )
-        if config.eval is not None:
-            self.eval_envs = EvalEnvs(config.eval.source, addresses, owner=config.env_worker_pool_owner)
 
         # Resume below may bump ``policy.version`` and the LoRA model name
         self.policy.model_name = self.clients.model_name
@@ -356,12 +340,6 @@ class Orchestrator:
         t0 = time.perf_counter()
         await self.train_envs.start()
         get_logger().success(f"Train environments ready in {format_time(time.perf_counter() - t0)}")
-
-        if self.eval_envs is not None:
-            get_logger().info(f"Loading eval environments ({', '.join(self.eval_envs.names)})")
-            t0 = time.perf_counter()
-            await self.eval_envs.start()
-            get_logger().success(f"Eval environments ready in {format_time(time.perf_counter() - t0)}")
 
         if self.ckpt_manager.remote is not None:
             await asyncio.to_thread(remove_uncommitted_orchestrator_steps, self.ckpt_manager.remote)
@@ -418,17 +396,6 @@ class Orchestrator:
         # than failing immediately when it is not there yet.
         sync_version = self.resume_step if self.resume_step is not None else 0
 
-        self.eval_source: EvalSource | None = (
-            EvalSource(
-                self.eval_envs,
-                intervals=config.eval.intervals,
-                skip_first_step=config.eval.skip_first_step,
-                is_resumed=self.resume_step is not None,
-            )
-            if config.eval is not None and self.eval_envs is not None
-            else None
-        )
-
         log_interval = config.log.interval
 
         self.train_sink = TrainSink(
@@ -445,9 +412,9 @@ class Orchestrator:
             self.concurrency.restore(open_work["max_inflight"])
         self.dispatcher = Dispatcher(
             train_envs=self.train_envs,
-            eval_envs=self.eval_envs,
+            eval_envs=None,
             train_source=self.train_source,
-            eval_source=self.eval_source,
+            eval_source=None,
             policy_clients=self.clients,
             policy=self.policy,
             progress=self.progress,
@@ -491,7 +458,6 @@ class Orchestrator:
         if open_work is not None:
             self.resume_open_work(open_work)
 
-        self.eval_sink = EvalSink(eval_envs=self.eval_envs) if self.eval_envs is not None else None
         self.watcher = WeightWatcher(
             self.receiver,
             policy=self.policy,
@@ -499,8 +465,6 @@ class Orchestrator:
             ckpt_step=sync_version,
             on_phase_change=lambda: self._report_progress(force=True),
         )
-        if self.eval_source is not None:
-            self.watcher.on_update(self.trigger_eval)
         self.watcher.on_update(self.on_policy_update)
         self.watcher.on_pending(self.checkpoint_rollouts)
         # Single periodic logger for the whole pipeline. It's the only
@@ -513,8 +477,6 @@ class Orchestrator:
         )
 
         self.reconfigurables = [self.concurrency, self.train_envs, self.train_source, self.train_sink]
-        if self.eval_source is not None:
-            self.reconfigurables.append(self.eval_source)
         if self.draft_loader is not None:
             self.reconfigurables.append(self.draft_loader)
 
@@ -693,41 +655,22 @@ class Orchestrator:
     async def ingest(self, item: DispatchResult) -> None:
         """Route one dispatcher result to its sink."""
         if isinstance(item, GroupCancellation):
-            assert item.kind == "train"  # eval groups are never dropped
-            train_batch = await self.train_sink.cancel(item)
-            await self.handle_train_result(train_batch)
+            await self.handle_train_result(await self.train_sink.cancel(item))
             return
         if isinstance(item, DispatchFailure):
-            if item.kind == "eval":
-                assert self.eval_sink is not None
-                eval_batch = self.eval_sink.fail(item)
-                if eval_batch is not None:
-                    await self.finalize_eval_batch(eval_batch)
-            else:
-                train_batch = await self.train_sink.fail(item)
-                await self.handle_train_result(train_batch)
+            await self.handle_train_result(await self.train_sink.fail(item))
             return
         episode = item
 
         # Every completed rollout — errored, rejected, or never batched — lands in the
-        # trace stream the moment it arrives, so it survives crashes and drains.
-        # Train rollouts belong to the batch window currently collecting (``progress.step``),
-        # eval rollouts to the step whose eval triggered them. The record is the episode as
+        # trace stream the moment it arrives, so it survives crashes and drains. It belongs to
+        # the batch window currently collecting (``progress.step``). The record is the episode as
         # its env worker serialized it; the orchestrator holds it only until it is logged.
         if episode.run is None:
             raise ValueError("Dispatched episode is missing run identity")
         if not isinstance(episode.run, vf.TrainRunInfo):
             raise ValueError("Orchestrated episode is missing training-run provenance")
-        kind = episode.run.work.type
-        step = episode.run.work.step if kind == "eval" else self.progress.step
-        await log_arrival(episode, kind, step)
-
-        if kind == "eval":
-            assert self.eval_sink is not None  # eval rollouts only emitted when eval is configured
-            eval_batch = self.eval_sink.add(episode)
-            if eval_batch is not None:
-                await self.finalize_eval_batch(eval_batch)
-            return
+        await log_arrival(episode, episode.run.work.type, self.progress.step)
 
         train_batch = await self.train_sink.add(episode)
         await self.handle_train_result(train_batch)
@@ -764,11 +707,15 @@ class Orchestrator:
         self.progress.total_tokens += window.tokens
         self.progress.total_samples += window.traces
         self.progress.total_problems += window.groups
-        metrics = {
-            "staleness/rollout/dropped": 0.0,
-            "rollout/queued/pruned": 0.0,
-            "rollout/queued/cancelled": 0.0,
-        } | window.metrics.to_dict()
+        metrics = (
+            {
+                "staleness/rollout/dropped": 0.0,
+                "rollout/queued/pruned": 0.0,
+                "rollout/queued/cancelled": 0.0,
+            }
+            | window.metrics.to_dict()
+            | window.validation_metrics()
+        )
         metrics |= {
             "rollout/attempts": window.attempts,
             "rollout/discarded": window.discarded,
@@ -965,7 +912,7 @@ class Orchestrator:
 
     async def finish(self) -> None:
         """``FINISHING``: wait for inference to apply the policy the trainer trains on the
-        final step, which triggers the final evals, then drain right away. Waiting for a further
+        final step, then drain right away. Waiting for a further
         batch to fill would burn inference on data that can never train — and with a tight
         ``max_staleness`` it never fills at all (the versions it would need are never
         broadcast)."""
@@ -974,8 +921,7 @@ class Orchestrator:
             await self.start_draining("Shipped the final batch")
 
     async def start_draining(self, reason: str) -> None:
-        """Stop scheduling train work and let the pipeline empty; triggered
-        eval epochs still run to completion."""
+        """Stop scheduling train work and let the pipeline empty."""
         self.step_loop.move(Phase.DRAINING)
         self.train_sink.discard_queued()
         self.dispatcher.disable_train_scheduling()
@@ -983,59 +929,23 @@ class Orchestrator:
         for cancellation in cancellations:
             await self.handle_train_result(await self.train_sink.cancel(cancellation))
         n_cancelled = sum(cancellation.count for cancellation in cancellations)
-        get_logger().info(
-            f"{reason} — draining pipeline (cancelled {n_cancelled} outstanding "
-            f"train episode(s); any in-flight evals will complete)"
-        )
-
-    async def trigger_eval(self, step: int) -> None:
-        """Fire eligible eval epochs and flip to ``PREFER_EVAL`` if anything
-        fires. No-op when eval is not configured."""
-        if self.eval_source is None or step in self.eval_triggered_steps:
-            return
-        if self.resume_step == step and self.config.eval is not None and not self.config.eval.retrigger_on_resume:
-            return
-        is_final = self.config.max_steps is not None and step >= self.config.max_steps
-        fired, _ = self.eval_source.trigger(step, force=is_final)
-        if not fired:
-            return
-        self.eval_triggered_steps.add(step)
-        reason = f"eval was triggered at step {step}"
-        self.dispatcher.switch_mode(DispatcherMode.PREFER_EVAL, reason=reason)
-        now = time.perf_counter()
-        for env_name in fired:
-            self.eval_triggered_at[(env_name, step)] = now
-        assert self.eval_envs is not None
-        census = {
-            env_name: self.eval_envs.get(env_name).config.group_size * len(self.eval_envs.get(env_name).examples)
-            for env_name in fired
-        }
-        for env_name, expected in census.items():
-            await monitors.log_eval_plan(env_name, step, expected)
-        get_logger().info(f"Starting evals in {', '.join(fired)} ({sum(census.values())} total rollouts)")
+        get_logger().info(f"{reason} — draining pipeline (cancelled {n_cancelled} outstanding train episode(s))")
 
     def collect_pipeline_view(self) -> tuple[str, dict[str, float]]:
         """Pipeline view for the orchestrator's ``PeriodicLogger``. Returns
-        ``(console_body, payload)``. Per-env ``(env=N, …)``
-        breakdowns inline only when there's more than one train / eval env;
-        the eval halves drop entirely when nothing is accumulating."""
+        ``(console_body, payload)``. Per-env ``(env=N, …)`` breakdowns inline only
+        when there's more than one source."""
         disp_gauges = self.dispatcher.gauges()
-        disp_drain = self.dispatcher.metrics.drained(
-            train_envs={e.name for e in self.train_envs},
-            eval_envs={e.name for e in self.eval_envs} if self.eval_envs is not None else set(),
-        )
+        disp_drain = self.dispatcher.metrics.drained(train_envs={e.name for e in self.train_envs}, eval_envs=set())
         watcher_gauges = self.watcher.gauges()
         lag_stats = EventLoopLagStats.from_monitor(self.lag_monitor)
 
         inflight_by_env = self.dispatcher.inflight_by_env
         inflight_train = self.dispatcher.inflight_train_count
-        inflight_eval = self.dispatcher.inflight_eval_count
         train_batch, train_target = self.train_sink.batch_progress()
         train_buffered = self.train_sink.buffered_count()
         train_batch_by_env = self.train_sink.pending_batch_by_env()
-        eval_batches = self.eval_sink.batch_progress() if self.eval_sink is not None else []
         multi_train = len(self.train_envs) > 1
-        multi_eval = self.eval_envs is not None and len(self.eval_envs) > 1
 
         # Train batch: finalized-group survivors only (0→target). Partial-group
         # arrivals are surfaced as a separate ``(+N buffered)`` addendum
@@ -1047,28 +957,16 @@ class Orchestrator:
         if train_buffered:
             train_batch_part += f" (+{train_buffered} buffered)"
 
-        eval_batch_part = ""
-        for env, _step, eb, exp in eval_batches:
-            eval_pct = eb / exp if exp else 0.0
-            eval_batch_part += f" | {env} {eb}/{exp} ({eval_pct:.1%})"
-
-        # Unified inflight tail: total, then train/eval split, then per-env
-        # (only when more than one env of a kind makes the split ambiguous)
-        inflight_part = (
-            f"{inflight_train + inflight_eval} inflight episodes (train={inflight_train}, eval={inflight_eval}"
-        )
-        if multi_train or multi_eval:
+        inflight_part = f"{inflight_train} inflight episodes"
+        if multi_train:
             env_pairs = [(e.name, inflight_by_env.get(("train", e.name), 0)) for e in self.train_envs]
-            if self.eval_envs is not None:
-                env_pairs += [(e.name, inflight_by_env.get(("eval", e.name), 0)) for e in self.eval_envs]
-            inflight_part += " | " + ", ".join(f"{n}={v}" for n, v in env_pairs)
-        inflight_part += ")"
+            inflight_part += " (" + ", ".join(f"{n}={v}" for n, v in env_pairs) + ")"
 
         phase_part = (
             f"Step {self.progress.step} {self.step_loop.phase} for "
             f"{format_time(time.perf_counter() - self.step_loop.since)}"
         )
-        body = phase_part + " | " + train_batch_part + eval_batch_part + "; " + inflight_part
+        body = phase_part + " | " + train_batch_part + "; " + inflight_part
 
         payload: dict[str, float] = {
             **disp_gauges,
@@ -1128,45 +1026,6 @@ class Orchestrator:
                 f"Truncation {env_eff.is_truncated.mean():.1%} | Timeout {env_eff.is_timeout.mean():.1%}"
             )
         get_logger().success("\n\t\t ".join(lines))
-
-    async def finalize_eval_batch(self, batch: EvalBatch) -> None:
-        """Persist + log one completed eval epoch through the monitors. Aggregation runs in
-        worker threads."""
-        acc = batch.accumulator
-        if acc.num_episodes == 0 and acc.num_failures == 0:
-            get_logger().warning(f"Eval @ step={batch.step} env={batch.env_name}: no attempts returned, skipping log")
-            return
-
-        if acc.effective_trace_ids:
-            await monitors.log_annotations(stamp_effective_traces(acc.effective_trace_ids, batch.step))
-        if acc.missing_policy:
-            raise ValueError(f"Eval {batch.env_name} step {batch.step} is missing policy provenance")
-        policy_version = min(acc.policy_versions)
-
-        def epoch_metrics() -> dict[str, float]:
-            metrics = acc.to_wandb()
-            metrics[f"eval/{batch.env_name}/policy_version"] = float(policy_version)
-            metrics["step"] = float(batch.step)
-            return metrics
-
-        await monitors.log(await asyncio.to_thread(epoch_metrics), step=batch.step)
-
-        triggered_at = self.eval_triggered_at.pop((batch.env_name, batch.step), None)
-        elapsed = (time.perf_counter() - triggered_at) if triggered_at is not None else 0.0
-        await asyncio.to_thread(self.log_eval_batch, batch, policy_version=policy_version, elapsed=elapsed)
-        await asyncio.to_thread(trim_process_memory)
-
-    def log_eval_batch(self, batch: EvalBatch, *, policy_version: int, elapsed: float) -> None:
-        """Success line — quality metrics over the effective set, error rate over the full returned
-        cohort."""
-        s = batch.accumulator.summary_means()
-        get_logger().success(
-            f"Evaluated {batch.env_name} | "
-            f"Policy v{policy_version} | {format_time(elapsed):>7} | Reward {s['reward']:.4f} | "
-            f"Turns {s['turns']:.1f} | Branches {s['branches']:.1f} | "
-            f"Error {s['error']:.1%} | Truncation {s['truncation']:.1%} | "
-            f"Timeout {s['timeout']:.1%}"
-        )
 
     async def maybe_save_ckpt(self, step: int) -> float:
         """Checkpoint the step just shipped if it's an interval boundary. Returns
@@ -1618,9 +1477,7 @@ class Orchestrator:
             self.step_loop.phase,
             step=self.progress.step,
             batch=self.train_sink.batch_progress(),
-            evaluations=self.eval_sink.batch_progress() if self.eval_sink is not None else [],
             inflight_train=self.dispatcher.inflight_train_count,
-            inflight_eval=self.dispatcher.inflight_eval_count,
             inference=self._inference_progress(),
         )
 

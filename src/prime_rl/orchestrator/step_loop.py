@@ -41,11 +41,10 @@ class Phase(StrEnum):
     it, ``progress.step`` advances and the loop moves on to ``COLLECTING``, or to ``SHIPPING``
     the next batch when the sink has one queued."""
     FINISHING = "finishing"
-    """The final step shipped. Waits for inference to apply the policy the trainer trains on it,
-    which triggers the final evals: they measure the final weights."""
+    """The final step shipped. Waits for inference to apply the policy the trainer trains on it."""
     DRAINING = "draining"
-    """Schedules no new train work and waits for the work in flight to finish, so triggered evals
-    complete. Train results are discarded."""
+    """Schedules no new train work and waits for the work in flight to finish. Train results are
+    discarded."""
     STOPPED = "stopped"
     """The pipeline is empty."""
 

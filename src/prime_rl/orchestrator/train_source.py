@@ -41,7 +41,8 @@ class TrainSource(Reconfigurable):
             if env.tasks is None:
                 raise RuntimeError(f"env {env.name} not started")
             tasks = env.tasks if env.num_tasks is None else list(env.tasks)
-            pool_by_default = getattr(getattr(env, "algorithm", None), "pool_by_default", True)
+            # An untrainable source cycles its tasks: its results never steer what it draws.
+            pool_by_default = env.config.trainable and getattr(getattr(env, "algorithm", None), "pool_by_default", True)
             self.curricula[env.name] = Curriculum(env.config.curriculum, tasks, pool_by_default=pool_by_default)
 
         self.streaming = {env.name for env in self.envs if env.num_tasks is None}
@@ -84,7 +85,7 @@ class TrainSource(Reconfigurable):
             self.open_groups.pop(group_id, None)
 
     def on_result(self, group: list[EpisodeHead]) -> bool:
-        """Report a finalized group and return whether it should train."""
+        """Report a finalized group of a trainable source and return whether it should train."""
         if not group:
             raise ValueError("Cannot report an empty rollout group")
         env_name = episode_env_name(group[0])

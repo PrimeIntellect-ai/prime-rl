@@ -506,7 +506,7 @@ class RLConfig(EntrypointConfig):
                 ports[key],
                 run_name=self.run.name,
                 owner=self.run_dir.as_posix(),
-                store_dir=ROLLOUT_STORE_DIR if retain and split == "train" else None,
+                store_dir=ROLLOUT_STORE_DIR if retain and split == "train" and source.trainable else None,
             )
             for key, (split, source) in sources.items()
         }

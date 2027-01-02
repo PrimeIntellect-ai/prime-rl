@@ -156,8 +156,10 @@ def env_worker_pool_config(
     """The ``EnvWorkerPoolConfig`` that runs one source's env: its env and serve blocks;
     its other knobs (sampling, algo, name, ...) stay client-side. ``output_dir`` is the
     run's checkpoint root, where the pool keeps checkpoint files."""
-    from prime_rl.configs.components.orchestrator.sources import EvalSourceConfig
+    from prime_rl.configs.components.orchestrator.sources import EvalSourceConfig, TrainSourceConfig
 
+    # A validation source (an untrainable train source) keeps no training samples either
+    eval_only = isinstance(source, EvalSourceConfig) or (isinstance(source, TrainSourceConfig) and not source.trainable)
     source_dict = dump_resolved_config(source)
     return EnvWorkerPoolConfig.model_validate(
         {
@@ -165,7 +167,7 @@ def env_worker_pool_config(
             "serve": source_dict.get("serve") or {},
             "port": port,
             "owner": owner,
-            "eval_only": isinstance(source, EvalSourceConfig),
+            "eval_only": eval_only,
             "log": {"level": log.level, "json_logging": log.json_logging},
             "output_dir": output_dir.as_posix(),
             "run_name": run_name,

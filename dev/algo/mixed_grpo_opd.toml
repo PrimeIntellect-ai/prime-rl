@@ -48,17 +48,12 @@ algo.type = "opd"
 algo.teacher.name = "PrimeIntellect/Qwen3-0.6B-Reverse-Text-RL"
 algo.teacher.base_url = "http://localhost:8001/v1"
 
-[orchestrator.eval]
-interval = 5
-
-[orchestrator.eval.select]
-limit = 128
-
-[orchestrator.eval.sampling]
-max_completion_tokens = 128
-
-[[orchestrator.eval.source]]
+[[orchestrator.train.source]]
 name = "reverse-text"
+trainable = false
+ratio = 0.25
+select.limit = 128
+sampling.max_completion_tokens = 128
 env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"

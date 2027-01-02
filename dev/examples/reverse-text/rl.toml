@@ -24,14 +24,11 @@ env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 
-[orchestrator.eval]
-interval = 5
-
-[orchestrator.eval.sampling]
-max_completion_tokens = 128
-
-[[orchestrator.eval.source]]
+[[orchestrator.train.source]]
 name = "reverse-text-eval"
+trainable = false
+ratio = 0.25
+sampling.max_completion_tokens = 128
 select.limit = 256
 env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
@@ -46,5 +43,6 @@ lr = 3e-6
 
 # PrimeIntellect Qwen3 fine-tune - select its renderer explicitly (the -SFT
 # suffix misses the MODEL_RENDERER_MAP exact match).
+
 [orchestrator.renderer]
 name = "prime-qwen3"

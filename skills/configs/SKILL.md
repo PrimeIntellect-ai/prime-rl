@@ -57,19 +57,22 @@ env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 
-[[orchestrator.eval.source]]
-name = "reverse-text-eval"
+[[orchestrator.train.source]]
+name = "reverse-text-valid"
+trainable = false
 env.taskset.id = "reverse-text"
 env.taskset.split = "test"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 ```
 
-Each source group (`[orchestrator.train]`, `[orchestrator.eval]`, the `sft` `[eval]` block, the top level of `eval`) holds defaults that its sources inherit: every field that the group and its sources both have (`env`, `sampling`, `select`, `group_size`, plus `algo` on train and `interval` on online eval). Blocks merge key by key, a source's own values win, and a block whose `type` differs is the source's alone.
+A training source with `trainable = false` is a validation source, an RL run's online eval: drawn by `ratio` like the others, never trained on, with no `algo`, logged every step under `valid/{name}`.
 
-Source lists are set in TOML. The CLI has no list-index paths (`--orchestrator.eval.source.0.env.taskset.id` does not parse); a whole list can be passed as JSON (`--orchestrator.eval.source '[{"env": {"taskset": {"id": "reverse-text"}}}]'`), which replaces the list wholesale.
+Each source group (`[orchestrator.train]`, the `sft` `[eval]` block, the top level of `eval`) holds defaults that its sources inherit: every field that the group and its sources both have (`env`, `sampling`, `select`, `group_size`, plus `algo` on train and `interval` on `sft` online eval). Blocks merge key by key, a source's own values win, and a block whose `type` differs is the source's alone.
 
-The `sft` entrypoint takes the same eval shape at the top level for online evals: `[eval]` + `[[eval.source]]` (with `[inference]` for the server). The `eval` entrypoint flattens it further: `[[source]]`, `[client]`, `[concurrency]`, `[select]`, `group_size` at the top level, plus the single-source shorthands `uv run eval <taskset-id> --env.<field> <value> -n N -s -r N -c N -m MODEL` (see the `eval` skill).
+Source lists are set in TOML. The CLI has no list-index paths (`--orchestrator.train.source.0.env.taskset.id` does not parse); a whole list can be passed as JSON (`--orchestrator.train.source '[{"env": {"taskset": {"id": "reverse-text"}}}]'`), which replaces the list wholesale.
+
+The `sft` entrypoint runs online evals from a top-level `[eval]` + `[[eval.source]]` (with `[inference]` for the server). The `eval` entrypoint flattens it further: `[[source]]`, `[client]`, `[concurrency]`, `[select]`, `group_size` at the top level, plus the single-source shorthands `uv run eval <taskset-id> --env.<field> <value> -n N -s -r N -c N -m MODEL` (see the `eval` skill).
 
 **Dicts** — TOML uses a section; CLI takes a JSON string: `--trainer.env-vars '{"key1": "value1"}'`. This works for plain `dict` fields only — nested pydantic-model fields (e.g. `algo`) reject JSON strings; use dotted keys (`--orchestrator.train.algo.type max_rl`) or a TOML overlay file.
 

@@ -16,6 +16,7 @@ from prime_rl.orchestrator.utils import (
     episode_group_id,
     eval_work,
     group_passed,
+    train_work,
 )
 
 if TYPE_CHECKING:
@@ -658,6 +659,8 @@ class RolloutWindow:
     stale: int = 0
     errored: int = 0
     cancelled: int = 0
+    validation: dict[str, EvalAccumulator] = field(default_factory=dict)
+    """The finished groups of each untrainable (validation) source."""
 
     def observe(
         self,
@@ -696,6 +699,40 @@ class RolloutWindow:
         self.metrics.count("rollout/traces/queued", float(len(queued_trace_ids)))
         self.metrics.count("rollout/traces/discarded", float(episodes.num_traces - len(queued_trace_ids)))
 
+    def observe_validation(
+        self,
+        group: list[EpisodeHead],
+        failures: list[DispatchFailure],
+        cancelled: int,
+        *,
+        env_name: str,
+        group_size: int,
+    ) -> None:
+        """A finished group of a validation source. It counts toward ``rollout/env_share``, the compute
+        share of each source, and toward no training statistic."""
+        accumulator = self.validation.get(env_name)
+        if accumulator is None:
+            accumulator = self.validation[env_name] = EvalAccumulator(env_name, group_size, prefix="valid")
+        for episode in group:
+            accumulator.add_episode(episode)
+        for failure in failures:
+            accumulator.add_failure(failure)
+        if cancelled:
+            accumulator.add_cancellation(cancelled)
+        traces = sum(len(episode.traces) for episode in group)
+        self.metrics.rate("rollout/env_share", {env_name: float(traces)}, traces)
+
+    def validation_metrics(self) -> dict[str, float]:
+        """``valid/{env}`` metrics of the validation sources, with the policy versions their rollouts started on:
+        a window spans several."""
+        out: dict[str, float] = {}
+        for accumulator in self.validation.values():
+            out |= accumulator.to_wandb()
+            if versions := accumulator.policy_versions:
+                out[f"{accumulator.prefix}/policy_version/min"] = float(min(versions))
+                out[f"{accumulator.prefix}/policy_version/max"] = float(max(versions))
+        return out
+
 
 class EvalEpisodes(EpisodeCollection):
     def __init__(
@@ -730,10 +767,10 @@ class EvalAccumulator:
     immediately dropping the head instead of retaining all episodes across the epoch.
     """
 
-    def __init__(self, env_name: str, group_size: int) -> None:
+    def __init__(self, env_name: str, group_size: int, prefix: str = "eval") -> None:
         self.env_name = env_name
         self.group_size = group_size
-        self.prefix = f"eval/{env_name}"
+        self.prefix = f"{prefix}/{env_name}"
         self.window = MetricWindow()
         self.num_episodes = self.num_not_ok = self.num_failures = self.cancelled = 0
         self.failure_types: dict[str, int] = {}
@@ -761,7 +798,7 @@ class EvalAccumulator:
     def add_episode(self, episode: EpisodeHead) -> None:
         self.num_episodes += 1
         self.num_not_ok += int(not episode.ok)
-        span = eval_work(episode).policy
+        span = (train_work(episode) if episode.run.work.type == "train" else eval_work(episode)).policy
         if span is None:
             self.missing_policy = True
         else:

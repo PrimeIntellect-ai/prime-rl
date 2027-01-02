@@ -29,17 +29,12 @@ env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"
 
-[orchestrator.eval]
-interval = 1
-
-[orchestrator.eval.select]
-limit = 128
-
-[orchestrator.eval.sampling]
-max_completion_tokens = 128
-
-[[orchestrator.eval.source]]
-name = "reverse-text"
+[[orchestrator.train.source]]
+name = "reverse-text-valid"
+trainable = false
+ratio = 0.25
+select.limit = 128
+sampling.max_completion_tokens = 128
 env.taskset.id = "reverse-text"
 env.agent.harness.id = "null"
 env.agent.runtime.type = "subprocess"

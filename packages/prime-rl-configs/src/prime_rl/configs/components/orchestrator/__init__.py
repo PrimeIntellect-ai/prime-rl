@@ -27,7 +27,7 @@ from prime_rl.configs.blocks.transport import ZMQTransportConfig
 from prime_rl.configs.blocks.weight_broadcast import WeightBroadcastConfig
 from prime_rl.configs.components.orchestrator.ckpt import OrchestratorCheckpointConfig, OrchestratorCheckpointSection
 from prime_rl.configs.components.orchestrator.sampling import TrainSamplingConfig
-from prime_rl.configs.components.orchestrator.sources import EnvConfig, RLOnlineEvalConfig, TrainConfig
+from prime_rl.configs.components.orchestrator.sources import EnvConfig, TrainConfig
 from prime_rl.utils.diff import Live
 
 
@@ -109,9 +109,6 @@ class OrchestratorSection(BaseConfig):
     ``tokenizer.name_or_path`` via ``MODEL_RENDERER_MAP``. RL/OPD roll out through the renderer
     client; SFT uses it to backfill tokens for its chat-completions teacher."""
 
-    eval: RLOnlineEvalConfig | None = None
-    """Evaluation configuration."""
-
     log: PeriodicLogConfig = PeriodicLogConfig()
     """Logging of the orchestrator process."""
 
@@ -174,7 +171,7 @@ class OrchestratorSection(BaseConfig):
     def validate_loss_aggregation(self):
         """The trainer divides the rl loss by the batch's summed rl weights, so token-mean (weight
         1 per token) and prompt-mean (weight 1 per group) envs can't share a batch."""
-        algos = [env.algo for env in self.train.source if env.algo.action_loss_type == "rl"]
+        algos = [env.algo for env in self.train.source if env.trainable and env.algo.action_loss_type == "rl"]
         aggregations = {algo.loss_aggregation if isinstance(algo, GRPOAlgoConfig) else "token" for algo in algos}
         if len(aggregations) > 1:
             raise ValueError(
@@ -266,9 +263,11 @@ class OrchestratorSection(BaseConfig):
     @model_validator(mode="after")
     def resolve_batching(self):
         group_sizes = [source.group_size for source in self.train.source] or [self.train.group_size]
-        if any(self.batch_size % size for size in group_sizes):
+        trainable_sizes = [source.group_size for source in self.train.source if source.trainable] or group_sizes
+        if any(self.batch_size % size for size in trainable_sizes):
             raise ValueError(
-                f"Batch size {self.batch_size} must be divisible by every train source's group_size {sorted(set(group_sizes))}"
+                f"Batch size {self.batch_size} must be divisible by every trainable source's group_size "
+                f"{sorted(set(trainable_sizes))}"
             )
 
         for field in ("max_inflight", "initial_inflight"):
@@ -282,7 +281,7 @@ class OrchestratorSection(BaseConfig):
 
     @model_validator(mode="after")
     def resolve_sampling_replay(self):
-        """Opt policy train sources into replay and keep eval sampling independent."""
+        """Opt truncated policy train sources into sampling replay."""
         for env in self.train.source:
             # Only truncated policy sampling needs replay. Frozen-sourced rollouts may hit external
             # OAI endpoints that reject the flag.
@@ -290,21 +289,13 @@ class OrchestratorSection(BaseConfig):
                 extra_args = dict(env.sampling.extra_body.get("extra_args") or {})
                 extra_args["prl_replay"] = True
                 env.sampling.extra_body["extra_args"] = extra_args
-        if self.eval is not None:
-            for env in self.eval.source:
-                if getattr(env.sampling, "top_k", None) is None:
-                    env.sampling.top_k = -1
-                env.sampling.logprobs = None
         return self
 
     @property
     def env_sources(self) -> list[tuple[str, EnvConfig]]:
-        """Every ``(split, source)`` this run pulls from, train first then eval — the
-        order used by the launcher to write per-source pool configs."""
-        sources: list[tuple[str, EnvConfig]] = [("train", source) for source in self.train.source]
-        if self.eval is not None:
-            sources += [("eval", source) for source in self.eval.source]
-        return sources
+        """Every ``(split, source)`` this run pulls from, in the order the launcher writes
+        per-source pool configs."""
+        return [("train", source) for source in self.train.source]
 
     @property
     def managed_env_sources(self) -> list[tuple[str, EnvConfig]]:
