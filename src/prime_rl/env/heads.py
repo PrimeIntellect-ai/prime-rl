@@ -85,6 +85,9 @@ class TraceHead(BaseModel):
     token_layout: dict[int, list[int]] = Field(default_factory=dict)
     """The trainable tokens of each training sample, by branch index: one count per sampled
     node that trains in it, in order (`prime_rl.orchestrator.algo.token_layout`)."""
+    turn_costs: dict[int, list[float]] = Field(default_factory=dict)
+    """Per-turn behavioral costs by branch index, aligned 1-to-1 with ``token_layout`` when an
+    algorithm's behavioral cost detectors fired on this trace; empty otherwise."""
     branch_advantages: dict[int, Any] = Field(default_factory=dict, exclude=True)
     """The orchestrator's advantages of a trace credited per token, by branch index, one
     float32 per trainable token (`assign_advantages`). Never serialized."""
@@ -192,6 +195,7 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
 
 def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     """Training credit and token layouts require several passes over the graph."""
+    from prime_rl.orchestrator.algo.behavioral_cost import TURN_COSTS_INFO_KEY
     from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
     from prime_rl.orchestrator.algo.routing import trainable_nodes
     from prime_rl.orchestrator.trajectories import trainable_token_layout
@@ -205,6 +209,7 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
         trainable_turns=sum(node.sampled for node in on_trainable_branch.values()),
         trainable_branches=[branch.index for branch in trace.branches if branch.trainable],
         token_layout=trainable_token_layout(trace),
+        turn_costs=trace.info.get(TURN_COSTS_INFO_KEY, {}),
         length_tokens=LengthTokens(
             output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
         ),

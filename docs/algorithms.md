@@ -445,6 +445,16 @@ type = "grpo"
 loss_aggregation = "prompt"
 ```
 
+**Turn-localized behavioral cost** (`behavioral_cost` on `grpo` and `echo`) lets you ablate terminal vs turn-localized credit assignment over environment-supplied per-node costs (`trace.info[source_key]`, default `"node_costs"`, mapping `Trace.nodes` indices to nonnegative floats) and/or an optional pluggable `detector` callable returning `dict[int, float]`. Only trainable assistant nodes are charged; non-trainable nodes are ignored and shared prefix nodes across forked branches are counted once. In `mode = "localized"`, clean turns keep the uncorrupted group-relative base advantage while charged turns subtract their cost via `TraceHead.branch_advantages`. In `mode = "terminal"`, the trace's capped cost is subtracted from its reward before the group baseline. Set `apply_to_uniform_groups = true` to admit uniform-reward groups (e.g., all-pass groups with distinct violations) and charge them; by default (`false`), uniform-reward groups remain skipped under GRPO and receive zero RL advantage under Echo.
+
+```toml
+[orchestrator.train.algo.behavioral_cost]
+mode = "localized"                # "terminal" | "localized"
+source_key = "node_costs"
+apply_to_uniform_groups = true
+max_cost = 0.5
+```
+
 ### Hierarchical GRPO
 
 GRPO gives each rollout its reward minus the average reward of comparable rollouts. In an ordinary single-agent group, every rollout answers the same task, so one group average is enough.
