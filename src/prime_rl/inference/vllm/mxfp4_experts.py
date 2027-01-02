@@ -21,11 +21,18 @@ def patch_mxfp4_expert_quantizer() -> None:
     def quantize_mxfp4_moe_weight(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         import prime_kernels
 
-        if weight.is_cuda and prime_kernels.is_available("hopper_mxfp4", weight.device.index):
+        # A prime-kernels release without the kernel does not know its name, and asking about it raises.
+        known = "hopper_mxfp4" in prime_kernels.KERNELS
+        if weight.is_cuda and known and prime_kernels.is_available("hopper_mxfp4", weight.device.index):
             return prime_kernels.load("hopper_mxfp4").quantize_mxfp4(weight.to(torch.bfloat16).contiguous())
         if weight.is_cuda and torch.cuda.get_device_capability(weight.device) == (9, 0):
-            reason = prime_kernels.unavailable_reason("hopper_mxfp4", weight.device.index)
-            logger.warning_once(f"MXFP4 experts use vLLM's quantizer, which the trainer does not reproduce: {reason}")
+            if known:
+                reason = prime_kernels.unavailable_reason("hopper_mxfp4", weight.device.index)
+            else:
+                reason = "this prime-kernels has no hopper_mxfp4"
+            logger.warning_once(
+                f"MXFP4 experts use vLLM's quantizer (same values, but zeros keep their sign): {reason}"
+            )
         return original(weight)
 
     quantize_mxfp4_moe_weight._prime_rl_hopper = True
