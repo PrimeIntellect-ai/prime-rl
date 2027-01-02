@@ -1,8 +1,10 @@
 import logging.config
 import os
+import uuid
 
 from prime_rl.configs.blocks.ckpt import is_remote_url
 from prime_rl.configs.components.engine import EngineConfig, setup_dummy_load
+from prime_rl.inference.vllm.shared_ple import SHARED_PLE_KEY_VAR
 from prime_rl.utils.ckpt_store import fetch_remote_model_files
 from prime_rl.utils.pathing import is_checkpoint_step_dir
 
@@ -45,6 +47,11 @@ def setup_vllm_env(config: EngineConfig):
     os.environ["PRIME_FRONTEND_BLOCK_HASHES"] = "1" if config.frontend_block_hashes else "0"
     os.environ["PRIME_FAST_PREFIX_LOOKUP"] = "1" if config.fast_prefix_cache_lookup else "0"
     os.environ["PRIME_FAST_BLOCK_IDS"] = "1" if config.fast_block_ids else "0"
+    if config.share_host_ple_table:
+        # One key per engine: the rank servers of a server_per_rank engine inherit their launcher's.
+        os.environ.setdefault(SHARED_PLE_KEY_VAR, uuid.uuid4().hex)
+    else:
+        os.environ.pop(SHARED_PLE_KEY_VAR, None)
 
     # vLLM 0.24.0 flipped VLLM_ENFORCE_STRICT_TOOL_CALLING's default to True, which
     # grammar-constrains generation (xgrammar structural tags) for tool_choice

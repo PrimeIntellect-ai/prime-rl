@@ -68,6 +68,9 @@ class EngineSection(BaseConfig):
     fast_block_ids: bool = False
     """Build per-request KV block-id lists in the EngineCore scheduler with fewer Python steps per block: a leading run of the shared null block (the out-of-window prefix of sliding-window KV cache groups, ~30k blocks of an 80k-token DeepSeek-V4 request) becomes one repeated id, the rest is converted with C-level ``map`` calls, and NIXL's ``update_state_after_alloc`` counts prefix-hit blocks without that null run. Used when a request is scheduled after its KV load and when it finishes. Same block ids and NIXL state as vLLM; applies only to the vLLM source it was written against, otherwise the engine logs why and keeps the original."""
 
+    share_host_ple_table: bool = False
+    """Map one host copy per NUMA node of a CPU-offloaded Qwen4Exp PLE table (``vllm.engram_config.cpu_offload``) for every engine of a node with the same table, instead of a pinned copy per engine (40.96 GB each for Qwen4-35B-A3B, 64 GiB after torch's power-of-two rounding). For engines of independent rank servers, such as eight TP1 servers per node; the data parallel ranks of one engine already share theirs. The tables live in /dev/shm files, so /dev/shm must hold one table per NUMA node."""
+
     enable_fp32_lm_head: bool = True
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented natively by vLLM's LogitsProcessor, which reads ``head_dtype`` off the HF config, so this flag injects ``hf_overrides = {"head_dtype": "float32"}``."""
 
