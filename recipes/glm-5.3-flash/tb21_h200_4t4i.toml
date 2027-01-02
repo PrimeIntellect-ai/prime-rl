@@ -1,0 +1,144 @@
+# Complete training config for our best verified GLM-5.3-Flash pure-BF16 + R3 TerminalBench 2.1 RL run
+# on 8x H200 nodes (4T : 4I).
+#
+# Verified results (real 29-task pi-terminalbench2-1, bs=128, group_size=8):
+#   - Step time: ~209-219 s/step (4T: 1,541-1,584 tok/s/GPU, 15.6-16.1% MFU; 4I: 810-828 tok/s/GPU real RL wall; bc=4.5 s)
+#   - Mismatch KL: 0.00043 flat across steps with PR #5506 (06ae4ae+) + PR #5434 LR scaling (0.00064 without #5506)
+#   - Reasoning effort: defaults to "max" if omitted (40.4% max_turn_tokens truncation at 16k cap).
+#     Set reasoning_effort = "low" under [orchestrator.renderer] for 0.651 base pass@1, 2.2% turn truncation,
+#     72.4% trainable (solved_some) tasks, and 2.5x fewer output tokens (8.1k vs 20.5k).
+#
+# Launch:
+#   uv run rl @ recipes/glm-5.3-flash/tb21_h200_4t4i.toml
+
+max_steps = 200
+seq_len = 262144
+
+[deployment]
+type = "multi_node"
+num_train_nodes = 4
+num_infer_nodes = 4
+orchestrator_on_inference = true
+
+[model]
+name = "zai-org/GLM-5.3-Flash-BF16"
+
+[weight_broadcast]
+timeout = 3600
+
+[trainer]
+enable_router_replay = true
+dist_timeout_seconds = 3600
+
+[trainer.model]
+cp = 8
+ep = 8
+offload = "full"
+reduce_dtype = "bfloat16"
+
+[trainer.model.moe.dispatch]
+type = "deepep"
+
+[trainer.optim]
+type = "muon"
+lr = 1e-6
+embed_lr_scale = 0.1
+lm_head_lr_scale = 0.25
+
+[inference]
+kv_load_failure_policy = "recompute"
+# Enable once PR #5506 (commit 06ae4ae+) and companion verifiers#3651 are merged:
+# enforce_prefix_routing = true
+
+[inference.env_vars]
+VLLM_SSM_CONV_STATE_LAYOUT = "DS"
+VLLM_DEEP_GEMM_WARMUP = "skip"
+VLLM_ENGINE_READY_TIMEOUT_S = "1800"
+# PRIME_PREFIX_ROUTING_TAIL_WINDOW = "2304"
+
+[inference.vllm]
+tensor_parallel_size = 2
+data_parallel_size = 4
+enable_expert_parallel = true
+all2all_backend = "flashinfer_nvlink_one_sided"
+dtype = "bfloat16"
+language_model_only = true
+enable_return_routed_experts = true
+max_model_len = 262144
+block_size = 768
+gpu_memory_utilization = 0.94
+watermark = 0.01
+max_num_seqs = 512
+max_num_batched_tokens = 4096
+prefix_cache_retention_interval = 0
+prefix_match_unit = 128
+prefill_schedule_interval = 16
+stream_interval = 16
+enable_flashinfer_autotune = false
+tool_call_parser = "glm47"
+reasoning_parser = "glm45"
+attention_config = { backend = "FLASHMLA_SPARSE" }
+speculative_config = { method = "mtp", num_speculative_tokens = 2 }
+compilation_config = { cudagraph_mode = "FULL_AND_PIECEWISE", cudagraph_capture_sizes = [4, 8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 144, 160, 176, 192, 208, 224, 240, 256, 288, 320, 384, 448, 512, 768, 1024, 1536, 2048, 3072, 4096] }
+kv_transfer_config = { kv_connector = "SimpleCPUOffloadConnector", kv_role = "kv_both", kv_load_failure_policy = "recompute", kv_connector_extra_config = { cpu_bytes_to_use = 120259084288 } }
+
+[orchestrator]
+batch_size = 128
+max_staleness = 32
+
+[orchestrator.concurrency]
+initial_inflight = 1536
+min_inflight = 768
+max_inflight = 2048
+
+[orchestrator.renderer]
+name = "glm-5.3-flash"
+# Choices: "low" (0.651 base pass@1, 8.1k tok, 2.2% turn trunc), "high" (0.690, 12.7k tok), "max" (default).
+reasoning_effort = "low"
+
+[orchestrator.train]
+group_size = 8
+
+[orchestrator.train.algo]
+type = "grpo"
+
+[[orchestrator.train.source]]
+name = "pi-terminalbench2-1"
+env.taskset.id = "harbor"
+env.taskset.dataset = ""
+env.taskset.repo = "https://github.com/PrimeIntellect-ai/prime-tasks/tree/4540d691c4ef5e370f38e9bdd9d552adb9caf765/datasets/pi-terminalbench2-1"
+env.taskset.tasks = [
+  "adaptive-rejection-sampler", "bn-fit-modify", "break-filter-js-from-html",
+  "build-cython-ext", "cancel-async-tasks", "code-from-image", "extract-elf",
+  "feal-linear-cryptanalysis", "fix-code-vulnerability", "fix-ocaml-gc",
+  "kv-store-grpc", "large-scale-text-editing", "largest-eigenval",
+  "llm-inference-batching-scheduler", "mailman", "model-extraction-relu-logits",
+  "overfull-hbox", "password-recovery", "polyglot-c-py", "pytorch-model-recovery",
+  "qemu-alpine-ssh", "qemu-startup", "sam-cell-seg", "sanitize-git-repo",
+  "sqlite-db-truncate", "torch-pipeline-parallelism", "torch-tensor-parallelism",
+  "tune-mjcf", "winning-avg-corewars",
+]
+env.taskset.ignore_timeouts = true
+env.taskset.resource_multiplier = 2.0
+env.agent.harness.id = "bash"
+env.agent.runtime.type = "prime"
+env.agent.max_turns = 50
+env.agent.max_output_tokens = 49152
+env.agent.max_turn_tokens = 16384
+env.agent.timeout.rollout = 3600
+env.retries.rules = [
+  { type = "RelayError", max_retries = 2 },
+  { type = "SandboxError", max_retries = 2 },
+]
+
+[monitors.file]
+
+[monitors.wandb]
+entity = "primeintellect"
+project = "glm53-flash-h200-tb21"
+name = "4t4i-purebf16-sota-200s"
+
+[slurm]
+job_name = "g53_4t4i_200s"
+partition = "all"
+time = "24:00:00"
