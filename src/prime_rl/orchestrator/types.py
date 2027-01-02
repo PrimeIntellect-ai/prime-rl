@@ -53,6 +53,10 @@ class GroupCancellation:
     step: int
     count: int
     reason: CancelReason
+    policy_version: int | None = None
+    task_type: str | None = None
+    task_key: str | None = None
+    task_hash: str | None = None
 
 
 @dataclass(frozen=True)

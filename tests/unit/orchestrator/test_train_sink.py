@@ -329,6 +329,35 @@ def test_failures_and_cancellations_accumulate_until_reporting():
     asyncio.run(run())
 
 
+def test_cancelled_group_recovers_metadata_and_respects_frozen_policy(monkeypatch):
+    logs = []
+    monkeypatch.setattr(
+        "prime_rl.orchestrator.train_sink.get_logger",
+        lambda: SimpleNamespace(debug=logs.append, warning=lambda _m: None),
+    )
+
+    async def run():
+        s = sink(group_size=lambda gid: 2 if gid == "zero" else 3)
+        err = vf.Error(type="RuntimeError", message="boom")
+
+        # Zero-arrival cancellation recovers identity from GroupCancellation.
+        await s.cancel(GroupCancellation("train", "test", "zero", 1, 2, "stale", 2, "Task", "k0", "h0"))
+        assert "task_key=k0 task_hash=h0 policy_version=2" in logs[-1]
+
+        # Cancellation metadata takes precedence over failures[0] (preserving version 0).
+        await s.fail(DispatchFailure("train", "test", "g1", 1, 1, "Task", "fk", "fh", err))
+        await s.cancel(GroupCancellation("train", "test", "g1", 1, 2, "stale", 0, "Task", "ck", "ch"))
+        assert "task_key=ck task_hash=ch policy_version=0" in logs[-1]
+
+        # Frozen-source env keeps policy_version=None even when DispatchFailure carries a version.
+        s.train_envs.get("test").uses_live_policy = False
+        await s.fail(DispatchFailure("train", "test", "g2", 1, 7, "Task", "fk", "fh", err))
+        await s.cancel(GroupCancellation("train", "test", "g2", 1, 2, "stale", None, "Task", "ck", "ch"))
+        assert "task_key=ck task_hash=ch policy_version=None" in logs[-1]
+
+    asyncio.run(run())
+
+
 def test_partial_window_and_shutdown_release():
     async def run():
         s = sink(batch_size=4)
