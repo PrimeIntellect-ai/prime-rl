@@ -15,6 +15,7 @@ from torch.distributed import ProcessGroup
 
 from prime_rl.configs.components.trainer.moe import MegaMoeLLEPConfig
 from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import mx_cast, pack_ue8m0_k_major
+from prime_rl.trainer.models.kernels.mxfp4 import mxfp4_round, quant_rows_e8m0
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.mega_moe import (
     MegaMoeMXFP8ExpertWeights,
@@ -23,6 +24,7 @@ from prime_rl.trainer.models.layers.mega_moe import (
     _nvfp4_weights,
     check_mega_moe_dims,
     mega_moe_available,
+    mxfp4_fp8_weights,
     mxfp8_decoded_weights,
     split_weight_inputs,
     weight_inputs,
@@ -68,8 +70,16 @@ def llep_mega_moe_forward_op(
 ) -> torch.Tensor:
     state = _STATES[state_key]
     gate_up_proj, down_proj = split_weight_inputs(weights)
+    if _PRECISIONS[state_key] == "mxfp4_a16":
+        gate_up_proj, down_proj = mxfp4_round(gate_up_proj), mxfp4_round(down_proj)
     if state.precision == "bf16":
         return state.forward(x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, activation_clamp)
+    if _PRECISIONS[state_key] == "mxfp4":
+        # Each rank folds its own experts' MXFP4 weights; the kernel hands them to the helpers
+        mxfp4 = mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward=False)
+        x_fp8, x_sf = quant_rows_e8m0(x.to(torch.bfloat16).contiguous())
+        y = state.forward_fp8(x_fp8, x_sf, vids, foreign, plan_id, topk_weights, mxfp4.l1, mxfp4.l2, activation_clamp)
+        return y.to(x.dtype)
     if state.precision == "nvfp4":
         # Each rank quantizes its own experts; the kernel hands the quantized copies to the helpers
         l1, l2, weight_scales = _nvfp4_weights(gate_up_proj, down_proj)
@@ -105,8 +115,27 @@ def llep_mega_moe_backward_op(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     state, precision = _STATES[state_key], _PRECISIONS[state_key]
     gate_up_proj, down_proj = split_weight_inputs(weights)
-    if precision == "bf16":
+    if precision in ("bf16", "mxfp4_a16"):
+        if precision == "mxfp4_a16":
+            gate_up_proj, down_proj = mxfp4_round(gate_up_proj), mxfp4_round(down_proj)
         return state.backward(dy, x, vids, foreign, plan_id, topk_weights, gate_up_proj, down_proj, activation_clamp)
+    if precision == "mxfp4":
+        # Blockwise FP8 on the forward's MXFP4 weights; the owners push the three weight operands
+        mxfp4 = mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward=True)
+        dx, dtopk, dw1, dw2 = state.backward_fp8(
+            dy,
+            x,
+            vids,
+            foreign,
+            plan_id,
+            topk_weights,
+            mxfp4.l1,
+            mxfp4.l2_t,
+            mxfp4.l1_t,
+            activation_clamp,
+            _dw_dtype(weight_dtype),
+        )
+        return dx.to(x.dtype), dtopk, dw1, dw2
     if precision == "nvfp4":
         # Every GEMM in MXFP8 on the forward's NVFP4 operands, from the stash the forward left (or recomputes)
         l1, l2, weight_scales = _nvfp4_weights(gate_up_proj, down_proj)
@@ -212,10 +241,11 @@ class LLEPMegaMoEExpertCompute:
         precision: str = "bf16",
         four_over_six: bool = False,
     ) -> None:
-        major = 9 if precision == "bf16" else 10
-        if precision not in ("bf16", "mxfp8", "mxfp8_qat", "nvfp4"):
+        major = 9 if precision in ("bf16", "mxfp4", "mxfp4_a16") else 10
+        if precision not in ("bf16", "mxfp4", "mxfp4_a16", "mxfp8", "mxfp8_qat", "nvfp4"):
             raise ValueError(
-                f"LLEP Mega MoE supports precision 'bf16', 'mxfp8', 'mxfp8_qat' and 'nvfp4', got {precision!r}."
+                "LLEP Mega MoE supports precision 'bf16', 'mxfp4', 'mxfp4_a16', 'mxfp8', 'mxfp8_qat' and 'nvfp4', got "
+                f"{precision!r}."
             )
         if not mega_moe_available(precision) or torch.cuda.get_device_capability()[0] != major:
             raise RuntimeError(
@@ -244,7 +274,7 @@ class LLEPMegaMoEExpertCompute:
             max_tokens_per_rank,
             num_sms,
             LLEPOptions(**options.model_dump()),
-            precision={"bf16": "bf16", "nvfp4": "nvfp4"}.get(precision, "mxfp8"),
+            precision={"bf16": "bf16", "mxfp4_a16": "bf16", "mxfp4": "fp8", "nvfp4": "nvfp4"}.get(precision, "mxfp8"),
             mxfp8_backward=precision == "mxfp8",
         )
         self.state_key = id(state)

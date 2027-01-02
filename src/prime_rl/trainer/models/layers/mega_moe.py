@@ -15,6 +15,7 @@ from prime_rl.trainer.models.kernels.mega_moe_mxfp8 import (
     mx_weight_sf,
     pack_ue8m0_k_major,
 )
+from prime_rl.trainer.models.kernels.mxfp4 import mxfp4_blockwise_fp8, mxfp4_round, quant_rows_e8m0
 from prime_rl.trainer.models.layers.activations import Activation, ClampedSilu, Silu
 from prime_rl.trainer.models.layers.expert_compute import to_local
 from prime_rl.trainer.models.layers.mxfp8_weights import MegaMoeMXFP8Master, MegaMoeMXFP8Weight
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
     from prime_rl.trainer.models.layers.moe import GroupedExperts
 
 
-MegaMoePrecision = Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd", "nvfp4"]
+MegaMoePrecision = Literal["bf16", "mxfp8", "mxfp8_qat", "fp8", "fp8_bwd", "nvfp4", "mxfp4", "mxfp4_a16"]
 # `deep_gemm` symbols each precision needs, named `<precision>_mega_moe[_backward]`; only the prime-mega-moe
 # build has the training kernels
 _REQUIRED_KERNELS: dict[str, tuple[str, ...]] = {
@@ -44,6 +45,8 @@ _REQUIRED_KERNELS: dict[str, tuple[str, ...]] = {
         "quantize_weights_for_nvfp4_mega_moe",
         "nvfp4_weights_to_mxfp8_rows",
     ),
+    "mxfp4": ("fp8_mega_moe", "fp8_mega_moe_backward"),
+    "mxfp4_a16": ("bf16_mega_moe", "bf16_mega_moe_backward"),
 }
 _MIN_CAPABILITY: dict[str, tuple[int, int]] = {
     "bf16": (9, 0),
@@ -52,6 +55,8 @@ _MIN_CAPABILITY: dict[str, tuple[int, int]] = {
     "fp8": (9, 0),
     "fp8_bwd": (9, 0),
     "nvfp4": (10, 0),
+    "mxfp4": (9, 0),
+    "mxfp4_a16": (9, 0),
 }
 
 
@@ -140,6 +145,8 @@ _STAGING_MMA_TYPES: dict[str, tuple[str, str]] = {  # (forward, backward)
     "fp8": ("fp8xfp8", "bf16xbf16"),
     "fp8_bwd": ("bf16xbf16", "bf16xbf16"),
     "nvfp4": ("nvfp4", "nvfp4"),
+    "mxfp4": ("fp8xfp8", "bf16xbf16"),
+    "mxfp4_a16": ("bf16xbf16", "bf16xbf16"),
 }
 
 
@@ -408,11 +415,15 @@ def _quant_rows_1x128(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def mega_moe_forward_fp8(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
+    weights = MegaMoeFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
+    return _fp8_forward(x, _quant_rows_1x128(x), topk_idx, topk_weights, weights, buffer, activation_clamp)
+
+
+def _fp8_forward(x, x_quantized, topk_idx, topk_weights, weights: MegaMoeFP8ExpertWeights, buffer, activation_clamp):
     import deep_gemm
 
-    weights = MegaMoeFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=False)
     num_tokens = x.shape[0]
-    x_q, x_sf = _quant_rows_1x128(x)
+    x_q, x_sf = x_quantized
     buffer.x[:num_tokens].copy_(x_q)
     buffer.x_sf.view(torch.float32)[:num_tokens].copy_(x_sf)
     _stage_routing(buffer, num_tokens, topk_idx, topk_weights)
@@ -422,9 +433,13 @@ def mega_moe_forward_fp8(x, topk_idx, topk_weights, gate_up_proj, down_proj, buf
 
 
 def mega_moe_backward_fp8(dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp):
+    weights = MegaMoeFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
+    return _fp8_backward(dy, x, topk_idx, topk_weights, weights, buffer, dw_dtype, activation_clamp)
+
+
+def _fp8_backward(dy, x, topk_idx, topk_weights, weights: MegaMoeFP8ExpertWeights, buffer, dw_dtype, activation_clamp):
     import deep_gemm
 
-    weights = MegaMoeFP8ExpertWeights.build(gate_up_proj, down_proj, for_backward=True)
     _stage_inputs(buffer, x, topk_idx, topk_weights)
     l2_t = weights.l2_t[0]
     dx, dw1, dw2, dtopk = _grad_buffers(
@@ -504,6 +519,52 @@ def mega_moe_backward_nvfp4(
     return dx, dw1, dw2, dtopk
 
 
+# MXFP4 (SM90): the engines' online MXFP4 expert weights (`mxfp4_quantize`). `mxfp4` runs FP8 activations scaled by a
+# power of two per 1 x 128 and the blockwise-FP8 backward, the FP8 kernels reading the weights folded exactly into E4M3
+# (`mxfp4_blockwise_fp8`); `mxfp4_a16` runs the bf16 kernels both ways on the weights decoded (exact in bf16). Both
+# backwards run on the forward's weights (the straight-through estimator).
+
+
+def mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward: bool) -> MegaMoeFP8ExpertWeights:
+    """`MegaMoeFP8ExpertWeights` holding the MXFP4 quantization of the weights."""
+    if not for_backward:
+        l1, _ = mxfp4_blockwise_fp8(gate_up_proj)
+        l2, _ = mxfp4_blockwise_fp8(down_proj)
+        return MegaMoeFP8ExpertWeights(l1=l1, l2=l2, l2_t=None, l1_t=None)
+    l1, l1_t = mxfp4_blockwise_fp8(gate_up_proj, transposed=True)
+    _, l2_t = mxfp4_blockwise_fp8(down_proj, natural=False, transposed=True)
+    return MegaMoeFP8ExpertWeights(l1=l1, l2=None, l2_t=l2_t, l1_t=l1_t)
+
+
+def mega_moe_forward_mxfp4(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
+    import deep_gemm
+
+    weights = mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward=False)
+    num_tokens = x.shape[0]
+    quant_rows_e8m0(x, out=(buffer.x[:num_tokens], buffer.x_sf.view(torch.float32)[:num_tokens]))
+    _stage_routing(buffer, num_tokens, topk_idx, topk_weights)
+    y = torch.empty_like(x)
+    deep_gemm.fp8_mega_moe(y, weights.l1, weights.l2, buffer, activation_clamp=activation_clamp)
+    return y
+
+
+def mega_moe_forward_mxfp4_a16(x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, activation_clamp):
+    gate_up, down = mxfp4_round(gate_up_proj), mxfp4_round(down_proj)
+    return mega_moe_forward_bf16(x, topk_idx, topk_weights, gate_up, down, buffer, activation_clamp)
+
+
+def mega_moe_backward_mxfp4_a16(
+    dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp
+):
+    gate_up, down = mxfp4_round(gate_up_proj), mxfp4_round(down_proj)
+    return mega_moe_backward_bf16(dy, x, topk_idx, topk_weights, gate_up, down, buffer, dw_dtype, activation_clamp)
+
+
+def mega_moe_backward_mxfp4(dy, x, topk_idx, topk_weights, gate_up_proj, down_proj, buffer, dw_dtype, activation_clamp):
+    weights = mxfp4_fp8_weights(gate_up_proj, down_proj, for_backward=True)
+    return _fp8_backward(dy, x, topk_idx, topk_weights, weights, buffer, dw_dtype, activation_clamp)
+
+
 MEGA_MOE_IMPLS: dict[str, tuple[Callable, Callable]] = {
     "bf16": (mega_moe_forward_bf16, mega_moe_backward_bf16),
     "mxfp8": (mega_moe_forward_mxfp8, mega_moe_backward_mxfp8),
@@ -511,6 +572,8 @@ MEGA_MOE_IMPLS: dict[str, tuple[Callable, Callable]] = {
     "fp8": (mega_moe_forward_fp8, mega_moe_backward_fp8),
     "fp8_bwd": (mega_moe_forward_bf16, mega_moe_backward_fp8),
     "nvfp4": (mega_moe_forward_nvfp4, mega_moe_backward_nvfp4),
+    "mxfp4": (mega_moe_forward_mxfp4, mega_moe_backward_mxfp4),
+    "mxfp4_a16": (mega_moe_forward_mxfp4_a16, mega_moe_backward_mxfp4_a16),
 }
 
 
