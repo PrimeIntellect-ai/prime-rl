@@ -496,6 +496,8 @@ On the CLI the same keys are available as `--inference.vllm.max-num-seqs 256` (o
 
 Router replay works by capturing the expert routing decisions into a buffer. This buffer then gets sent to the trainer, which can use it instead of re-computing the routing. This lowers the trainer↔inference mismatch by an order of magnitude, resulting in more stable training.
 
+An engine may skip a layer on prompt tokens where nothing the layer computes reaches a sampled token (most of a prompt in the upper layers of DeepSeek-V4.1). It returns expert id 65535 there, and the trainer's own router picks the experts.
+
 To enable router replay, you can set `inference.vllm.enable_return_routed_experts = true`. Under disaggregated P/D, the prefill instance returns the prompt routing up to the last token it forwards. The router asks the decode instance for routing from that position on (`routed_experts_prompt_start`), so the decode instance uses the transferred KV instead of recomputing the prompt. The router then joins the two parts. Routed experts under P/D need non-streaming requests.
 
 ```toml
