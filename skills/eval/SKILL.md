@@ -52,7 +52,7 @@ env.agent.runtime.type = "subprocess"
 
 ## Select tasks
 
-`select` picks which tasks of a source's taskset run. The steps apply in a fixed order: `include` and `exclude` (by `idx` position, `ids`, `keys` or `names`), then `shuffle` (under `seed`, default 0), `skip`, `limit`. Set it once for every source of a group (`[select]` in an eval TOML, `[orchestrator.eval.select]`, `[orchestrator.train.select]`), or per source (`select.limit = 50` in a `[[source]]`); a source's own fields win.
+`select` picks which tasks of a source's taskset run. The steps apply in a fixed order: `include` and `exclude` (by `idx` position, `ids`, `keys` or `names`), then `shuffle` (under `seed`, default 0), `skip`, `limit`. Set it once for every source of a group (`[select]` in an eval TOML, `[orchestrator.train.select]` in an RL run), or per source (`select.limit = 50` in a `[[source]]`); a source's own fields win.
 
 ```bash
 uv run eval gsm8k -n 50                                   # the first 50 tasks
@@ -66,21 +66,24 @@ uv run eval terminal-bench-2 --select.exclude.files.keys broken_keys.txt # the s
 
 `files.idx`, `files.ids`, `files.keys` and `files.names` each name a newline-delimited text file. Its lines extend the matching inline list. Relative paths resolve against the working directory.
 
-Disjoint train/test splits from one taskset:
+Disjoint train and validation splits from one taskset in an RL run (a validation source is a train source with `trainable = false`):
 
 ```toml
-# contiguous: eval on the first 100 tasks, train on the rest
-[[orchestrator.eval.source]]
+# contiguous: validate on the first 100 tasks, train on the rest
+[[orchestrator.train.source]]
+name = "gsm8k-valid"
+trainable = false
 env.taskset.id = "gsm8k"
 select.include.idx = [":100"]
 
 [[orchestrator.train.source]]
+name = "gsm8k"
 env.taskset.id = "gsm8k"
 select.exclude.idx = [":100"]
 
-# random: the same shuffle on both sides; eval takes 100, train skips them
-#   eval:  select.shuffle = true, select.limit = 100
-#   train: select.shuffle = true, select.skip = 100
+# random: the same shuffle on both sources; validation takes 100, train skips them
+#   validation: select.shuffle = true, select.limit = 100
+#   train:      select.shuffle = true, select.skip = 100
 ```
 
 The shuffle comes before `skip` and `limit`, so a larger `limit` extends the same selection: resuming a `-n 50 -s` run with `-n 100` keeps the 50 landed tasks and adds 50 more.

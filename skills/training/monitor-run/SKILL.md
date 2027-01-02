@@ -29,14 +29,14 @@ Default cadence: **1 hour** (researcher can override). At each check-in:
 **Step**: {current_step} / {max_steps}
 **Health**: {Healthy | Degraded | Down}
 
-**Progress**: reward/mean, seq_len, truncation, eval scores, env-specific metrics.
+**Progress**: reward/mean, seq_len, truncation, validation scores (`valid/`), env-specific metrics.
 **Stability**: entropy, mismatch_kl, grad_norm — flag spikes.
 **Performance**: trainer vs orchestrator step time, env lag, inference pressure.
 
 **Notes**: anything unusual (errors, restarts, hangs). Omit if nothing notable.
 ```
 
-In W&B, each project auto-gets an **"overview" saved view** (train / eval / stability / performance sections) on its first run — use it for a quick check instead of the auto-generated default workspace.
+In W&B, each project auto-gets an **"overview" saved view** (train, one `valid/{env}` section per validation source, stability, performance) on its first run — use it for a quick check instead of the auto-generated default workspace.
 
 ### Restarting a run
 
@@ -119,7 +119,7 @@ All metrics print to the console log (and W&B when configured).
 - `{scope}/{subset}/<metric>/<stat>` — episode-level facts only: the token/turn/branch counts, summed over an episode's traces.
 - `{scope}/{subset}/<agent>/<metric>/<stat>` — every trace-level metric (reward, truncation, errors, timing, env metrics, curriculum admission, eval scores), keyed by agent name so seats never mix. Flat over that agent's traces: one sample is one trace, so an in-episode fan-out like n solvers contributes n samples.
 
-`scope` is `train/agg` (all train envs) or `train/<env>` (`eval/<env>` for eval); `subset` is `all` (every rollout) or `effective` (admitted, clean, and trainable). Single-agent envs have one agent — usually `agent` — and one trace per episode, so both levels agree; multi-agent envs name each seat (`proposer`, `solver`, `judge`, …).
+`scope` is `train/agg` (all train envs) or `train/<env>` (`valid/<env>` for a validation source, `eval/<env>` for an eval); `subset` is `all` (every rollout) or `effective` (admitted, clean, and trainable). Single-agent envs have one agent — usually `agent` — and one trace per episode, so both levels agree; multi-agent envs name each seat (`proposer`, `solver`, `judge`, …).
 
 | Metric | Description |
 |--------|-------------|
