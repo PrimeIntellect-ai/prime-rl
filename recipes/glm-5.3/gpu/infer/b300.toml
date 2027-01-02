@@ -1,0 +1,80 @@
+# B300 overlay for infer.toml: P/D-disaggregated inference for multi-turn agentic traffic on 2 nodes (1 prefill,
+# 1 decode, one DP8 + EP instance per node), with NVFP4 routed experts and MXFP8 for the other linears, both
+# quantized online from the BF16 weights.
+#
+#   uv run inference @ recipes/glm-5.3/infer.toml @ recipes/glm-5.3/gpu/infer/b300.toml
+#
+# For RL the trainer has to compute the experts in NVFP4 too (`trainer.model.moe.compute.type = "nvfp4"`);
+# not tested with a trainer.
+
+frontend_block_hashes = true
+engine_dp_sync_shared_memory = true
+fast_prefix_cache_lookup = true
+fast_block_ids = true
+
+[deployment]
+type = "disaggregated"
+num_prefill_replicas = 1
+num_decode_replicas = 1
+
+# Decode keeps each finished turn's KV for 60 s, and the session's next prefill reads it back over NIXL.
+[deployment.bidirectional_kv_transfer]
+decode_blocks_ttl_s = 60
+
+# Prefill keeps every prefix in a Mooncake store in its node's host memory (1.2 TB) and loads what its GPUs dropped.
+# Without it, turns wait over a minute for prefill at 30 sessions per GPU.
+[deployment.prefill_kv_cache_offload]
+type = "mooncake"
+
+[deployment.prefill_kv_cache_offload.cpu]
+num_bytes = 1_200_000_000_000
+
+# The P/D launcher defaults to DeepEP all2all per role, which the FlashInfer MoE kernels do not run behind.
+[deployment.prefill_vllm_overrides]
+all2all_backend = "flashinfer_nvlink_one_sided"
+max_num_seqs = 64
+max_num_batched_tokens = 8192
+
+[deployment.decode_vllm_overrides]
+all2all_backend = "flashinfer_nvlink_one_sided"
+max_num_seqs = 128
+max_num_batched_tokens = 256
+# Admit a waiting turn only while 2% of the KV cache stays free for the turns already running. Without it decode evicts
+# turns in the middle of generating from 25 sessions per GPU on, and computes them again.
+watermark = 0.02
+
+# BLHNC stores all layers of a KV block side by side, so NIXL fetches a block in one piece instead of one per layer.
+# Starting a fetch blocks the engine for a time that grows with its pieces, and EP makes the other GPUs wait for it.
+[deployment.prefill_env_vars]
+VLLM_KV_CACHE_LAYOUT = "BLHNC"
+UCX_TLS = "cuda_ipc,cuda_copy,rc"
+UCX_PROTO_ENABLE = "y"
+UCX_RCACHE_MAX_UNRELEASED = "1024"
+UCX_MEMTYPE_CACHE = "n"
+UCX_CUDA_COPY_REG_WHOLE_ALLOC = "off"
+
+[deployment.decode_env_vars]
+VLLM_KV_CACHE_LAYOUT = "BLHNC"
+UCX_TLS = "cuda_ipc,cuda_copy,rc"
+UCX_PROTO_ENABLE = "y"
+UCX_RCACHE_MAX_UNRELEASED = "1024"
+UCX_MEMTYPE_CACHE = "n"
+UCX_CUDA_COPY_REG_WHOLE_ALLOC = "off"
+
+[vllm]
+# Online quantization starts from the BF16 weights, not from the FP8 checkpoint of infer.toml.
+model = "zai-org/GLM-5.3-BF16"
+dtype = "bfloat16"
+data_parallel_size = 8
+data_parallel_coordinator_startup_timeout_seconds = 3600
+enable_expert_parallel = true
+enable_eplb = false
+quantization = "online"
+moe_backend = "flashinfer_trtllm"
+all2all_backend = "flashinfer_nvlink_one_sided"
+# BF16 q_a + kv_a (fused) and kv_b, as the trainer computes them.
+quantization_config = { linear = "mxfp8", moe = "nvfp4_per_token", ignore = ["re:.*fused_qkv_a_proj$", "re:.*kv_b_proj$"] }
+safetensors_load_strategy = "prefetch"
+# Both roles. The KV cache sets the limit: at 0.74 (prefill) and 0.78 (decode), 20 sessions per GPU with 65k-token
+# prompts overflow prefill's prefix cache and throughput halves.
+gpu_memory_utilization = 0.90
