@@ -64,6 +64,7 @@ class Qwen3_8FlashNextDecoderLayer(nn.Module):
                 indexer_head_dim=config.indexer_head_dim,
                 indexer_token_budget=config.indexer_budget,
                 indexer_compression_ratio=config.indexer_compress_ratio,
+                kv_precision=getattr(config, "kv_precision", "bf16"),
             )
 
         if layer_index + 1 in config.ple_layer_ids:

@@ -1,6 +1,7 @@
 import torch
 from torch import nn
 
+from prime_rl.trainer.models.kernels.fp8_utils import e4m3_round_trip
 from prime_rl.trainer.models.layers.attn import qkv_head_partitions, quadratic_attention_flops
 from prime_rl.trainer.models.layers.norms import ZeroCenteredRMSNorm
 from prime_rl.trainer.models.qwen3_8_flash_next.indexer import SparseAttentionIndexer
@@ -21,8 +22,10 @@ class IndexedGatedAttention(nn.Module):
         indexer_head_dim: int,
         indexer_token_budget: int,
         indexer_compression_ratio: int,
+        kv_precision: str = "bf16",
     ) -> None:
         super().__init__()
+        self.kv_precision = kv_precision
         self.num_heads = num_attention_heads
         self.num_key_value_heads = num_key_value_heads
         self.head_dim = head_dim
@@ -116,6 +119,12 @@ class IndexedGatedAttention(nn.Module):
             key_states, value_states = key_value_states.chunk(2, dim=-1)
         full_cos, full_sin = full_position_embeddings
         key_states = apply_rotary_embedding(key_states, full_cos, full_sin)
+        if self.kv_precision == "fp8":
+            # vLLM's FP8 KV cache: queries, keys (after norm and RoPE) and values as unscaled e4m3. The indexer keeps
+            # its bf16 keys.
+            query_states = e4m3_round_trip(query_states, query_states.dtype)
+            key_states = e4m3_round_trip(key_states, key_states.dtype)
+            value_states = e4m3_round_trip(value_states, value_states.dtype)
 
         attention_output = self.indexed_attention(
             query_states,
