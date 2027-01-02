@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import functools
+import json
+import re
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import verifiers.v1 as vf
@@ -11,7 +15,9 @@ from prime_rl.orchestrator.algo.base import Algorithm, is_solved_all, is_solved_
 from prime_rl.orchestrator.algo.routing import assign_reward_advantage, assign_rl_weight
 
 if TYPE_CHECKING:
-    from prime_rl.env.heads import EpisodeHead
+    import torch
+
+    from prime_rl.env.heads import EpisodeHead, TraceHead
     from prime_rl.orchestrator.clients import InferenceClient
 
 
@@ -54,6 +60,68 @@ def length_penalty_tokens(trace: vf.Trace) -> tuple[float, float, float, float]:
     return output, input, subagent_output, subagent_input
 
 
+def load_check_baseline(path: str) -> dict[str, list[str] | dict[str, list[str]]]:
+    """Task name -> its start-state grading: a list of the checks passing on the unmodified start, or
+    ``{"fail": [...]}`` with the ones failing there (``CheckBonusConfig.baseline``). Re-read when the file changes, so
+    a baseline can grow while the run trains (replace it atomically)."""
+    return _read_check_baseline(path, Path(path).stat().st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=4)
+def _read_check_baseline(path: str, mtime_ns: int) -> dict[str, list[str] | dict[str, list[str]]]:
+    return json.loads(Path(path).read_text())
+
+
+def check_bonus(
+    traces: list[TraceHead], rewards: torch.Tensor, regression: str | None = None, baseline: str | None = None
+) -> torch.Tensor:
+    """Each failed rollout's share of its group's contested target-check weight. Over the group's graded rollouts
+    (``check_results``), a check passed by a share p of them weighs 1 - p; only contested checks (0 < p < 1) count, so
+    a check every rollout passes or none passes changes nothing. A failed rollout earns the weight of the contested
+    targets it passed over the weight of all contested targets, and none if it fails a regression check another graded
+    rollout passes. With ``baseline``, regression checks are the ones passing on the unmodified start and targets the
+    rest, and a task missing from it earns no bonus; without it, every check is a target and regression checks are the
+    ones matching ``regression`` (a regex searched in the check key). Solved (reward >= 1) and ungraded rollouts earn
+    0."""
+    import torch
+
+    def passes(trace: TraceHead, check: str) -> bool:
+        return trace.check_results.get(check, trace.check_failed_only)
+
+    graded = [trace for trace in traces if trace.check_results is not None]
+    checks = set().union(*(trace.check_results for trace in graded))
+    name = traces[0].task.name
+    start = load_check_baseline(baseline).get(name) if baseline and name else None
+    if baseline and start is None:
+        return torch.zeros(len(traces), dtype=torch.float64)
+    if isinstance(start, dict):
+        checks |= set(start["fail"])
+        regressing = lambda check: check not in start["fail"]  # noqa: E731
+    elif start is not None:
+        regressing = set(start).__contains__
+    else:
+        regressing = lambda check: bool(regression and re.search(regression, check))  # noqa: E731
+    passed = {check: sum(passes(trace, check) for trace in graded) for check in checks}
+    guards = {check for check, n in passed.items() if n and regressing(check)}
+    weights = {
+        check: 1.0 - n / len(graded)
+        for check, n in passed.items()
+        if 0 < n < len(graded) and not (start is not None and regressing(check))
+    }
+    total = sum(weights.values())
+
+    def share(trace: TraceHead, reward: float) -> float:
+        if trace.check_results is None or reward >= 1.0 or total == 0:
+            return 0.0
+        if any(not passes(trace, check) for check in guards):
+            return 0.0
+        return sum(weight for check, weight in weights.items() if passes(trace, check)) / total
+
+    return torch.tensor(
+        [share(trace, reward) for trace, reward in zip(traces, rewards.tolist(), strict=True)], dtype=torch.float64
+    )
+
+
 class GRPOAlgorithm(Algorithm):
     """Group Relative Policy Optimization: sample a group of rollouts from the
     policy per example; credit = reward minus the group mean (optionally
@@ -62,11 +130,17 @@ class GRPOAlgorithm(Algorithm):
     def __init__(self, config: GRPOAlgoConfig, clients: InferenceClient):
         super().__init__(config, clients)
         self.length_penalty = config.length_penalty
+        self.check_bonus = config.check_bonus
         self.length_weighted_baseline = config.length_weighted_baseline
         self.loss_aggregation = config.loss_aggregation
 
     def reconfigure(self, config: GRPOAlgoConfig) -> None:
         self.length_penalty = config.length_penalty
+        self.check_bonus = config.check_bonus
+
+    @property
+    def trains_unsolved(self) -> bool:
+        return self.check_bonus is not None
 
     async def score_group(self, episodes: list[EpisodeHead]) -> None:
         import torch  # only the trainer-side extras ship torch; an eval process never scores a group
@@ -74,7 +148,11 @@ class GRPOAlgorithm(Algorithm):
         traces = [trace for _, trace in iter_trainable_traces(episodes)]
         rewards = torch.tensor([trace.reward for trace in traces], dtype=torch.float32)
         length_penalty = self.length_penalty
-        if length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
+        if self.check_bonus is not None and is_solved_none(traces):
+            # A group where nothing solved trains on its check bonus alone; the sink skips it when the bonuses tie.
+            bonus = check_bonus(traces, rewards, self.check_bonus.regression, self.check_bonus.baseline)
+            shaped_rewards = rewards + (self.check_bonus.scale * bonus).to(rewards.dtype)
+        elif length_penalty is None or is_solved_none(traces) or is_solved_all(traces):
             # Solved-none and solved-all groups are never trained on, so length penalty does not apply.
             shaped_rewards = rewards
         elif isinstance(length_penalty, CostLengthPenaltyConfig):

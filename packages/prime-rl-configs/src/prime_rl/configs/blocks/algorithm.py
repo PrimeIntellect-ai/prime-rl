@@ -157,6 +157,28 @@ class BaseAlgoConfig(BaseConfig):
         Called once per train env after algorithm inheritance resolves."""
 
 
+class CheckBonusConfig(BaseConfig):
+    """Reward for groups where no rollout solved the task, from the grader's per-check results
+    (``TraceHead.check_results``): such a group trains on each rollout's bonus instead of being skipped. Over the
+    group's graded rollouts, a target check passed by a share p of them weighs 1 - p, and only contested checks
+    (0 < p < 1) count; a rollout earns ``scale`` times the weight of the contested targets it passed over the weight of
+    all contested targets, and nothing if it fails a regression check another graded rollout passes. Ungraded
+    rollouts earn none. A group whose bonuses all tie carries no signal and is skipped as solved-none."""
+
+    scale: float = Field(gt=0, lt=1)
+    """Largest bonus. Keep it below the lowest solved reward so a solve always outranks a failure."""
+
+    baseline: str | None = None
+    """JSON file of each task's start-state grading (the task graded untouched), keyed by task name. A list names the
+    checks that pass at the start; ``{"fail": [...]}`` names the ones that fail there (for graders that report failed
+    checks only). Checks passing at the start are regression checks; only the others, the targets, carry weight. A
+    task missing from the file earns no bonus."""
+
+    regression: str | None = None
+    """Without ``baseline``: a regex searched in each check key (``<rule>/<id>``); a matching check is a regression
+    check, and every check is a target."""
+
+
 class GRPOAlgoConfig(BaseAlgoConfig):
     """GRPO: scalar advantage = reward minus the per-group mean baseline,
     consumed by the ``rl`` loss component on the rollout's action tokens."""
@@ -174,6 +196,9 @@ class GRPOAlgoConfig(BaseAlgoConfig):
         if isinstance(value, dict):
             return {"type": "linear", **value}
         return value
+
+    check_bonus: Annotated[CheckBonusConfig | None, Live()] = None
+    """Train groups where no rollout solved on a per-check bonus (see :class:`CheckBonusConfig`). None skips them."""
 
     length_weighted_baseline: bool = False
     """Use the token-length-weighted group mean reward ``sum_i(L_i * r_i) / sum_i(L_i)`` as the baseline instead of the plain mean, where ``L_i`` is the number of trainable (mask-True, policy-sampled) tokens of rollout ``i`` summed across all its turns."""

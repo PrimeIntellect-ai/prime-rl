@@ -8,6 +8,7 @@ read. A head is a few kilobytes whatever the rollout's length.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -30,6 +31,9 @@ class AgentHead(BaseModel):
 
 class TaskHead(BaseModel):
     type: str
+    name: str | None = None
+    """The task's name (``TaskData.name``): its identity across machines, unlike ``key``, which hashes data that can
+    hold local paths."""
     key: str | None = None
     hash: str | None = None
     idx: int | None = None
@@ -86,6 +90,12 @@ class TraceHead(BaseModel):
     """The orchestrator's advantages of a trace credited per token, by branch index, one
     float32 per trainable token (`assign_advantages`). Never serialized."""
     length_tokens: LengthTokens = Field(default_factory=LengthTokens)
+    check_results: dict[str, bool] | None = None
+    """Pass or fail of each check the env's grader ran, by check key (see ``check_results``). None when the trace was
+    not graded by checks or tampered with the graded files."""
+    check_failed_only: bool = False
+    """``check_results`` lists only the failed checks (a grader that reports failures alone): a check missing from it
+    passed."""
     versions: dict[int, int] = Field(default_factory=dict)
     """Sampled tokens per policy version that sampled them (``UNLABELED``: the engine reported none)."""
 
@@ -170,7 +180,13 @@ def clip_error(error: Error) -> Error:
 
 
 def task_head(task: vf.TraceTask) -> TaskHead:
-    return TaskHead(type=task.type, key=task.key, hash=task.hash, idx=getattr(task.data, "idx", None))
+    return TaskHead(
+        type=task.type,
+        name=getattr(task.data, "name", None),
+        key=task.key,
+        hash=task.hash,
+        idx=getattr(task.data, "idx", None),
+    )
 
 
 def _versions(trace: vf.Trace) -> dict[int, int]:
@@ -187,6 +203,34 @@ def _versions(trace: vf.Trace) -> dict[int, int]:
     return counts
 
 
+def check_results(trace: vf.Trace) -> tuple[dict[str, bool] | None, bool]:
+    """The grader's per-check results of a trace and whether they list failed checks only. RepoForge's static grader
+    (``info.static.checks``) gives every check, keyed ``<rule>/<id>`` (``<id>`` for a check without a rule), and None
+    when the trace tampered with the graded files. A Harbor verifier that prints ``{"checks": N, "failed": [...]}`` as
+    its last stdout line (TerminalForge) gives its failed checks only."""
+    static = trace.info.get("static")
+    if isinstance(static, dict):
+        if static.get("tampered") or not isinstance(static.get("checks"), list):
+            return None, False
+        results = {
+            (f"{check['rule']}/{check['id']}" if check.get("rule") else str(check["id"])): bool(check["passed"])
+            for check in static["checks"]
+            if isinstance(check, dict) and "id" in check
+        }
+        return results or None, False
+    harbor = (trace.info.get("scoring_diagnostics") or {}).get("harbor")
+    lines = (harbor.get("stdout") or "").strip().splitlines() if isinstance(harbor, dict) else []
+    if not lines or not lines[-1].lstrip().startswith("{"):
+        return None, False
+    try:
+        verdict = json.loads(lines[-1])
+    except json.JSONDecodeError:  # the verifier's own output; a line that is not its verdict means no check results
+        return None, False
+    if not isinstance(verdict, dict) or not isinstance(verdict.get("failed"), list):
+        return None, False
+    return {str(name): False for name in verdict["failed"]}, True
+
+
 def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     """Training credit and token layouts require several passes over the graph."""
     from prime_rl.orchestrator.algo.grpo import length_penalty_tokens
@@ -196,6 +240,7 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
     trainable = trainable_nodes(trace)
     on_trainable_branch = {id(node): node for branch in trace.branches if branch.trainable for node in branch.nodes}
     output, input, subagent_output, subagent_input = length_penalty_tokens(trace)
+    results, failed_only = check_results(trace)
     return dict(
         has_sampled_tokens=any(np.any(node.mask) for node in trace.nodes),
         trainable_tokens=sum(int(np.count_nonzero(node.mask)) for node in trainable),
@@ -205,6 +250,8 @@ def _training_fields(trace: vf.Trace) -> dict[str, Any]:
         length_tokens=LengthTokens(
             output=output, input=input, subagent_output=subagent_output, subagent_input=subagent_input
         ),
+        check_results=results,
+        check_failed_only=failed_only,
         versions=_versions(trace),
     )
 

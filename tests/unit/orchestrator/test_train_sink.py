@@ -29,6 +29,7 @@ from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm
 from prime_rl.orchestrator.algo.opd import OPDAlgorithm
 from prime_rl.orchestrator.algo.rae import RAEAlgorithm
+from prime_rl.orchestrator.algo.routing import assign_reward_advantage
 from prime_rl.orchestrator.algo.sft import SFTDistillAlgorithm
 from prime_rl.orchestrator.train_sink import TrainSink, queued_samples, write_token_advantages
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
@@ -141,9 +142,14 @@ def sink(
     algorithm=None,
     on_result=None,
     pass_rate_window=(0.0, 1.0),
+    max_unsolved_share=None,
 ):
     config = OrchestratorConfig(
-        batch_size=batch_size, constant_trainer_batch_size=constant, max_staleness=1, strict_staleness=strict
+        batch_size=batch_size,
+        constant_trainer_batch_size=constant,
+        max_staleness=1,
+        strict_staleness=strict,
+        max_unsolved_share=max_unsolved_share,
     )
     env = SimpleNamespace(
         config=SimpleNamespace(
@@ -604,7 +610,9 @@ def test_pass_rate_window_skips_groups_outside_it(passed, failed, errored, windo
             assert bool(s.pending_batch) is (reason is None)
             assert ("g1" in closed) is (reason is not None)
             window_metrics = s.take_rollout_window(force=True)
-            expected = dict.fromkeys(("solved_all", "solved_none", "below_min_pass_rate", "above_max_pass_rate"), 0.0)
+            expected = dict.fromkeys(
+                ("solved_all", "solved_none", "below_min_pass_rate", "above_max_pass_rate", "unsolved_share"), 0.0
+            )
             if reason is not None:
                 expected[reason] = 1.0
             assert _skipped_groups(window_metrics) == expected
@@ -640,6 +648,7 @@ def test_window_filtered_groups_count_like_solved_groups_toward_the_batch():
             "solved_none": 0.0,
             "below_min_pass_rate": 1.0,
             "above_max_pass_rate": 1.0,
+            "unsolved_share": 0.0,
         }
 
     asyncio.run(run())
@@ -666,6 +675,46 @@ def test_pass_rate_window_applies_without_the_solved_skip(algorithm, window, que
             assert skipped["below_min_pass_rate"] == float(not queued)
         finally:
             HOOK.discard(ep)
+            wait_for_deletes()
+
+    asyncio.run(run())
+
+
+class BonusAlgorithm(Algorithm):
+    """Trains groups without a solve on given shaped rewards, as a check bonus does."""
+
+    def __init__(self, shaped: dict[str, list[float]]):
+        super().__init__(GRPOAlgoConfig(), None)
+        self.shaped = shaped
+
+    @property
+    def trains_unsolved(self) -> bool:
+        return True
+
+    async def score_group(self, episodes):
+        rewards = self.shaped[episode_group_id(episodes[0])]
+        traces = [trace for episode in episodes for trace in episode.traces]
+        for trace, shaped in zip(traces, rewards, strict=True):
+            assign_reward_advantage(trace, shaped, sum(rewards) / len(rewards))
+
+
+def test_groups_without_a_solve_train_on_their_bonus_up_to_the_unsolved_share():
+    """A source that trains solved-none groups queues one unless its shaped rewards tie, and
+    ``max_unsolved_share`` caps the queued traces of such groups."""
+    shaped = {"tie": [0.0, 0.0], "first": [0.1, 0.0], "over": [0.0, 0.05]}
+
+    async def run():
+        s = sink(algorithm=BonusAlgorithm(shaped), batch_size=8, max_unsolved_share=0.25)
+        episodes = [episode(_group(0, 2), group=name) for name in shaped]
+        try:
+            for ep in episodes:
+                await s.add(ep)
+            assert {episode_group_id(s.episode_by_trace[trace_id]) for trace_id in s.pending_batch} == {"first"}
+            skipped = _skipped_groups(s.take_rollout_window(force=True))
+            assert skipped["solved_none"] == 1.0 and skipped["unsolved_share"] == 1.0
+        finally:
+            for ep in episodes:
+                HOOK.discard(ep)
             wait_for_deletes()
 
     asyncio.run(run())

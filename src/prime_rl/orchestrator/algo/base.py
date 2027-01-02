@@ -89,6 +89,11 @@ class Algorithm:
         """Whether solved-all and solved-none groups are excluded from training."""
         return self.action_loss_type == "rl"
 
+    @property
+    def trains_unsolved(self) -> bool:
+        """Whether solved-none groups are scored and trained on (a check bonus) instead of skipped."""
+        return False
+
     async def setup(self) -> None:
         """Connect resources owned by the algorithm, on the orchestrator."""
 

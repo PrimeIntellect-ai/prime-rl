@@ -1,10 +1,12 @@
 import asyncio
+import json
 
 import numpy as np
 import pytest
 import verifiers.v1 as vf
 
 from prime_rl.configs.blocks.algorithm import (
+    CheckBonusConfig,
     DebugAlgoConfig,
     GRPOAlgoConfig,
     HierarchicalGRPOAlgoConfig,
@@ -299,6 +301,88 @@ def test_cost_penalty_skips_listed_stop_conditions(stop, skip_stop_conditions, e
     heads = _grpo_heads(group, length_penalty=cfg)
     assert [_scalar(head) for head in heads] == pytest.approx(expected, abs=1e-6)
     assert _shaped(heads) == pytest.approx(shaped)
+
+
+def _bonus(group: list[vf.Episode], **check_bonus) -> list[float]:
+    config = GRPOAlgoConfig(check_bonus=CheckBonusConfig(**check_bonus))
+    return [_scalar(head) for head in _score(GRPOAlgorithm(config, clients=None), group)]
+
+
+def _centered(shaped: list[float]) -> list[float]:
+    return [x - sum(shaped) / len(shaped) for x in shaped]
+
+
+def test_check_bonus_trains_groups_without_a_solve(tmp_path):
+    def checks(*passed, ids=("c1", "c2", "c3")):
+        return {"checks": [{"id": c, "passed": c in passed} for c in ids]}
+
+    def group(rewards, passed, ids=("c1", "c2", "c3")):
+        episodes = [_make_episode(r, 99) for r in rewards]
+        for episode, p in zip(episodes, passed, strict=True):
+            episode.traces[0].info["static"] = checks(*p, ids=ids)
+        return episodes
+
+    all_three = ("c1", "c2", "c3")
+    # A group with a solve keeps its binary reward.
+    episodes = group([1.0, 0.0, 0.0, 1.0], [all_three, ("c1",), ("c2",), all_three])
+    assert _bonus(episodes, scale=0.1) == pytest.approx(_centered([1.0, 0.0, 0.0, 1.0]), abs=1e-6)
+
+    # Without a solve: graded rollouts 0 (c1, c2, c3), 1 (c1), 3 (c1, c2, c3), so c1 weighs 0 and c2, c3 1/3 each; the
+    # tampered rollout earns none.
+    episodes = group([0.0] * 4, [all_three, ("c1",), ("c2",), all_three])
+    episodes[2].traces[0].info["static"]["tampered"] = True
+    assert _bonus(episodes, scale=0.1) == pytest.approx(_centered([0.1, 0.0, 0.0, 0.1]), abs=1e-6)
+
+    # Equal bonuses: no advantage.
+    assert _bonus(group([0.0] * 4, [("c1",)] * 4), scale=0.1) == pytest.approx([0.0] * 4, abs=1e-6)
+
+    # Regex gate: breaking a suite check another rollout keeps green forfeits the bonus. Contested weights: suite 0.25
+    # (3 of 4), c2 and c3 0.5 each (2 of 4), total 1.25.
+    passed = [("suite", "c2"), ("c2", "c3"), ("suite",), ("suite", "c3")]
+    ids = ("suite", "c2", "c3")
+    gated = _bonus(group([0.0] * 4, passed, ids), scale=0.1, regression="suite")
+    assert gated == pytest.approx(_centered([0.06, 0.0, 0.02, 0.06]), abs=1e-6)
+
+    # Start-state baseline (list): checks passing at the start are regression checks and carry no weight; the targets
+    # c2 and c3 (0.5 each) do, and the rollout that broke the suite gets nothing.
+    episodes = group([0.0] * 4, passed, ids)
+    for episode in episodes:
+        episode.traces[0].task.data = episode.traces[0].task.data.model_copy(update={"name": "task-1"})
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({"task-1": ["suite"]}))
+    assert _bonus(episodes, scale=0.1, baseline=str(baseline)) == pytest.approx(
+        _centered([0.05, 0.0, 0.0, 0.05]), abs=1e-6
+    )
+
+    # A task missing from the baseline earns no bonus.
+    baseline.write_text(json.dumps({"task-2": ["suite"]}))
+    assert _bonus(episodes, scale=0.1, baseline=str(baseline)) == pytest.approx([0.0] * 4, abs=1e-6)
+
+
+def test_check_bonus_from_a_grader_that_lists_failed_checks_only(tmp_path):
+    # TerminalForge: the verifier's last stdout line names the failed checks; every other check passed.
+    failed = [["t1", "t2", "r1"], ["t2"], ["t1", "t2"], ["t1"]]
+
+    def group():
+        episodes = [_make_episode(0.0, 99) for _ in failed]
+        for episode, names in zip(episodes, failed, strict=True):
+            verdict = {"checks": 4, "failed": names, "harness": "ok", "reward": 0}
+            episode.traces[0].info["scoring_diagnostics"] = {"harbor": {"stdout": "tests ran\n" + json.dumps(verdict)}}
+            episode.traces[0].task.data = episode.traces[0].task.data.model_copy(update={"name": "task-1"})
+        return episodes
+
+    # Passed: t1 by rollout 1 only (weight 0.75), t2 by 3 only (0.75), r1 by 1, 2 and 3 (0.25); total 1.75.
+    shares = [0.0, 1.0 / 1.75, 0.25 / 1.75, 1.0 / 1.75]
+    assert _bonus(group(), scale=0.1) == pytest.approx(_centered([0.1 * x for x in shares]), abs=1e-6)
+
+    # Start-state baseline of failed checks: t1 and t2 fail at the start, so they are the targets; r1 passes there, so
+    # the rollout that fails it while others pass it gets nothing. Targets t1 and t2 (0.75 each), total 1.5.
+    baseline = tmp_path / "baseline.json"
+    baseline.write_text(json.dumps({"task-1": {"fail": ["t1", "t2"]}}))
+    shares = [0.0, 0.5, 0.0, 0.5]
+    assert _bonus(group(), scale=0.1, baseline=str(baseline)) == pytest.approx(
+        _centered([0.1 * x for x in shares]), abs=1e-6
+    )
 
 
 def test_max_rl_mean_normalized():

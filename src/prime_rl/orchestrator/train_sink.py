@@ -24,7 +24,13 @@ from typing import TYPE_CHECKING
 from prime_rl.configs.components.orchestrator import OrchestratorConfig
 from prime_rl.control.types import ConfigUpdate, Reconfigurable
 from prime_rl.orchestrator.algo.base import is_solved_none, iter_trainable_traces, pass_rate, pass_rate_skip_reason
-from prime_rl.orchestrator.credit import branch_token_advantages, token_advantages, trace_advantage, trace_rl_weight
+from prime_rl.orchestrator.credit import (
+    branch_token_advantages,
+    token_advantages,
+    trace_advantage,
+    trace_rl_weight,
+    trace_shaped_reward,
+)
 from prime_rl.orchestrator.envs import TrainEnvs
 from prime_rl.orchestrator.metrics import RolloutWindow, TrainEpisodes
 from prime_rl.orchestrator.types import DispatchFailure, GroupCancellation, Progress, TrainBatch
@@ -153,18 +159,24 @@ def write_token_advantages(traces: Iterable[TraceHead]) -> list[TraceHead]:
     return lost
 
 
-SKIP_REASONS = ("solved all", "solved none", "below min_pass_rate", "above max_pass_rate")
+SKIP_REASONS = ("solved all", "solved none", "below min_pass_rate", "above max_pass_rate", "unsolved share")
 """Why a finalized group with trainable traces is skipped: the solved-all and solved-none skip
-of RL algorithms, then the source's pass-rate window."""
+of RL algorithms (for an algorithm that trains solved-none groups, those whose rewards tie), the
+source's pass-rate window, then ``max_unsolved_share``."""
 
 
 def skip_reason(
-    survivors: list[TraceHead], *, skip_solved: bool, min_pass_rate: float, max_pass_rate: float
+    survivors: list[TraceHead],
+    *,
+    skip_solved: bool,
+    min_pass_rate: float,
+    max_pass_rate: float,
+    trains_unsolved: bool = False,
 ) -> str | None:
     """Why a group with trainable traces ``survivors`` is skipped, or None if it trains. The
     window ``[min_pass_rate, max_pass_rate]`` is inclusive on both ends; groups the solved-all and
     solved-none skip drops count under that skip, not the window."""
-    if skip_solved and is_solved_none(survivors):
+    if skip_solved and not trains_unsolved and is_solved_none(survivors):
         return "solved none"
     return pass_rate_skip_reason(pass_rate(survivors), min_pass_rate, max_pass_rate, skip_solved_all=skip_solved)
 
@@ -203,6 +215,8 @@ class TrainSink(Reconfigurable):
         self.pending_group_cancellations: dict[str, GroupCancellation] = {}
         self.pending_batch: dict[str, list[QueuedSample]] = {}
         self.episode_by_trace: dict[str, EpisodeHead] = {}
+        # Queued traces of groups where no rollout solved, counted against ``max_unsolved_share``.
+        self.unsolved_traces: set[str] = set()
         # Step of the last full staleness sweep — queued traces only age when
         # ``progress.step`` advances, so one full sweep per step suffices.
         self._swept_step = 0
@@ -238,6 +252,7 @@ class TrainSink(Reconfigurable):
             "pending_group_cancellations": dict(self.pending_group_cancellations),
             "pending_batch": dict(self.pending_batch),
             "episode_by_trace": dict(self.episode_by_trace),
+            "unsolved_traces": set(self.unsolved_traces),
         }
 
     def load_state_dict(self, state: dict) -> None:
@@ -258,6 +273,19 @@ class TrainSink(Reconfigurable):
             if episode_env_name(episode) in names:
                 self.pending_batch[trace_id] = samples
                 self.episode_by_trace[trace_id] = episode
+        self.unsolved_traces = set(state.get("unsolved_traces", ())) & self.pending_batch.keys()
+
+    def _unsolved_skip(self, survivors: list[TraceHead]) -> str | None:
+        """Why a scored group where no rollout solved is skipped: its shaped rewards tie (no signal), or queueing it
+        would put more than ``max_unsolved_share`` of a batch's traces in such groups."""
+        if len({trace_shaped_reward(trace) for trace in survivors}) <= 1:
+            return "solved none"
+        if self.config.max_unsolved_share is None:
+            return None
+        self.unsolved_traces &= self.pending_batch.keys()
+        if len(self.unsolved_traces) + len(survivors) > self.config.max_unsolved_share * self.batch_size:
+            return "unsolved share"
+        return None
 
     def group_size_for(self, group_id: str, env_name: str) -> int:
         size = self.group_size(group_id) if self.group_size is not None else None
@@ -430,19 +458,24 @@ class TrainSink(Reconfigurable):
 
         survivors = [trace for _, trace in iter_trainable_traces(group)]
         skipped_outcome: str | None = None
+        unsolved = bool(survivors) and env.algorithm.trains_unsolved and is_solved_none(survivors)
         if survivors:
             skipped_outcome = skip_reason(
                 survivors,
                 skip_solved=env.algorithm.skip_solved_all_and_none,
                 min_pass_rate=env.config.curriculum.min_pass_rate,
                 max_pass_rate=env.config.curriculum.max_pass_rate,
+                trains_unsolved=env.algorithm.trains_unsolved,
             )
+        if survivors and skipped_outcome is None:
+            await env.algorithm.score_group(group)
+            if unsolved:
+                skipped_outcome = self._unsolved_skip(survivors)
+        if survivors:
             for prefix in ("train/agg", f"train/{env_name}"):
                 for reason in SKIP_REASONS:
                     key = f"{prefix}/all/skipped_groups/{reason.replace(' ', '_')}"
                     self.rollout_window.metrics.count(key, float(reason == skipped_outcome))
-        if survivors and skipped_outcome is None:
-            await env.algorithm.score_group(group)
         admitted = self._admit(group) if group else False
         if not survivors or skipped_outcome is not None or not admitted:
             self._close([group_id])
@@ -507,6 +540,8 @@ class TrainSink(Reconfigurable):
             return
 
         self.pending_batch.update(samples_by_trace)
+        if unsolved:
+            self.unsolved_traces.update(samples_by_trace)
         for episode in group:
             for trace in episode.traces:
                 if trace.id in samples_by_trace:
