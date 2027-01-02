@@ -25,6 +25,7 @@ from prime_rl.trainer.models.layers.lora import (
     LoRAModule,
 )
 from prime_rl.trainer.models.layers.moe import GroupedExperts
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 from prime_rl.trainer.world import get_world
 from prime_rl.utils.logger import get_logger
 from prime_rl.utils.pathing import has_step_dir_name
@@ -128,13 +129,17 @@ def _find_target_modules(model: nn.Module, target_patterns: List[str]) -> List[s
     Patterns can be simple module names (e.g., "q_proj") or regex patterns
     (e.g., r".*\\.q_proj$"). Simple names match any component in the module path.
 
-    Supports both nn.Linear layers and GroupedExperts (MoE) modules.
+    Supports both nn.Linear layers and GroupedExperts (MoE) modules. Leaves out sparse-attention indexers, whose
+    forward runs under `torch.no_grad()`: an adapter there would never train.
     """
     target_modules = []
+    indexer_modules = {
+        module for indexer in model.modules() if isinstance(indexer, SparseIndexer) for module in indexer.modules()
+    }
 
     for name, module in model.named_modules():
         # Check if module is Linear or a supported expert class
-        if not isinstance(module, (nn.Linear, GroupedExperts)):
+        if not isinstance(module, (nn.Linear, GroupedExperts)) or module in indexer_modules:
             continue
 
         for pattern in target_patterns:

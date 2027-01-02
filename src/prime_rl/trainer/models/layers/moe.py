@@ -153,6 +153,8 @@ class TokenChoiceTopKRouter(nn.Module):
         gate_bias (bool): Whether the gate has a trainable logit bias.
         selection_bias (bool): Whether to keep a persistent selection-only bias. The bias affects
             expert selection but not routing weights.
+        selection_bias_space (Literal["score", "logit"]): Whether the selection bias is added to the scores or to the
+            logits.
         topk_sorted (bool): Whether selected experts are returned in descending score order.
     """
 
@@ -167,6 +169,7 @@ class TokenChoiceTopKRouter(nn.Module):
         *,
         gate_bias: bool = False,
         selection_bias: bool = False,
+        selection_bias_space: Literal["score", "logit"] = "score",
         topk_sorted: bool = True,
     ):
         super().__init__()
@@ -180,6 +183,7 @@ class TokenChoiceTopKRouter(nn.Module):
         self.score_func = score_func
         self.route_norm = route_norm
         self.route_scale = route_scale
+        self.selection_bias_space = selection_bias_space
         self.topk_sorted = topk_sorted
         self.force_balanced = False
         self.cp_context = CPContext()
@@ -233,6 +237,7 @@ class TokenChoiceTopKRouter(nn.Module):
         # top scores shape (bs*slen, top_k)
         # NOTE: selection biases are only used for routing. The gating value
         #       top_scores is still derived from the original scores/logits.
+        unbiased = logits if self.selection_bias_space == "logit" else scores
         recording = self.balancing and torch.is_grad_enabled() and routed_experts is None and not self.force_balanced
 
         if routed_experts is not None:
@@ -244,11 +249,11 @@ class TokenChoiceTopKRouter(nn.Module):
             selected_experts_indices = (arange % self.num_experts).view(num_tokens, self.top_k)
             top_scores = scores.gather(dim=1, index=selected_experts_indices)
         elif recording and self.quantile_mode != "none":
-            selection_scores = scores + self.selection_bias
+            selection_scores = unbiased + self.selection_bias
             top_biased, top_indices = router_topk(selection_scores.detach(), self.top_k + 1, self.fast_kernels)
             selected_experts_indices = top_indices[:, : self.top_k].contiguous()
             with torch.no_grad():
-                required = top_biased[:, -1:] - scores.detach()
+                required = top_biased[:, -1:] - unbiased.detach()
                 if self.quantile_mode == "exact":
                     record_quantile_counts(self.quantile_counts, bf16_order_keys(required))
                 else:
@@ -256,7 +261,7 @@ class TokenChoiceTopKRouter(nn.Module):
                     record(self.quantile_hist, histogram_grid(self.selection_bias), required)
             top_scores = scores.gather(dim=1, index=selected_experts_indices)
         else:
-            selection_scores = scores
+            selection_scores = unbiased
             if self.selection_bias is not None:
                 selection_scores = selection_scores + self.selection_bias
             if self.balancing:

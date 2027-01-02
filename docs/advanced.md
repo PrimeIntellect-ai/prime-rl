@@ -33,6 +33,7 @@ The trainer only runs `prime-rl`'s own model implementations, selected from the 
 | MiniMax M2 | `MiniMax/MiniMax-M2` | ✅ | ✅ |
 | Muse Glimmer (text only) | `meta-models/Muse-Glimmer-30B` | — | ✅ |
 | Nemotron H | `nvidia/Nemotron-3-Nano-30B-A3B`, … | ✅ | ✅ |
+| Nemotron Shortcut, text only | `nemotron4` | ✅ | — |
 | Trinity (AFMoE) | `arcee-ai/Trinity-Mini`, … | ✅ | ✅ |
 | GLM-4 / GLM-4.5 / INTELLECT-3 | `THUDM/GLM-4-9B-0414`, `zai-org/GLM-4.5`, `PrimeIntellect/INTELLECT-3`, … | ✅ | ✅ |
 | GPT-OSS | `unsloth/gpt-oss-20b-BF16`, … | ✅ | ✅ |
@@ -58,6 +59,11 @@ Inkling 2 Mini (`inkling2_loop`) runs layers 6 to 17 three times with shared wei
 48 layer visits and is routed 48 times: router replay carries one slot per layer visit. `debug.num_layers` must
 keep the whole loop (18 layers or more), and so must a truncated vLLM model
 (`inference.vllm.hf_overrides = { text_config = { num_hidden_layers = 18 } }`).
+
+Nemotron Shortcut trains its text model. The vision tower and the MTP head are not loaded, and an engine that
+serves images keeps the vision weights it loaded. vLLM 0.35 serves the model on Blackwell only. With
+`inference.vllm.enable_expert_parallel`, set `inference.vllm.all2all_backend = "allgather_reducescatter"`: the
+model supports no other backend, and vLLM can pick one by default.
 
 ### Low-precision training
 
@@ -235,9 +241,9 @@ alpha = 32
 dropout = 0.0
 ```
 
-`target_modules` defaults to a reasonable cross-family set (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `experts`, plus a few latent-projection names for Nemotron). Unknown names are silently ignored, so the defaults work across architectures. Add architecture-specific names to extend coverage (e.g. `in_proj` / `out_proj` for Mamba).
+`target_modules` defaults to a reasonable cross-family set (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`, `up_proj`, `down_proj`, `experts`, plus a few latent-projection names for Nemotron). Unknown names are silently ignored, so the defaults work across architectures. Sparse-attention indexers never get adapters, because they do not train. Add architecture-specific names to extend coverage (e.g. `in_proj` / `out_proj` for Mamba).
 
-LoRA is supported across SFT and RL. By default the trainer sends only the adapter, through [ModelExpress](model-express.md#lora-adapters): the engines read it from the trainer's memory and swap it in while they serve. The inference server registers the adapter under the model name and serves the base model as `<model>-base`.
+LoRA is supported across SFT and RL. By default the trainer sends only the adapter, through [ModelExpress](model-express.md#lora-adapters): the engines read it from the trainer's memory and swap it in while they serve. The inference server registers the adapter under the model name and serves the base model as `<model>-base`. vLLM does not serve adapters for Nemotron Shortcut, which needs `merge_for_inference`.
 
 With `merge_for_inference = true`, the trainer merges the adapter into the base weights at every broadcast and sends full weights, as for full fine-tuning, and inference serves a plain model under its own name, without LoRA. Each broadcast then moves the whole model instead of the adapter, and each trainer GPU holds a copy of its shards of the adapted weights while it runs. Keep a copying `staging_mode` (`COPY_TO_HOST`, the default).
 

@@ -194,3 +194,29 @@ def test_dp_resume_scheduler_rejects_resume_while_pause_in_flight(
     )
     with pytest.raises(RuntimeError, match="pause is still in flight"):
         engine.resume_scheduler()
+
+
+@pytest.mark.skipif(not HAS_VLLM, reason="needs vLLM")
+def test_nemotron4_experts_load_through_their_parameters_loaders(monkeypatch):
+    """Weight updates wrap those loaders to see what an update writes."""
+    from vllm.models.nemotron_shortcut.nvidia.moe import NemotronShortcutMoE
+
+    from prime_rl.inference.vllm.models.nemotron4.weight_loading import patch_nemotron4_expert_loading
+
+    monkeypatch.setattr(NemotronShortcutMoE, "load_weights", NemotronShortcutMoE.load_weights)
+    patch_nemotron4_expert_loading()
+    loaded = []
+    experts = torch.nn.Module()
+    for name in ("w13_weight", "w2_weight"):
+        parameter = torch.nn.Parameter(torch.zeros(2, 4, 4))
+        parameter.weight_loader = lambda param, weight, name, shard, expert, **kwargs: loaded.append((name, expert))
+        setattr(experts, name, parameter)
+    moe = NemotronShortcutMoE.__new__(NemotronShortcutMoE)
+    torch.nn.Module.__init__(moe)
+    moe.experts = torch.nn.Module()
+    moe.experts.routed_experts = experts
+
+    names = moe.load_weights([("experts.up_proj", torch.ones(2, 4, 4)), ("experts.down_proj", torch.ones(2, 4, 4))])
+    assert loaded == [("w13_weight", 0), ("w13_weight", 1), ("w2_weight", 0), ("w2_weight", 1)]
+    assert names == {"experts.routed_experts.w13_weight", "experts.routed_experts.w2_weight"}
+    assert not hasattr(experts, "weight_loader")

@@ -6,10 +6,11 @@ from torch import nn
 
 def untrained_groups(model: nn.Module) -> list[set[str]]:
     """The parameters that the trainer may leave out of an update, in groups that it sends whole or not at all: n-gram
-    tables, which it freezes on request and for LoRA, and the vision parts of DeepSeek-V4.1, which it drops. A parameter
-    that several modules hold is in its group under each of its names."""
+    tables, which it freezes on request and for LoRA, and the vision parts of DeepSeek-V4.1 and Nemotron Shortcut, which
+    it drops. A parameter that several modules hold is in its group under each of its names."""
     from vllm.models.deepseek_v41.common.engram import ParallelEngramEmbedding
     from vllm.models.deepseek_v41.nvidia.vl_model import DeepseekV41ForCausalLM
+    from vllm.models.nemotron_shortcut import NemotronShortcutForConditionalGeneration
     from vllm.models.qwen4_exp.common.ngram_embedding import Qwen4ExpPLEEmbedding
 
     names = defaultdict(set)
@@ -29,6 +30,9 @@ def untrained_groups(model: nn.Module) -> list[set[str]]:
                 if name.startswith(vision) or name.endswith(".gate.bias_vl")
             ]
         )
+    if isinstance(model, NemotronShortcutForConditionalGeneration):
+        # Empty when the engine serves text only
+        groups.append([*model.vision_tower.parameters(), *model.multi_modal_projector.parameters()])
     return [set().union(*(names[id(parameter)] for parameter in group)) for group in groups]
 
 
@@ -48,13 +52,22 @@ def owned_ngram_tables(model: nn.Module) -> set[str]:
 
 
 def skipped_weights(model: nn.Module, written: set[str], load_format: str) -> frozenset[str]:
-    """The parameters that the trainer left out of an update that writes to ``written``. Fails if n-gram tables are among
-    them and the engine started from placeholder weights: they would stay random."""
+    """The parameters that the trainer left out of an update that writes to ``written``. Fails if n-gram tables or the
+    vision weights of Nemotron Shortcut are among them and the engine started from placeholder weights: they would stay
+    random."""
+    from vllm.models.nemotron_shortcut import NemotronShortcutForConditionalGeneration
+
     skipped = frozenset().union(*(group for group in untrained_groups(model) if group.isdisjoint(written)))
     if load_format == "dummy" and skipped & owned_ngram_tables(model):
         raise ValueError(
             "The inference server started from placeholder weights, and the trainer's update has no n-gram tables "
             "because they are frozen: start inference from the HF model that holds them"
+        )
+    # This model's only group, which is empty when the engine serves text only
+    if load_format == "dummy" and skipped and isinstance(model, NemotronShortcutForConditionalGeneration):
+        raise ValueError(
+            "The inference server started from placeholder weights, and the trainer's update has no vision weights: "
+            "set `inference.vllm.language_model_only = true`, or start inference from the HF model that holds them"
         )
     return skipped
 

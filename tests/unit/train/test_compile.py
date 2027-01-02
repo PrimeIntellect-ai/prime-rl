@@ -111,6 +111,7 @@ CASES = [
     CompileCase("nemotron_h-dp2-token_chunk", "nemotron_h", overrides={"ac": {"token_chunk_size": 64}}),
     *(CompileCase(f"{model}-cp2", model, cp=2) for model in CP_MODELS),
     CompileCase("qwen3_moe-ep2-torch-bf16", "qwen3_moe", ep=2),
+    CompileCase("nemotron4-ep2-torch-bf16", "nemotron4", ep=2),
     CompileCase(
         "qwen3_moe-ep2-torch-sonicmoe",
         "qwen3_moe",

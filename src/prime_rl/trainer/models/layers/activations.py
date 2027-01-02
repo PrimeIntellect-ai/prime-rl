@@ -57,6 +57,19 @@ class Relu2(Activation):
         return F.relu(up).square()
 
 
+class SoftClampedRelu2(Activation):
+    """Squared ReLU of ``limit * tanh(up / limit)`` (Nemotron Shortcut). The tanh runs in FP32 and rounds to
+    the input's dtype before the square, like vLLM's."""
+
+    def __init__(self, limit: float) -> None:
+        self.limit = limit
+
+    def apply(self, gate: torch.Tensor | None, up: torch.Tensor) -> torch.Tensor:
+        assert gate is None
+        clamped = self.limit * torch.tanh(up.float() / self.limit)
+        return F.relu(clamped.to(up.dtype)).square()
+
+
 class Silu(Activation):
     @staticmethod
     def apply(gate: torch.Tensor | None, up: torch.Tensor) -> torch.Tensor:

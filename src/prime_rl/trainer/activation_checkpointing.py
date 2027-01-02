@@ -41,6 +41,7 @@ MANDATORY_SAVE_OPERATIONS = frozenset(
         "prime_rl::fp8_indexer_prequantized",
         "prime_rl::dsv41_index_topk",
         "prime_rl::dsv41_index_topk_cudnn",
+        "prime_rl::causal_topk_keys",
         "prime_kernels::select_indexed_blocks",
         "prime_kernels::indexed_attention_plan",
         "prime_rl::record_moe_routing_statistics",
