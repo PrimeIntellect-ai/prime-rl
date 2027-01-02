@@ -68,6 +68,9 @@ class EngineSection(BaseConfig):
     fast_block_ids: bool = False
     """Build per-request KV block-id lists in the EngineCore scheduler with fewer Python steps per block: a leading run of the shared null block (the out-of-window prefix of sliding-window KV cache groups, ~30k blocks of an 80k-token DeepSeek-V4 request) becomes one repeated id, the rest is converted with C-level ``map`` calls, and NIXL's ``update_state_after_alloc`` counts prefix-hit blocks without that null run. Used when a request is scheduled after its KV load and when it finishes. Same block ids and NIXL state as vLLM; applies only to the vLLM source it was written against, otherwise the engine logs why and keeps the original."""
 
+    fast_sampling: bool = False
+    """Sample with faster GPU ops in vLLM's V2 model runner, with bitwise the same tokens, logprobs and sampling supports: one fused pass for the sampled-token logprob, top-1 logprob and rank (vLLM runs a full-vocab ``torch.topk`` even for one top logprob), its top-k/top-p kernel at two programs per SM (+147 MB of buffers for a 248k vocab), processed logits modified in place under the processed logprobs modes, and the TP logits all-gather concatenated along rows. About 4.0 -> 1.8 ms of GPU time per step for 455 logits rows of Qwen4's 248k vocab at TP2 on a B200. Patches of vLLM methods apply only to the source they were written against, otherwise the engine logs why and keeps vLLM's."""
+
     enable_fp32_lm_head: bool = True
     """Run the lm_head projection in fp32 via a native bf16×bf16 → fp32 GEMM (``torch.mm`` with ``out_dtype=torch.float32``). Stabilizes logprob precision under FP8/bf16 inference, matching SGLang's ``--enable-fp32-lm-head``. Implemented natively by vLLM's LogitsProcessor, which reads ``head_dtype`` off the HF config, so this flag injects ``hf_overrides = {"head_dtype": "float32"}``."""
 

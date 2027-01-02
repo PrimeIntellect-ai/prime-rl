@@ -16,8 +16,34 @@ logger = init_logger("vllm.prime_rl.sampling_support")
 
 
 @triton.jit
+def _live_blocks_kernel(
+    logits_ptr, row_stride, cu_num_logits_ptr, committed_ptr, live_ptr, num_blocks, vocab_size, BLOCK: tl.constexpr
+):
+    req = tl.program_id(0)
+    block = tl.program_id(1)
+    if tl.load(committed_ptr + req) == 0:
+        return
+    row = logits_ptr + tl.load(cu_num_logits_ptr + req).to(tl.int64) * row_stride
+    offsets = block * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(row + offsets, mask=offsets < vocab_size, other=-float("inf")).to(tl.float32)
+    keep = (x > -float("inf")) & (x < float("inf"))
+    tl.store(live_ptr + req * num_blocks + block, tl.max(keep.to(tl.int32)))
+
+
+# The stats and compact kernels visit only blocks with a finite logit (processed logits keep just the sampling
+# support finite); every other block leaves their state bitwise unchanged.
+@triton.jit
 def _support_stats_kernel(
-    logits_ptr, row_stride, cu_num_logits_ptr, committed_ptr, counts_ptr, lse_ptr, vocab_size, BLOCK: tl.constexpr
+    logits_ptr,
+    row_stride,
+    cu_num_logits_ptr,
+    committed_ptr,
+    live_ptr,
+    counts_ptr,
+    lse_ptr,
+    num_blocks,
+    vocab_size,
+    BLOCK: tl.constexpr,
 ):
     req = tl.program_id(0)
     if tl.load(committed_ptr + req) == 0:
@@ -28,14 +54,15 @@ def _support_stats_kernel(
     m = tl.full((), -float("inf"), dtype=tl.float32)
     s = tl.zeros((), dtype=tl.float32)
     for start in range(0, vocab_size, BLOCK):
-        offsets = start + tl.arange(0, BLOCK)
-        x = tl.load(row + offsets, mask=offsets < vocab_size, other=-float("inf")).to(tl.float32)
-        keep = (x > -float("inf")) & (x < float("inf"))
-        count += tl.sum(keep.to(tl.int64))
-        m_new = tl.maximum(m, tl.max(tl.where(keep, x, -float("inf"))))
-        shift = tl.where(m_new > -float("inf"), m_new, 0.0)
-        s = s * tl.exp(m - shift) + tl.sum(tl.where(keep, tl.exp(x - shift), 0.0))
-        m = m_new
+        if tl.load(live_ptr + req * num_blocks + start // BLOCK) != 0:
+            offsets = start + tl.arange(0, BLOCK)
+            x = tl.load(row + offsets, mask=offsets < vocab_size, other=-float("inf")).to(tl.float32)
+            keep = (x > -float("inf")) & (x < float("inf"))
+            count += tl.sum(keep.to(tl.int64))
+            m_new = tl.maximum(m, tl.max(tl.where(keep, x, -float("inf"))))
+            shift = tl.where(m_new > -float("inf"), m_new, 0.0)
+            s = s * tl.exp(m - shift) + tl.sum(tl.where(keep, tl.exp(x - shift), 0.0))
+            m = m_new
     tl.store(counts_ptr + req, count)
     tl.store(lse_ptr + req, m + tl.log(s))
 
@@ -46,10 +73,12 @@ def _support_compact_kernel(
     row_stride,
     cu_num_logits_ptr,
     committed_ptr,
+    live_ptr,
     starts_ptr,
     counts_ptr,
     lse_ptr,
     out_ptr,
+    num_blocks,
     vocab_size,
     BLOCK: tl.constexpr,
 ):
@@ -60,14 +89,15 @@ def _support_compact_kernel(
     pos = tl.load(starts_ptr + req)
     lse = tl.load(lse_ptr + req)
     for start in range(0, vocab_size, BLOCK):
-        offsets = start + tl.arange(0, BLOCK)
-        x = tl.load(row + offsets, mask=offsets < vocab_size, other=-float("inf")).to(tl.float32)
-        keep = (x > -float("inf")) & (x < float("inf"))
-        keep_i64 = keep.to(tl.int64)
-        slot = pos + tl.cumsum(keep_i64, axis=0) - keep_i64
-        bits = ((x - lse).to(tl.int32, bitcast=True) ^ -8388608).to(tl.int64)
-        tl.store(out_ptr + slot, (bits << 32) | offsets.to(tl.int64), mask=keep)
-        pos += tl.sum(keep_i64)
+        if tl.load(live_ptr + req * num_blocks + start // BLOCK) != 0:
+            offsets = start + tl.arange(0, BLOCK)
+            x = tl.load(row + offsets, mask=offsets < vocab_size, other=-float("inf")).to(tl.float32)
+            keep = (x > -float("inf")) & (x < float("inf"))
+            keep_i64 = keep.to(tl.int64)
+            slot = pos + tl.cumsum(keep_i64, axis=0) - keep_i64
+            bits = ((x - lse).to(tl.int32, bitcast=True) ^ -8388608).to(tl.int64)
+            tl.store(out_ptr + slot, (bits << 32) | offsets.to(tl.int64), mask=keep)
+            pos += tl.sum(keep_i64)
 
 
 class CsrSupports:
@@ -145,8 +175,13 @@ def capture_supports(logits, cu_num_logits, committed, capacity, sampler_rows=No
     num_reqs, vocab_size = committed.shape[0], logits.shape[1]
     counts = torch.empty(num_reqs, dtype=torch.int64, device=logits.device)
     lse = torch.empty(num_reqs, dtype=torch.float32, device=logits.device)
+    num_blocks = triton.cdiv(vocab_size, 8192)
+    live = torch.empty((num_reqs, num_blocks), dtype=torch.int32, device=logits.device)
+    _live_blocks_kernel[(num_reqs, num_blocks)](
+        logits, logits.stride(0), cu_num_logits, committed, live, num_blocks, vocab_size, BLOCK=8192
+    )
     _support_stats_kernel[(num_reqs,)](
-        logits, logits.stride(0), cu_num_logits, committed, counts, lse, vocab_size, BLOCK=8192
+        logits, logits.stride(0), cu_num_logits, committed, live, counts, lse, num_blocks, vocab_size, BLOCK=8192
     )
     if sampler_rows is not None:
         index, packed, row_counts = sampler_rows
@@ -156,7 +191,18 @@ def capture_supports(logits, cu_num_logits, committed, capacity, sampler_rows=No
     starts = ends - counts.clamp_min(0)
     flat = torch.empty(capacity + 1, dtype=torch.int64, device=logits.device)
     _support_compact_kernel[(num_reqs,)](
-        logits, logits.stride(0), cu_num_logits, committed, starts, counts, lse, flat, vocab_size, BLOCK=8192
+        logits,
+        logits.stride(0),
+        cu_num_logits,
+        committed,
+        live,
+        starts,
+        counts,
+        lse,
+        flat,
+        num_blocks,
+        vocab_size,
+        BLOCK=8192,
     )
     if sampler_rows is not None:
         columns = torch.arange(packed.shape[1], device=packed.device)

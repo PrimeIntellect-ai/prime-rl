@@ -79,6 +79,10 @@ def apply_shared_vllm_patches():
     # Before the NIXL spill patch below, which wraps update_state_after_alloc again.
     if fast_block_ids_enabled():
         monkey_patch_fast_block_ids()
+    from prime_rl.inference.vllm.fast_sampling import fast_sampling_enabled, monkey_patch_fast_sampling
+
+    if fast_sampling_enabled():
+        monkey_patch_fast_sampling()
     from prime_rl.inference.vllm.request_replay import patch_request_replay
 
     patch_request_replay()
