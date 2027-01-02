@@ -234,15 +234,18 @@ def pack_samples(
     for sample in sorted(samples, key=lambda sample: -sample.num_tokens):
         routing = _has_routing(sample)
         candidates = classes[routing]
-        fits = room[routing][: len(candidates)] >= sample.num_tokens
-        first = int(fits.argmax()) if len(candidates) else 0
-        if len(candidates) and fits[first]:
-            candidates[first].add(sample)
-            room[routing][first] -= sample.num_tokens
-        else:
-            room[routing][len(candidates)] = max_seq_len - sample.num_tokens
-            candidates.append(_Bin([sample], sample.num_tokens))
-            bins.append(candidates[-1])
+        # Earlier samples are at least this long. Two over half a row cannot fit together.
+        if candidates and 2 * sample.num_tokens <= max_seq_len:
+            fits = room[routing][: len(candidates)] >= sample.num_tokens
+            first = int(fits.argmax())
+            if fits[first]:
+                candidates[first].add(sample)
+                room[routing][first] -= sample.num_tokens
+                continue
+
+        room[routing][len(candidates)] = max_seq_len - sample.num_tokens
+        candidates.append(_Bin([sample], sample.num_tokens))
+        bins.append(candidates[-1])
 
     if num_data_ranks > 1:
         target_count = max(
