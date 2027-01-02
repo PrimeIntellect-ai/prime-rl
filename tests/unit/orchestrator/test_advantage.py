@@ -19,6 +19,7 @@ from prime_rl.configs.blocks.length_penalty import (
 )
 from prime_rl.env.heads import EpisodeHead, episode_head
 from prime_rl.orchestrator.algo import DebugAlgorithm, HierarchicalGRPOAlgorithm, RAEAlgorithm
+from prime_rl.orchestrator.algo.base import iter_trainable_traces
 from prime_rl.orchestrator.algo.echo import EchoAlgorithm
 from prime_rl.orchestrator.algo.grpo import GRPOAlgorithm, length_penalty_tokens
 from prime_rl.orchestrator.algo.max_rl import MaxRLAlgorithm
@@ -211,6 +212,29 @@ def test_grpo_plain_mean():
 def test_grpo_singleton_group_is_zero():
     # A group of size 1 has reward == mean, so its advantage is 0.
     assert _grpo([_build_episode(0.7, sampled_lengths=[2])]) == pytest.approx([0.0], abs=1e-6)
+
+
+def test_discarded_only_compaction_does_not_shift_group_baseline():
+    failed, solved, discarded = _make_group([0.0, 1.0, 0.0])
+    trace = discarded.traces[0]
+    trace.nodes.extend(
+        [
+            vf.MessageNode(parent=1, message=vf.UserMessage(content="summarize")),
+            vf.MessageNode(
+                parent=2,
+                message=vf.AssistantMessage(content="discarded"),
+                sampled=True,
+                token_ids=[3],
+                mask=[True],
+                semantic_parents=[vf.ParentLink(node=1, type="compaction_attempt")],
+            ),
+        ]
+    )
+    # This trace sampled tokens, but its only branch ends in a discarded attempt.
+    heads = _grpo_heads([failed, solved, discarded])
+    assert [trace_advantage(head.traces[0]) for head in heads] == [-0.5, 0.5, None]
+    assert not list(iter_trainable_traces([discarded]))
+    assert len(list(iter_trainable_traces([failed, solved, discarded]))) == 2
 
 
 def test_grpo_length_weighted_baseline():
