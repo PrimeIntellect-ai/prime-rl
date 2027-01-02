@@ -1,7 +1,7 @@
 """The eval's control API: read and set its episode concurrency while it runs."""
 
 from fastapi import FastAPI
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from prime_rl.orchestrator.concurrency import ConcurrencyController
 
@@ -20,6 +20,13 @@ class Concurrency(BaseModel):
 class ConcurrencyRequest(BaseModel):
     target: int | None = Field(ge=1)
     """Pin the cap here, or None to hand it back to the adaptive controller."""
+
+    @field_validator("target", mode="before")
+    @classmethod
+    def reject_boolean(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("target must be a positive integer or null")
+        return value
 
 
 def create_app(concurrency: ConcurrencyController) -> FastAPI:
