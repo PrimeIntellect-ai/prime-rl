@@ -26,6 +26,7 @@ def build_attention(attention_bias=True):
         num_key_value_heads=NUM_KV_HEADS,
         is_causal=True,
         attention_bias=attention_bias,
+        output_bias=attention_bias,
         use_qk_norm=False,
         rms_norm_eps=1e-6,
     )

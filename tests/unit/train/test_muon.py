@@ -371,6 +371,7 @@ def test_muon_matrix_and_head_partitions():
                     num_key_value_heads=2,
                     is_causal=True,
                     attention_bias=False,
+                    output_bias=False,
                     use_qk_norm=False,
                     rms_norm_eps=1e-6,
                 )
