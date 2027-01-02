@@ -61,7 +61,7 @@ class ModelExpressWeightReceiver(WeightReceiver):
             uid = self._announced(step)
             if uid is None and self.config.sparse:
                 await self._tell_formats(step_dir)
-            if is_finished and (installed is not None or uid is None or not self._stays_readable):
+            if is_finished and (not self._stays_readable or uid is None or installed == uid):
                 break
             if uid is not None and uid != installed and await self._is_ready(uid):
                 if self.config.adapter_only:
