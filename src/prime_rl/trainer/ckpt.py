@@ -859,6 +859,8 @@ class CheckpointManager:
         self.model_files = model_files
         self.adapter = adapter
         self.skip_optimizer = config.skip_optimizer
+        self.extra_state: dict[str, Stateful] = {}
+        """State saved and resumed next to the trainer's ``app`` under its own key, such as the drafter's."""
         self.ckpt_dir = get_ckpt_dir(output_dir)
         self.logger = get_logger()
         self.world = get_world()
@@ -1107,7 +1109,7 @@ class CheckpointManager:
         if not self.config.async_save:
             self._write_files(path, dataloader_state, get_dcp_group(), stale_remote, write_adapter)
             dcp_save(
-                {"app": app_state},
+                {"app": app_state, **self.extra_state},
                 storage_writer=CheckpointWriter(path),
                 planner=CheckpointSavePlanner("sync"),
                 process_group=get_dcp_group(),
@@ -1192,7 +1194,12 @@ class CheckpointManager:
             )
             self.write_group = torch.distributed.new_group(backend="gloo", timeout=DCP_TIMEOUT)
             register_exit_callback(self.wait_before_exit)
-        staging = self.stager.stage({"app": app_state.async_state_dict()})
+        staging = self.stager.stage(
+            {
+                "app": app_state.async_state_dict(),
+                **{key: state.state_dict() for key, state in self.extra_state.items()},
+            }
+        )
         write = self.writer.submit(self._write, staging, path, dataloader_state, stale_remote, write_adapter)
         if any(isinstance(optimizer, OffloadOptimizer) for optimizer in app_state.optimizers):
             staging.wait()
@@ -1269,6 +1276,7 @@ class CheckpointManager:
             progress,
             model_only=self.skip_optimizer,
             base_loaded=base_loaded,
+            extra_state=self.extra_state,
             moe_balancer=moe_balancer,
         )
 
@@ -1346,6 +1354,7 @@ class CheckpointManager:
             progress,
             model_only=self.skip_optimizer,
             base_loaded=base_loaded,
+            extra_state=self.extra_state,
             storage_reader=reader,
             metadata=metadata,
             moe_balancer=moe_balancer,
@@ -1962,10 +1971,12 @@ def _load_app_state(
     storage_reader: StorageReader | None = None,
     metadata: Metadata | None = None,
     moe_balancer: Stateful | None = None,
+    extra_state: dict[str, Stateful] | None = None,
 ) -> None:
-    """Load a trainer checkpoint into ``model``, ``optimizers`` and ``progress``. ``base_loaded`` says that a LoRA
-    model holds the checkpoint's frozen base already, checked against its manifest: then only the rest is read, even
-    from a checkpoint that holds the base. Otherwise the base must come from the checkpoint."""
+    """Load a trainer checkpoint into ``model``, ``optimizers``, ``progress`` and ``extra_state`` (see
+    ``CheckpointManager.extra_state``). ``base_loaded`` says that a LoRA model holds the checkpoint's frozen base
+    already, checked against its manifest: then only the rest is read, even from a checkpoint that holds the base.
+    Otherwise the base must come from the checkpoint."""
     if storage_reader is None:
         storage_reader = SafeFileSystemReader(path)
     if metadata is None:
@@ -1993,7 +2004,7 @@ def _load_app_state(
         moe_balancer=moe_balancer,
     )
     dcp_load(
-        state_dict={"app": app_state},
+        state_dict={"app": app_state, **(extra_state or {})},
         storage_reader=storage_reader,
         planner=SafeLoadPlanner(),
         process_group=get_dcp_group(),
