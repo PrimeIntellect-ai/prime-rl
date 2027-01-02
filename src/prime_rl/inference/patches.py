@@ -85,6 +85,7 @@ def apply_shared_vllm_patches():
     monkey_patch_keep_prefix_cache_across_lora_updates()
     monkey_patch_block_outermost_mla_stride()
     monkey_patch_fit_sliding_window_pages()
+    monkey_patch_cache_dflash_window_at_decode_resume()
     monkey_patch_flashinfer_fp8_ds_mla_draft()
     monkey_patch_flashinfer_autotune_cache_per_environment()
     monkey_patch_flashinfer_allreduce_trtllm_fallback()
@@ -769,6 +770,48 @@ def monkey_patch_fit_sliding_window_pages():
 
     _get_packed_kv_cache_groups._prime_rl_fits_sliding_window_pages = True
     kv_cache_planning._get_packed_kv_cache_groups = _get_packed_kv_cache_groups
+
+
+def monkey_patch_cache_dflash_window_at_decode_resume():
+    """Cache a DFlash/DSpark drafter's window at the last block boundary a request decoded past.
+
+    Under sparse retention a hybrid model's Mamba state at that boundary is cached when the request
+    frees, so the next turn of a conversation resumes there. The drafter's sliding-window group only
+    caches its tail at the prompt's replay boundary, so every turn whose decode crossed a boundary
+    fell back to the previous prompt's end and recomputed the whole last turn. The window's blocks are
+    still held when the request frees: the next turn reads below its own, longer end.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import DFlashSlidingWindowManager
+
+    if getattr(DFlashSlidingWindowManager.cache_blocks_on_free, "_prime_rl_decode_resume", False):
+        return
+
+    def cache_blocks_on_free(self, request) -> None:
+        if not self.enable_caching or self.retention_interval is None:
+            return
+        align = self.cache_hit_alignment_tokens
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        num_hashed = len(request.block_hashes) * self.block_pool.hash_block_size
+        boundary = min(processed, num_hashed) // align * align
+        if boundary // align <= request.num_prompt_tokens // align:
+            return
+        blocks = self.req_to_blocks.get(request.request_id, [])
+        first = max(boundary + 1 - self.sliding_window_reach(self.manager_config), 0) // self.block_size
+        last = min(boundary // self.block_size, len(blocks))
+        mask = [not b.is_null and b.block_hash is None for b in blocks[first:last]]
+        if any(mask):
+            self.block_pool.cache_full_blocks(
+                request=request,
+                blocks=blocks,
+                num_cached_blocks=first,
+                num_full_blocks=last,
+                block_size=self.block_size,
+                kv_cache_group_id=self.kv_cache_group_id,
+                block_mask=mask,
+            )
+
+    cache_blocks_on_free._prime_rl_decode_resume = True
+    DFlashSlidingWindowManager.cache_blocks_on_free = cache_blocks_on_free
 
 
 def monkey_patch_flashinfer_fp8_ds_mla_draft():
