@@ -50,18 +50,25 @@ class HostMemorySender(ModelExpressWeightSender):
         """Wait for the engines that still read the last version, before its memory takes the next one. One that died
         does not renew its lease, so only engines that go on reading take long. A lease protects the memory of all
         ranks, and nobody gets a new one now, so once one rank may go on, all may."""
+        assert self._offered is not None
         assert self._control is not None or not self.world.is_master
+        offered = self._offered
         if self.world.is_master:
-            self._control.delete_weight_version(self._offered.version_id)
+            self._control.delete_weight_version(offered.version_id)
         dist.barrier()
+        self._offered = None
         deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
+        while True:
             try:
-                return self._release(self._offered)
+                self._release(offered)
+                break
             except grpc.RpcError as error:
                 # ModelExpress itself tries for 30 seconds, every 50 ms, and its last request can run out of time
                 is_leased = error.details() == "weight version has an active lease"
                 if not is_leased and error.code() is not grpc.StatusCode.DEADLINE_EXCEEDED:
                     raise
-        # An engine that still reads finds the wrong checksums, and reads again
-        self.logger.warning(f"Not waiting any longer for engines that read v{self._step}")
+                if time.monotonic() >= deadline:
+                    # An engine that still reads finds the wrong checksums, and reads again
+                    self.logger.warning(f"Not waiting any longer for engines that read v{self._step}")
+                    break
+        dist.barrier()
