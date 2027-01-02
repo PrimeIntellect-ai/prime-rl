@@ -13,7 +13,13 @@ from pathlib import Path
 import pytest
 import torch
 from safetensors.torch import save_file
-from transformers import AutoTokenizer, PretrainedConfig
+from transformers import AutoTokenizer, PretrainedConfig, ProcessorMixin
+from transformers.models.pixtral import (
+    PixtralImageProcessor,
+    PixtralProcessor,
+    PixtralVisionConfig,
+    PixtralVisionModel,
+)
 
 from prime_rl.utils.weights import convert_state_dict_to_hf
 from tests.unit.train.models.test_vllm_parity import (
@@ -47,7 +53,10 @@ BF16_VALUES = {
 }
 
 # Checkpoint tensors that the trainer never changes nor sends: the engine keeps the ones it loaded
-FROZEN = {"deepseek_v41": r"\.engram\.embed\.|^(vision|aligner|image_)|\.bias_vl$"}
+FROZEN = {
+    "deepseek_v41": r"\.engram\.embed\.|^(vision|aligner|image_)|\.bias_vl$",
+    "nemotron4": r"^model\.(vision_tower|multi_modal_projector|video_patch_conv)\.",
+}
 
 # These expectations belong to the fixtures, so changing a production dtype declaration cannot
 # also change the oracle. Unlisted tensors travel in BF16.
@@ -59,6 +68,7 @@ WIRE_FP32 = {
     "deepseek_v41": r"attn_hc|ffn_hc|sinks|selection_bias",
     "glm5_next": rf"hc\.(fn|base|scale)$|self_attn\.decay\.(A_log|dt_bias)$|{ROUTER_BIAS}",
     "inkling2": rf"attn_res\.|middle_cycle_cross_pass_|{ROUTER_BIAS}",
+    "nemotron4": rf"mixer\.decay\.(A_log|dt_bias)$|{ROUTER_BIAS}",
     "nemotron_h": ROUTER_BIAS,
 }
 # Variants of a model, on other kernels or with another layer pattern, send the same tensors
@@ -67,6 +77,7 @@ WIRE_FP32.update(
         "inkling2_loop": WIRE_FP32["inkling2"],
         "glm_moe_dsa-bf16_kv": WIRE_FP32["glm_moe_dsa"],
         "glm5_next-bf16_kv": WIRE_FP32["glm5_next"],
+        "nemotron4-sparse": WIRE_FP32["nemotron4"],
     }
 )
 
@@ -105,7 +116,7 @@ MAX_TP2 = {
     "nemotron_h",
 }
 # Not weights: buffers that forward passes write sparse attention indices and n-gram lookups to, and kernel pointers
-SCRATCH = r"\.(topk_indices_buffer|workspace|_prefetch_ids|_prefetch_buffer|staged_rows)$"
+SCRATCH = r"\.(topk_indices_buffer|topk_indices|valid_counts|workspace|_prefetch_ids|_prefetch_buffer|staged_rows)$"
 # vLLM 0.35 serves this model with tensor parallelism wrongly even without an update: compiled engines return logprobs
 # that are not finite, and eager ones answer the same request differently. Its tensors are still compared.
 UNSTABLE_TP_FORWARD = {"minimax_m2"}
@@ -117,6 +128,8 @@ EAGER_TP = {"muse_glimmer", "nemotron_h"}
 # vLLM 0.35 serves the MXFP8 experts of these models with Marlin on Blackwell, whose kernels fail to load there with
 # CUDA 13.0 ("PTX was compiled with an unsupported toolchain")
 NO_MXFP8 = {"gpt_oss", "inkling2", "inkling2_loop"}
+# vLLM takes quantized experts of this model only from a quantized checkpoint
+NO_ONLINE_QUANTIZATION = {"nemotron4"}
 
 
 # The trainer cannot merge adapters into these models
@@ -156,11 +169,13 @@ def engine_args(case: Case, config: PretrainedConfig) -> dict:
     return engine
 
 
-def write_checkpoint(case: Case, config: PretrainedConfig, model_dir: Path) -> None:
+def write_checkpoint(
+    case: Case, config: PretrainedConfig, model_dir: Path, processor: ProcessorMixin | None = None
+) -> None:
     """Write the reference input with fixture-defined wire precision."""
     config.save_pretrained(model_dir)
     # Before the model, which DeepSeek-V4.1 builds with a map of the tokenizer's ids
-    AutoTokenizer.from_pretrained(TOKENIZER).save_pretrained(model_dir)
+    (processor or AutoTokenizer.from_pretrained(TOKENIZER)).save_pretrained(model_dir)
     model = build_trainer_model(model_dir, case)
     keep_fp32 = re.compile(WIRE_FP32.get(case.name, r"(?!)")).search
     parameters = {
@@ -247,6 +262,54 @@ def test_modelexpress_update_keeps_the_vision_weights(tmp_path: Path):
     run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}])
 
 
+def nemotron4_with_vision_tower() -> tuple[Case, ProcessorMixin]:
+    """Nemotron Shortcut served with images and videos, and the processor that vLLM then needs."""
+    case = next(case for case in CASES if case.name == "nemotron4")
+    config = copy.deepcopy(case.config)
+    vision_config = PixtralVisionConfig(
+        hidden_size=64, intermediate_size=128, num_hidden_layers=1, num_attention_heads=4, patch_size=14, image_size=56
+    )
+    config.vision_config = vision_config.to_dict()
+    config.video_temporal_patch_size = 2
+    width, hidden, merge = vision_config.hidden_size, config.text_config.hidden_size, config.spatial_merge_size
+    shapes = {
+        **{
+            f"vision_tower.{name}": tensor.shape
+            for name, tensor in PixtralVisionModel(vision_config).state_dict().items()
+        },
+        "video_patch_conv.weight": (width, 2 * 3, 14, 14),
+        "multi_modal_projector.norm.weight": (width,),
+        "multi_modal_projector.patch_merger.merging_layer.weight": (width, width * merge**2),
+        "multi_modal_projector.linear_1.weight": (hidden, width),
+        "multi_modal_projector.linear_2.weight": (hidden, hidden),
+    }
+
+    def serve_format(state_dict: dict) -> dict:
+        generator = torch.Generator().manual_seed(0)
+        vision = {f"model.{name}": torch.randn(shape, generator=generator).bfloat16() for name, shape in shapes.items()}
+        return state_dict | vision
+
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+    image_token = tokenizer.convert_ids_to_tokens(config.image_token_id)
+    processor = PixtralProcessor(
+        PixtralImageProcessor(patch_size=14, size={"longest_edge": 56}),
+        tokenizer,
+        patch_size=14,
+        spatial_merge_size=merge,
+        image_token=image_token,
+        image_break_token=image_token,
+        image_end_token=image_token,
+    )
+    engine = {"limit_mm_per_prompt": {"image": 1, "video": 1}, "skip_mm_profiling": True}
+    return replace(case, config=config, engine=engine, serve_format=serve_format), processor
+
+
+def test_modelexpress_update_keeps_the_vision_weights_of_nemotron4(tmp_path: Path):
+    """The trainer has no vision tower, so an engine that serves one keeps the weights it loaded."""
+    case, processor = nemotron4_with_vision_tower()
+    run_check(case, tmp_path, trainer_gpus="0", engines=[{"gpus": "1"}], processor=processor)
+
+
 def test_modelexpress_update_is_bit_exact_from_a_restarted_trainer(tmp_path: Path):
     """The trainer dies between announcing a version and publishing it. Another one takes over and offers the version
     again, to engines that have planned their updates from the first one's shards."""
@@ -328,7 +391,7 @@ def sparse_layout_params():
         case = next(case for case in CASES if case.name == layout.partition("-")[0])
         yield pytest.param(case, model, engines, id=layout)
     for case in CASES:
-        # Those with a dash differ only in the KV cache
+        # Variants of a case without a dash
         if "-" in case.name:
             continue
         is_moe = any("expert" in key and value for key, value in case.config.get_text_config().to_dict().items())
@@ -361,6 +424,8 @@ def layout_params():
         for layout, (model, engine) in (MOE_LAYOUTS if is_moe else DENSE_LAYOUTS).items():
             if "moe_backend" in case.engine.get("kernel_config", {}) and engine.get("quantization"):
                 continue  # The backend these cases force has no MXFP8 kernels
+            if case.name.split("-")[0] in NO_ONLINE_QUANTIZATION and engine.get("quantization"):
+                continue
             if case.name.split("-")[0] in MAX_TP2 and engine.get("tensor_parallel_size") == 4:
                 layout = layout.replace("tp4", "tp2_dp2")
                 engine = {**engine, "tensor_parallel_size": 2, "data_parallel_size": 2}
@@ -509,8 +574,11 @@ def run_check(
     engines: list[dict],
     model_override: dict | None = None,
     extra_args: list[str] | None = None,
+    processor: ProcessorMixin | None = None,
 ):
     """``engines``: the checker's ``--engine`` values. Their ``vllm`` arguments extend the case's."""
+    if case.needs_sm100 is not None and not on_sm100():
+        pytest.skip(case.needs_sm100)
     model_dir, run_dir = tmp_path / "model", tmp_path / "run"
     config = serveable_config(case.config)
     if on_sm100() and case.name == "deepseek_v41":
@@ -526,7 +594,7 @@ def run_check(
         }
         for engine in engines
     ]
-    write_checkpoint(case, config, model_dir)
+    write_checkpoint(case, config, model_dir, processor)
     command = [
         sys.executable,
         TOOL.as_posix(),

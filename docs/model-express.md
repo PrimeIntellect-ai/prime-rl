@@ -67,4 +67,4 @@ With `rollout_transport.retain`, a restarted trainer registers new shards, and t
 
 ## Limitations
 
-Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1, which the trainer does not load. Pipeline parallelism is untested.
+Frozen n-gram tables (`model.freeze_engram_tables`, required by DeepSeek-V4.1) stay out of every update: the engine keeps the tables it loaded. So do the n-gram tables of Qwen3.8 with LoRA, and the vision weights of DeepSeek-V4.1 and Nemotron Shortcut, which the trainer does not load. Pipeline parallelism is untested.

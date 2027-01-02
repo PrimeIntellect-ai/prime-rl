@@ -26,6 +26,7 @@ from prime_rl.trainer.models.laguna import LagunaConfig
 from prime_rl.trainer.models.layers.lm_head import PrimeLmOutput, cast_float_and_contiguous
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerConfig, MuseGlimmerTextConfig
+from prime_rl.trainer.models.nemotron4 import Nemotron4Config, Nemotron4TextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig, NemotronHOmniConfig
 from prime_rl.trainer.models.qwen3_5 import (
     Qwen3_5Config,
@@ -61,6 +62,8 @@ AutoConfig.register("laguna", LagunaConfig, exist_ok=True)
 AutoConfig.register("minimax_m2", MiniMaxM2Config, exist_ok=True)
 AutoConfig.register("muse_glimmer", MuseGlimmerConfig, exist_ok=True)
 AutoConfig.register("muse_glimmer_text", MuseGlimmerTextConfig, exist_ok=True)
+AutoConfig.register("nemotron4", Nemotron4Config, exist_ok=True)
+AutoConfig.register("nemotron4_text", Nemotron4TextConfig, exist_ok=True)
 AutoConfig.register("nemotron_h", NemotronHConfig, exist_ok=True)
 AutoConfig.register("nemotron_h_omni", NemotronHOmniConfig, exist_ok=True)
 AutoConfig.register("qwen3_moe", Qwen3MoeConfig, exist_ok=True)
@@ -93,6 +96,8 @@ _CUSTOM_CAUSAL_LM_MODELS: tuple[tuple[type[PretrainedConfig], str], ...] = (
     (MiniMaxM2Config, "minimax_m2.MiniMaxM2ForCausalLM"),
     (MuseGlimmerTextConfig, "muse_glimmer.MuseGlimmerForCausalLM"),
     (MuseGlimmerConfig, "muse_glimmer.MuseGlimmerForCausalLM"),
+    (Nemotron4TextConfig, "nemotron4.Nemotron4ForCausalLM"),
+    (Nemotron4Config, "nemotron4.Nemotron4ForCausalLM"),
     (NemotronHConfig, "nemotron_h.NemotronHForCausalLM"),
     (NemotronHOmniConfig, "nemotron_h.NemotronHForCausalLM"),
     (Qwen3MoeConfig, "qwen3_moe.Qwen3MoeForCausalLM"),

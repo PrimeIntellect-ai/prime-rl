@@ -34,6 +34,7 @@ from prime_rl.trainer.models.layers.lm_head import IGNORE_INDEX
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerTextConfig
+from prime_rl.trainer.models.nemotron4 import Nemotron4TextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig
 from prime_rl.trainer.models.qwen3_5 import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextTextConfig
@@ -277,6 +278,30 @@ TINY_PRIME_RL_MODELS: dict[str, PretrainedConfig] = {
         topk_method="noaux_tc",
         moe_router_dtype="float32",
         indexer_rope_interleave=True,
+    ),
+    # One layer of each kind. Documents longer than 64 tokens attend over the keys that the indexer selects
+    "nemotron4": Nemotron4TextConfig(
+        vocab_size=151936,
+        hidden_size=256,
+        intermediate_size=512,
+        layer_types=["linear_attention", "mlp", "full_attention", "shortcut_moe_gdp", "shortcut_moe_attn"],
+        num_attention_heads=4,
+        num_key_value_heads=1,
+        head_dim=64,
+        max_position_embeddings=4096,
+        activation_clamp_value=4.0,
+        index_topk=64,
+        index_head_dim=32,
+        gdp_num_heads=4,
+        gdp_num_groups=4,
+        gdp_head_dim=64,
+        gdp_key_head_dim=128,
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        moe_intermediate_size=128,
+        moe_latent_size=128,
+        moe_shared_expert_intermediate_size=256,
+        routed_scaling_factor=2.5,
     ),
     "nemotron_h": NemotronHConfig(
         vocab_size=151936,

@@ -53,6 +53,7 @@ from prime_rl.trainer.models.layers.moe import TokenChoiceTopKRouter
 from prime_rl.trainer.models.layers.ngram import NGramTable
 from prime_rl.trainer.models.minimax_m2 import MiniMaxM2Config
 from prime_rl.trainer.models.muse_glimmer import MuseGlimmerTextConfig
+from prime_rl.trainer.models.nemotron4 import Nemotron4Config, Nemotron4TextConfig
 from prime_rl.trainer.models.nemotron_h import NemotronHConfig
 from prime_rl.trainer.models.qwen3_5 import Qwen3_5MoeTextConfig, Qwen3_5TextConfig
 from prime_rl.trainer.models.qwen3_8_flash_next import Qwen3_8FlashNextTextConfig
@@ -129,6 +130,8 @@ class Case:
     """`(max_abs, mismatch_kl)` on SM100, at least 2x the largest measured over 5 seeds. There vLLM keeps the KV cache in
     FP8, which the trainer rounds from inputs that differ in their last bits, so some values round the other way."""
     sm100_only: bool = False
+    needs_sm100: str | None = None
+    """Why vLLM cannot run the case on other GPUs, where it is skipped."""
     conversations_per_row: int = 2
 
 
@@ -173,7 +176,7 @@ def serve_engram_tables_in_fp8(state_dict: dict[str, torch.Tensor]) -> dict[str,
 
 @torch.no_grad()
 def scale_latent_projections(model: torch.nn.Module) -> None:
-    """At std 0.02, Nemotron-H's latent MoE projections shrink the routed experts' output far below the shared
+    """At std 0.02, Nemotron's latent MoE projections shrink the routed experts' output far below the shared
     expert's, hiding the routed experts. Draw them variance-preserving."""
     for name, param in model.named_parameters():
         if name.endswith(("fc1_latent_proj.weight", "fc2_latent_proj.weight")):
@@ -261,6 +264,51 @@ def qwen3_8_flash_next_config() -> Qwen3_8FlashNextTextConfig:
     # It also keeps a top-level mrope_section, from which vLLM would serve the text model with M-RoPE positions
     del config.mrope_section
     return config
+
+
+NEMOTRON_NEEDS_SM100 = "vLLM 0.35's kernels for Nemotron Shortcut need Blackwell; Hopper: vllm-project/vllm#76507"
+
+# The model supports expert parallelism only with this backend, and vLLM can pick another one on Blackwell
+NEMOTRON4_ENGINE = {"language_model_only": True, "all2all_backend": "allgather_reducescatter"}
+
+
+def nemotron4_config(**overrides) -> Nemotron4Config:
+    """One layer of each kind. FlashInfer's kernels fix GDP's 64-wide values and 128-wide keys. vLLM serves only the
+    multimodal architecture, whose vision fields the text model does not read."""
+    return Nemotron4Config(
+        text_config=Nemotron4TextConfig(
+            **dict(
+                vocab_size=151936,
+                hidden_size=256,
+                intermediate_size=512,
+                layer_types=["linear_attention", "mlp", "full_attention", "shortcut_moe_gdp", "shortcut_moe_attn"],
+                num_attention_heads=4,
+                num_key_value_heads=1,
+                head_dim=64,
+                max_position_embeddings=4096,
+                activation_clamp_value=4.0,
+                gdp_num_heads=4,
+                gdp_num_groups=4,
+                gdp_head_dim=64,
+                gdp_key_head_dim=128,
+                gdp_num_householder=3,
+                n_routed_experts=8,
+                num_experts_per_tok=2,
+                moe_intermediate_size=128,
+                moe_latent_size=128,
+                moe_shared_expert_intermediate_size=256,
+                routed_scaling_factor=2.5,
+            )
+            | overrides
+        ),
+        architectures=["Nemotron4ForConditionalGeneration"],
+        image_token_id=151655,
+        spatial_merge_size=2,
+        vision_feature_layer=-1,
+        multimodal_projector_bias=False,
+        projector_hidden_act="gelu",
+        projector_norm_eps=1e-5,
+    )
 
 
 CASES = [
@@ -621,6 +669,37 @@ CASES = [
         post_init=scale_latent_projections,
     ),
     Case(
+        "nemotron4",
+        nemotron4_config(),
+        max_abs=0.02,
+        mismatch_kl=1e-5,
+        engine=NEMOTRON4_ENGINE,
+        post_init=scale_latent_projections,
+        needs_sm100=NEMOTRON_NEEDS_SM100,
+    ),
+    Case(
+        "nemotron4-sparse",
+        # Attention over the 512 best keys, the fewest vLLM serves, of rows twice as long, with more query heads than the
+        # trainer's kernel takes per KV head, the router's bias on its logits, a decay clamp low enough to act, and FP32
+        # residual streams. The core's kernels fix head_dim 256 and the indexer's head_dim 128.
+        nemotron4_config(
+            num_attention_heads=32,
+            head_dim=256,
+            index_topk=512,
+            index_head_dim=128,
+            moe_router_bias_space="logit",
+            gdp_g_clamp_value=0.5,
+            residual_in_fp32=True,
+        ),
+        # Mostly near-tied keys that the two sides pick differently: with dense attention the case meets 0.02 and 1e-5
+        max_abs=0.1,
+        mismatch_kl=3e-5,
+        engine={**NEMOTRON4_ENGINE, "max_model_len": 2048, "max_num_batched_tokens": 4096},
+        post_init=scale_latent_projections,
+        needs_sm100=NEMOTRON_NEEDS_SM100,
+        conversations_per_row=12,
+    ),
+    Case(
         "muse_glimmer",
         # Layer 0 is sliding-window attention with RoPE, layer 1 full attention without
         MuseGlimmerTextConfig(
@@ -945,6 +1024,8 @@ def case_param(case: Case):
     marks = [pytest.mark.tiny] if case.tiny else []
     if case.sm100_only:
         marks.append(pytest.mark.skipif(not IS_SM100, reason="runs the kernels vLLM picks on SM100"))
+    if case.needs_sm100 is not None:
+        marks.append(pytest.mark.skipif(not IS_SM100, reason=case.needs_sm100))
     known_bug = case.known_bug or (case.known_bug_sm100 if IS_SM100 else None)
     if known_bug is not None:
         marks.append(pytest.mark.xfail(reason=known_bug, strict=True))

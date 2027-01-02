@@ -8,10 +8,11 @@ from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import Shard, distribute_tensor
 
 from prime_rl.configs.components.trainer.model import LoRAConfig
-from prime_rl.trainer.lora import apply_lora_to_model, policy_state_dict
+from prime_rl.trainer.lora import apply_lora_to_model, lora_target_modules, policy_state_dict
 from prime_rl.trainer.models.layers.lora import LoRAGptOssGroupedExperts, LoRALinear
 from prime_rl.trainer.models.layers.lora.base import merge_lora_weight
 from prime_rl.trainer.models.layers.moe import GroupedExperts
+from prime_rl.trainer.models.layers.sparse_indexer import SparseIndexer
 
 TOLERANCES = {"rtol": 1e-4, "atol": 1e-4}
 
@@ -56,6 +57,22 @@ def test_policy_state_dict_serves_merged_weights_under_the_base_names():
 
     assert state_dict.keys() == base_keys
     assert torch.equal(state_dict["q_proj.weight"], model.q_proj.merged_weights()["weight"])
+
+
+def test_sparse_indexer_gets_no_adapter():
+    """Its forward runs without gradients, so an adapter would never train."""
+    model = nn.Module()
+    model.q_proj = nn.Linear(16, 16)
+    model.indexer = SparseIndexer()
+    model.indexer.q_proj = nn.Linear(16, 16)
+    model.indexer.k_proj = nn.Linear(16, 16)
+    apply_lora_to_model(model, LoRAConfig(rank=4, alpha=8.0))
+
+    assert lora_target_modules(model) == ["q_proj"]
+    assert {name for name, param in model.named_parameters() if param.requires_grad} == {
+        "q_proj.lora_A",
+        "q_proj.lora_B",
+    }
 
 
 def _sharded_worker(rank: int, world_size: int, tmp_dir: str) -> None:

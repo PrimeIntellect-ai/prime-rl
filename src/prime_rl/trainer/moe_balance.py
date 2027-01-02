@@ -90,10 +90,13 @@ class MoEBalancer:
                         f"Quantile balancing requires top_k < num_experts, got top_k={router.top_k}, "
                         f"num_experts={router.num_experts}."
                     )
-                if config.quantile_estimator == "histogram" and router.score_func not in ("sigmoid", "softmax"):
+                if config.quantile_estimator == "histogram" and (
+                    router.score_func not in ("sigmoid", "softmax") or router.selection_bias_space != "score"
+                ):
                     raise ValueError(
-                        "Quantile histogram balancing requires router score_func in ('sigmoid', 'softmax') so scores "
-                        f"lie in [0, 1], got {router.score_func!r}; set quantile_estimator = 'exact' instead."
+                        "Quantile histogram balancing requires a selection bias on scores in [0, 1], so router score_func "
+                        f"in ('sigmoid', 'softmax'), got {router.score_func!r} with the bias on the "
+                        f"{router.selection_bias_space}s; set quantile_estimator = 'exact' instead."
                     )
                 router.quantile_mode = config.quantile_estimator
                 if config.quantile_estimator == "histogram":

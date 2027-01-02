@@ -383,9 +383,13 @@ def save_model_assets(
     _export_config(config)
     if model_config.debug.num_layers is not None:
         text_config = config.get("text_config", config)
-        text_config["num_hidden_layers"] = min(model_config.debug.num_layers, text_config["num_hidden_layers"])
+        num_layers = model_config.debug.num_layers
+        # Nemotron Shortcut's configs give the layer count only as the length of `layer_types`
+        if "num_hidden_layers" in text_config:
+            num_layers = min(num_layers, text_config["num_hidden_layers"])
+            text_config["num_hidden_layers"] = num_layers
         if text_config.get("layer_types") is not None:
-            text_config["layer_types"] = text_config["layer_types"][: text_config["num_hidden_layers"]]
+            text_config["layer_types"] = text_config["layer_types"][:num_layers]
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / CONFIG_NAME).write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")
     generation_config = load_generation_config(model_config.name)
