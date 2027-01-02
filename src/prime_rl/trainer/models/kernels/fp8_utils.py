@@ -363,7 +363,7 @@ def _grouped_per_block_fp8_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_g = tl.program_id(axis=0)
+    pid_g = tl.program_id(axis=0).to(tl.int64)  # all experts' weights can hold more than 2**31 elements
     pid_m = tl.program_id(axis=1)
     pid_n = tl.program_id(axis=2)
     row_offsets = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
