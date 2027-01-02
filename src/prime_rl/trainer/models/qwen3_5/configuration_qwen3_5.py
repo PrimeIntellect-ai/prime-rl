@@ -58,16 +58,8 @@ class Qwen3_5TextConfig(PretrainedConfig):
         self.output_gate_type = output_gate_type
 
         if rope_parameters is None:
-            rope_parameters = rope_scaling
-        if rope_parameters is None:
-            rope_parameters = {
-                "rope_type": "default",
-                "rope_theta": rope_theta,
-                "partial_rotary_factor": kwargs.pop("partial_rotary_factor", 0.25),
-                "mrope_interleaved": True,
-            }
+            rope_parameters = rope_scaling or {}
         self.rope_parameters = dict(rope_parameters)
-        self.rope_parameters.setdefault("rope_type", "default")
         self.rope_parameters.setdefault("rope_theta", rope_theta)
         self.rope_parameters.setdefault("partial_rotary_factor", kwargs.pop("partial_rotary_factor", 0.25))
         self.rope_parameters.setdefault("mrope_interleaved", True)
