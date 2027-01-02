@@ -4,6 +4,7 @@ from prime_rl.transports.weights.base import FINISHED_MARKER, SENDER_READY_MARKE
 from prime_rl.utils.pathing import (
     clean_future_steps,
     create_attempt_dirs,
+    get_all_ckpt_steps,
     get_batch_dir,
     get_broadcast_dir,
     get_step_path,
@@ -11,6 +12,14 @@ from prime_rl.utils.pathing import (
     resolve_latest_trainer_ckpt_step,
     validate_run_dir,
 )
+
+
+def test_checkpoint_steps_ignore_non_checkpoint_entries(tmp_path):
+    for name in ("step_2", "step_10", "step_3.partial", "step_latest", "step_backup_4"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "step_99").touch()
+
+    assert get_all_ckpt_steps(tmp_path) == [2, 10]
 
 
 def test_nonexistent_dir_passes(tmp_path):
