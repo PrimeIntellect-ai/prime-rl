@@ -2644,6 +2644,13 @@ MULTI_NODE_TP2 = {"type": "multi_node", "num_train_nodes": 1, "num_infer_nodes":
             (8, 4, 4),
             {},
         ),
+        # Expert-parallel groups smaller than a node: two EP-2 groups of TP2 ranks on each node.
+        (
+            MULTI_NODE_TP2,
+            {"vllm": {"tensor_parallel_size": 2, "enable_expert_parallel": True, "data_parallel_size": 2}},
+            (2, 4, 4),
+            {},
+        ),
         # LoRA runs one API server, also when the trainer turns it on.
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {"vllm": {"enable_lora": True}}, (4, None, 1), {}),
         ({"num_train_gpus": 1, "num_infer_gpus": 4}, {}, (4, None, 1), {"trainer": {"model": {"lora": {"rank": 8}}}}),

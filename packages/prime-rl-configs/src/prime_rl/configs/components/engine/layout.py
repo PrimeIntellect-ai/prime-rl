@@ -16,9 +16,10 @@ def engine_layout(
     vllm: VllmConfig, gpus_per_node: int | None = None, nodes: int = 1, pin_local: bool = True
 ) -> EngineLayout:
     """The data parallelism of an engine on ``nodes`` nodes with ``gpus_per_node`` GPUs each: one rank per
-    ``tensor_parallel_size`` GPUs. An explicit size must match it. ``pin_local`` sets ``data_parallel_size_local``
-    for an engine whose launcher starts it per node. Without ``gpus_per_node``, the engine runs the sizes of its
-    config, and ``auto`` is one rank.
+    ``tensor_parallel_size`` GPUs. An explicit size must match it, except that an expert parallel engine may set
+    ``data_parallel_size`` to a divisor of the ranks per node: each node then runs independent expert parallel groups
+    of that many ranks. ``pin_local`` sets ``data_parallel_size_local`` for an engine whose launcher starts it per
+    node. Without ``gpus_per_node``, the engine runs the sizes of its config, and ``auto`` is one rank.
 
     The API servers default to one per local rank. LoRA runs one API server, a vLLM limit.
     """
@@ -34,6 +35,13 @@ def engine_layout(
             )
         fit_local = gpus_per_node // tp
         dp = nodes * fit_local
+        if (
+            vllm.enable_expert_parallel
+            and vllm.data_parallel_size not in ("auto", dp)
+            and fit_local % vllm.data_parallel_size == 0
+        ):
+            # Expert parallel groups of data_parallel_size ranks, several on each node
+            dp = vllm.data_parallel_size
         for name, value, fit, scope in (
             ("data_parallel_size", vllm.data_parallel_size, dp, "ranks"),
             ("data_parallel_size_local", vllm.data_parallel_size_local, fit_local, "ranks per node"),
