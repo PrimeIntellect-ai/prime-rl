@@ -36,6 +36,7 @@ from prime_rl.configs.components.trainer.model import (
     CompileConfig,
     FP8Config,
     MXFP8Config,
+    NVFP4Config,
     TrainerModelConfig,
 )
 from prime_rl.trainer.activation_checkpointing import (
@@ -68,6 +69,7 @@ from prime_rl.trainer.models.layers.lm_head import TokenSupport, inject_prime_lm
 from prime_rl.trainer.models.layers.moe import MoE
 from prime_rl.trainer.models.layers.mxfp8_linear import MXFP8Linear, replace_linear_with_mxfp8_linear
 from prime_rl.trainer.models.layers.ngram import NGramTable
+from prime_rl.trainer.models.layers.nvfp4_linear import replace_linear_with_nvfp4_linear
 from prime_rl.trainer.models.layers.quantized_weights import (
     cache_casts_per_optimizer_step,
     num_masters,
@@ -1035,6 +1037,14 @@ def apply_quantization(model: nn.Module, config: TrainerModelConfig) -> None:
                 f"MXFP8 quantization requires Blackwell (SM100+), but device is SM{capability[0]}{capability[1]}."
             )
         replace_linear_with_mxfp8_linear(model, recipe=quant.recipe, ignore_modules=ignore_modules)
+    elif isinstance(quant, NVFP4Config):
+        replace_linear_with_nvfp4_linear(
+            model,
+            four_over_six=quant.four_over_six,
+            flashinfer_env=quant.flashinfer_env,
+            ignore_modules=ignore_modules,
+            scale_groups=quant.scale_groups,
+        )
 
 
 def configure_trainable_parameters(model: nn.Module, config: TrainerModelConfig) -> nn.Module | None:
