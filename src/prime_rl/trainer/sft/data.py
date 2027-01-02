@@ -246,7 +246,8 @@ class HFSource:
             renderer,
             messages,
             role_to_mask=role_to_mask,
-            tools=tools,
+            # Llama 3 announces tools for any list, even an empty one.
+            tools=tools or None,
             content_sft_roles=content_sft_roles or None,
             ensure_final_stop=True,
             message_loss_mask=example.get(self.columns.message_loss_mask),
