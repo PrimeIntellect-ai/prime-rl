@@ -48,6 +48,21 @@ budget loses all its restore points, so the budget is generous. It delays a save
 only when a replica hangs."""
 
 
+def declared_tasks(taskset: vf.Taskset) -> Iterator[vf.Task]:
+    """Iterate ``taskset``, refusing a task that is not its declared type. A worker rebuilds each
+    task from its data as ``task_type()``, so a subclass would lose its own rewards, toolsets and
+    hooks without any error."""
+    declared = type(taskset).task_type()
+    for task in taskset:
+        if type(task) is not declared:
+            raise ValueError(
+                f"{type(taskset).__name__} yielded a {type(task).__name__}, but declares {declared.__name__}. "
+                f"A served task is rebuilt as {declared.__name__}, so {type(task).__name__}'s own rewards, "
+                "toolsets and hooks would be dropped. Use one Task class that branches on a TaskData field"
+            )
+        yield task
+
+
 class Env:
     """Client onto a v1 env worker pool. The orchestrator owns the taskset (loaded once,
     client-side); the pool's workers own agent/harness execution."""
@@ -104,14 +119,15 @@ class Env:
 
     async def _load_tasks(self) -> None:
         taskset = vf.load_taskset(self.config.env.taskset).select(self.config.select)
+        tasks = declared_tasks(taskset)
         self.task_cls = type(taskset).task_type()
         if taskset.bounded:
             # Materialize off the event loop — iterating may pull a dataset.
-            materialized = await asyncio.to_thread(lambda: list(taskset))
+            materialized = await asyncio.to_thread(lambda: list(tasks))
             self.tasks = iter(materialized)
             self.num_tasks = len(materialized)
         else:
-            self.tasks = iter(taskset)
+            self.tasks = tasks
             self.num_tasks = None
 
     def build_task(self, task_data: dict) -> vf.Task:
