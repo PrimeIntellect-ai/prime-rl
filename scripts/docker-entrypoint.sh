@@ -4,6 +4,18 @@ set -e
 # Set higher ulimit for file descriptors to prevent API timeout issues
 ulimit -n 32000 2>/dev/null || echo "Warning: Could not set ulimit (may need --ulimit flag in docker run)"
 
+# Run a command until it succeeds, 5 times at most over about 15 seconds: a pod's
+# network or DNS may not be ready yet when its container starts.
+retry() {
+    local attempt
+    for attempt in 1 2 3 4; do
+        "$@" && return
+        echo "[prime-rl] attempt ${attempt}/5 failed, retrying: $*" >&2
+        sleep $((2 ** (attempt - 1)))
+    done
+    "$@"
+}
+
 # Allow runtime override of the prime-rl source itself.
 # PRIME_RL_REF can be a git tag, branch, or full commit hash. PRIME_RL_REPO
 # optionally points at a fork; defaults to the upstream repo.
@@ -39,13 +51,13 @@ if [ -n "$PRIME_RL_REF" ]; then
     # full commit shas alike (abbreviated shas are not fetchable), and
     # prime-rl's history (~700 MB of .git) is not needed to run it.
     echo "[prime-rl] fetching ${PRIME_RL_REF} from ${PRIME_RL_REPO}"
-    git -C "$DEST" fetch --quiet --depth 1 origin "$PRIME_RL_REF"
+    retry git -C "$DEST" fetch --quiet --depth 1 origin "$PRIME_RL_REF"
     git -C "$DEST" checkout --quiet --force --detach FETCH_HEAD
     # Same public submodules the image build inits (image.yml);
     # a pinned commit that isn't the submodule's branch tip is fetched by
     # sha, which GitHub allows.
     git -C "$DEST" submodule sync --quiet --recursive
-    git -C "$DEST" submodule update --quiet --init --recursive --depth 1 -- \
+    retry git -C "$DEST" submodule update --quiet --init --recursive --depth 1 -- \
         deps/pydantic-config deps/verifiers deps/renderers deps/prime-envs
     PRIME_RL_SOURCE_COMMIT=$(git -C "$DEST" rev-parse HEAD)
     export PRIME_RL_SOURCE_COMMIT
