@@ -241,7 +241,8 @@ class EnvWorkerPool:
                     else:
                         client_id, request_id, method, payload = frames
                         if method == b"health":
-                            await self.frontend.send_multipart([client_id, request_id, b"reply", self.health])
+                            with contextlib.suppress(zmq.ZMQError):
+                                await self.frontend.send_multipart([client_id, request_id, b"reply", self.health])
                         elif method == b"cancel":
                             # Route the cancel to the worker holding the target run,
                             # or to the one that replied to it within
@@ -263,7 +264,8 @@ class EnvWorkerPool:
                             else:
                                 worker = None
                             if worker is None:
-                                await self.frontend.send_multipart([client_id, request_id, b"reply", _CANCEL_MISS])
+                                with contextlib.suppress(zmq.ZMQError):
+                                    await self.frontend.send_multipart([client_id, request_id, b"reply", _CANCEL_MISS])
                             else:
                                 worker["active"] += 1
                                 pending[request_id] = {
@@ -278,7 +280,8 @@ class EnvWorkerPool:
                                 error = msgpack.packb(
                                     {"success": False, "error": "no live env workers"}, use_bin_type=True
                                 )
-                                await self.frontend.send_multipart([client_id, request_id, b"reply", error])
+                                with contextlib.suppress(zmq.ZMQError):
+                                    await self.frontend.send_multipart([client_id, request_id, b"reply", error])
                             else:
                                 broadcasts[request_id] = {
                                     "client_id": client_id,

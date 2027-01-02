@@ -141,3 +141,62 @@ async def test_a_client_refuses_the_pool_of_another_run_on_its_port() -> None:
         await other.close()
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "payload"),
+    [
+        (b"health", msgpack.packb({}, use_bin_type=True)),
+        (b"cancel", msgpack.packb({"request_id": "missing"}, use_bin_type=True)),
+        (b"save", msgpack.packb({"dir": "/tmp"}, use_bin_type=True)),
+    ],
+    ids=["health", "cancel-miss", "broadcast-no-live-workers"],
+)
+async def test_inline_reply_to_disconnected_client_does_not_crash_pool(method: bytes, payload: bytes) -> None:
+    """An inline reply (health, cancel miss, or broadcast with no live workers) to a client that
+    already disconnected must not tear down the broker under ROUTER_MANDATORY."""
+    import asyncio
+    import contextlib
+
+    import zmq
+
+    from prime_rl.configs.components.env_worker_pool import StaticPoolConfig
+    from prime_rl.env.client import EnvClient
+    from prime_rl.env.pool import EnvWorkerPool
+
+    pool = EnvWorkerPool(StaticPoolConfig(num_workers=1), "tcp://127.0.0.1:0", {}, None, None)
+    pool._spawn_worker = lambda: None  # type: ignore[method-assign]
+
+    client_id = b"disconnected-client"
+    gone = pool.ctx.socket(zmq.DEALER)
+    gone.setsockopt(zmq.ROUTING_ID, client_id)
+    gone.setsockopt(zmq.LINGER, 0)
+    gone.connect(pool.address)
+    await gone.send_multipart([b"req-gone", method, payload])
+    assert await pool.frontend.poll(timeout=2000) & zmq.POLLIN
+    gone.close(linger=0)
+
+    # Wait until the ROUTER socket observes the peer disconnect before starting the loop.
+    deadline = asyncio.get_running_loop().time() + 2.0
+    while True:
+        try:
+            await pool.frontend.send_multipart([client_id, b""], flags=zmq.NOBLOCK)
+        except zmq.ZMQError as exc:
+            if exc.errno == zmq.EHOSTUNREACH:
+                break
+            raise
+        if asyncio.get_running_loop().time() >= deadline:
+            pytest.fail("ROUTER socket did not observe client disconnect")
+        await asyncio.sleep(0.01)
+
+    task = asyncio.create_task(pool.run())
+    live = EnvClient(address=pool.address)
+    try:
+        assert await live.health(timeout=2.0) is True
+        assert not task.done()
+    finally:
+        await live.close()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
