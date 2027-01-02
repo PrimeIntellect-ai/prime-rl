@@ -44,6 +44,7 @@ def setup_vllm_env(config: EngineConfig):
     os.environ["PRIME_ENGINE_DP_SYNC_SHM"] = "1" if config.engine_dp_sync_shared_memory else "0"
     os.environ["PRIME_FRONTEND_BLOCK_HASHES"] = "1" if config.frontend_block_hashes else "0"
     os.environ["PRIME_FAST_PREFIX_LOOKUP"] = "1" if config.fast_prefix_cache_lookup else "0"
+    os.environ["PRIME_EXACT_RESUME"] = "1" if config.exact_resume else "0"
     os.environ["PRIME_FAST_BLOCK_IDS"] = "1" if config.fast_block_ids else "0"
 
     # vLLM 0.24.0 flipped VLLM_ENFORCE_STRICT_TOOL_CALLING's default to True, which

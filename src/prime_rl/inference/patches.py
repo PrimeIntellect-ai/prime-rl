@@ -74,6 +74,11 @@ def apply_shared_vllm_patches():
 
     if fast_prefix_lookup_enabled():
         monkey_patch_fast_prefix_lookup()
+    from prime_rl.inference.vllm.exact_resume import exact_resume_enabled
+    from prime_rl.inference.vllm.exact_resume import install as install_exact_resume
+
+    if exact_resume_enabled():
+        install_exact_resume()
     from prime_rl.inference.vllm.fast_block_ids import fast_block_ids_enabled, monkey_patch_fast_block_ids
 
     # Before the NIXL spill patch below, which wraps update_state_after_alloc again.
